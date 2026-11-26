@@ -1,3 +1,10 @@
 # Generated screenshots and run output
 /*.png
 /.output/
+
+# Ad-hoc probe scripts, logs and diffs
+/warden-audit.sh
+/warden-audit/*.sh
+/warden-audit/*.py
+/warden-audit/*.log
+/staged-keepraw.diff
