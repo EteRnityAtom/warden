@@ -8,10 +8,13 @@ on:
 permissions:
   contents: write
 
+env:
+  PYTHONPATH: ${{ github.workspace }}/warden-audit/copy-20261108-174647/src
+
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: warden-audit/copy-20261108-174647
@@ -21,6 +24,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: warden-audit/copy-20261108-174647/pyproject.toml
+
+      - name: Install project and dev tools
+        run: pip install -e ".[dev]"
+
+      # One native-workflow test drives a real ffuf and self-skips without it,
+      # so install the packaged binary to keep the pre-release gate honest.
+      - name: Install ffuf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffuf
+
+      - name: Pyflakes
+        run: python -m pyflakes src
+
+      - name: Pytest
+        run: python -m pytest -q -rs
 
       - name: Build sdist and wheel
         run: |
