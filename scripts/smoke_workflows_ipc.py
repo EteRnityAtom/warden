@@ -18,6 +18,8 @@ from urllib.parse import unquote
 from lab_check import cli, wait_for, wait_job
 from smoke_http_evidence import TEMPLATE
 
+from warden.environment import configure_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -41,6 +43,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 def main():
+    configure_path()
     with tempfile.TemporaryDirectory(prefix="warden-ipc-proof-", dir="/dev/shm") as directory:
         work = Path(directory)
         socket = work / "warden.sock"

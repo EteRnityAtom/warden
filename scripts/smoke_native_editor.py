@@ -12,6 +12,7 @@ from textual.widgets import Button, DataTable, Static, TextArea
 
 from warden.core import Controller, Scope
 from warden.daemon import serve
+from warden.environment import configure_path
 from warden.tui import WardenApp
 from warden.tui_dialogs import OptionsDialog
 from warden.workspaces import WorkspaceManager
@@ -29,6 +30,7 @@ class EditorFixture(Fixture):
 
 
 async def main():
+    configure_path()
     Fixture.hits.clear()
     server = Server(('127.0.0.1', 0), EditorFixture)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

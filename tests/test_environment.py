@@ -57,6 +57,33 @@ def test_cli_reports_a_relative_data_root_on_one_line(tmp_path):
     assert not (tmp_path / 'home' / '.local').exists()
 
 
+def test_installer_refuses_the_same_relative_value(tmp_path):
+    environment = {**os.environ, 'HOME': str(tmp_path / 'home'),
+                   'XDG_DATA_HOME': 'relative/warden',
+                   'PYTHONPATH': str(PROJECT / 'src')}
+    completed = subprocess.run(['bash', str(PROJECT / 'install.sh')],
+                               env=environment, text=True, capture_output=True, timeout=120)
+
+    assert completed.returncode == 1
+    assert 'XDG_DATA_HOME must be an absolute path: relative/warden' in completed.stderr
+    assert 'Traceback' not in completed.stderr
+
+
+def test_script_refuses_the_same_relative_value_on_one_line(tmp_path):
+    # This script sets up PATH before it parses arguments, so the refusal must
+    # arrive as the startup line rather than a traceback from the data root.
+    script = PROJECT / 'scripts' / 'audit_all_native_inputs.py'
+    completed = subprocess.run([sys.executable, str(script), '--help'],
+                               env={**os.environ, 'HOME': str(tmp_path / 'home'),
+                                    'XDG_DATA_HOME': 'relative/warden',
+                                    'PYTHONPATH': str(PROJECT / 'src')},
+                               text=True, capture_output=True, timeout=120)
+
+    assert completed.returncode == 1
+    assert completed.stdout == ''
+    assert completed.stderr.strip() == 'XDG_DATA_HOME must be an absolute path: relative/warden'
+
+
 def test_launcher_refuses_the_same_relative_value(tmp_path):
     environment = {**os.environ, 'HOME': str(tmp_path / 'home'),
                    'XDG_DATA_HOME': 'relative/warden',

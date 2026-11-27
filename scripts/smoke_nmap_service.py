@@ -11,11 +11,13 @@ from textual.widgets import Button, DataTable, Input, TextArea
 
 from warden.core import Controller, Scope
 from warden.daemon import serve
+from warden.environment import configure_path
 from warden.tui import WardenApp
 from warden.workspaces import WorkspaceManager
 
 
 async def main():
+    configure_path()
     hits = []
     async def banner(reader, writer):
         hits.append(True)

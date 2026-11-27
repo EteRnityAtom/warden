@@ -11,9 +11,11 @@ from smoke_native_flags import Fixture, Server
 
 from warden.core import Controller, Scope
 from warden.daemon import request, serve
+from warden.environment import configure_path
 
 
 async def main():
+    configure_path()
     server = Server(('127.0.0.1', 0), Fixture)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

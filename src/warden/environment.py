@@ -70,8 +70,15 @@ def configure_path() -> None:
     GOBIN would otherwise be shadowed by unrelated executables earlier on PATH
     (the Python ``httpx`` client, for example, ships an ``httpx`` command that
     rejects ProjectDiscovery's ``-u``).
+
+    Every launcher and script calls this before it does work, and the managed
+    bin lives in the data root, so an unusable ``XDG_DATA_HOME`` is reported
+    here as one line instead of a traceback from the PATH setup.
     """
-    directory = str(managed_bin())
+    try:
+        directory = str(managed_bin())
+    except Rejected as exc:
+        raise SystemExit(str(exc)) from exc
     gopath_bin = Path.home() / "go" / "bin"
     entries = os.environ.get("PATH", "").split(os.pathsep)
     prefix = [directory]

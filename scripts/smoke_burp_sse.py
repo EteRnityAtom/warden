@@ -13,10 +13,12 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 
 from warden.core import Controller, Job, Scope
+from warden.environment import configure_path
 from warden.integrations import burp
 
 
 async def main():
+    configure_path()
     seen = []
     server_app = FastMCP("warden-burp-sse-lab")
 
