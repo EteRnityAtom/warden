@@ -595,13 +595,19 @@ def main():
                       "while every other tool keeps working", file=sys.stderr)
         results_db = None if args.no_results_db else (args.results_db or results_db_path())
         checkpoints = None if args.no_checkpoints else (args.checkpoints or resume_db_path())
-        asyncio.run(run_service(args.socket, args.scope, True, args.parallel,
-                          args.rate_cap, args.host_parallel, args.max_candidates, args.checklist_index,
-                          args.kit_root, args.host_rate_cap, environment, args.journal,
-                          native_mode=True, enforce_scope=args.enforce_scope, meter_http=args.meter_http,
-                          results_db=results_db, checkpoints=checkpoints,
-                          max_output_lines=args.max_output_lines, resume_import=not args.fresh,
-                          auto_prune_dead=True))
+        # serve() refuses an unusable socket (too deep for sun_path, already in
+        # use, or in a permissive directory) with Rejected; operators need that
+        # as one line, not a traceback around a clear message.
+        try:
+            asyncio.run(run_service(args.socket, args.scope, True, args.parallel,
+                              args.rate_cap, args.host_parallel, args.max_candidates, args.checklist_index,
+                              args.kit_root, args.host_rate_cap, environment, args.journal,
+                              native_mode=True, enforce_scope=args.enforce_scope, meter_http=args.meter_http,
+                              results_db=results_db, checkpoints=checkpoints,
+                              max_output_lines=args.max_output_lines, resume_import=not args.fresh,
+                              auto_prune_dead=True))
+        except Rejected as exc:
+            raise SystemExit(f"daemon failed to start: {exc}") from exc
         return
     if args.cmd == "doctor":
         from .doctor import doctor

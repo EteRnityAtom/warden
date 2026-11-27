@@ -5,13 +5,9 @@ of ``XDG_DATA_HOME``. An isolated data root therefore attached to whichever
 daemon already owned the shared socket, while its own daemon was unreachable
 from the CLI in the same environment.
 
-``test_default_socket_path_follows_xdg_data_home`` checks the path itself and
-needs no daemon, so the host gate covers it, as do
-``test_cli_socket_default_is_the_data_root_socket`` for the parser wiring and
-``test_data_root_too_deep_for_the_socket_limit_is_refused`` for the kernel's
-``sun_path`` limit, which a deep data root can now reach, and
-``test_socket_limit_boundary_matches_the_kernel`` pinning the boundary at the
-exact byte.
+The path test, the parser-wiring test, the ``sun_path`` boundary test and
+``test_daemon_command_reports_an_unbindable_socket_on_one_line`` start nothing,
+so the host gate covers them.
 ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
 drives the real entry point with no ``--socket`` at all, so it needs a Kali
 daemon and is the entry listed in ``tests/kali_only.txt``.
@@ -27,7 +23,8 @@ from pathlib import Path
 
 import pytest
 
-from warden.cli import default_socket, parser
+from warden import environment
+from warden.cli import default_socket, main, parser
 from warden.core import Rejected
 from warden.daemon import request, serve, socket_path_problem
 
@@ -84,6 +81,27 @@ def test_socket_limit_boundary_matches_the_kernel():
     # Measured with bind(): 107 bytes binds, 108 raises AF_UNIX path too long.
     assert socket_path_problem(fits) is None
     assert '108 bytes' in socket_path_problem(over)
+
+
+def test_daemon_command_reports_an_unbindable_socket_on_one_line(tmp_path, monkeypatch):
+    deep = tmp_path / ('d' * 60) / ('e' * 60)
+    monkeypatch.setenv('XDG_DATA_HOME', str(deep))
+    assert len(os.fsencode(default_socket())) > 107, 'this data root must exceed the limit'
+    # The daemon branch checks Kali before it reaches the socket, so stand in for
+    # that check; this test still runs on an Ubuntu host in the full gate.
+    monkeypatch.setattr(environment, 'require_kali_wsl',
+                        lambda: {'wsl': True, 'distro': 'kali', 'supported': True})
+    monkeypatch.setattr(sys, 'argv', ['warden', 'daemon', '--no-auto-setup',
+                                      '--no-results-db', '--no-checkpoints'])
+
+    with pytest.raises(SystemExit) as failure:
+        main()
+
+    message = str(failure.value)
+    assert message.startswith('daemon failed to start: socket path is')
+    assert '107-byte UNIX socket limit' in message
+    assert '\n' not in message
+    assert not (deep / 'warden').exists(), 'the refused daemon must not create the data root'
 
 
 def test_default_socket_follows_xdg_data_home_and_rejects_another_data_root(tmp_path):
