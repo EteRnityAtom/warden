@@ -1,15 +1,32 @@
-# Warden (Freebuff checkout)
+# Warden
 
-Warden is a Kali WSL recon and enumeration daemon with CLI, Textual TUI and
-an optional loopback web operator console.
-It runs built-in and user-defined tools concurrently, with native execution by
-default and optional scope filtering/HTTP metering, and collects candidates. It never
-turns tool output into a verified finding automatically.
+Warden is a reconnaissance and enumeration console for authorized engagements:
+a daemon that runs built-in and user-defined tools concurrently, a Textual TUI,
+a CLI and an optional loopback web console. It collects candidates for manual
+review and never turns tool output into a verified finding on its own.
 
-This checkout is isolated from the other Warden installation. Use
-`bash freebuff.sh` from this directory for its current source, private managed
-tools, data directory and socket. Running a different `warden` executable can
-connect to a different installation or an older daemon.
+**Warden runs only inside Kali Linux on WSL2.** The daemon checks the platform
+before it starts and refuses to run anywhere else: Ubuntu or Debian (native or
+under WSL), Kali installed outside WSL, and a container that does not look like
+WSL all fail the same gate. Tool setup additionally assumes Kali's apt packages
+and needs root or passwordless `sudo` for system packages, plus Python 3.11 or
+newer (Kali rolling ships 3.13).
+
+```bash
+git clone https://github.com/EteRnityAtom/warden.git
+cd warden
+bash install.sh                                        # private venv + `warden setup`
+~/.local/share/warden/venv/bin/warden setup --check     # what is launch-ready
+```
+
+`warden setup` installs tools best-effort from apt packages, pinned Go modules,
+Rust and pipx, and reports whatever it could not install instead of failing the
+run. [Setup and tool status](#setup-and-tool-status) covers the profiles and
+degraded mode; [Building a distributable wheel](#building-a-distributable-wheel)
+builds the compiled release artifact.
+
+Status: alpha, developed and verified against Kali rolling on Python 3.13 and
+3.14 — the released wheels are built for exactly those two interpreters.
 
 **Current behavior (2026-11-15):** no path-keyword/method/template approvals or
 native flag allowlist. `daemon` needs no scope/authorization checkbox. Enable a

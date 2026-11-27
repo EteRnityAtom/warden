@@ -13,8 +13,6 @@ dist/
 reports/
 /staged-keepraw.diff
 
-# Ad-hoc probe scripts left next to the repository
+# Local scratch files kept beside the checkout
 /warden-audit.sh
-/warden-audit/*.sh
-/warden-audit/*.py
-/warden-audit/*.log
+/warden-audit/
