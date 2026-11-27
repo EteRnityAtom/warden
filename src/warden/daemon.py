@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .core import Controller, Rejected, Scope
 from .environment import checklist_index as bundled_checklist_index
-from .environment import ensure_data_root, kit_root as default_kit_root
+from .environment import data_root, ensure_data_root, kit_root as default_kit_root
 from .harness import HarnessReader
 from .wordlists import list_wordlists
 
@@ -623,6 +623,10 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           'native_mode': controller.native_mode, 'scope_enforced': controller.scope.enforce,
                           'scope_rules': [str(rule) for rule in controller.scope.rules],
                           'daemon_pid': os.getpid(),
+                          # The daemon reports what it bound, not what the client asked
+                          # for, so several profiles can be told apart by one call.
+                          'socket_path': str(socket),
+                          'data_root': str(data_root()),
                           'capacity': {'workspaces': MAX_WORKSPACES, 'parallel_per_workspace': MAX_PARALLEL},
                           'protocol': protocol(),
                           'commands': sorted(COMMANDS),

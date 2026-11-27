@@ -156,7 +156,7 @@ Errors use a non-2xx status and `{error:...}`. Preview validity is represented b
 
 | GET route | Purpose / principal query fields |
 | --- | --- |
-| `/api/status` | Daemon mode, limits, capabilities and command catalog |
+| `/api/status` | Daemon identity (served socket path and data root), mode, limits, capabilities and command catalog |
 | `/api/workspaces` | Profiles, selection, ownership/state and busy indicator |
 | `/api/tools`, `/api/tool-schema?tool=NAME` | Readiness/custom definitions and typed option schema |
 | `/api/custom-tool?name=NAME` | Current daemon's custom definition as YAML text |

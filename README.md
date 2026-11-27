@@ -459,20 +459,26 @@ socket of their own data roots:
 `~/.local/share/warden-sqli/warden/run/warden.sock`. Names and paths are
 configurable; relative paths resolve beside the JSON file. Use `tui --profiles
 FILE`, the `WARDEN_TUI_PROFILES` environment variable, or the data-root
-`tui-profiles.json`. The current `--socket` is retained as a selectable entry if
-absent from the map.
+`tui-profiles.json`. A `--socket` that is not in the map is kept as an extra
+selectable entry.
 
-Prepare your reviewed scope files first. With `XDG_DATA_HOME` set per profile,
-each launcher creates its own private run directory and default socket, so no
-`--socket` is needed. Start only the profiles you need, in separate Kali
-terminals:
+Prepare your reviewed scope files first, one per profile directory. With
+`XDG_DATA_HOME` set per profile, each launcher creates its own private run
+directory and default socket, so no `--socket` is needed. Start only the
+profiles you need, in separate Kali terminals:
 
 ```bash
 install -d -m 700 "$HOME/.local/share/warden-recon" "$HOME/.local/share/warden-sqli"
 XDG_DATA_HOME="$HOME/.local/share/warden-recon" bash warden.sh daemon --scope "$HOME/.local/share/warden-recon/recon.scope" --authorized
 XDG_DATA_HOME="$HOME/.local/share/warden-sqli" bash warden.sh daemon --scope "$HOME/.local/share/warden-sqli/sqli.scope" --authorized
-bash warden.sh tui --profiles tui-profiles.example.json
+XDG_DATA_HOME="$HOME/.local/share/warden-recon" bash warden.sh tui --profiles tui-profiles.example.json
 ```
+
+Run the TUI line from this checkout, because the example file is relative to it.
+Its own default socket is in the map, so the TUI opens on recon; P switches to
+sqli. `bash warden.sh status` names the socket path and data root of the daemon
+that answered, so a terminal can confirm which profile it reached instead of
+assuming.
 
 Separate data roots also isolate persistent setup/smoke metadata and encrypted
 keyring namespaces; otherwise those resources can be shared by daemons using the

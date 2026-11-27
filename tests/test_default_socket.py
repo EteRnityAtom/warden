@@ -8,6 +8,9 @@ from the CLI in the same environment.
 The path test, the parser-wiring test, the example-profile test, the ``sun_path``
 boundary test and ``test_daemon_command_reports_an_unbindable_socket_on_one_line``
 start nothing, so the host gate covers them.
+``test_status_names_the_socket_and_data_root_that_answered`` runs the daemon
+in-process, which needs no Kali platform either, so it also stays in the host
+gate.
 ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
 drives the real entry point with no ``--socket`` at all, so it needs a Kali
 daemon and is the entry listed in ``tests/kali_only.txt``.
@@ -61,16 +64,50 @@ def test_cli_socket_default_is_the_data_root_socket(tmp_path, monkeypatch):
 def test_example_profiles_name_the_default_socket_of_their_data_roots(tmp_path, monkeypatch):
     example = Path(__file__).resolve().parents[1] / 'tui-profiles.example.json'
     profiles = json.loads(example.read_text(encoding='utf-8'))
-    assert set(profiles) == {'recon', 'sqli'}, 'the documented multi-daemon example'
+    assert {'recon', 'sqli'} <= set(profiles), 'the example must document the README profiles'
 
     # The entries are written against HOME, so resolve them against a temporary
-    # one instead of the home directory of the machine running the gate.
+    # one instead of the home directory of the machine running the gate. Each
+    # must land on its own data root's default socket; that equality is what lets
+    # the README start the TUI under the recon data root, where its default
+    # socket is already a mapped profile.
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     for name, value in profiles.items():
         data = tmp_path / 'home' / '.local' / 'share' / f'warden-{name}'
         monkeypatch.setenv('XDG_DATA_HOME', str(data))
         assert Path(value).expanduser() == default_socket(), (
             f'the {name} example must be the default socket of its own data root')
+
+    # The README block names those paths, so editing one file alone would send
+    # an operator after a socket no daemon binds.
+    readme = example.with_name('README.md').read_text(encoding='utf-8')
+    for name, value in profiles.items():
+        assert f'`{value}`' in readme, f'the README does not name the {name} example socket'
+
+
+def test_status_names_the_socket_and_data_root_that_answered(tmp_path, monkeypatch):
+    data = tmp_path / 'profile'
+    monkeypatch.setenv('XDG_DATA_HOME', str(data))
+    socket = default_socket()
+
+    async def scenario():
+        server = asyncio.create_task(serve(socket, None, True, 1, 1,
+                                           native_mode=True, enforce_scope=False))
+        try:
+            for _ in range(400):
+                if socket.exists() or server.done():
+                    break
+                await asyncio.sleep(.025)
+            assert not server.done(), 'the daemon failed before opening its socket'
+            return await request(socket, {'cmd': 'status'})
+        finally:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
+
+    reply = asyncio.run(scenario())
+    assert reply['ok'] is True
+    assert reply['result']['socket_path'] == str(socket)
+    assert reply['result']['data_root'] == str(data / 'warden')
 
 
 def test_data_root_too_deep_for_the_socket_limit_is_refused(tmp_path, monkeypatch):
@@ -142,7 +179,11 @@ def test_default_socket_follows_xdg_data_home_and_rejects_another_data_root(tmp_
 
             same_root = _cli(data, 'status')
             assert same_root.returncode == 0, same_root.stderr
-            assert json.loads(same_root.stdout)['ok'] is True
+            state = json.loads(same_root.stdout)
+            assert state['ok'] is True
+            # The operator's own terminal can name the daemon it reached.
+            assert state['result']['socket_path'] == str(expected)
+            assert state['result']['data_root'] == str(data / 'warden')
 
             foreign = _cli(other, 'status')
             assert foreign.returncode != 0, 'another data root reached this daemon'
