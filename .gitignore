@@ -13,6 +13,3 @@ dist/
 reports/
 /staged-keepraw.diff
 
-# Local scratch files kept beside the checkout
-/warden-audit.sh
-/warden-audit/
