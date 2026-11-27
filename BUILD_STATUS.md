@@ -170,7 +170,7 @@ and verified all seven packaged NoMore403 payload files. This is a package check
 not a full clean-Kali toolkit installation.
 
 HTTP payload wordlists now pass without a path-only blacklist or rewriting.
-The reported `/home/user/wordlist/aspxorwa` passes preflight on the visible
+The reported `/path/wordlist.txt` passes preflight on the visible
 daemon without creating a job. Scope/rate and sensitive-URL rules apply to
 generated requests; held requests are counted separately and excluded from
 candidates. FFUF exposes path/query/hostname/body/header templates and repeated
@@ -243,7 +243,7 @@ config-echo test proved that the stock tool merged an unselected global target
 and the private tool did not. Neither the real system config nor `/etc` was
 changed; evidence is in `reports/masscan-defaults-live.json`.
 
-The repeated authorized HackerOne sweep accounts for all 53 target adapters:
+The repeated authorized sweep of a public program accounts for all 53 target adapters:
 28 completed with candidates, 14 without candidates, 6 reached deadlines,
 ASNMap needs its provider key, 3 are intentionally gated, and Interactsh is a
 listener. Detailed commands, flags, traffic, hashes and limits are retained in
@@ -275,7 +275,7 @@ with native -c 1. Graphw00f's exact negative-completion message allows its nativ
 exit 1 to finish successfully only without error diagnostics; the original exit
 code remains visible. Other failures remain failures.
 
-The authorized, bounded HackerOne sweep reviewed every target adapter:
+The authorized, bounded public-program sweep reviewed every target adapter:
 **30 completed with candidates; 14 completed without candidates; 4 reached
 deadlines (Amass, GAU, Waymore, Dalfox); ASNMap needs its provider key; 3 retain
 their intentional scope-routing gates; Interactsh is an external listener.**
@@ -605,7 +605,7 @@ this does not override the three scope/transport gates. The general native
 loopback matrix passed 21/21 checks; specialized tests cover the other verified
 entries. BBOT 2.7.1 launch/attach and normal installation into a fresh Python
 venv also passed. The updated daemon is running with zero jobs/candidates and
-the existing authorized hackerone.com apex/wildcard scope.
+the existing authorized example.com apex/wildcard scope.
 
 - Subzy remains an HTTP adapter. Setup builds pinned upstream v1.2.1 as private
   `warden-subzy`, adds a mandatory explicit proxy callback, removes scan-time
@@ -710,12 +710,12 @@ keyring integration, safe Nuclei template snapshots, and process-tree sampling.
 - Positive vulnerable-loopback checks cover Dalfox, Graphw00f, Wafw00f, Arjun,
   x8, CRLFuzz and SQLmap. These are controlled local lab targets.
 - Real Subfinder and Cero checks passed against the user-authorized
-  `hackerone.com` apex/subdomain scope. CTFR produced an earlier positive run,
+  `example.com` apex/subdomain scope. CTFR produced an earlier positive run,
   but its latest checks reported provider unavailability; it remains unverified.
   Its real `[-]` hostname prefix is now parsed, and provider errors on stdout
   are diagnosed explicitly. Noise/out-of-scope records are counted as drops.
 - Additional authorized checks passed DNSx, DNSGen, Alterx and Assetfinder.
-  Real PureDNS and ShuffleDNS runs resolved `www.hackerone.com` using an explicit
+  Real PureDNS and ShuffleDNS runs resolved `www.example.com` using an explicit
   system resolver list. Archive runs that returned no positive output or timed
   out remain unverified; neither condition is treated as a successful parser proof.
 - Real Gitleaks and TruffleHog detected generated nonfunctional fixture tokens;

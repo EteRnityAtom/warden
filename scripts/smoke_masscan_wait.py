@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicitly authorized two-port Masscan wait regression on hackerone.com."""
+"""Explicitly authorized two-port Masscan wait regression on example.com."""
 import argparse
 import asyncio
 import json
@@ -17,10 +17,10 @@ async def main():
     configure_path()
     rows = []
     for suffix, wait in (('', '10'), (', --wait 2,', '2'), (', --wait=2,', '2')):
-        controller = Controller(Scope(['hackerone.com', '*.hackerone.com']), True, parallel=1, rate_cap=5)
+        controller = Controller(Scope(['example.com', '*.example.com']), True, parallel=1, rate_cap=5)
         try:
             raw = '-p 80,443, --rate 5' + suffix
-            result = await controller.smoke('masscan', 'hackerone.com',
+            result = await controller.smoke('masscan', 'example.com',
                                             {'native_args': raw, 'timeout': 30, 'stall_timeout': 30}, 'service')
             job = controller.jobs[result['job']]
             completion = job.state == 'succeeded' and job.returncode == 0
@@ -33,7 +33,7 @@ async def main():
             print(json.dumps(row), flush=True)
         finally:
             await controller.close()
-    report = {'passed': all(row['passed'] for row in rows), 'target': 'hackerone.com',
+    report = {'passed': all(row['passed'] for row in rows), 'target': 'example.com',
               'shutdown_passed': all(row['process_completed'] for row in rows),
               'positive_parser_observed': any(row['positive_parser_observed'] for row in rows),
               'ports': [80, 443], 'authorized_by_user': True, 'cases': rows}

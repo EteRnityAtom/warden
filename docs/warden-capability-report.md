@@ -555,12 +555,12 @@ return 401 without a token.
   through the web console. The disposable notification and workspace data were
   removed; the selected fixture was restored.
 - Full suite on the final code including Findings 6–8:
-  - `/root/wenv` (Python 3.13): **1,683 passed, 24 subtests passed in 421.63s
+  - `venv313` (Python 3.13): **1,683 passed, 24 subtests passed in 421.63s
     (0:07:01)**, exit 0.
 - Earlier full-suite runs on the same checkout before Findings 6–8 (the
   production changes since were the immediate-close rejection path, the `httpx`
   signature check and the mission progress fallback, plus their tests):
-  - `/root/wenv2` (Python 3.14): **1,680 passed, 24 subtests passed in 290.99s**,
+  - `venv314` (Python 3.14): **1,680 passed, 24 subtests passed in 290.99s**,
     exit 0.
   - `/usr/bin/python3` (Python 3.14, system packages): **1,680 passed, 24
     subtests passed in 581.66s**, exit 0.
@@ -569,4 +569,4 @@ return 401 without a token.
   tests add rejected-mutation keep-alive/no-wait, `httpx` signature,
   mission-progress, notification-counter and oversized-body coverage.
 
-`pytest -q` — final code 2026-11-22; `/root/wenv` (3.13): `1683 passed, 24 subtests passed`, exit 0. The earlier 3.14 runs were `1680 passed` before Findings 6–8.
+`pytest -q` — final code 2026-11-22; `venv313` (3.13): `1683 passed, 24 subtests passed`, exit 0. The earlier 3.14 runs were `1680 passed` before Findings 6–8.

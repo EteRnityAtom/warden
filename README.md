@@ -15,8 +15,8 @@ newer (Kali rolling ships 3.13).
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install.sh                                        # private venv + `warden setup`
-~/.local/share/warden/venv/bin/warden setup --check     # what is launch-ready
+bash install-freebuff.sh         # private venv + `warden setup`
+bash freebuff.sh setup --check   # what is launch-ready
 ```
 
 `warden setup` installs tools best-effort from apt packages, pinned Go modules,
@@ -100,7 +100,7 @@ Reopen an existing TUI after updating this checkout so it loads the new fields.
 The native/runtime comparison and its remaining environment requirements are
 documented in [the fuzzing verification guide](docs/fuzzing-verification-20261114.md).
 
-## Start in WSL
+## Native flags, lists and input
 
 Use native flag spellings directly after `--`:
 
@@ -238,19 +238,25 @@ From PowerShell, enter Kali first:
 wsl -d kali-linux -u root
 ```
 
-Then clone the repository into your Kali home directory and install it:
+## Install in Kali WSL
+
+Clone the repository into your Kali home directory and install it:
 
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install.sh                 # first installation on a new Kali WSL system
+bash install-freebuff.sh        # first installation on a new Kali WSL system
 bash freebuff.sh setup --check  # launch this checkout and inspect the tool roster
 ```
 
-`install.sh` stops immediately unless it runs inside WSL with a Kali
-distribution: it creates a private virtual environment under
-`~/.local/share/warden/venv`, installs Warden into it and runs `warden setup`
-for the tool roster. A missing system package needs root or passwordless sudo.
+`install-freebuff.sh` sets up a private runtime under
+`~/.local/share/warden-freebuff/runtime`, calls `install.sh`, and installs
+Warden into a virtual environment there before running `warden setup` for the
+tool roster. `install.sh` on its own installs the plain package into
+`~/.local/share/warden/venv` and stops immediately unless it runs inside WSL
+with a Kali distribution. A missing system package needs root or passwordless
+sudo. Use `bash freebuff.sh <command>` for every command in this README: it
+loads this checkout's code, tools, data directory and socket.
 
 Prepare your own authorized scope file. An exact apex and its wildcard are
 separate rules:

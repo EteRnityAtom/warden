@@ -37,7 +37,7 @@ def main():
     if missing:
         raise ValueError(f'Unreviewed adapters: {missing}')
     counts = dict(sorted(Counter(row['verdict'] for row in rows.values()).items()))
-    result = {'scope': ['hackerone.com', '*.hackerone.com'], 'tools_reviewed': len(rows),
+    result = {'scope': ['example.com', '*.example.com'], 'tools_reviewed': len(rows),
               'current_code_sha256': _package_digest(), 'counts': counts,
               'verification_badges_awarded': 0,
               'limitations': ['Each row retains its execution code hash; some predate subsequent targeted fixes.',
@@ -51,7 +51,7 @@ def main():
     dates = sorted({row.get('started_utc', '').split('T')[0] for row in rows.values()} - {''})
     date = dates[-1] if dates else 'undated'
     lines = [f'# Native flag live audit — {date}', '',
-             'Scope: `hackerone.com` and its subdomains, explicitly authorized in this session.', '',
+             'Scope: `example.com` and its subdomains, explicitly authorized in this session.', '',
              'Latest bounded result per adapter; the source JSON retains argv, flags, traffic, diagnostics and code hash.',
              'No automatic verification badges are awarded by this external audit. Local positive fixture proof is separate.', '',
              '| Tool | Outcome | Candidates | Seconds | Traffic |', '|---|---|---:|---:|---|']

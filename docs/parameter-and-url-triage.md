@@ -77,7 +77,7 @@ providers should be used only for an authorized domain.
 
 ## Safety
 
-Use `hackerone.com` as a target only through an explicitly authorized program
+Use `example.com` as a target only through an explicitly authorized program
 scope, never by treating the public site as an open scan target. The CLI's
 HackerOne scope import is for a scope export you are authorized to use; it does
 not grant authorization by itself.

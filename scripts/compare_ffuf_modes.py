@@ -153,11 +153,11 @@ async def main():
                                         'held': job.requests_held, 'candidates': len(controller.candidates)})
             finally:
                 await controller.close()
-            original = Path('/home/user/wordlist/aspxorwa')
+            original = Path('/path/wordlist.txt')
             if original.is_file():
-                controller = Controller(Scope(['hackerone.com', '*.hackerone.com']), True)
+                controller = Controller(Scope(['example.com', '*.example.com']), True)
                 try:
-                    preview = await prepare(controller, 'ffuf', 'https://hackerone.com/', {'wordlist': str(original)})
+                    preview = await prepare(controller, 'ffuf', 'https://example.com/', {'wordlist': str(original)})
                     report['user_wordlist_preflight'] = {'valid': preview['valid'], 'errors': preview.get('errors'),
                                                          'jobs_created': len(controller.jobs)}
                     assert preview['valid'] and not controller.jobs

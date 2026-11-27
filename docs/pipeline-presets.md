@@ -87,7 +87,7 @@ nodes:
   - id: dirs-by-hand
     tool: ffuf
     input: target
-    exact_args: ffuf -u {url} -w /home/user/OneListForAll/onelistforallshort.txt -mc all
+    exact_args: ffuf -u {url} -w /path/onelistforallshort.txt -mc all
 ```
 
 A wordlist passed inside `native_args` or `exact_args` is a literal path; the

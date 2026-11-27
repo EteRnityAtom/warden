@@ -14,7 +14,7 @@ strings, punctuation and sensitive-looking words. The file is not rewritten.
 Regular-file checks, cancellation, change detection, bounded line lengths and
 tool-specific parameter/chunk checks remain. DNS inputs retain DNS validation.
 
-The reported `/home/user/wordlist/aspxorwa` passes preflight unchanged. The
+The reported `/path/wordlist.txt` passes preflight unchanged. The
 preflight creates no jobs and sends no target requests. Native tools may reject
 individual malformed HTTP/DNS/header values; accepting a file cannot make every
 possible byte sequence a valid protocol message.
@@ -53,11 +53,11 @@ enumeration still appends `/FUZZ` to the target.
 Example native flags, entered in the FFUF options dialog:
 
 ```text
--w /home/user/wordlist/aspxorwa -u https://hackerone.com/FUZZ -t 2 -mc 200,301
+-w /path/wordlist.txt -u https://example.com/FUZZ -t 2 -mc 200,301
 ```
 
 To fuzz authorized subdomain labels instead, use a label wordlist and
-`-u https://FUZZ.hackerone.com/`, with `*.hackerone.com` in the daemon's scope.
+`-u https://FUZZ.example.com/`, with `*.example.com` in the daemon's scope.
 These are configuration examples; this verification pass did not scan the
 public engagement target.
 

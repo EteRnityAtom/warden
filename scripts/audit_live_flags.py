@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded, explicit-authorized native-flag audit for the requested HackerOne scope.
+"""Bounded, explicit-authorized native-flag audit for the supplied authorized scope.
 
 No automatic verification badges: clean/no-result output does not prove a hit
 parser. Each tool's argv, state, output shape and traffic contract are recorded.
@@ -46,7 +46,7 @@ FLAGS = {
     'gospider': '-d 1 -m 5 -k 1 -c 1',
     'hakrawler': '-d 1 -t 1 -timeout 5 -size 1000 -u',
     'subjs': '-c 1 -t 5', 'linkfinder': '-t 5',
-    'secretfinder': '-g WARDEN_SMOKE_NO_MATCH -n hackerone.com',
+    'secretfinder': '-g WARDEN_SMOKE_NO_MATCH -n example.com',
     'arjun': '-T 5 -c 1 -d 1 -t 1 --casing likethis',
     'x8': '--timeout 5 -c 1 --strict --reflected-only',
     'dalfox': '--worker 1 --timeout 5 --delay 500 -p warden_probe --skip-mining-all',
@@ -63,7 +63,7 @@ FLAGS = {
     'interactsh-client': '-pi 2', 'cloud_enum': '-t 1 -qs',
     'kiterunner': '--timeout 5s --max-connection-per-host 1', 'smuggler': '-t 5 -x',
 }
-WEB = 'https://www.hackerone.com'
+WEB = 'https://www.example.com'
 PARAM_TOOLS = {'sqlmap', 'ghauri', 'commix', 'dalfox', 'arjun', 'x8', 'kxss', 'crlfuzz'}
 WORDLIST_TOOLS = {'ffuf', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz'}
 DNS_TOOLS = {'puredns', 'shuffledns'}
@@ -98,7 +98,7 @@ def assets(root):
 
 
 def plan(name, root, seconds):
-    target = WEB if name in HTTP_TOOLS and name != 'subzy' else 'hackerone.com'
+    target = WEB if name in HTTP_TOOLS and name != 'subzy' else 'example.com'
     if name in PARAM_TOOLS:
         target = WEB + '/?warden_probe=1'
     from warden.adapters.native_args import expand
@@ -163,7 +163,7 @@ async def run_one(name, root, seconds):
     binary = getattr(getattr(ADAPTERS[name], 'spec', None), 'binary', name)
     if shutil.which(binary) is None:
         return {**row, 'verdict': 'missing-binary', 'reason': binary, 'executed': False}
-    controller = Controller(Scope(['hackerone.com', '*.hackerone.com']), True,
+    controller = Controller(Scope(['example.com', '*.example.com']), True,
                             parallel=1, rate_cap=2, host_parallel=1, max_candidates=200)
     started = time.monotonic()
     try:
@@ -226,7 +226,7 @@ async def main():
                 row = await run_one(name, root, args.seconds)
             rows.append(row)
             (args.report_dir / f'{name}.json').write_text(json.dumps(row, indent=2))
-            (args.report_dir / 'summary.json').write_text(json.dumps({'scope': ['hackerone.com', '*.hackerone.com'],
+            (args.report_dir / 'summary.json').write_text(json.dumps({'scope': ['example.com', '*.example.com'],
                 'authorized_by_user': args.authorized, 'verified_badges_awarded': 0, 'tools': rows}, indent=2))
             print(f"{name}: {row['verdict']} {row.get('state', '')} candidates={row.get('candidates', 0)}", flush=True)
     print(json.dumps({'report': str(args.report_dir), 'tools_reviewed': len(rows)}))
