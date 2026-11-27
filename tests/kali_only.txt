@@ -9,8 +9,9 @@
 #
 # Measured on ubuntu:24.04 / CPython 3.12 on 2026-11-27: the first 16 were the
 # only failures of the suite (1813 passed, 3 skipped), and all of them pass in
-# kalilinux/kali-rolling. test_default_socket.py was added afterwards and runs
-# only where a daemon can start. The daemon tests are not skipped anywhere.
+# kalilinux/kali-rolling. The daemon test in test_default_socket.py was added
+# afterwards; that module's path test starts nothing, so it stays in the host
+# gate. The daemon tests are not skipped anywhere.
 #
 # One node id per line. scripts/pytest_gate.py fails if an entry no longer
 # collects, so a renamed or deleted test cannot silently leave the gate.

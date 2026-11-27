@@ -5,8 +5,11 @@ of ``XDG_DATA_HOME``. An isolated data root therefore attached to whichever
 daemon already owned the shared socket, while its own daemon was unreachable
 from the CLI in the same environment.
 
-These tests drive the real entry point with no ``--socket`` at all, so they need
-a Kali daemon and are listed in ``tests/kali_only.txt``.
+``test_default_socket_path_follows_xdg_data_home`` checks the path itself and
+needs no daemon, so the host gate covers it.
+``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
+drives the real entry point with no ``--socket`` at all, so it needs a Kali
+daemon and is the entry listed in ``tests/kali_only.txt``.
 """
 import json
 import os
@@ -14,6 +17,8 @@ import stat
 import subprocess
 import sys
 import time
+
+from warden.cli import default_socket
 
 
 def _environment(data):
@@ -26,6 +31,15 @@ def _cli(data, *arguments, timeout=30):
     return subprocess.run([sys.executable, '-m', 'warden', *arguments],
                           env=_environment(data), text=True, capture_output=True,
                           timeout=timeout)
+
+
+def test_default_socket_path_follows_xdg_data_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'one'))
+    assert default_socket() == tmp_path / 'one' / 'warden' / 'run' / 'warden.sock'
+
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'two'))
+    assert default_socket() == tmp_path / 'two' / 'warden' / 'run' / 'warden.sock'
+    assert not (tmp_path / 'two' / 'warden').exists(), 'resolving the path must not create state'
 
 
 def test_default_socket_follows_xdg_data_home_and_rejects_another_data_root(tmp_path):
