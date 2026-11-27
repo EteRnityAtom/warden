@@ -7,9 +7,10 @@
 # Kali is available (release.yml and ci.yml do both, the second inside a Kali
 # container).
 #
-# Measured on ubuntu:24.04 / CPython 3.12 on 2026-11-27: these 16 were the only
-# failures of the suite (1813 passed, 3 skipped), and all 16 pass in
-# kalilinux/kali-rolling. The daemon tests are not skipped anywhere.
+# Measured on ubuntu:24.04 / CPython 3.12 on 2026-11-27: the first 16 were the
+# only failures of the suite (1813 passed, 3 skipped), and all of them pass in
+# kalilinux/kali-rolling. test_default_socket.py was added afterwards and runs
+# only where a daemon can start. The daemon tests are not skipped anywhere.
 #
 # One node id per line. scripts/pytest_gate.py fails if an entry no longer
 # collects, so a renamed or deleted test cannot silently leave the gate.
@@ -29,3 +30,4 @@ tests/test_reverification.py::test_smoke_shares_parent_admission_and_is_killable
 tests/test_session_import.py::test_daemon_restart_resumes_the_imported_session
 tests/test_web_operator.py::test_real_web_workspace_save_delete_preserves_external_session_and_reports
 tests/test_web_operator.py::test_closing_web_client_keeps_owned_daemon_alive_until_explicit_stop
+tests/test_default_socket.py::test_default_socket_follows_xdg_data_home_and_rejects_another_data_root
