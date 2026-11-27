@@ -18,10 +18,13 @@ from .findings import TRIAGE_STATES
 
 
 def default_socket() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
-        return Path(runtime) / "warden.sock"
-    return Path(f"/tmp/warden-{os.getuid()}") / "warden.sock"
+    """Private socket inside the selected data root.
+
+    Following ``XDG_DATA_HOME`` keeps separate installs on separate daemons; a
+    fixed ``/tmp`` default silently attached every scratch data root to the
+    same running daemon. ``warden.sh`` passes this same path explicitly.
+    """
+    return data_root() / "run" / "warden.sock"
 
 
 def client_path(value: str, base: Path | None = None) -> str:

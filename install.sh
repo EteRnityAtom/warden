@@ -62,6 +62,71 @@ if [[ ! -x "$warden_venv/bin/python" ]]; then
 fi
 
 "$warden_venv/bin/python" -m pip install --disable-pip-version-check "$installer_dir"
-"$warden_venv/bin/warden" setup
+
+# `warden setup` exits 0 whenever Warden itself can still run, so its status
+# says nothing about the tool roster. Read the report instead: printing
+# "installed" over a broken apt/sudo path is how a failed install looked fine.
+# Permanent gaps are different: some tools have no upstream source and some are
+# knowingly incompatible with this image, so no privileged install can ever be
+# complete. Those are reported loudly and still exit 0; only tools that were
+# attempted and came out broken fail the installer.
+setup_report="$(mktemp "${TMPDIR:-/tmp}/warden-setup.XXXXXXXX")"
+trap 'rm -f -- "$setup_report"' EXIT
+if ! "$warden_venv/bin/warden" setup >"$setup_report"; then
+  cat -- "$setup_report" >&2
+  echo 'warden setup did not complete; the tool roster is unverified.' >&2
+  exit 1
+fi
+if ! "$warden_venv/bin/python" -c '
+import json
+import sys
+
+# No source to install from, or reviewed as incompatible with this image:
+# a privileged rerun cannot change these, so they never fail the install.
+PERMANENT = {"unavailable", "incompatible", "missing", "skipped"}
+OK = {"ready", "installed"}
+
+
+def describe(entries):
+    for name, row in sorted(entries):
+        state = (row or {}).get("state")
+        detail = str((row or {}).get("detail") or "").strip()
+        print(f"  {name}: {state}" + (f" - {detail}" if detail else ""), file=sys.stderr)
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        report = json.load(handle)
+except (OSError, ValueError):
+    report = None
+rows = report.get("tools") if isinstance(report, dict) else None
+if not isinstance(rows, dict) or not rows:
+    print("warden setup wrote no readable tool report.", file=sys.stderr)
+    raise SystemExit(1)
+ready = [(name, row) for name, row in rows.items() if (row or {}).get("state") in OK]
+gaps = [(name, row) for name, row in rows.items() if (row or {}).get("state") in PERMANENT]
+broken = [(name, row) for name, row in rows.items()
+          if (row or {}).get("state") not in OK | PERMANENT]
+print(f"warden setup: {len(ready)}/{len(rows)} tools ready", file=sys.stderr)
+if gaps:
+    print("", file=sys.stderr)
+    print("PERMANENT GAPS - no upstream source, or incompatible with this image:", file=sys.stderr)
+    print("These are not install failures; Warden runs and their jobs fail on their own.", file=sys.stderr)
+    describe(gaps)
+if broken:
+    print("", file=sys.stderr)
+    print("INSTALL FAILED - these tools were attempted and are not runnable:", file=sys.stderr)
+    describe(broken)
+    for note in report.get("notes") or []:
+        print(f"  note: {note}", file=sys.stderr)
+    raise SystemExit(1)
+raise SystemExit(0)
+' "$setup_report"; then
+  echo '' >&2
+  echo 'Fix the failed installs above - most need root or passwordless sudo for system' >&2
+  echo 'packages - then rerun: bash install.sh' >&2
+  echo "The CLI itself is installed at: $warden_venv/bin/warden" >&2
+  exit 1
+fi
 echo "Warden is installed at: $warden_venv/bin/warden"
 echo "Use this checkout with: bash warden.sh <command>"

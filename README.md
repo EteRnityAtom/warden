@@ -248,7 +248,10 @@ bash warden.sh setup --check  # launch this checkout and inspect the tool roster
 `install.sh` stops immediately unless it runs inside WSL with a Kali
 distribution. It creates a virtual environment at `~/.local/share/warden/venv`,
 installs this checkout into it and runs `warden setup` for the tool roster; a
-missing system package needs root or passwordless sudo. Use
+missing system package needs root or passwordless sudo. Tools with no upstream
+source or an image-specific incompatibility are listed afterwards as permanent
+gaps and do not fail the install; a tool whose install was attempted and failed
+makes `install.sh` exit non-zero instead of reporting a working install. Use
 `bash warden.sh <command>` for every command in this README: it loads this
 checkout's code, tools, data directory and socket under
 `~/.local/share/warden`. Set `XDG_DATA_HOME` to keep several installs apart.
@@ -297,7 +300,10 @@ The daemon stays in the foreground. Its default private socket is
 world-writable `/tmp`. Source may remain on `/mnt/c`, but private runtime
 files, venvs and sockets belong in the WSL filesystem.
 
-`XDG_DATA_HOME` selects another absolute WSL data directory.
+`XDG_DATA_HOME` selects another absolute WSL data directory for the venv, tool
+binaries, data and default socket; the plain CLI default follows it too, so an
+isolated data root is `<XDG_DATA_HOME>/warden/run/warden.sock` rather than a
+shared path under `/tmp`.
 `WARDEN_PYTHON` selects an existing compatible Python interpreter explicitly.
 The launcher always selects this checkout's source. An already running daemon
 does not reload edited Python; save its state and restart it to load changes.
