@@ -62,6 +62,9 @@ FLAGS = {
     'sslscan': '--tls12 --timeout=3 --connect-timeout=3 --show-certificate --no-ciphersuites',
     'interactsh-client': '-pi 2', 'cloud_enum': '-t 1 -qs',
     'kiterunner': '--timeout 5s --max-connection-per-host 1', 'smuggler': '-t 5 -x',
+    # Structured options only: these adapters reject any native flag text, so an
+    # empty plan is the reviewed answer rather than a missing entry.
+    'deep-crawler': '', 'dmarc-recon': '', 'sstimap': '', 'tracking-relations': '',
 }
 WEB = 'https://www.example.com'
 PARAM_TOOLS = {'sqlmap', 'ghauri', 'commix', 'dalfox', 'arjun', 'x8', 'kxss', 'crlfuzz'}
@@ -86,6 +89,12 @@ def assets(root):
     for name, value in {'web words.txt': 'robots.txt\nfavicon.ico\n', 'dns words.txt': 'www\n',
                         'params.txt': 'warden_probe\n', 'template.yaml': TEMPLATE}.items():
         (root / name).write_text(value)
+    # dmarc-recon requires the operator's own reverse-lookup database and never
+    # supplies one, so the audit provides a fixture with the queried columns.
+    import sqlite3
+
+    with sqlite3.connect(root / 'dmarc.sqlite') as connection:
+        connection.execute('CREATE TABLE domains (domain TEXT, rua TEXT)')
     import ipaddress
     resolvers = []
     for line in Path('/etc/resolv.conf').read_text().splitlines():
@@ -104,6 +113,8 @@ def plan(name, root, seconds):
     from warden.adapters.native_args import expand
 
     options = {'native_args': FLAGS[name], 'timeout': seconds, 'stall_timeout': seconds}
+    if name == 'dmarc-recon':
+        options['dmarc_db'] = str(root / 'dmarc.sqlite')
     if 'rate' not in expand(name, {'native_args': FLAGS[name]}):
         options['rate'] = 2 if Controller._uses_meter(name) else 1
     if name in WORDLIST_TOOLS:

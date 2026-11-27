@@ -14,12 +14,14 @@ from audit_live_flags import FLAGS, assets, comma_values, plan
 from textual.widgets import Button, Static, TextArea
 
 from warden.adapters.registry import ADAPTERS
+from warden.environment import configure_path
 from warden.tui import WardenApp
 from warden.tui_dialogs import OptionsDialog
 from warden.workspaces import WorkspaceManager
 
 
 async def main():
+    configure_path()
     rows, mutations = [], []
 
     async def unavailable(_socket, data):
