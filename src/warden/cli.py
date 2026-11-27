@@ -493,13 +493,10 @@ def parser():
 
 
 def main():
-    # parser() resolves the --socket default from XDG_DATA_HOME, so an invalid
-    # data root is refused here before any command runs or creates state.
-    try:
-        args = parser().parse_args()
-    except Rejected as exc:
-        raise SystemExit(str(exc)) from exc
+    # configure_path() reads the data root, so it refuses an unusable
+    # XDG_DATA_HOME as one line before the parser or any command can run.
     configure_path()
+    args = parser().parse_args()
     if args.cmd.startswith('preset-'):
         from .presets import PresetStore
 

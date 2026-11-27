@@ -24,7 +24,7 @@ def data_root() -> Path:
         return Path.home() / ".local" / "share" / "warden"
     if not Path(configured).is_absolute():
         raise Rejected(f"XDG_DATA_HOME must be an absolute path: {configured}")
-    return Path(configured).expanduser() / "warden"
+    return Path(configured) / "warden"
 
 
 def ensure_data_root() -> Path:
