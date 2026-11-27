@@ -21,4 +21,6 @@ if [[ "${1:-}" == "--python" ]]; then
   shift
   exec "$warden_python" "$@"
 fi
-exec "$warden_python" -m warden.cli --socket "$warden_home/run/warden.sock" "$@"
+# No --socket here: the CLI default is <XDG_DATA_HOME>/warden/run/warden.sock,
+# the path prepared above, so the launcher and the tests resolve one path.
+exec "$warden_python" -m warden.cli "$@"

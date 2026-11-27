@@ -21,7 +21,8 @@ def default_socket() -> Path:
 
     Following ``XDG_DATA_HOME`` keeps separate installs on separate daemons; a
     fixed ``/tmp`` default silently attached every scratch data root to the
-    same running daemon. ``warden.sh`` passes this same path explicitly.
+    same running daemon. ``warden.sh`` passes no ``--socket``, so the launcher
+    and the CLI resolve this one path.
     """
     return data_root() / "run" / "warden.sock"
 
