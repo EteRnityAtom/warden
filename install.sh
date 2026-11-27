@@ -63,3 +63,4 @@ fi
 "$warden_venv/bin/python" -m pip install --disable-pip-version-check "$installer_dir"
 "$warden_venv/bin/warden" setup
 echo "Warden is installed at: $warden_venv/bin/warden"
+echo "Use this checkout with: bash warden.sh <command>"

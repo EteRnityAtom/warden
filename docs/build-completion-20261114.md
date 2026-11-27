@@ -1,7 +1,7 @@
 # Build completion — 2026-11-14
 
-This guide applies to the Freebuff checkout. Run commands from Kali WSL in this
-directory with `bash freebuff.sh`. The wrapper selects this checkout's Python,
+This guide applies to the Warden checkout. Run commands from Kali WSL in this
+directory with `bash warden.sh`. The wrapper selects this checkout's Python,
 managed-tool PATH, private data directory and socket. Restart an idle daemon after
 updating source; the TUI refuses to launch with a different tool-option schema.
 Do not stop an engagement daemon without first saving its in-memory state.
@@ -16,8 +16,8 @@ blocked and live job states. F1 shows help. Starting the TUI does not launch sca
 CLI equivalents:
 
 ```bash
-bash freebuff.sh readiness nmap
-bash freebuff.sh run nmap 127.0.0.1 --preview -- -Pn -sV -p 8080
+bash warden.sh readiness nmap
+bash warden.sh run nmap 127.0.0.1 --preview -- -Pn -sV -p 8080
 ```
 
 Readiness distinguishes an installed executable, missing dependencies/credentials,
@@ -58,9 +58,9 @@ that tool's options to explicitly restore native content filtering. Standalone
 Katana jobs keep the tool's default unless you select this control.
 
 ```bash
-bash freebuff.sh run-recipe url-params lab.example --tools subfinder amass katana
-bash freebuff.sh run-results RUN_ID
-bash freebuff.sh export params.ndjson ndjson --params-only --run RUN_ID
+bash warden.sh run-recipe url-params lab.example --tools subfinder amass katana
+bash warden.sh run-results RUN_ID
+bash warden.sh export params.ndjson ndjson --params-only --run RUN_ID
 ```
 
 `--spec options.json` supplies a JSON map of selected tool names to their Warden
@@ -84,7 +84,7 @@ Mode A never evaluates a downloaded workflow's commands. First inspect an
 exported JSON/YAML document:
 
 ```bash
-bash freebuff.sh workflow-inspect workflow.json
+bash warden.sh workflow-inspect workflow.json
 ```
 
 For nested formats, use `--nodes-path workflow.nodes`. Record its returned
@@ -94,8 +94,8 @@ as a pipeline (`id`, `tool`, `input`, `options`, optional `output`). Workflow
 formats are not assumed to share one universal schema. YAML aliases are rejected.
 
 ```bash
-bash freebuff.sh workflow-import workflow.json lab.example --binding binding.json
-bash freebuff.sh workflow-run workflow.json lab.example --binding binding.json
+bash warden.sh workflow-import workflow.json lab.example --binding binding.json
+bash warden.sh workflow-run workflow.json lab.example --binding binding.json
 ```
 
 Import previews the mapped pipeline and unmapped node IDs without launching.
@@ -147,15 +147,15 @@ other method with 405. It has no launch, stop or save route; those remain in the
 CLI and TUI where approval, scope and native-argument validation live.
 
 ```bash
-bash freebuff.sh web --port 8765
-bash freebuff.sh web --open
+bash warden.sh web --port 8765
+bash warden.sh web --open
 ```
 
 `diff` adds the change-detection view common to Nettacker, ARL-Next and Sn1per:
 
 ```bash
-bash freebuff.sh diff baseline.sqlite
-bash freebuff.sh diff old.sqlite --against new.sqlite --kind service
+bash warden.sh diff baseline.sqlite
+bash warden.sh diff old.sqlite --against new.sqlite --kind service
 ```
 
 A saved snapshot is required as the baseline because the workspace is otherwise
@@ -208,13 +208,13 @@ Changes to code actually used by a tool do. Launch/parse, observed progress and
 measured HTTP traffic are reported as separate capabilities. A successful
 zero-candidate execution is not positive parser proof.
 
-Run the local sweep with the Freebuff wrapper after source changes are complete:
+Run the local sweep with the Warden wrapper after source changes are complete:
 
 ```bash
-bash freebuff.sh --python -m pytest -q
-bash freebuff.sh --python scripts/verify_adapters.py
-bash freebuff.sh --python scripts/smoke_selected_pipeline.py
-bash freebuff.sh --python scripts/smoke_bbot_local.py
+bash warden.sh --python -m pytest -q
+bash warden.sh --python scripts/verify_adapters.py
+bash warden.sh --python scripts/smoke_selected_pipeline.py
+bash warden.sh --python scripts/smoke_bbot_local.py
 ```
 
 The checked-in historical reports are not current certification. A fresh Kali

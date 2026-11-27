@@ -15,8 +15,8 @@ newer (Kali rolling ships 3.13).
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install-freebuff.sh         # private venv + `warden setup`
-bash freebuff.sh setup --check   # what is launch-ready
+bash install.sh                # private venv + `warden setup`
+bash warden.sh setup --check   # what is launch-ready
 ```
 
 `warden setup` installs tools best-effort from apt packages, pinned Go modules,
@@ -53,7 +53,7 @@ same-URL diff dimensions are documented in
 The browser now has workspace selection/create/delete, shared structured tool
 options, coverage/evidence views and explicit BBOT/Trickest/DAG/Burp controls.
 It is an operator console that can change state, not a read-only dashboard.
-Use `bash freebuff.sh web --port 8765`; open the token URL printed in the terminal.
+Use `bash warden.sh web --port 8765`; open the token URL printed in the terminal.
 See [web controls and local REST API](docs/web-operator-api.md).
 
 Named pipeline presets are shared by the CLI, **F6 / Presets** in the TUI, and
@@ -92,8 +92,8 @@ without method approval); repeated `-H` supplies headers, including a
 separately scoped virtual Host. Credentials belong in auth profiles. For example:
 
 ```bash
-bash freebuff.sh run ffuf https://example.com/ -- -w /path/words.txt -u https://example.com/FUZZ -mc 200,301 -t 2
-bash freebuff.sh run ffuf https://example.com/ -- -w /path/labels.txt -u https://FUZZ.example.com/ -mc 200
+bash warden.sh run ffuf https://example.com/ -- -w /path/words.txt -u https://example.com/FUZZ -mc 200,301 -t 2
+bash warden.sh run ffuf https://example.com/ -- -w /path/labels.txt -u https://FUZZ.example.com/ -mc 200
 ```
 
 Reopen an existing TUI after updating this checkout so it loads the new fields.
@@ -105,9 +105,9 @@ documented in [the fuzzing verification guide](docs/fuzzing-verification-2026111
 Use native flag spellings directly after `--`:
 
 ```bash
-bash freebuff.sh run nmap <IP> -- -Pn -sV -p22,443 -T3
-bash freebuff.sh run httpx https://example.com -- -title -sc -timeout 10
-bash freebuff.sh run ffuf https://example.com -- -w '/path/words with spaces.txt' -e .php -mc 200 -t 2
+bash warden.sh run nmap <IP> -- -Pn -sV -p22,443 -T3
+bash warden.sh run httpx https://example.com -- -title -sc -timeout 10
+bash warden.sh run ffuf https://example.com -- -w '/path/words with spaces.txt' -e .php -mc 200 -t 2
 ```
 
 In the TUI, press Space on a tool and use the first **Native flags (tool
@@ -142,7 +142,7 @@ Known aliases can populate the form; additional native flags are forwarded.
 and permits complete commands. F2 includes historical flag catalog labels; these
 labels no longer gate native execution. Tools validate their own native syntax.
 
-`bash freebuff.sh --python scripts/smoke_native_syntax.py` exercises real CLI
+`bash warden.sh --python scripts/smoke_native_syntax.py` exercises real CLI
 native tails for Nmap/FFUF and a direct IPC native array for HTTPx on local
 fixtures, including target-override rejection. `scripts/smoke_nmap_service.py`
 now exercises the TUI's native-flags input itself.
@@ -192,7 +192,7 @@ concurrency and packet limits are configuration, not measured traffic totals.
 
 Naabu service detection uses its bounded Nmap backend because this installed
 Naabu build rejects its advertised `-sD/-sV` flags. For example:
-`bash freebuff.sh run naabu <IP> --ports 22,443 --packet-rate 50 --service-detection --service-versions --version-intensity 2`.
+`bash warden.sh run naabu <IP> --ports 22,443 --packet-rate 50 --service-detection --service-versions --version-intensity 2`.
 It needs Nmap installed. Service probes have a 60-second native host timeout,
 two port-scan retries and a 50-packet/sec port-discovery cap; their HTTP RPS is
 not counted. Hostname scans pin one resolved IP and retain hostname attribution.
@@ -210,7 +210,7 @@ ports. Root execution passes a fixed Massdns `--root` option so the child can
 read Warden's private input files. No arbitrary child command is exposed.
 
 Reproduce the positive local protocol checks with
-`bash freebuff.sh --python scripts/smoke_native_protocols.py`. They cover actual
+`bash warden.sh --python scripts/smoke_native_protocols.py`. They cover actual
 Naabu/Nmap, RustScan, Cero, TLSx, SSLscan, SSLyze, DNSx, Puredns and Shuffledns
 jobs against owned TCP/TLS/DNS fixtures, with no engagement targets. The DNS
 fixture uses loopback UDP port 53 for the Shuffledns trusted-resolver check.
@@ -218,7 +218,7 @@ fixture uses loopback UDP port 53 for the Shuffledns trusted-resolver check.
 Nmap service detection is available in both the tool form and CLI. In the TUI,
 select Nmap with Space, enable **Service detection**, optionally set version
 intensity (0–9), select ports or a top-port count, apply, set the target and
-press R. The CLI equivalent is `bash freebuff.sh run nmap <IP> --service-detection`;
+press R. The CLI equivalent is `bash warden.sh run nmap <IP> --service-detection`;
 `-Pn` is already included. Add `--ports 22,443 --version-intensity 2` as needed.
 
 Nmap defaults to 100 common TCP ports, 50 port-scan packets/second, two port-scan
@@ -230,7 +230,7 @@ product/version strings are retained in service candidate evidence. For
 hostname targets, Nmap scans one pinned resolved IP (IPv4 preferred).
 
 Reproduce the local TUI/IPC/service-parsing check with
-`bash freebuff.sh --python scripts/smoke_nmap_service.py`.
+`bash warden.sh --python scripts/smoke_nmap_service.py`.
 
 From PowerShell, enter Kali first:
 
@@ -245,18 +245,17 @@ Clone the repository into your Kali home directory and install it:
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install-freebuff.sh        # first installation on a new Kali WSL system
-bash freebuff.sh setup --check  # launch this checkout and inspect the tool roster
+bash install.sh               # first installation on a new Kali WSL system
+bash warden.sh setup --check  # launch this checkout and inspect the tool roster
 ```
 
-`install-freebuff.sh` sets up a private runtime under
-`~/.local/share/warden-freebuff/runtime`, calls `install.sh`, and installs
-Warden into a virtual environment there before running `warden setup` for the
-tool roster. `install.sh` on its own installs the plain package into
-`~/.local/share/warden/venv` and stops immediately unless it runs inside WSL
-with a Kali distribution. A missing system package needs root or passwordless
-sudo. Use `bash freebuff.sh <command>` for every command in this README: it
-loads this checkout's code, tools, data directory and socket.
+`install.sh` stops immediately unless it runs inside WSL with a Kali
+distribution. It creates a virtual environment at `~/.local/share/warden/venv`,
+installs this checkout into it and runs `warden setup` for the tool roster; a
+missing system package needs root or passwordless sudo. Use
+`bash warden.sh <command>` for every command in this README: it loads this
+checkout's code, tools, data directory and socket under
+`~/.local/share/warden`. Set `XDG_DATA_HOME` to keep several installs apart.
 
 Prepare your own authorized scope file. An exact apex and its wildcard are
 separate rules:
@@ -271,7 +270,7 @@ If you already exported HackerOne structured scopes as JSON, convert eligible
 submission assets locally; the importer never calls the API or starts a scan:
 
 ```bash
-bash freebuff.sh scope-import /path/to/structured-scopes.json --output /path/to/scope.txt
+bash warden.sh scope-import /path/to/structured-scopes.json --output /path/to/scope.txt
 ```
 
 Review the generated file and the program policy before passing it to the
@@ -280,29 +279,29 @@ daemon. Unsupported app/source assets and ineligible rows are skipped.
 Start the daemon in one Kali terminal:
 
 ```bash
-bash freebuff.sh daemon --scope /path/to/scope.txt --authorized
+bash warden.sh daemon --scope /path/to/scope.txt --authorized
 ```
 
 In another Kali terminal, enter the same project directory:
 
 ```bash
-bash freebuff.sh status
-bash freebuff.sh tui
-bash freebuff.sh run httpx https://example.com --rate 1
-bash freebuff.sh jobs
-bash freebuff.sh candidates
-bash freebuff.sh why JOB_ID
-bash freebuff.sh kill JOB_ID
-bash freebuff.sh save /path/to/results.sqlite
-bash freebuff.sh restore /path/to/results.sqlite --dry-run
+bash warden.sh status
+bash warden.sh tui
+bash warden.sh run httpx https://example.com --rate 1
+bash warden.sh jobs
+bash warden.sh candidates
+bash warden.sh why JOB_ID
+bash warden.sh kill JOB_ID
+bash warden.sh save /path/to/results.sqlite
+bash warden.sh restore /path/to/results.sqlite --dry-run
 ```
 
 The daemon stays in the foreground. Its default private socket is
-`~/.local/share/warden-freebuff/runtime/warden/run/warden.sock`; do not put a
-socket directly under world-writable `/tmp`. Source may remain on `/mnt/c`,
-but private runtime files, venvs and sockets belong in the WSL filesystem.
+`~/.local/share/warden/run/warden.sock`; do not put a socket directly under
+world-writable `/tmp`. Source may remain on `/mnt/c`, but private runtime
+files, venvs and sockets belong in the WSL filesystem.
 
-`WARDEN_FREEBUFF_XDG` selects another absolute WSL data directory.
+`XDG_DATA_HOME` selects another absolute WSL data directory.
 `WARDEN_PYTHON` selects an existing compatible Python interpreter explicitly.
 The launcher always selects this checkout's source. An already running daemon
 does not reload edited Python; save its state and restart it to load changes.
@@ -317,7 +316,7 @@ argument interface, so its form mainly controls the Warden job/meter.
 
 F2 in the roster or an options form opens searchable captured native help.
 Every captured flag has a CONTROL, MANAGED or NOT EXPOSED disposition. CLI
-inspection works without a daemon: `bash freebuff.sh flags ffuf`, optionally
+inspection works without a daemon: `bash warden.sh flags ffuf`, optionally
 `--json`. Captured help describes the audited executable version, not a scan
 compatibility verdict. See `reports/native-flags-review.md` for the complete
 roster, exact scope of verification, and remaining catalog-only tool problems.
@@ -331,7 +330,7 @@ concurrency is native `-c`; site concurrency `-t` remains one scoped seed.
 For target lists, output/configuration changes or alternate execution modes, use
 Exact native arguments and include the complete native input/output switches.
 
-Run `bash freebuff.sh tui` to attach. The command input receives focus first.
+Run `bash warden.sh tui` to attach. The command input receives focus first.
 The tool roster lists every target adapter, its category, live state and newest
 visible job's candidate count. Running tools are highlighted; queued work is
 separate from idle tools. Blocked tools show a reason when selection is attempted.
@@ -381,10 +380,10 @@ across all pages as NDJSON, CSV or Markdown. It asks for a destination and never
 overwrites an existing file. Equivalent CLI commands are:
 
 ```bash
-bash freebuff.sh candidates --params-only
-bash freebuff.sh candidates --kind endpoint --job JOB_ID
-bash freebuff.sh export /path/to/params.ndjson ndjson --params-only
-bash freebuff.sh export /path/to/candidates.sarif sarif --params-only
+bash warden.sh candidates --params-only
+bash warden.sh candidates --kind endpoint --job JOB_ID
+bash warden.sh export /path/to/params.ndjson ndjson --params-only
+bash warden.sh export /path/to/candidates.sarif sarif --params-only
 ```
 
 Inside the TUI command input, use `candidates params_only=true` or
@@ -414,7 +413,7 @@ External notifications remain off unless explicitly enabled with a reviewed
 provider config, for example from the CLI:
 
 ```bash
-bash freebuff.sh notify-enable --config /private/notify.yaml --external-approved
+bash warden.sh notify-enable --config /private/notify.yaml --external-approved
 ```
 
 ## Daemon profiles (Option A)
@@ -464,9 +463,9 @@ option goes **before** `daemon` or `tui`:
 
 ```bash
 install -d -m 700 "$HOME/.warden"
-WARDEN_FREEBUFF_XDG="$HOME/.local/share/warden-freebuff/recon-runtime" bash freebuff.sh --socket "$HOME/.warden/recon.sock" daemon --scope "$HOME/.warden/recon.scope" --authorized
-WARDEN_FREEBUFF_XDG="$HOME/.local/share/warden-freebuff/sqli-runtime" bash freebuff.sh --socket "$HOME/.warden/sqli.sock" daemon --scope "$HOME/.warden/sqli.scope" --authorized
-bash freebuff.sh --socket "$HOME/.warden/recon.sock" tui --profiles tui-profiles.example.json
+XDG_DATA_HOME="$HOME/.local/share/warden-recon" bash warden.sh --socket "$HOME/.warden/recon.sock" daemon --scope "$HOME/.warden/recon.scope" --authorized
+XDG_DATA_HOME="$HOME/.local/share/warden-sqli" bash warden.sh --socket "$HOME/.warden/sqli.sock" daemon --scope "$HOME/.warden/sqli.scope" --authorized
+bash warden.sh --socket "$HOME/.warden/recon.sock" tui --profiles tui-profiles.example.json
 ```
 
 Separate data roots also isolate persistent setup/smoke metadata and encrypted
@@ -567,8 +566,8 @@ buffers.
 For DNS brute force, select a small reviewed wordlist and resolver files:
 
 ```bash
-bash freebuff.sh run puredns example.com --wordlist /path/to/labels.txt --resolvers /path/to/resolvers.txt --trusted-resolvers /path/to/trusted.txt --rate 1
-bash freebuff.sh run shuffledns example.com --wordlist /path/to/labels.txt --resolvers /path/to/resolvers.txt --threads 1
+bash warden.sh run puredns example.com --wordlist /path/to/labels.txt --resolvers /path/to/resolvers.txt --trusted-resolvers /path/to/trusted.txt --rate 1
+bash warden.sh run shuffledns example.com --wordlist /path/to/labels.txt --resolvers /path/to/resolvers.txt --threads 1
 ```
 
 `@trickest/resolvers/PATH` works for both resolver selections. PureDNS caps its
@@ -584,8 +583,8 @@ on WSL. Explicit scan destinations are preserved. Setup repairs older wrappers.
 ## Authorized local source scans
 
 ```bash
-bash freebuff.sh run-source gitleaks /path/to/repo --source-root /path/to/authorized-parent
-bash freebuff.sh run-source trufflehog /path/to/repo --source-root /path/to/authorized-parent
+bash warden.sh run-source gitleaks /path/to/repo --source-root /path/to/authorized-parent
+bash warden.sh run-source trufflehog /path/to/repo --source-root /path/to/authorized-parent
 ```
 
 These are a distinct source job type. An explicit authorized root is required.
@@ -603,9 +602,9 @@ This is a filesystem scan, not an automatic remote Git clone or history scan.
 ## URL-list pipelines
 
 ```bash
-bash freebuff.sh run-urls kxss /path/to/urls.txt --rate 2 --timeout 120
-bash freebuff.sh runs
-bash freebuff.sh run-get RUN_ID
+bash warden.sh run-urls kxss /path/to/urls.txt --rate 2 --timeout 120
+bash warden.sh runs
+bash warden.sh run-get RUN_ID
 ```
 
 The UTF-8 file holds one explicit HTTP(S) URL per line, up to 100 URLs and 1 MB.
@@ -620,12 +619,12 @@ proxy environment variables; it is not silently used as a replacement.
 ## Opt-in request/response evidence
 
 ```bash
-bash freebuff.sh run nuclei https://example.com --templates /path/to/reviewed.yaml --templates-approved --capture-evidence
-bash freebuff.sh evidence-list --job JOB_ID
-bash freebuff.sh evidence-get EVIDENCE_ID
-bash freebuff.sh candidate-evidence CANDIDATE_INDEX EVIDENCE_ID
-bash freebuff.sh candidate-handoff CANDIDATE_INDEX
-bash freebuff.sh candidate-get CANDIDATE_INDEX
+bash warden.sh run nuclei https://example.com --templates /path/to/reviewed.yaml --templates-approved --capture-evidence
+bash warden.sh evidence-list --job JOB_ID
+bash warden.sh evidence-get EVIDENCE_ID
+bash warden.sh candidate-evidence CANDIDATE_INDEX EVIDENCE_ID
+bash warden.sh candidate-handoff CANDIDATE_INDEX
+bash warden.sh candidate-get CANDIDATE_INDEX
 ```
 
 Capturing is opt-in and stays in memory until an explicit save/export. The
@@ -686,7 +685,7 @@ counts/events.
 Prowler (native/legacy/OCSF) and ScoutSuite JSON reports can be ingested:
 
 ```bash
-bash freebuff.sh ingest /path/to/report.json --format auto --resource-scope /path/to/cloud-resource-scope.txt
+bash warden.sh ingest /path/to/report.json --format auto --resource-scope /path/to/cloud-resource-scope.txt
 ```
 
 DNS resources must match daemon scope. Non-DNS cloud identifiers require the
@@ -728,21 +727,21 @@ reviewed shell scripts through Bash rather than relying on DrvFS execute bits.
 ## Development and verification
 
 Run from this checkout using the same Python environment and data root as
-`freebuff.sh`:
+`warden.sh`:
 
 ```bash
-bash freebuff.sh --python -m pytest -q
-bash freebuff.sh --python -m ruff check src tests scripts
-bash freebuff.sh --python scripts/verify_adapters.py
-bash freebuff.sh --python scripts/lab_matrix.py --record dalfox graphw00f wafw00f arjun x8 crlfuzz sqlmap commix
-bash freebuff.sh --python scripts/smoke_subzy.py
-bash freebuff.sh --python scripts/smoke_source_jobs.py
-bash freebuff.sh --python scripts/smoke_url_jobs.py
-bash freebuff.sh --python scripts/smoke_http_evidence.py
-bash freebuff.sh --python scripts/smoke_workflows_ipc.py
-bash freebuff.sh --python scripts/smoke_meter_https.py
-bash freebuff.sh --python scripts/smoke_bbot_local.py
-bash freebuff.sh --python scripts/smoke_burp_sse.py
+bash warden.sh --python -m pytest -q
+bash warden.sh --python -m ruff check src tests scripts
+bash warden.sh --python scripts/verify_adapters.py
+bash warden.sh --python scripts/lab_matrix.py --record dalfox graphw00f wafw00f arjun x8 crlfuzz sqlmap commix
+bash warden.sh --python scripts/smoke_subzy.py
+bash warden.sh --python scripts/smoke_source_jobs.py
+bash warden.sh --python scripts/smoke_url_jobs.py
+bash warden.sh --python scripts/smoke_http_evidence.py
+bash warden.sh --python scripts/smoke_workflows_ipc.py
+bash warden.sh --python scripts/smoke_meter_https.py
+bash warden.sh --python scripts/smoke_bbot_local.py
+bash warden.sh --python scripts/smoke_burp_sse.py
 ```
 
 ## Building a distributable wheel
@@ -799,8 +798,8 @@ concurrency and create/edit/install/remove custom tools. It also shows each
 job's captured output.
 
 ```bash
-bash freebuff.sh web --port 8765
-bash freebuff.sh web --open          # also opens the printed token URL
+bash warden.sh web --port 8765
+bash warden.sh web --open          # also opens the printed token URL
 ```
 
 The **Tools** module contains a prepared **tool deck**: every agent-launchable tool grouped
@@ -915,8 +914,8 @@ Because Warden keeps state in memory until it is saved, the saved SQLite
 snapshot is the baseline for change detection:
 
 ```bash
-bash freebuff.sh diff recon-baseline.sqlite
-bash freebuff.sh diff old.sqlite --against new.sqlite --kind endpoint --limit 50
+bash warden.sh diff recon-baseline.sqlite
+bash warden.sh diff old.sqlite --against new.sqlite --kind endpoint --limit 50
 ```
 
 `diff` compares candidate identities only and reports added and removed rows with
@@ -927,9 +926,9 @@ prove a removed asset is offline. Watches keep their own per-run drift in
 Recurring pipelines use the same validated run path and never overlap:
 
 ```bash
-bash freebuff.sh pipeline-schedule examples/pipelines/local-web.yaml --interval 3600 --name nightly
-bash freebuff.sh pipeline-schedules
-bash freebuff.sh pipeline-unschedule SCHEDULE_ID
+bash warden.sh pipeline-schedule examples/pipelines/local-web.yaml --interval 3600 --name nightly
+bash warden.sh pipeline-schedules
+bash warden.sh pipeline-unschedule SCHEDULE_ID
 ```
 
 Each tick re-validates scope, tools and options. A failed tick is recorded and

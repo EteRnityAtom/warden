@@ -55,7 +55,7 @@ async def main():
                     ('ffuf', f'http://127.0.0.1:{server.server_port}', ['-w', str(words), '-e.php', '-mc', '200', '-timeout', '2', '-t1']),
                 ]
                 for tool, target, flags in cases:
-                    process = await asyncio.create_subprocess_exec('bash', 'freebuff.sh', '--socket', str(socket), 'run', tool, target, '--', *flags,
+                    process = await asyncio.create_subprocess_exec('bash', 'warden.sh', '--socket', str(socket), 'run', tool, target, '--', *flags,
                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                     output, error = await asyncio.wait_for(process.communicate(), 30)
                     assert process.returncode == 0, error.decode()

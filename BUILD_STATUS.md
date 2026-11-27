@@ -1,4 +1,4 @@
-# Warden Freebuff: build and verification status
+# Warden: build and verification status
 
 ## Local gap closure — 2026-11-16
 
@@ -74,7 +74,7 @@ and `reports/profile-final-source-proof.json`. Extra cases cover stale deletion,
 reopening after default-profile removal, last-profile recovery, newly discovered
 workspaces and replies arriving after TUI shutdown. Ruff and diff whitespace
 checks are clean. The refreshed native sweep passed **21/21** loopback scenarios;
-32 target adapters still need other fixtures/targets. The idle Freebuff daemon
+32 target adapters still need other fixtures/targets. The idle Warden daemon
 was reloaded and reports 61/61 executables ready. The separate existing user
 daemon retained its 5 jobs and 1 candidate and was not restarted.
 
@@ -142,7 +142,7 @@ benchmarking. Process sampling is batched off-loop with direct Linux tree walks.
 Metered HTTP jobs use actual shared token buckets without reserving idle RPS;
 native protocol rate reservations remain separate. Active jobs are prioritized
 above completed history. New workspace limits persist across restart. The idle
-Freebuff daemon was refreshed; the older daemon holding user session state was
+Warden daemon was refreshed; the older daemon holding user session state was
 retained. See `docs/process-capacity-20261115.md` for operation and evidence.
 
 ## Latest verification of the completed core — 2026-11-14
@@ -150,7 +150,7 @@ retained. See `docs/process-capacity-20261115.md` for operation and evidence.
 This checkpoint supersedes older totals below. Production source is 80 Python
 files (16,161 lines), with 53 target adapters and two source scanners. The final
 suite passed **1,267 tests and 24 subtests**, with no skips or failures in the
-tested Freebuff environment; Ruff and `git diff --check` passed.
+tested Warden environment; Ruff and `git diff --check` passed.
 
 The native-input audit passed **5,384 cases across 332 mapped controls**. All 50
 launchable TUI forms accepted their tested native input; three existing launch
@@ -193,7 +193,7 @@ four fixture hits. Stock BBOT 2.7.1 active-HTTP launch and attach passed using
 two scoped candidates. BBOT 3.x remains a separate migration.
 
 The actual x8 installer built and probed pinned Rust source in isolated private
-directories. The idle Freebuff daemon was reloaded only after checking it held
+directories. The idle Warden daemon was reloaded only after checking it held
 no engagement state or keys; the existing scope was preserved. It now reports
 protocol version 2, previews, selected pipelines and asynchronous snapshots.
 The readiness roster now includes source scanners and separate BBOT/Trickest
@@ -521,7 +521,7 @@ save-failure retention, final SQLite save, GUI lifecycle and external-stop refus
 Compact dialog controls were checked at 80×24. A fresh Python venv package install
 with dependencies passed; a clean Kali image installation was not performed.
 
-The previously empty Freebuff backend was reloaded with its existing scope and
+The previously empty Warden backend was reloaded with its existing scope and
 the final source. Jobs, candidates, watches and runs remain zero. Other Warden
 copies were not changed. Deferred real Burp, hosted Trickest and cloud-rotation
 acceptance remain deferred; this update does not re-verify all native adapters.
@@ -637,7 +637,7 @@ changes invalidate badges; current measurements must come from refreshed smokes.
 ## Earlier review history
 
 Reviewed across 2026-11-11–12 (IST) on Kali WSL / Python 3.14.
-Use `bash freebuff.sh` to select this source and its private runtime. Another
+Use `bash warden.sh` to select this source and its private runtime. Another
 installation's console script or an already running daemon can select older
 code. Save and restart existing daemons after source changes.
 
@@ -702,7 +702,7 @@ keyring integration, safe Nuclei template snapshots, and process-tree sampling.
 - A fresh Python venv installed the package and all dependencies normally,
   passed pip check, and used the installed package's CLI successfully. This is
   separate from the still-open clean Kali image acceptance gate.
-- Current machine: **61/61 declared tools launch-ready** through the Freebuff
+- Current machine: **61/61 declared tools launch-ready** through the Warden
   launcher. This includes support tools and source scanners, not 59 verified
   target adapters. There are **53 target adapters plus 2 source scanners**.
 - General loopback adapter sweep: **21 passes, zero failures/errors**. Other
@@ -742,7 +742,7 @@ code, not a claim about every target or tool version. Code changes invalidate
 badges. An empty successful scan does not earn a positive-parser badge.
 `verify_adapters.py` intentionally lists tools covered by specialized scripts
 as NEEDS-TARGET in its general fixture matrix; combined badges are shown by
-`bash freebuff.sh adapters`.
+`bash warden.sh adapters`.
 
 ## Acceptance gates still open
 

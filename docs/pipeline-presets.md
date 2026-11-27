@@ -6,13 +6,13 @@ Each preset is a bounded JSON data file; YAML files can be imported. No template
 shell program or downloaded workflow is evaluated when a preset is saved.
 
 ```bash
-bash freebuff.sh preset-save web-check examples/pipelines/local-web.yaml
-bash freebuff.sh preset-list
-bash freebuff.sh preset-show web-check
-bash freebuff.sh preset-lint web-check --target http://127.0.0.1:8000/
-bash freebuff.sh preset-preview web-check --target http://127.0.0.1:8000/
-bash freebuff.sh preset-run web-check --target http://127.0.0.1:8000/
-bash freebuff.sh preset-remove web-check
+bash warden.sh preset-save web-check examples/pipelines/local-web.yaml
+bash warden.sh preset-list
+bash warden.sh preset-show web-check
+bash warden.sh preset-lint web-check --target http://127.0.0.1:8000/
+bash warden.sh preset-preview web-check --target http://127.0.0.1:8000/
+bash warden.sh preset-run web-check --target http://127.0.0.1:8000/
+bash warden.sh preset-remove web-check
 ```
 
 `preset-lint` and `preset-preview` call the same daemon preflight as
@@ -101,9 +101,9 @@ the exact argv before a single request is sent.
 chains explicit discovery, local URL triage and bounded validation:
 
 ```bash
-bash freebuff.sh preset-save lab-recon-validation examples/pipelines/recon-validation.yaml
-bash freebuff.sh preset-preview lab-recon-validation --target lab.example
-bash freebuff.sh preset-run lab-recon-validation --target lab.example
+bash warden.sh preset-save lab-recon-validation examples/pipelines/recon-validation.yaml
+bash warden.sh preset-preview lab-recon-validation --target lab.example
+bash warden.sh preset-run lab-recon-validation --target lab.example
 ```
 
 `url-triage` is a local stage, not an installed tool. It normalises URLs and

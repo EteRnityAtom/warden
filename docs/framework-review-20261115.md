@@ -53,17 +53,17 @@ preferences are private, locked and atomically written.
 Restore removed shortcuts explicitly:
 
 ```bash
-bash freebuff.sh tui --restore-profiles
+bash warden.sh tui --restore-profiles
 # With an existing external profile map:
-bash freebuff.sh tui --profiles /path/profiles.json --restore-profiles
+bash warden.sh tui --profiles /path/profiles.json --restore-profiles
 ```
 
 ## New workflow commands
 
 ```bash
-bash freebuff.sh pipeline-preview examples/pipelines/local-web.yaml
-bash freebuff.sh run-pipeline examples/pipelines/local-web.yaml
-bash freebuff.sh run-progress RUN_ID
+bash warden.sh pipeline-preview examples/pipelines/local-web.yaml
+bash warden.sh run-pipeline examples/pipelines/local-web.yaml
+bash warden.sh run-progress RUN_ID
 ```
 
 Preview reads configuration, checks dependencies/options/files and shows example

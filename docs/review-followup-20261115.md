@@ -1,6 +1,6 @@
 # Review follow-up, implementation and remaining proof
 
-This follows the supplied review of the updated Freebuff source. The review's
+This follows the supplied review of the updated Warden source. The review's
 reported test total was a baseline, not evidence for the final changes here.
 The final expanded regression passed **1,429 tests and 24 subtests**, with no
 failures or skips. It ran on a hash-identical copy on Linux storage and verified

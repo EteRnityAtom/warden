@@ -7,8 +7,8 @@ It can change state and is not read-only. It is a local operator session, not a
 remote multi-user service or a separate authorization boundary between teammates.
 
 ```bash
-bash freebuff.sh web --help
-bash freebuff.sh web --port 8765
+bash warden.sh web --help
+bash warden.sh web --port 8765
 ```
 
 Open the printed URL. The server binds only loopback addresses; it rejects
@@ -79,7 +79,7 @@ dead entries are counted and discarded. The daemon starts and stops the
 harvester on request and revalidates on a timer.
 
 Rotation is performed by [mubeng](https://github.com/mubeng/mubeng), installed
-by `bash freebuff.sh setup --profile extended` (pinned `v0.23.0`). Warden writes the validated pool
+by `bash warden.sh setup --profile extended` (pinned `v0.23.0`). Warden writes the validated pool
 to a private `proxies.txt` and launches
 `mubeng -a 127.0.0.1:<port> -f proxies.txt -r 1 -m random -t 30s
 --rotate-on-error --max-errors 3 --watch`. The listener is loopback-only and

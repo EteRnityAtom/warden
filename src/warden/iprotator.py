@@ -35,7 +35,7 @@ USER_AGENT = "Warden-IPRotator/1.0 (authorized recon)"
 MUBENG_MODULE = "github.com/mubeng/mubeng"
 MUBENG_VERSION = "v0.23.0"
 MUBENG_INSTALL_HINT = (
-    "mubeng was not found; run 'bash freebuff.sh setup --profile extended' (or "
+    "mubeng was not found; run 'bash warden.sh setup --profile extended' (or "
     f"'go install {MUBENG_MODULE}@{MUBENG_VERSION}') and start the rotator again."
 )
 WARNING = ("Public proxies are untrusted and can observe or modify traffic. mubeng rotates "

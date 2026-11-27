@@ -24,7 +24,7 @@ def test_corrupt_or_oversized_smoke_metadata_does_not_break_inventory(tmp_path):
     assert smoke_results(path) == {}
 
 
-def test_freebuff_and_other_data_roots_use_separate_keyring_namespaces(tmp_path, monkeypatch):
+def test_warden_and_other_data_roots_use_separate_keyring_namespaces(tmp_path, monkeypatch):
     stored = {}
 
     class Keyring:

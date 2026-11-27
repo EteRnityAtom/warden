@@ -104,7 +104,7 @@ State additions (additive to the existing rotator JSON):
 ## Installation
 
 Add `mubeng` to the extended setup Go specs pinned at `v0.23.0` (the reviewed
-tag). `bash freebuff.sh setup --profile extended` installs it, along with the
+tag). `bash warden.sh setup --profile extended` installs it, along with the
 rest of the extended roster, into Warden's managed bin directory. The default
 `auto` profile only visits scan adapters, so the rotator reports the exact
 command to run when the engine is absent. The rotator resolves `mubeng` from
@@ -150,7 +150,7 @@ mubeng adds a raw CONNECT mode, the gateway can cover HTTPS too.
 | --- | --- |
 | A source is down | Counted per repository; other sources still load |
 | All candidates dead | Previous validated pool is kept, error is reported |
-| mubeng missing | Start fails with `freebuff.sh setup` / `go install` hint |
+| mubeng missing | Start fails with `warden.sh setup` / `go install` hint |
 | Port taken / mubeng exits on start | Gateway state `failed`, bounded stderr tail shown |
 | HTTPS request | Uses a validated pool proxy; mubeng is not involved |
 | mubeng crashes after ready | Restarted with the current pool; restarts counted |

@@ -7,9 +7,9 @@ scripts can start. Ordinary argv/type validity, process ownership, private files
 buffer capacity and job deadlines remain engineering checks.
 
 ```bash
-bash freebuff.sh daemon --no-auto-setup
+bash warden.sh daemon --no-auto-setup
 # A second Kali terminal, from this checkout:
-bash freebuff.sh tui
+bash warden.sh tui
 ```
 
 Omit `--no-auto-setup` to check/install the toolkit. Scope filtering is off unless
@@ -39,7 +39,7 @@ For a complete native command, use **Exact native arguments** in the form:
 Or on the CLI:
 
 ```bash
-bash freebuff.sh run nmap 127.0.0.1 --exact-args='-Pn -sV -p22,443 {target}'
+bash warden.sh run nmap 127.0.0.1 --exact-args='-Pn -sV -p22,443 {target}'
 ```
 
 Exact arguments replace all generated arguments, including parser-format flags.
@@ -83,16 +83,16 @@ also work for custom tools and override their generated argv.
 ## CLI setup and examples
 
 ```bash
-bash freebuff.sh tool-add                          # interactive wizard
-bash freebuff.sh tool-add --config examples/tools/ffuf-custom.yaml
-bash freebuff.sh tool-list
-bash freebuff.sh tool-help ffuf-custom
-bash freebuff.sh tool-test ffuf-custom --sample /path/to/sample.jsonl
-bash freebuff.sh run ffuf-custom https://127.0.0.1/FUZZ -- -w /path/to/words -mc all
-bash freebuff.sh tool-edit ffuf-custom
-bash freebuff.sh tool-reload
-bash freebuff.sh tool-export ffuf-custom /new/path/tool.yaml
-bash freebuff.sh tool-remove ffuf-custom
+bash warden.sh tool-add                          # interactive wizard
+bash warden.sh tool-add --config examples/tools/ffuf-custom.yaml
+bash warden.sh tool-list
+bash warden.sh tool-help ffuf-custom
+bash warden.sh tool-test ffuf-custom --sample /path/to/sample.jsonl
+bash warden.sh run ffuf-custom https://127.0.0.1/FUZZ -- -w /path/to/words -mc all
+bash warden.sh tool-edit ffuf-custom
+bash warden.sh tool-reload
+bash warden.sh tool-export ffuf-custom /new/path/tool.yaml
+bash warden.sh tool-remove ffuf-custom
 ```
 
 Example definitions are in `examples/tools`: FFUF, local Gitleaks reports and a
@@ -142,9 +142,9 @@ also produce candidates. Raw binary reports produce a downloadable report withou
 inventing candidates. Inspect/export with:
 
 ```bash
-bash freebuff.sh tool-output JOB_ID
-bash freebuff.sh tool-output JOB_ID --export /new/path/report.bin
-bash freebuff.sh save /new/path/session.sqlite
+bash warden.sh tool-output JOB_ID
+bash warden.sh tool-output JOB_ID --export /new/path/report.bin
+bash warden.sh save /new/path/session.sqlite
 ```
 
 The SQLite `job_context.data` includes the custom definition and captured report.

@@ -1,6 +1,6 @@
 # Process IDs, stopping jobs and workspace capacity — 2026-11-15
 
-This update applies to the Freebuff checkout. A profile selected with P is an
+This update applies to the Warden checkout. A profile selected with P is an
 engagement workspace with its own daemon/session. Auth header profiles inside a
 workspace remain a separate setting.
 
@@ -30,10 +30,10 @@ per-workspace parallel limit is 256, active running jobs fit within this view
 even when completed history is much larger. CLI inspection also supports:
 
 ```bash
-bash freebuff.sh jobs --state active --limit 500
-bash freebuff.sh jobs --active-first --limit 500
-bash freebuff.sh jobs --state queued --limit 100 --offset 100
-bash freebuff.sh kill JOB_ID
+bash warden.sh jobs --state active --limit 500
+bash warden.sh jobs --active-first --limit 500
+bash warden.sh jobs --state queued --limit 100 --offset 100
+bash warden.sh kill JOB_ID
 ```
 
 ## Capacity and explicit limits
@@ -103,14 +103,14 @@ Evidence: `reports/workspace-stress-final.json`, `reports/stop-tools-tui.json`,
 `reports/ffuf-native-comparison.json`. The repeatable scale command is:
 
 ```bash
-bash freebuff.sh --python scripts/stress_workspaces.py --profiles 30 --jobs 105
+bash warden.sh --python scripts/stress_workspaces.py --profiles 30 --jobs 105
 ```
 
 ## Load the updated UI/server
 
 Both the daemon and TUI must load the updated source to display active PIDs.
-The idle Freebuff daemon was refreshed with scope preserved. From this checkout
-inside Kali WSL, run `bash freebuff.sh tui` to connect to that updated instance.
+The idle Warden daemon was refreshed with scope preserved. From this checkout
+inside Kali WSL, run `bash warden.sh tui` to connect to that updated instance.
 An older daemon with unsaved session state was deliberately retained. Save/finish
 that session before restarting its daemon; reopening only its TUI cannot add PID
 tracking to an already running older server. New managed workspaces start the

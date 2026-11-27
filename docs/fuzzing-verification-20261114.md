@@ -1,6 +1,6 @@
 # Payload wordlists and FFUF request templates — 2026-11-14
 
-This update applies to the Freebuff checkout. Existing terminal/TUI processes
+This update applies to the Warden checkout. Existing terminal/TUI processes
 must be reopened after the daemon refresh to load the updated option schema.
 Only explicitly selected tools are launched. Nothing in this update enables
 automatic fan-out to other tools.
