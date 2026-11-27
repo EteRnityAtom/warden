@@ -6,19 +6,30 @@ daemon already owned the shared socket, while its own daemon was unreachable
 from the CLI in the same environment.
 
 ``test_default_socket_path_follows_xdg_data_home`` checks the path itself and
-needs no daemon, so the host gate covers it.
+needs no daemon, so the host gate covers it, as do
+``test_cli_socket_default_is_the_data_root_socket`` for the parser wiring and
+``test_data_root_too_deep_for_the_socket_limit_is_refused`` for the kernel's
+``sun_path`` limit, which a deep data root can now reach, and
+``test_socket_limit_boundary_matches_the_kernel`` pinning the boundary at the
+exact byte.
 ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
 drives the real entry point with no ``--socket`` at all, so it needs a Kali
 daemon and is the entry listed in ``tests/kali_only.txt``.
 """
+import asyncio
 import json
 import os
 import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-from warden.cli import default_socket
+import pytest
+
+from warden.cli import default_socket, parser
+from warden.core import Rejected
+from warden.daemon import request, serve, socket_path_problem
 
 
 def _environment(data):
@@ -40,6 +51,39 @@ def test_default_socket_path_follows_xdg_data_home(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'two'))
     assert default_socket() == tmp_path / 'two' / 'warden' / 'run' / 'warden.sock'
     assert not (tmp_path / 'two' / 'warden').exists(), 'resolving the path must not create state'
+
+
+def test_cli_socket_default_is_the_data_root_socket(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'one'))
+    assert parser().parse_args(['status']).socket == default_socket()
+
+    chosen = tmp_path / 'explicit.sock'
+    assert parser().parse_args(['--socket', str(chosen), 'status']).socket == chosen
+
+
+def test_data_root_too_deep_for_the_socket_limit_is_refused(tmp_path, monkeypatch):
+    deep = tmp_path / ('d' * 60) / ('e' * 60)
+    monkeypatch.setenv('XDG_DATA_HOME', str(deep))
+    path = default_socket()
+    assert len(os.fsencode(path)) > 107, 'this data root must exceed the UNIX socket limit'
+    scope = tmp_path / 'scope.txt'
+    scope.write_text('127.0.0.1\n')
+
+    with pytest.raises(Rejected, match='107-byte UNIX socket limit'):
+        asyncio.run(serve(path, scope, True, 1, 1))
+    with pytest.raises(ConnectionError, match='107-byte UNIX socket limit'):
+        asyncio.run(request(path, {'cmd': 'status'}))
+    assert not path.parent.exists(), 'the refused daemon must not create the socket directory'
+
+
+def test_socket_limit_boundary_matches_the_kernel():
+    prefix = '/tmp/warden'
+    fits = Path(prefix + 'a' * (107 - len(prefix)))
+    over = Path(prefix + 'a' * (108 - len(prefix)))
+    assert len(os.fsencode(fits)) == 107 and len(os.fsencode(over)) == 108
+    # Measured with bind(): 107 bytes binds, 108 raises AF_UNIX path too long.
+    assert socket_path_problem(fits) is None
+    assert '108 bytes' in socket_path_problem(over)
 
 
 def test_default_socket_follows_xdg_data_home_and_rejects_another_data_root(tmp_path):

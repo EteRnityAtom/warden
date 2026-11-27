@@ -17,6 +17,11 @@ from .environment import ensure_data_root, kit_root as default_kit_root
 from .harness import HarnessReader
 from .wordlists import list_wordlists
 
+# Linux stores a UNIX socket path in a 108-byte sun_path array including the
+# terminator, so 107 bytes is the longest path the kernel will bind. The default
+# socket follows XDG_DATA_HOME, which makes that ceiling reachable.
+UNIX_SOCKET_PATH_LIMIT = 107
+
 # Public IPC contract. Tests compare this set with the actual dispatcher branches
 # so a newly added command cannot silently drift from either client metadata.
 COMMANDS = frozenset({
@@ -103,6 +108,21 @@ def _socket_accepts(path: Path) -> bool:
     return True
 
 
+def socket_path_problem(path: Path) -> str | None:
+    """Why the kernel cannot bind this UNIX socket path, else None.
+
+    The default socket follows ``XDG_DATA_HOME``, so a deep data root can exceed
+    ``sun_path``. Without this check the daemon fails at ``bind`` and the client
+    at connect with a bare ``OSError: AF_UNIX path too long``, which says nothing
+    about the socket path or the data root that produced it.
+    """
+    size = len(os.fsencode(path))
+    if size <= UNIX_SOCKET_PATH_LIMIT:
+        return None
+    return (f"socket path is {size} bytes, over the {UNIX_SOCKET_PATH_LIMIT}-byte UNIX socket "
+            f"limit: {path}; choose a shorter socket path or data root")
+
+
 def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
     """Bind the daemon socket path, replacing only a provably stale socket.
 
@@ -159,6 +179,9 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 max_output_lines: int | None = None, resume_import: bool = True,
                 auto_prune_dead: bool = False):
     os.umask(0o077)
+    problem = socket_path_problem(socket)
+    if problem:
+        raise Rejected(problem)
     if results_db is not None:
         ensure_data_root()
     checklist_index = checklist_index or bundled_checklist_index()
@@ -921,6 +944,9 @@ async def request(socket: Path, data: dict) -> dict:
     encoded = (json.dumps(data) + "\n").encode()
     if len(encoded) > 2_000_000:
         raise ConnectionError("request exceeded the IPC size limit")
+    problem = socket_path_problem(socket)
+    if problem:
+        raise ConnectionError(problem)
     reader, writer = await asyncio.open_unix_connection(str(socket), limit=2_000_000)
     try:
         writer.write(encoded)
