@@ -7,6 +7,14 @@ __pycache__/
 build/
 dist/
 
+# Local secrets and local run data
+.env
+.env.*
+!.env.example
+*.sqlite
+*.db
+*.log
+
 # Generated screenshots and run output
 *.png
 .output/
