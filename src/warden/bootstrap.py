@@ -216,7 +216,7 @@ def _install_one(spec: InstallSpec) -> None:
         source = next((path for path in candidates if (path / "go.mod").is_file()), None)
         if source is None:
             raise Rejected("deep-crawler source not found; clone deep-crawler-go to "
-                           "~/deep-crawler-go or /root/deep-crawler-go, or set "
+                           "~/deep-crawler-go, or set "
                            "WARDEN_DEEP_CRAWLER")
         if not (source / "WARDEN_FIXES").is_file():
             raise Rejected(f"deep-crawler source at {source} is the pristine vendor tree; "

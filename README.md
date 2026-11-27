@@ -12,12 +12,8 @@ WSL all fail the same gate. Tool setup additionally assumes Kali's apt packages
 and needs root or passwordless `sudo` for system packages, plus Python 3.11 or
 newer (Kali rolling ships 3.13).
 
-```bash
-git clone https://github.com/EteRnityAtom/warden.git
-cd warden
-bash install.sh                # private venv + `warden setup`
-bash warden.sh setup --check   # what is launch-ready
-```
+Install it into Kali WSL once ([Install in Kali WSL](#install-in-kali-wsl)),
+then run every command below through `bash warden.sh`.
 
 `warden setup` installs tools best-effort from apt packages, pinned Go modules,
 Rust and pipx, and reports whatever it could not install instead of failing the
@@ -859,9 +855,9 @@ map and the deliberately unimplemented playbooks.
 
 The `deep-crawler` adapter runs the user's reviewed Go crawler without copying
 its source into Warden. The canonical source tree is **`~/deep-crawler-go`**
-(the tree carrying the Warden fixes, marked with `WARDEN_FIXES`); `/root/deep-crawler-go`
-is the pristine vendor copy, and `warden setup` refuses to rebuild from it so a
-setup run cannot silently revert the fixes. Warden looks for `deep_crawler` on
+(the tree carrying the Warden fixes, marked with `WARDEN_FIXES`). A pristine
+vendor copy without that marker is refused, so a setup run cannot silently
+revert the fixes. Warden looks for `deep_crawler` on
 `PATH`, in its managed `bin`, or at `~/deep-crawler-go/deep_crawler`; set
 `WARDEN_DEEP_CRAWLER` to use another install. The bridge reads the crawler's
 `endpoints`, `all_urls_raw`, `javascript_files`, `params_matrix` and

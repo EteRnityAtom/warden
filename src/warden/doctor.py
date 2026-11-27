@@ -130,6 +130,6 @@ def doctor(kit_root: Path | None = None) -> dict:
             "missing_without_kit_script": sorted(missing - covered),
             "requires_noninteractive_launcher_check": sorted(
                 missing & {"commix", "testssl", "jwt_tool", "graphql-cop", "gobuster"}),
-            "note": "Warden setup installs Phase 1 MVP commands on Kali WSL; the extended profile adds other implemented commands. Kit scripts are listed for reference only; they assume the original /root/tools layout, make broad system changes, and are not used for portable setup.",
+            "note": "Warden setup installs Phase 1 MVP commands on Kali WSL; the extended profile adds other implemented commands. Kit scripts are listed for reference only; they assume a fixed root-owned tool tree, make broad system changes, and are not used for portable setup.",
         },
     }
