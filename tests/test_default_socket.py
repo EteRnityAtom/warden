@@ -5,9 +5,9 @@ of ``XDG_DATA_HOME``. An isolated data root therefore attached to whichever
 daemon already owned the shared socket, while its own daemon was unreachable
 from the CLI in the same environment.
 
-The path test, the parser-wiring test, the ``sun_path`` boundary test and
-``test_daemon_command_reports_an_unbindable_socket_on_one_line`` start nothing,
-so the host gate covers them.
+The path test, the parser-wiring test, the example-profile test, the ``sun_path``
+boundary test and ``test_daemon_command_reports_an_unbindable_socket_on_one_line``
+start nothing, so the host gate covers them.
 ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
 drives the real entry point with no ``--socket`` at all, so it needs a Kali
 daemon and is the entry listed in ``tests/kali_only.txt``.
@@ -56,6 +56,21 @@ def test_cli_socket_default_is_the_data_root_socket(tmp_path, monkeypatch):
 
     chosen = tmp_path / 'explicit.sock'
     assert parser().parse_args(['--socket', str(chosen), 'status']).socket == chosen
+
+
+def test_example_profiles_name_the_default_socket_of_their_data_roots(tmp_path, monkeypatch):
+    example = Path(__file__).resolve().parents[1] / 'tui-profiles.example.json'
+    profiles = json.loads(example.read_text(encoding='utf-8'))
+    assert set(profiles) == {'recon', 'sqli'}, 'the documented multi-daemon example'
+
+    # The entries are written against HOME, so resolve them against a temporary
+    # one instead of the home directory of the machine running the gate.
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    for name, value in profiles.items():
+        data = tmp_path / 'home' / '.local' / 'share' / f'warden-{name}'
+        monkeypatch.setenv('XDG_DATA_HOME', str(data))
+        assert Path(value).expanduser() == default_socket(), (
+            f'the {name} example must be the default socket of its own data root')
 
 
 def test_data_root_too_deep_for_the_socket_limit_is_refused(tmp_path, monkeypatch):
