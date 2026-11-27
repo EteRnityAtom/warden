@@ -106,7 +106,7 @@ http:
 """
 
 JS_BODY = (b'const google_api = "AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";'
-           b' const aws = "AKIAABCDEFGHIJKLMNOP";'
+           b' const aws = "AKIAIOSFODNN7EXAMPLE";'
            b' const endpoint = "/public";')
 
 

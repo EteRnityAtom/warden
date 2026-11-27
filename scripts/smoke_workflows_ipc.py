@@ -5,9 +5,7 @@ import hashlib
 import http.server
 import json
 import os
-import secrets
 import sqlite3
-import string
 import subprocess
 import sys
 import tempfile
@@ -70,7 +68,7 @@ def main():
                 request("status")
                 source = work / "source"
                 source.mkdir()
-                token = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
+                token = "ghp_" + "EXAMPLE" * 5 + "X"  # 36 chars, clearly fake
                 fixture = source / "credentials.env"
                 fixture.write_text('GITHUB_TOKEN="' + token + '"\n')
                 original = hashlib.sha256(fixture.read_bytes()).hexdigest()

@@ -4,8 +4,6 @@
 import asyncio
 import hashlib
 import json
-import secrets
-import string
 import sys
 import tempfile
 from pathlib import Path
@@ -21,7 +19,7 @@ async def main():
     configure_path()
     with tempfile.TemporaryDirectory(prefix="warden-source-lab-") as directory:
         root = Path(directory)
-        token = "ghp_" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
+        token = "ghp_" + "EXAMPLE" * 5 + "X"  # 36 chars, clearly fake
         fixture = root / "credentials.env"
         fixture.write_text('GITHUB_TOKEN="' + token + '"\n')
         original = hashlib.sha256(fixture.read_bytes()).hexdigest()

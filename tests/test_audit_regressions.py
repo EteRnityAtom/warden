@@ -340,7 +340,7 @@ class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            (root / "secret.txt").write_text("aws_key = AKIAABCDEFGHIJKLMNOP\n", encoding="utf-8")
+            (root / "secret.txt").write_text("aws_key = AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
             snapshot = SimpleNamespace(root=root, source_id="s1", source_path=str(root),
                                        manifest_sha256="0" * 64, files=1, bytes=34)
             record = {"File": "secret.txt", "StartLine": 1, "RuleID": "aws-access-key",
