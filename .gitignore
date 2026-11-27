@@ -1,10 +1,20 @@
-# Generated screenshots and run output
-/*.png
-/.output/
+# Python build, test and packaging artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
 
-# Ad-hoc probe scripts, logs and diffs
+# Generated screenshots and run output
+*.png
+.output/
+reports/
+/staged-keepraw.diff
+
+# Ad-hoc probe scripts left next to the repository
 /warden-audit.sh
 /warden-audit/*.sh
 /warden-audit/*.py
 /warden-audit/*.log
-/staged-keepraw.diff

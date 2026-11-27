@@ -1,0 +1,182 @@
+import asyncio
+
+from warden.core import Scope
+from warden.osint import OsintCrawler, extract
+
+
+def test_extract_finds_contacts_addresses_socials_documents_and_buckets():
+    html = """
+    <html><body>
+      <a href="mailto:security@lab.invalid">mail</a>
+      <p>Call +1 202 555 0143 or write to john.doe@lab.invalid.</p>
+      <p>1600 Amphitheatre Parkway, Mountain View</p>
+      <a href="https://www.linkedin.com/in/jane-doe">LinkedIn</a>
+      <a href="https://lab.invalid/report.pdf">Report</a>
+      <a href="https://lab-assets.s3.amazonaws.com/bucket">Bucket</a>
+      <img src="/logo@2x.png">
+    </body></html>
+    """
+    rows = extract(html, "https://lab.invalid/")
+    found = {(row["kind"], row["value"]) for row in rows}
+    assert ("email", "security@lab.invalid") in found
+    assert ("email", "john.doe@lab.invalid") in found
+    assert any(kind == "phone" and "202" in value for kind, value in found)
+    assert any(kind == "address" and "1600 Amphitheatre Parkway" in value
+               for kind, value in found)
+    assert any(kind == "social" and "linkedin.com/in/jane-doe" in value
+               for kind, value in found)
+    assert any(kind == "document" and value.endswith("report.pdf") for kind, value in found)
+    assert any(kind == "bucket" and "lab-assets.s3.amazonaws.com" in value
+               for kind, value in found)
+    assert all("logo@2x.png" not in value for _kind, value in found)
+
+
+def test_extract_rejects_time_and_quantity_phrases_as_addresses():
+    html = """
+    <p>NASA is 240 million years old in this analogy.</p>
+    <p>The checksum had 24 zeros and 4 people reviewed it.</p>
+    <p>2 hours after the collision took place.</p>
+    <p>1 no matter which way the observatory is pointed.</p>
+    <p>15 p.m. E ST Registration Link: https://example.invalid/launch</p>
+    <p>40 Space Place in a Snap</p>
+    <p>9393 Katherine Rohloff Press Secretary for Dr. Nicola Fox</p>
+    <p>Our office is 1600 Amphitheatre Parkway, Mountain View.</p>
+    """
+    rows = extract(html, "https://lab.invalid/")
+    addresses = [row["value"] for row in rows if row["kind"] == "address"]
+    assert addresses == ["1600 Amphitheatre Parkway, Mountain View"]
+
+
+def test_extract_deduplicates_values_per_page():
+    rows = extract("<p>a@lab.invalid a@lab.invalid</p>", "https://lab.invalid/")
+    assert [(row["kind"], row["value"]) for row in rows] == [("email", "a@lab.invalid")]
+
+
+def test_crawler_follows_only_in_scope_same_site_pages():
+    pages = {
+        "https://lab.invalid/": (
+            '<a href="/team">team</a><a href="https://evil.invalid/">outside</a>'
+            '<a href="/logout">logout</a><p>ops@lab.invalid</p>'
+        ),
+        "https://lab.invalid/team": (
+            '<p>Call +1 202 555 0143</p>'
+            '<a href="https://lab.invalid/report.pdf">pdf</a>'
+            '<p>Desk: 1600 Amphitheatre Parkway, Mountain View</p>'
+        ),
+    }
+    fetched = []
+
+    async def fetch(url):
+        fetched.append(url)
+        body = pages.get(url)
+        return (200, "text/html", body) if body is not None else (404, "text/html", "")
+
+    async def scenario():
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, workers=1)
+        assert not crawler.add_target("https://evil.invalid/")
+        assert not crawler.add_target("https://lab.invalid/logout")
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        for _ in range(500):
+            if not crawler.queue and crawler.stats["pages"] >= 2:
+                break
+            await asyncio.sleep(0.01)
+        view = crawler.view()
+        filtered = crawler.view(kind="email")
+        stopped = await crawler.stop()
+        return view, filtered, stopped
+
+    view, filtered, stopped = asyncio.run(scenario())
+    assert "https://lab.invalid/" in fetched and "https://lab.invalid/team" in fetched
+    assert all("evil.invalid" not in url and "/logout" not in url for url in fetched)
+    assert view["records_total"] == 4
+    assert view["host_rows"] == [{"host": "lab.invalid", "status": 200, "pages": 2}]
+    assert view["totals"] == {"email": 1, "phone": 1, "address": 1,
+                              "social": 0, "document": 1, "bucket": 0}
+    assert [row["kind"] for row in filtered["records"]] == ["email"]
+    assert filtered["records"][0]["sources"][0]["url"] == "https://lab.invalid/"
+    assert stopped["state"] == "stopped" and stopped["auto"] is False
+
+
+def test_view_filters_before_sampling_and_aggregates_top_hosts():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+    for index in range(30):
+        crawler._store({"kind": "document", "value": f"https://lab.invalid/d{index}.pdf"},
+                       "https://lab.invalid/docs")
+    for index in range(3):
+        crawler._store({"kind": "email", "value": f"user{index}@lab.invalid"},
+                       "https://lab.invalid/team")
+
+    sample = crawler.view(limit=5)
+    assert sample["matched"] == 33 and sample["truncated"] is True
+    assert [row["kind"] for row in sample["records"]] == ["document"] * 5
+
+    emails = crawler.view(kind="email", limit=5)
+    assert emails["matched"] == 3 and emails["truncated"] is False
+    assert [row["kind"] for row in emails["records"]] == ["email"] * 3
+    assert crawler.view(kind="email", limit=1)["truncated"] is True
+
+    hosts = crawler.view()["top_hosts"]
+    assert hosts[0]["host"] == "lab.invalid" and hosts[0]["count"] == 33
+    assert hosts[0]["kinds"] == ["document", "email"]
+
+
+def test_crawler_admits_before_fetching_and_shares_the_request_gate():
+    admitted = []
+
+    async def admit(host):
+        admitted.append(host)
+        return True
+
+    async def fetch(_url):
+        return 200, "text/html", "<p>ops@lab.invalid</p>"
+
+    async def scenario():
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, admit=admit, workers=1)
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        for _ in range(200):
+            if crawler.stats["pages"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        view = await crawler.stop()
+        return view
+
+    view = asyncio.run(scenario())
+    assert admitted == ["lab.invalid"]
+    assert view["records_total"] == 1
+
+
+def test_feed_job_can_queue_only_the_target_at_recon_start():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+
+    class Job:
+        target = "https://lab.invalid/"
+        observed = {"https://lab.invalid/team", "https://evil.invalid/x"}
+        id = "job-fixture"
+
+    async def scenario():
+        crawler.start()
+        assert crawler.feed_job(Job(), include_observed=False) == 1
+        assert list(crawler.queue) == ["https://lab.invalid/"]
+        await crawler.stop()
+
+    asyncio.run(scenario())
+
+
+def test_crawler_feed_only_when_automatic_mode_is_enabled():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+
+    class Job:
+        target = "https://lab.invalid/"
+        observed = {"https://lab.invalid/team", "https://evil.invalid/x"}
+        id = "job-fixture"
+
+    async def scenario():
+        await crawler.stop()
+        assert crawler.feed_job(Job()) == 0
+        crawler.start()
+        assert crawler.feed_job(Job()) >= 1
+        await crawler.stop()
+
+    asyncio.run(scenario())

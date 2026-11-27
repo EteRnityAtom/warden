@@ -1,0 +1,513 @@
+"""Shared request admission and a scoped HTTP/HTTPS proxy for subprocess tools.
+
+HTTPS is terminated with a per-job CA kept in tmpfs, allowing admission once
+per decrypted request rather than once per CONNECT tunnel. Upstream TLS remains
+verified. Every downstream connection carries one request and then closes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import ipaddress
+import re
+import ssl
+import tempfile
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import certifi
+import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+HOP_HEADERS = {b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive",
+               b"transfer-encoding", b"te", b"trailer", b"upgrade", b"content-length"}
+
+
+def request_identity(url):
+    try:
+        parsed = httpx.URL(url)
+        material = repr((parsed.scheme, parsed.host, parsed.port, parsed.raw_path))
+    except (ValueError, httpx.InvalidURL):
+        material = url
+    return hashlib.sha256(material.encode('utf-8', 'replace')).hexdigest()
+
+
+def upstream_context(ca_file: str | None) -> ssl.SSLContext:
+    context = ssl.create_default_context()
+    if ca_file:
+        with Path(ca_file).open("rb") as stream:
+            certificate = stream.read(1_000_001)
+        if len(certificate) > 1_000_000:
+            raise ValueError("upstream CA bundle exceeds 1 MB")
+        context.load_verify_locations(cadata=certificate.decode("ascii"))
+    return context
+
+
+class Bucket:
+    def __init__(self, rate: int):
+        if type(rate) is not int or rate < 1:
+            raise ValueError("request rate must be a positive integer")
+        self.rate = rate
+        self.tokens = 1.0
+        self.updated = time.monotonic()
+        self.cooldown_until = 0.0
+
+    def refill(self, now: float):
+        self.tokens = min(1.0, self.tokens + (now - self.updated) * self.rate)
+        self.updated = now
+
+
+class SharedGovernor:
+    def __init__(self, rate: int, host_rate: int):
+        self.global_bucket = Bucket(rate)
+        Bucket(host_rate)
+        self.host_rate = host_rate
+        self.hosts: dict[str, Bucket] = {}
+        self.lock = asyncio.Lock()
+        self.admitted = 0
+
+    async def acquire(self, host: str, job: Bucket, ready=None):
+        while True:
+            async with self.lock:
+                if ready is not None and not ready():
+                    return False
+                if host not in self.hosts:
+                    if len(self.hosts) >= 10000:
+                        raise ValueError("request meter host limit reached")
+                    self.hosts[host] = Bucket(self.host_rate)
+                buckets = (self.global_bucket, self.hosts[host], job)
+                now = time.monotonic()
+                for bucket in buckets:
+                    bucket.refill(now)
+                delay = max((1.0 - bucket.tokens) / bucket.rate for bucket in buckets)
+                delay = max(delay, *(bucket.cooldown_until - now for bucket in buckets))
+                if delay <= 0:
+                    for bucket in buckets:
+                        bucket.tokens -= 1.0
+                    self.admitted += 1
+                    return True
+            await asyncio.sleep(delay)
+
+    def defer(self, host: str, seconds: float):
+        if host in self.hosts:
+            self.hosts[host].cooldown_until = max(self.hosts[host].cooldown_until,
+                                                time.monotonic() + seconds)
+
+
+class Authority:
+    def __init__(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="warden-meter-", dir="/dev/shm")
+        self.root = Path(self.temporary.name)
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Warden ephemeral request meter")])
+        now = datetime.now(UTC)
+        self.cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                     .public_key(self.key.public_key()).serial_number(x509.random_serial_number())
+                     .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+                     .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+                     .add_extension(x509.SubjectKeyIdentifier.from_public_key(self.key.public_key()), critical=False)
+                     .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.key.public_key()), critical=False)
+                     .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+                                                   key_encipherment=False, data_encipherment=False,
+                                                   key_agreement=False, key_cert_sign=True, crl_sign=True,
+                                                   encipher_only=None, decipher_only=None), critical=True)
+                     .sign(self.key, hashes.SHA256()))
+        self.bundle = self.root / "trust.pem"
+        self.bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" +
+                                self.cert.public_bytes(serialization.Encoding.PEM))
+        self.bundle.chmod(0o600)
+        self.contexts: dict[str, ssl.SSLContext] = {}
+        self.lock = threading.Lock()
+
+    def context(self, host: str) -> ssl.SSLContext:
+        with self.lock:
+            if host in self.contexts:
+                return self.contexts[host]
+            if len(self.contexts) >= 1024:
+                raise ValueError("request meter certificate limit reached")
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            try:
+                alternative = x509.IPAddress(ipaddress.ip_address(host))
+            except ValueError:
+                alternative = x509.DNSName(host.encode("idna").decode("ascii"))
+            now = datetime.now(UTC)
+            cert = (x509.CertificateBuilder()
+                    .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host[:64])]))
+                    .issuer_name(self.cert.subject).public_key(key.public_key())
+                    .serial_number(x509.random_serial_number())
+                    .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(hours=12))
+                    .add_extension(x509.SubjectAlternativeName([alternative]), critical=False)
+                    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                    .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+                    .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.key.public_key()), critical=False)
+                    .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+                                                  key_encipherment=True, data_encipherment=False,
+                                                  key_agreement=False, key_cert_sign=False, crl_sign=False,
+                                                  encipher_only=None, decipher_only=None), critical=True)
+                    .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                    .sign(self.key, hashes.SHA256()))
+            stem = hashlib.sha256(host.encode()).hexdigest()
+            cert_path, key_path = self.root / (stem + ".pem"), self.root / (stem + ".key")
+            cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                                   serialization.PrivateFormat.PKCS8,
+                                                   serialization.NoEncryption()))
+            cert_path.chmod(0o600)
+            key_path.chmod(0o600)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.set_alpn_protocols(["http/1.1"])
+            context.load_cert_chain(cert_path, key_path)
+            self.contexts[host] = context
+            return context
+
+
+class RequestMeter:
+    def __init__(self, governor: SharedGovernor, scope, rate: int, event,
+                 *, allow_sensitive: bool = False, upstream_proxy: str | None = None,
+                 secure_upstream_proxy: str | None = None,
+                 upstream_tls: ssl.SSLContext | bool = True, seed_url: str | None = None, rotation=None, capture=None,
+                 auth_headers=(), fuzzing=False, virtual_hosts=False):
+        self.governor, self.scope, self.event = governor, scope, event
+        self.job_bucket = Bucket(rate)
+        self.allow_sensitive = allow_sensitive
+        self.fuzzing, self.virtual_hosts = fuzzing, virtual_hosts
+        self.upstream_proxy = upstream_proxy
+        self.secure_upstream_proxy = secure_upstream_proxy
+        self.upstream_tls = upstream_tls
+        self.seed = urlsplit(seed_url) if seed_url else None
+        self.rotation = rotation
+        self.rotation_index = 0
+        self.capture = capture
+        self.auth_headers = tuple((name.strip().lower().encode('ascii'), value.strip().encode('utf-8'))
+                                  for header in auth_headers for name, separator, value in [header.partition(':')]
+                                  if separator)
+        if rotation is not None and upstream_proxy is not None:
+            raise ValueError("select an upstream proxy or a cloud rotation binding")
+        self.authority: Authority | None = None
+        self.client: httpx.AsyncClient | None = None
+        self.secure_client: httpx.AsyncClient | None = None
+        self.server = None
+        self.tasks: set[asyncio.Task] = set()
+        self.requests = 0
+        self.rate_limited = False
+
+    async def start(self):
+        creation = asyncio.create_task(asyncio.to_thread(Authority))
+        try:
+            self.authority = await asyncio.shield(creation)
+        except asyncio.CancelledError:
+            self.authority = await creation
+            await self.close()
+            raise
+        try:
+            from .payload_transport import PayloadTransport
+
+            def client(proxy, transport=None):
+                return httpx.AsyncClient(proxy=proxy, transport=transport,
+                                         verify=self.upstream_tls, trust_env=False,
+                                         follow_redirects=False, timeout=30,
+                                         limits=httpx.Limits(max_connections=16))
+
+            if self.fuzzing:
+                # Raw-payload fuzzing has one transport. Pick the TLS-safe route
+                # whenever the seed is HTTPS; mubeng intercepts TLS upstream.
+                fuzz_proxy = self.upstream_proxy
+                if self.seed is not None and self.seed.scheme == "https":
+                    fuzz_proxy = self.secure_upstream_proxy or self.upstream_proxy
+                transport = PayloadTransport(self.upstream_tls, fuzz_proxy)
+                self.client = client(None, transport)
+            else:
+                self.client = client(self.upstream_proxy)
+                if (self.secure_upstream_proxy
+                        and self.secure_upstream_proxy != self.upstream_proxy):
+                    self.secure_client = client(self.secure_upstream_proxy)
+            self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0, limit=65536)
+        except BaseException:
+            await self.close()
+            raise
+        port = self.server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    @asynccontextmanager
+    async def stream(self, method, url, headers, body):
+        # A proxy must not invent cookies from a different downstream request.
+        # Tools own their cookie jars; using client.stream() would merge HTTPX's
+        # own cookies into subsequent requests, changing the operator's scan.
+        extensions = {}
+        if self.fuzzing:
+            parts = urlsplit(url)
+            raw = url[len(parts.scheme) + 3 + len(parts.netloc):]
+            raw = raw if raw.startswith('/') else '/' + raw
+            extensions['warden_raw_target'] = raw.encode('ascii')
+        client = self.client
+        if urlsplit(url).scheme == "https" and self.secure_client is not None:
+            client = self.secure_client
+        response = await client.send(httpx.Request(method, url, headers=headers, content=body,
+                                                   extensions=extensions), stream=True)
+        client.cookies.clear()
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+    def environment(self) -> dict[str, str]:
+        bundle = str(self.authority.bundle)
+        return dict.fromkeys(("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+                              "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO"), bundle)
+
+    def allowed(self, url: str) -> bool:
+        parts = urlsplit(url)
+        return bool(parts.scheme in {'http', 'https'} and parts.hostname and not parts.username
+                    and not parts.password and not parts.fragment and self.scope.allows(url))
+
+    def held(self, url, **data):
+        self.event('request_blocked', host=urlsplit(url).hostname or '',
+                   uri_id=request_identity(url), **data)
+
+    @staticmethod
+    async def headers(reader):
+        data = await reader.readuntil(b"\r\n\r\n")
+        lines = data[:-4].split(b"\r\n")
+        first = lines.pop(0).decode("ascii").split(" ")
+        if len(first) != 3 or first[2] not in {"HTTP/1.0", "HTTP/1.1"}:
+            raise ValueError("HTTP/1.x request required")
+        headers = []
+        for line in lines:
+            name, separator, value = line.partition(b":")
+            if (not separator or not HEADER_NAME.fullmatch(name) or
+                    any(char < 32 and char != 9 for char in value)):
+                raise ValueError("invalid HTTP header")
+            headers.append((name.lower(), value.strip()))
+        return first, headers
+
+    @staticmethod
+    async def body(reader, headers):
+        lengths = [value for key, value in headers if key == b"content-length"]
+        encodings = [value.lower() for key, value in headers if key == b"transfer-encoding"]
+        if len(lengths) > 1 or len(encodings) > 1 or (lengths and encodings):
+            raise ValueError("ambiguous request framing")
+        if lengths:
+            if not lengths[0].isdigit() or int(lengths[0]) > 1_048_576:
+                raise ValueError("request body exceeds 1 MB or has invalid length")
+            return await reader.readexactly(int(lengths[0]))
+        if not encodings:
+            return b""
+        if encodings != [b"chunked"]:
+            raise ValueError("unsupported transfer encoding")
+        body = bytearray()
+        while True:
+            line = await reader.readuntil(b"\r\n")
+            if len(line) > 128:
+                raise ValueError("invalid chunk header")
+            size = int(line.split(b";", 1)[0].strip(), 16)
+            if size < 0 or len(body) + size > 1_048_576:
+                raise ValueError("request body exceeds 1 MB")
+            if size == 0:
+                trailers = 0
+                while True:
+                    trailer = await reader.readuntil(b"\r\n")
+                    trailers += len(trailer)
+                    if trailers > 8192:
+                        raise ValueError("request trailers exceed 8 KB")
+                    if trailer == b"\r\n":
+                        return bytes(body)
+            body.extend(await reader.readexactly(size))
+            if await reader.readexactly(2) != b"\r\n":
+                raise ValueError("invalid chunk terminator")
+
+    @staticmethod
+    async def error(writer, status: int):
+        body = f"Warden request meter rejected this request ({status})\n".encode()
+        writer.write(f"HTTP/1.1 {status} Rejected\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+        await writer.drain()
+
+    async def handle(self, reader, writer):
+        task = asyncio.current_task()
+        if len(self.tasks) >= 64:
+            writer.close()
+            return
+        self.tasks.add(task)
+        sent_headers = False
+        try:
+            async with asyncio.timeout(90):
+                first, headers = await self.headers(reader)
+                method, target, _version = first
+                origin = None
+                if method == "CONNECT":
+                    origin = urlsplit("https://" + target)
+                    if origin.path or origin.query or origin.fragment or origin.port is None:
+                        raise ValueError("CONNECT requires a host and port authority")
+                    seed_port = (self.seed.port or (443 if self.seed.scheme == "https" else 80)) if self.seed else None
+                    if self.seed and origin.port == seed_port and (origin.hostname == self.seed.hostname or self.fuzzing):
+                        scheme = self.seed.scheme
+                    elif origin.port in {80, 443}:
+                        scheme = "https" if origin.port == 443 else "http"
+                    else:
+                        raise ValueError("CONNECT protocol needs an explicitly bound HTTP(S) origin")
+                    origin = origin._replace(scheme=scheme)
+                    if not self.allowed(origin.geturl() + "/"):
+                        self.held(origin.geturl() + '/', reason='scope or request policy')
+                        await self.error(writer, 403)
+                        return
+                    context = (await asyncio.to_thread(self.authority.context, origin.hostname)
+                               if scheme == "https" else None)
+                    writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    await writer.drain()
+                    if context is not None:
+                        await writer.start_tls(context, ssl_handshake_timeout=10)
+                    first, headers = await self.headers(reader)
+                    method, target, _version = first
+                if origin is not None:
+                    if not target.startswith("/"):
+                        raise ValueError("HTTPS origin-form request required")
+                    url = origin.geturl() + target
+                else:
+                    url = target
+                if not self.allowed(url):
+                    self.held(url, reason='outside configured scope filter')
+                    await self.error(writer, 403)
+                    return
+                parts = urlsplit(url)
+                hosts = [value.decode("ascii") for key, value in headers if key == b"host"]
+                if len(hosts) != 1:
+                    raise ValueError("one Host header required")
+                supplied = urlsplit(parts.scheme + "://" + hosts[0])
+                expected_port = parts.port or (443 if parts.scheme == "https" else 80)
+                supplied_port = supplied.port or (443 if parts.scheme == "https" else 80)
+                virtual = supplied.hostname != parts.hostname or supplied_port != expected_port
+                if self.virtual_hosts and virtual:
+                    from .ffuf import valid_virtual_host
+
+                    if not valid_virtual_host(hosts[0], parts.scheme, self.scope):
+                        self.held(url, reason='virtual Host is outside scope or malformed')
+                        await self.error(writer, 403)
+                        return
+                elif (virtual or
+                        supplied.username or supplied.password or supplied.path or supplied.query or supplied.fragment
+                        or any(character.isspace() for character in hosts[0])):
+                    raise ValueError("Host differs from scoped request destination")
+                if any(key == b"expect" for key, _value in headers):
+                    raise ValueError("Expect request handshake is unsupported")
+                body = await self.body(reader, headers)
+                connection_tokens = {item.strip().lower() for key, value in headers if key == b"connection"
+                                     for item in value.split(b",")}
+                forwarded = [(key, value) for key, value in headers
+                             if key not in HOP_HEADERS | connection_tokens | {b"host"}]
+                if self.virtual_hosts and virtual:
+                    if self.rotation is not None:
+                        self.held(url, reason='custom virtual Host is unsupported by the rotation provider')
+                        await self.error(writer, 403)
+                        return
+                    forwarded.append((b'host', hosts[0].encode('ascii')))
+                if self.auth_headers:
+                    auth_names = {name for name, _value in self.auth_headers}
+                    seed = self.seed
+                    same_origin = not virtual and seed is not None and (parts.scheme, parts.hostname, parts.port or (443 if parts.scheme == 'https' else 80)) == (
+                            seed.scheme, seed.hostname, seed.port or (443 if seed.scheme == 'https' else 80))
+                    removed = auth_names if same_origin else auth_names | {b'authorization', b'cookie', b'x-api-key', b'api-key'}
+                    forwarded = [(key, value) for key, value in forwarded if key.lower() not in removed]
+                    if same_origin:
+                        forwarded.extend(self.auth_headers)
+                routed_url = url
+                if self.rotation is not None:
+                    routed_url, route_headers = self.rotation.request(url, self.rotation_index)
+                    self.rotation_index += 1
+                    forwarded = [(key, value) for key, value in forwarded if key != b"x-target-url"]
+                    forwarded.extend(route_headers)
+                from .core import host_of
+
+                host_key = host_of(url)
+                if not await self.governor.acquire(host_key, self.job_bucket,
+                                                    lambda: not self.rate_limited):
+                    await self.error(writer, 429)
+                    return
+                self.requests += 1
+                self.event("request_admitted", host=parts.hostname, requests=self.requests, uri_id=request_identity(url))
+                async with self.stream(method, routed_url, forwarded, body) as response:
+                    if response.status_code == 429:
+                        self.rate_limited = True
+                        try:
+                            cooldown = min(300, max(1, int(response.headers.get("retry-after", "1"))))
+                        except ValueError:
+                            cooldown = 1
+                        self.governor.defer(host_key, cooldown)
+                        self.event("response_rate_limited", host=parts.hostname, cooldown=cooldown)
+                    writer.write(f"HTTP/1.1 {response.status_code} Response\r\n".encode())
+                    response_tokens = {item.strip().lower() for key, value in response.headers.raw
+                                       if key.lower() == b"connection" for item in value.split(b",")}
+                    for key, value in response.headers.raw:
+                        if key.lower() not in (HOP_HEADERS - {b"content-length"}) | response_tokens:
+                            writer.write(key + b": " + value + b"\r\n")
+                    writer.write(b"Connection: close\r\n\r\n")
+                    sent_headers = True
+                    size = 0
+                    captured = bytearray()
+                    digest = hashlib.sha256()
+                    async for chunk in response.aiter_raw():
+                        size += len(chunk)
+                        if size > 67_108_864:
+                            raise ValueError("meter response exceeds 64 MB")
+                        if self.capture is not None:
+                            digest.update(chunk)
+                            # Keep enough lookahead to redact a protected key that
+                            # crosses the final 16-KiB evidence boundary.
+                            captured.extend(chunk[:max(0, 65536 - len(captured))])
+                        writer.write(chunk)
+                        await writer.drain()
+                    if self.capture is not None:
+                        capture_headers = [(key, value) for key, value in response.request.headers.raw
+                                           if key.lower() not in {b"host", b"x-target-url"}]
+                        capture_headers.append((b"host", (hosts[0] if self.virtual_hosts and virtual else parts.netloc).encode("ascii")))
+                        self.capture(method=method, url=url, request_headers=capture_headers,
+                                     request_body=body, status=response.status_code,
+                                     response_headers=response.headers.raw, response_body=bytes(captured),
+                                     response_size=size, response_sha256=digest.hexdigest())
+        except asyncio.CancelledError:
+            raise
+        except (ValueError, OSError, UnicodeError, TimeoutError, asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError, httpx.HTTPError, httpx.StreamError) as exc:
+            self.event("request_meter_error", error=type(exc).__name__)
+            if not sent_headers:
+                try:
+                    await self.error(writer, 502 if isinstance(exc, httpx.HTTPError) else 400)
+                except (OSError, RuntimeError):
+                    pass
+        finally:
+            self.tasks.discard(task)
+            writer.close()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), 2)
+            except (OSError, TimeoutError):
+                pass
+
+    async def close(self):
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            if self.secure_client is not None and self.secure_client is not self.client:
+                await self.secure_client.aclose()
+        finally:
+            try:
+                if self.client is not None:
+                    await self.client.aclose()
+            finally:
+                if self.authority is not None:
+                    def cleanup():
+                        with self.authority.lock:
+                            self.authority.temporary.cleanup()
+                    await asyncio.to_thread(cleanup)

@@ -1,0 +1,217 @@
+import asyncio
+import json
+import sys
+from unittest.mock import patch
+
+import pytest
+
+from warden.adapters import registry
+from warden.config.inputs import read_document
+from warden.core import Controller, Scope
+from warden.custom_tools import CustomAdapter, validate
+from warden.pipeline_inspect import preview, progress
+from warden.planning import schema_id
+from warden.tui import WardenApp
+
+
+def adapter(tmp_path, name, *, fail=False, sleep=False):
+    script = tmp_path / (name + '.py')
+    script.write_text('import sys,time\nprint(sys.argv[1]+"/' + name + '",flush=True)\n' +
+        ('time.sleep(30)\n' if sleep else '') + ('raise SystemExit(2)\n' if fail else ''))
+    return CustomAdapter(validate({'name': name, 'executable': sys.executable, 'args': [str(script), '{target}'],
+        'input': {'kind': 'url'}, 'output': {'format': 'lines', 'kind': 'endpoint'}}))
+
+
+def spec(seed='seed-fixture', child='child-fixture', behavior='continue'):
+    return {'version': 1, 'target': 'http://127.0.0.1:9999', 'nodes': [
+        {'id': 'discover', 'tool': seed, 'input': 'target'},
+        {'id': 'inspect', 'tool': child, 'input': {'from': ['discover'], 'kind': 'endpoint', 'transform': 'url'},
+         'on_upstream_failure': behavior}], 'timeout': 20}
+
+
+def test_preview_preflights_all_nodes_and_never_starts_a_process(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture'), adapter(tmp_path, 'child-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            schema_id.cache_clear()
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                with patch('asyncio.create_subprocess_exec', side_effect=AssertionError('preview started a process')):
+                    result = await preview(controller, spec())
+                assert result['valid'] and not result['execution_performed']
+                assert result['layers'] == [['discover'], ['inspect']]
+                assert result['nodes'][1]['dynamic_input']
+                assert result['nodes'][1]['example_plan']['argv'][0] == sys.executable
+                assert not controller.jobs and not controller.runs and not controller.candidates
+                bad = spec()
+                bad['nodes'][1]['input']['from'] = ['missing-node']
+                assert not (await preview(controller, bad))['valid']
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('behavior,expected_jobs', [('continue', 2), ('skip', 1)])
+def test_observed_progress_and_explicit_upstream_failure_behavior(tmp_path, behavior, expected_jobs):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', fail=True), adapter(tmp_path, 'child-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                result = await controller.run_pipeline(spec(behavior=behavior))
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                assert report['jobs_total'] == expected_jobs and report['state'] == 'partial'
+                assert run['reason'], 'partial runs must carry the failing stage reason'
+                assert report['stages_completed'] == report['stages_total'] == 2
+                assert report['job_states']['failed'] == 1
+                assert report['stages'][1]['state'] == ('skipped' if behavior == 'skip' else 'succeeded')
+                assert report['stages'][0]['input_count'] == report['stages'][0]['output_count'] == 1
+                assert report['stages'][0]['elapsed_seconds'] is not None
+                assert report['candidates'] == expected_jobs
+                assert report['stages'][1]['dependencies'] == ['discover']
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
+def test_cancel_updates_waiting_and_running_stage_states_and_reaps_children(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True), adapter(tmp_path, 'child-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                result = await controller.run_pipeline(spec())
+                for _ in range(100):
+                    if controller.jobs and next(iter(controller.jobs.values())).process:
+                        break
+                    await asyncio.sleep(.02)
+                await controller.stop_run(result['id'])
+                report = progress(controller, result['id'])
+                assert report['state'] == 'killed' and report['stages_completed'] == 2
+                assert all(row['state'] == 'killed' for row in report['stages'])
+                assert all(not job.view()['pid'] for job in controller.jobs.values())
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
+def test_deadline_marks_unstarted_stages_blocked_and_running_stages_killed(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True), adapter(tmp_path, 'child-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                specification = spec()
+                specification['timeout'] = 2
+                # Bypass the per-job cap to exercise the run-wide abort path
+                # (for example a collector or a stage stuck in cleanup).
+                with patch('warden.pipelines.bounded_job_options',
+                           lambda options, deadline_at: dict(options)):
+                    result = await controller.run_pipeline(specification)
+                    run = controller.runs[result['id']]
+                    await run['task']
+                report = progress(controller, run['id'])
+                assert report['state'] == 'failed' and 'deadline' in run['reason']
+                states = {row['id']: row['state'] for row in report['stages']}
+                assert states == {'discover': 'killed', 'inspect': 'blocked'}
+                blocked = next(row for row in report['stages'] if row['id'] == 'inspect')
+                assert blocked['reason'].endswith('stage did not start')
+                assert blocked['input_count'] is None
+                assert report['stage_states'] == {'killed': 1, 'blocked': 1}
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
+def test_pipeline_caps_a_hung_job_before_the_total_deadline(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True)]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                specification = spec()
+                specification['nodes'] = specification['nodes'][:1]
+                specification['timeout'] = 4
+                result = await controller.run_pipeline(specification)
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                assert run['state'] == 'partial'
+                assert 'pipeline total deadline' not in run['reason']
+                assert report['elapsed_seconds'] < specification['timeout']
+                job = next(iter(controller.jobs.values()))
+                assert job.state == 'failed' and 'timeout' in job.reason
+                assert job.options['timeout'] < specification['timeout']
+                assert report['job_states'] == {'failed': 1}
+                assert report['stages'][0]['state'] == 'partial'
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
+def test_yaml_workflow_parser_and_tui_cli_contract(tmp_path):
+    path = tmp_path / 'pipeline.yaml'
+    path.write_text('version: 1\ntarget: https://lab.invalid\nnodes:\n  - id: seed\n    tool: subfinder\n    input: target\n')
+    value = read_document(path)
+    assert value['nodes'][0]['tool'] == 'subfinder'
+    assert WardenApp._parse_command('pipeline-preview "' + str(path) + '"')['spec'] == value
+    assert WardenApp._parse_command('run-progress abc') == {'cmd': 'run-progress', 'run': 'abc'}
+    for invalid in ('nodes: &shared [1, 2]\nalias: *shared\n', '!!python/object/apply:os.system [echo unsafe]', 'bad: .nan', 'bad: 2026-01-01'):
+        path.write_text(invalid)
+        with pytest.raises(ValueError):
+            read_document(path)
+
+
+def test_actual_cli_yaml_preview_run_and_progress_through_live_ipc(tmp_path):
+    from warden.daemon import request, serve
+
+    async def scenario():
+        tmp_path.chmod(0o700)
+        tools = [adapter(tmp_path, 'seed-fixture'), adapter(tmp_path, 'child-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            schema_id.cache_clear()
+            socket = tmp_path / 'daemon.sock'
+            pipeline = tmp_path / 'pipeline.yaml'
+            import yaml
+
+            pipeline.write_text(yaml.safe_dump(spec()))
+            server = asyncio.create_task(serve(socket, None, True, 3, 5, native_mode=True, enforce_scope=False))
+
+            async def cli(*arguments):
+                process = await asyncio.create_subprocess_exec(sys.executable, '-m', 'warden', '--socket', str(socket),
+                    *arguments, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                out, err = await asyncio.wait_for(process.communicate(), 30)
+                assert process.returncode == 0, err.decode() + out.decode()
+                result = json.loads(out)
+                assert result['ok'], result
+                return result['result']
+
+            try:
+                for _ in range(100):
+                    if socket.exists():
+                        break
+                    await asyncio.sleep(.02)
+                planned = await cli('pipeline-preview', str(pipeline))
+                assert planned['valid'] and not planned['execution_performed']
+                assert (await cli('status'))['jobs'] == 0
+                pipeline.write_text('version: 1\ntarget: http://127.0.0.1:9999\nnodes: null\n')
+                invalid = await cli('pipeline-preview', str(pipeline))
+                assert not invalid['valid'] and not invalid['execution_performed']
+                pipeline.write_text(yaml.safe_dump(spec()))
+                run = await cli('run-pipeline', str(pipeline))
+                for _ in range(400):
+                    observed = await request(socket, {'cmd': 'run-get', 'run': run['id']})
+                    if observed['result']['state'] != 'running':
+                        break
+                    await asyncio.sleep(.05)
+                status = await cli('run-progress', run['id'])
+                assert status['state'] == 'succeeded' and status['jobs_total'] == 2
+                assert status['stages_completed'] == 2 and status['candidates'] == 2
+            finally:
+                server.cancel()
+                await asyncio.gather(server, return_exceptions=True)
+                schema_id.cache_clear()
+    asyncio.run(scenario())

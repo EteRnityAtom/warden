@@ -1,0 +1,9 @@
+schema: 1
+name: gitleaks-custom
+description: Scan a local directory and ingest the native JSON report
+executable: gitleaks
+args: [dir, '{target}', --report-format, json, --report-path, '{output_file}', --no-banner]
+input: {kind: path, mode: argument}
+output: {format: json, source: file, kind: finding_candidate, field: File}
+success_codes: [0, 1]
+help_args: [dir, --help]

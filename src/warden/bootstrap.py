@@ -1,0 +1,299 @@
+"""Install missing Warden runtime tools into this Kali WSL installation.
+
+Setup never executes the Windows-side kit's broad install scripts. It installs
+only declared runtime dependencies and verifies their CLI contracts afterward.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from .core import Rejected
+from .doctor import FLAGS, check_tool
+from .environment import configure_path, data_root, managed_bin, require_kali_wsl
+
+
+@dataclass(frozen=True)
+class InstallSpec:
+    name: str
+    method: str
+    source: str
+    built_name: str = ""
+
+
+# The first profile matches the Phase 1 MVP. Additional implemented adapters
+# can be installed explicitly while their runtime compatibility is evaluated.
+# Pinned to the tagged release reviewed on 2026-11-11 (resolved with
+# ``go list -m <module>@latest``). A floating ``@latest`` would let a later
+# ``warden setup`` pull unreviewed code into a tool that runs against live targets.
+MVP_REQUIRED = (
+    InstallSpec("subfinder", "go", "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0"),
+    InstallSpec("httpx", "go", "github.com/projectdiscovery/httpx/cmd/httpx@v1.12.0"),
+    InstallSpec("ffuf", "go", "github.com/ffuf/ffuf/v2@v2.3.0"),
+    InstallSpec("nuclei", "go", "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1"),
+    InstallSpec("katana", "go", "github.com/projectdiscovery/katana/cmd/katana@v1.8.0"),
+    # BBOT 3 changes its CLI and config contract. Keep the reviewed 2.x
+    # launcher stable until the 3.x adapter has its own compatibility gate.
+    InstallSpec("bbot", "pipx", "bbot==2.7.1"),
+)
+EXTENDED_REQUIRED = MVP_REQUIRED + (
+    InstallSpec("assetfinder", "go", "github.com/tomnomnom/assetfinder@v0.1.1"),
+    InstallSpec("gau", "go", "github.com/lc/gau/v2/cmd/gau@v2.2.4"),
+    InstallSpec("waybackurls", "go", "github.com/tomnomnom/waybackurls@v0.1.0"),
+    InstallSpec("dnsx", "go", "github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1"),
+    InstallSpec("naabu", "go", "github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.7.0"),
+    InstallSpec("whatweb", "apt", "whatweb"),
+    InstallSpec("trickest", "go", "github.com/trickest/trickest-cli@v1.9.4", "trickest-cli"),
+    InstallSpec("notify", "go", "github.com/projectdiscovery/notify/cmd/notify@v1.0.7"),
+    # Reviewed 2026-11-18; the rotator pins this engine for its loopback proxy.
+    InstallSpec("mubeng", "go", "github.com/mubeng/mubeng@v0.23.0"),
+    # Kali packages the reviewed 1.4 release under the lowercase binary name the
+    # adapter resolves first.
+    InstallSpec("sstimap", "apt", "sstimap"),
+    # This is the user's reviewed local Go crawler, not a public module. Setup
+    # builds it from the documented source tree when present and reports an
+    # actionable failure otherwise.
+    InstallSpec("deep-crawler", "local-go", "~/deep-crawler-go", "deep_crawler"),
+)
+
+HELP_FLAGS = {**FLAGS, "notify": {"-pc", "-rl", "-silent"},
+              "bbot": {"-t", "-f", "-rf", "--no-deps", "--json", "-y",
+                       "--strict-scope", "-c"}}
+
+
+def _wordlists_ready() -> bool:
+    return Path("/usr/share/seclists/Discovery/Web-Content/common.txt").is_file()
+
+
+def _private_root() -> Path:
+    root = data_root()
+    if root.is_symlink():
+        raise Rejected("Warden data directory must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    info = root.stat()
+    if info.st_uid != os.getuid():
+        raise Rejected("Warden data directory must be owned by the current user")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        root.chmod(0o700)
+        if stat.S_IMODE(root.stat().st_mode) & 0o077:
+            raise Rejected("Warden data directory must be private; use the WSL filesystem")
+    return root
+
+
+def _command(command: list[str], *, env: dict[str, str] | None = None,
+             timeout: int = 1800, cwd: Path | None = None) -> None:
+    """Run a fixed argument vector and keep only a bounded error tail."""
+    directory = _private_root()
+    with tempfile.TemporaryFile(mode="w+b", dir=directory) as log:
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    env=env, timeout=timeout, check=False, cwd=cwd)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Rejected(f"setup command failed: {command[0]}: {exc}") from exc
+        if result.returncode:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 2000))
+            tail = log.read().decode("utf-8", "replace").strip()
+            raise Rejected(f"setup command failed: {command[0]} exited {result.returncode}: {tail}")
+
+
+def _privileged(command: list[str]) -> list[str]:
+    if os.geteuid() == 0:
+        return command
+    if shutil.which("sudo") is None:
+        raise Rejected("system package installation requires root or passwordless sudo")
+    return ["sudo", "-n", *command]
+
+
+def _go_compatible() -> bool:
+    binary = shutil.which("go")
+    if not binary:
+        return False
+    try:
+        result = subprocess.run([binary, "version"], capture_output=True,
+                                text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    match = re.search(r"\bgo(\d+)\.(\d+)", result.stdout)
+    return bool(result.returncode == 0 and match and
+                (int(match[1]), int(match[2])) >= (1, 21))
+
+
+def _probe(spec: InstallSpec) -> dict:
+    binary = shutil.which(spec.built_name or spec.name)
+    if not binary:
+        return {"state": "missing", "path": None}
+    if spec.name in HELP_FLAGS:
+        checked = check_tool(spec.name, HELP_FLAGS[spec.name])
+        good = checked.get("flags") == "ok" and checked.get("launch") != "broken"
+        if spec.name == "bbot" and good:
+            try:
+                version = subprocess.run([binary, "--version"], capture_output=True,
+                                         text=True, timeout=10, check=False)
+                good = (version.returncode == 0 and
+                        re.search(r"(?<![\d.])2\.7\.1(?![\d.])",
+                                  version.stdout + version.stderr) is not None)
+            except (OSError, subprocess.TimeoutExpired):
+                good = False
+        return {"state": "ready" if good else "incompatible", "path": binary,
+                "help": checked}
+    try:
+        result = subprocess.run([binary, "--help"], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        good = result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        good = False
+    return {"state": "ready" if good else "incompatible", "path": binary}
+
+
+def _specs(profile: str) -> tuple[InstallSpec, ...]:
+    if profile == "mvp":
+        return MVP_REQUIRED
+    if profile == "extended":
+        return EXTENDED_REQUIRED
+    raise Rejected("setup profile must be mvp or extended")
+
+
+def inspect_required(profile: str = "mvp") -> dict:
+    configure_path()
+    return {"platform": require_kali_wsl(), "profile": profile,
+            "tools": {spec.name: _probe(spec) for spec in _specs(profile)},
+            "resources": {"seclists": {"state": "ready" if _wordlists_ready() else "missing",
+                                     "path": "/usr/share/seclists"}}}
+
+
+def _link_managed(name: str, source: Path) -> None:
+    destination = managed_bin() / name
+    if not source.is_file():
+        raise Rejected(f"installer did not produce {name}: {source}")
+    if destination.is_symlink():
+        if destination.resolve() == source.resolve():
+            return
+        raise Rejected(f"managed launcher already points elsewhere: {destination}")
+    if destination.exists():
+        raise Rejected(f"managed launcher already exists and is not a symlink: {destination}")
+    destination.symlink_to(source)
+
+
+def _apt(packages: list[str]) -> None:
+    if not packages:
+        return
+    _command(_privileged(["apt-get", "update"]), timeout=900)
+    _command(_privileged(["apt-get", "install", "-y", "--no-install-recommends", *packages]))
+
+
+def _install_one(spec: InstallSpec) -> None:
+    if spec.method == "go":
+        env = os.environ.copy()
+        env["GOBIN"] = str(managed_bin())
+        env["GOTOOLCHAIN"] = "auto"
+        _command(["go", "install", spec.source], env=env)
+        if spec.built_name:
+            _link_managed(spec.name, managed_bin() / spec.built_name)
+    elif spec.method == "apt":
+        _apt([spec.source])
+    elif spec.method == "pipx":
+        env = os.environ.copy()
+        env["PIPX_HOME"] = str(data_root() / "pipx")
+        env["PIPX_BIN_DIR"] = str(managed_bin())
+        _command(["pipx", "install", "--force", spec.source], env=env)
+    elif spec.method == "local-go":
+        configured = os.environ.get("WARDEN_DEEP_CRAWLER", "").strip()
+        # Prefer the operator-writable per-user tree over the root-owned
+        # original, so a setup rebuild keeps any local fixes instead of
+        # silently replacing them with the pristine source.
+        candidates = ([Path(configured).expanduser()] if configured else []) + [
+            Path.home() / "deep-crawler-go", Path(spec.source).expanduser()]
+        source = next((path for path in candidates if (path / "go.mod").is_file()), None)
+        if source is None:
+            raise Rejected("deep-crawler source not found; clone deep-crawler-go to "
+                           "~/deep-crawler-go or /root/deep-crawler-go, or set "
+                           "WARDEN_DEEP_CRAWLER")
+        if not (source / "WARDEN_FIXES").is_file():
+            raise Rejected(f"deep-crawler source at {source} is the pristine vendor tree; "
+                           "it would silently revert the reviewed fixes. Build from "
+                           "~/deep-crawler-go or set WARDEN_DEEP_CRAWLER to that tree.")
+        env = os.environ.copy()
+        env["GOBIN"] = str(managed_bin())
+        env["GOTOOLCHAIN"] = "auto"
+        destination = managed_bin() / (spec.built_name or spec.name)
+        _command(["go", "build", "-trimpath", "-buildvcs=false", "-o",
+                  str(destination), "."], env=env, cwd=source)
+        destination.chmod(0o700)
+    else:
+        raise Rejected(f"unknown setup method for {spec.name}")
+
+
+def install_required(profile: str = "mvp", progress=None) -> dict:
+    """Check first, install only absent/incompatible tools, then check again."""
+    platform = require_kali_wsl()
+    specs = _specs(profile)
+    configure_path()
+    os.umask(0o077)
+    root = _private_root()
+    managed_bin().mkdir(parents=True, exist_ok=True, mode=0o700)
+    result = {"platform": platform, "profile": profile, "tools": {},
+              "resources": {}, "ok": True}
+    with (root / "setup.lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Rejected("another Warden setup is already running") from exc
+        go_needed = any(spec.method in {"go", "local-go"} and _probe(spec)["state"] != "ready"
+                        for spec in specs)
+        pipx_needed = any(spec.method == "pipx" and _probe(spec)["state"] != "ready"
+                          for spec in specs)
+        apt_prerequisites = []
+        if not _wordlists_ready():
+            apt_prerequisites.append("seclists")
+        if pipx_needed and shutil.which("pipx") is None:
+            apt_prerequisites.append("pipx")
+        if go_needed:
+            if not _go_compatible():
+                apt_prerequisites.append("golang-go")
+            if shutil.which("git") is None:
+                apt_prerequisites.append("git")
+            if shutil.which("gcc") is None:
+                apt_prerequisites.append("build-essential")
+            if not Path("/usr/include/pcap/pcap.h").exists():
+                apt_prerequisites.append("libpcap-dev")
+        if apt_prerequisites:
+            if progress:
+                progress("Installing build prerequisites")
+            _apt(apt_prerequisites)
+        result["resources"]["seclists"] = {
+            "state": "ready" if _wordlists_ready() else "missing",
+            "path": "/usr/share/seclists"}
+        if result["resources"]["seclists"]["state"] != "ready":
+            result["ok"] = False
+        if go_needed and not _go_compatible():
+            raise Rejected("Go 1.21 or newer is required; the Kali package did not provide it")
+        for spec in specs:
+            before = _probe(spec)
+            if before["state"] == "ready":
+                result["tools"][spec.name] = {"state": "ready", "action": "kept",
+                                              "path": before["path"]}
+                continue
+            if progress:
+                progress(f"Installing {spec.name}")
+            try:
+                _install_one(spec)
+                after = _probe(spec)
+                if after["state"] != "ready":
+                    raise Rejected(f"{spec.name} is still {after['state']} after installation")
+                result["tools"][spec.name] = {"state": "ready", "action": "installed",
+                                              "path": after["path"]}
+            except Rejected as exc:
+                result["tools"][spec.name] = {"state": "failed", "action": "attempted",
+                                              "reason": str(exc)}
+                result["ok"] = False
+    return result

@@ -1,0 +1,31 @@
+# Tests that start a real daemon process.
+#
+# warden.cli refuses to start a daemon outside Kali WSL
+# (environment.require_kali_wsl), so these cannot pass on a GitHub Ubuntu
+# runner. They are not skipped: scripts/pytest_gate.py deselects them from the
+# host run so everything else is a hard gate, and runs exactly this list where
+# Kali is available (release.yml and ci.yml do both, the second inside a Kali
+# container).
+#
+# Measured on ubuntu:24.04 / CPython 3.12 on 2026-11-27: these 16 were the only
+# failures of the suite (1813 passed, 3 skipped), and all 16 pass in
+# kalilinux/kali-rolling. The daemon tests are not skipped anywhere.
+#
+# One node id per line. scripts/pytest_gate.py fails if an entry no longer
+# collects, so a renamed or deleted test cannot silently leave the gate.
+tests/test_custom_tool_workflows.py::test_fresh_cli_import_install_help_execute_and_report_export
+tests/test_daemon_socket_lifecycle.py::test_normal_shutdown_still_removes_its_own_socket
+tests/test_daemon_socket_lifecycle.py::test_startup_reclaims_a_stale_socket_file_left_by_a_crashed_daemon
+tests/test_end_to_end.py::EndToEndTests::test_real_ipc_dag_tui_export_and_snapshot
+tests/test_engagement_workspaces.py::test_real_daemon_create_restart_persist_and_optional_scope
+tests/test_engagement_workspaces.py::test_real_workspace_unsaved_state_requires_choice_and_failed_save_retains_data
+tests/test_engagement_workspaces.py::test_ui_new_workspace_without_auth_gate_and_live_daemon_survives_detach
+tests/test_engagement_workspaces.py::test_tui_managed_stop_start_and_external_stop_boundary
+tests/test_native_execution_mode.py::test_setup_auto_installs_a_missing_custom_executable
+tests/test_profile_management.py::test_managed_delete_archives_files_and_rejects_a_stale_confirmation
+tests/test_profile_management.py::test_delete_saves_only_selected_live_workspace_and_failed_save_retains_it
+tests/test_profile_management.py::test_failed_archive_rename_rolls_back_registration_and_retains_files
+tests/test_reverification.py::test_smoke_shares_parent_admission_and_is_killable
+tests/test_session_import.py::test_daemon_restart_resumes_the_imported_session
+tests/test_web_operator.py::test_real_web_workspace_save_delete_preserves_external_session_and_reports
+tests/test_web_operator.py::test_closing_web_client_keeps_owned_daemon_alive_until_explicit_stop

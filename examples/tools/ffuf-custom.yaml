@@ -1,0 +1,17 @@
+schema: 1
+name: ffuf-custom
+description: FFUF with a user-controlled URL template and editable native controls
+executable: ffuf
+args: [-u, '{target}', -json, -noninteractive]
+input: {kind: url, mode: argument}
+output: {format: jsonl, kind: endpoint, field: url}
+options:
+  dictionary:
+    flag: -w
+    type: path
+    required: true
+    label: Wordlist path
+  workers: {flag: -t, type: int, default: 5, min: 1, max: 10000}
+  match: {flag: -mc, type: str, default: '200,301,302'}
+progress: 'Progress: \[(?P<current>\d+)/(?P<total>\d+)\]'
+help_args: [-h]

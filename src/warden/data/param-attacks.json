@@ -1,0 +1,298 @@
+{
+  "schema": 1,
+  "description": "PortSwigger-derived, parameter-focused detection and validation notes for Warden. Each entry is an authorization-scoped routing and verification aid: it records the official topic/lab source, likely parameter shapes, observable signals, false positives, and the bounded Warden tool or manual step used next. It is not an exploit payload collection and does not launch traffic.",
+  "sources": [
+    {
+      "name": "PortSwigger Web Security Academy",
+      "url": "https://portswigger.net/web-security",
+      "all_labs": "https://portswigger.net/web-security/all-labs",
+      "note": "Topic pages and official lab solutions checked for input shape, detection signals and verification boundaries."
+    }
+  ],
+  "attacks": [
+    {
+      "id": "sqli",
+      "label": "SQL injection",
+      "bucket": "sqli",
+      "topic": "https://portswigger.net/web-security/sql-injection",
+      "input_shapes": ["query", "form", "cookie", "json"],
+      "parameter_examples": ["category", "id", "sort", "filter"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "SQL injection vulnerability in WHERE clause allowing retrieval of hidden data", "url": "https://portswigger.net/web-security/sql-injection/lab-retrieve-hidden-data"},
+        {"level": "APPRENTICE", "title": "SQL injection vulnerability allowing login bypass", "url": "https://portswigger.net/web-security/sql-injection/lab-login-bypass"},
+        {"level": "PRACTITIONER", "title": "Blind SQL injection with conditional responses", "url": "https://portswigger.net/web-security/sql-injection/blind/lab-conditional-responses"},
+        {"level": "PRACTITIONER", "title": "Visible error-based SQL injection", "url": "https://portswigger.net/web-security/sql-injection/blind/lab-sql-injection-visible-error-based"}
+      ],
+      "detection": [
+        "Record a stable baseline response and a repeated control response for the same parameter.",
+        "Compare a benign paired condition or quote-like syntax case against the control; look for a repeatable semantic difference, database error, or controlled timing difference.",
+        "Do not treat a generic error page or a single response-size change as proof."
+      ],
+      "signals": ["repeatable boolean difference", "database-specific error", "controlled timing difference", "OAST interaction if explicitly approved"],
+      "safe_validation": "On an authorized test endpoint, prove only that a paired condition changes query semantics. Do not extract rows, credentials or data.",
+      "false_positives": ["dynamic content", "caching or CDN variance", "generic validation errors", "network latency", "a parameter that is reflected but not queried"],
+      "validation_tools": ["sqlmap", "ghauri"],
+      "exploit_intent": "Demonstrate controlled semantic influence on the query in the lab; Warden keeps sqlmap at level 1/risk 1 and requires candidate verification.",
+      "manual_review": "Review the tested parameter and the tool's confirmed hit; require a human proof note before any finding is promoted."
+    },
+    {
+      "id": "nosql",
+      "label": "NoSQL injection",
+      "bucket": "nosql",
+      "topic": "https://portswigger.net/web-security/nosql-injection",
+      "input_shapes": ["query", "form", "json"],
+      "parameter_examples": ["category", "user", "username", "filter"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "Detecting NoSQL injection", "url": "https://portswigger.net/web-security/nosql-injection/lab-nosql-injection-detection"},
+        {"level": "PRACTITIONER", "title": "Exploiting NoSQL operator injection to extract data", "url": "https://portswigger.net/web-security/nosql-injection/lab-nosql-injection-extract-data"},
+        {"level": "PRACTITIONER", "title": "Exploiting NoSQL injection to bypass authentication", "url": "https://portswigger.net/web-security/nosql-injection/lab-nosql-injection-bypass-authentication"}
+      ],
+      "detection": [
+        "Send inert syntax probes and compare the response with a baseline.",
+        "Use paired false/true conditions or a harmless operator-shaped input in a test account; distinguish database parsing from ordinary application validation.",
+        "Check JSON/body parameters too: operator injection is not limited to the query string."
+      ],
+      "signals": ["syntax/error change", "paired true/false behavior", "unexpected result count", "operator-shaped input accepted"],
+      "safe_validation": "Use a test account and read-only comparisons. Do not change records or authenticate as another user.",
+      "false_positives": ["application-language parsing errors", "ordinary missing-record behavior", "validation middleware", "one-off response differences"],
+      "validation_tools": [],
+      "exploit_intent": "Show that a harmless input reaches NoSQL query semantics; data extraction remains a manual, authorization-scoped lab exercise.",
+      "manual_review": "No reviewed Warden NoSQL adapter is configured by default; route the URL/body to a manual test plan and record evidence."
+    },
+    {
+      "id": "cmdi",
+      "label": "OS command injection",
+      "bucket": "cmdi",
+      "topic": "https://portswigger.net/web-security/os-command-injection",
+      "input_shapes": ["query", "form"],
+      "parameter_examples": ["productID", "storeID", "email", "cmd"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "OS command injection, simple case", "url": "https://portswigger.net/web-security/os-command-injection/lab-simple"},
+        {"level": "PRACTITIONER", "title": "Blind OS command injection with time delays", "url": "https://portswigger.net/web-security/os-command-injection/lab-blind-time-delays"},
+        {"level": "PRACTITIONER", "title": "Blind OS command injection with out-of-band interaction", "url": "https://portswigger.net/web-security/os-command-injection/lab-blind-out-of-band"}
+      ],
+      "detection": [
+        "Establish a baseline for the same parameter and repeated requests.",
+        "Look for a benign command-output marker, a repeatable controlled timing difference, or an approved OAST interaction.",
+        "Correlate a unique marker with a control request; do not rely on a single delay."
+      ],
+      "signals": ["benign command output", "repeatable timing difference", "controlled DNS/HTTP callback", "shell-related error"],
+      "safe_validation": "Use a harmless marker or a short controlled callback on a lab target. Do not run destructive commands or inspect secrets.",
+      "false_positives": ["network latency", "asynchronous jobs", "unrelated DNS traffic", "a reflected value without execution"],
+      "validation_tools": ["commix"],
+      "exploit_intent": "Prove command execution on a lab target with a benign marker; Warden runs commix non-interactively at level 1 and never opens its shell.",
+      "manual_review": "Review the confirmed hit and process context; do not expand to persistence, data access or lateral movement."
+    },
+    {
+      "id": "ssti",
+      "label": "Server-side template injection",
+      "bucket": "ssti",
+      "topic": "https://portswigger.net/web-security/server-side-template-injection",
+      "input_shapes": ["query", "form", "path"],
+      "parameter_examples": ["message", "template", "name"],
+      "labs": [
+        {"level": "PRACTITIONER", "title": "Server-side template injection in a basic context", "url": "https://portswigger.net/web-security/server-side-template-injection/exploiting/lab-server-side-template-injection-basic"},
+        {"level": "PRACTITIONER", "title": "Server-side template injection in an unknown language with a documented exploit", "url": "https://portswigger.net/web-security/server-side-template-injection/exploiting/lab-server-side-template-injection-in-an-unknown-language-with-a-documented-exploit"}
+      ],
+      "detection": [
+        "Submit a harmless arithmetic expression and compare the rendered result with the literal input.",
+        "If syntax is rejected, use a small set of benign template-syntax probes to identify whether an engine evaluates input; do not move to file/system access.",
+        "Literal reflection of template syntax is not evaluation."
+      ],
+      "signals": ["arithmetic result changes", "template syntax evaluated", "engine-specific parse error", "context-dependent rendering"],
+      "safe_validation": "Use harmless arithmetic on an authorized lab target. Do not access files, environment variables or operating-system objects.",
+      "false_positives": ["client-side template rendering", "literal reflection", "syntax errors without evaluation", "a front-end framework expression"],
+      "validation_tools": ["sstimap"],
+      "exploit_intent": "Prove server-side expression evaluation in the lab; Warden's sstimap adapter is bounded to detection level 1.",
+      "manual_review": "Review the engine context and server-side proof; do not turn the proof into a file-read or command-execution chain."
+    },
+    {
+      "id": "xss",
+      "label": "Reflected and DOM cross-site scripting",
+      "bucket": "xss",
+      "topic": "https://portswigger.net/web-security/cross-site-scripting",
+      "input_shapes": ["query", "form", "fragment", "path"],
+      "parameter_examples": ["q", "search", "message", "returnPath"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "Reflected XSS into HTML context with nothing encoded", "url": "https://portswigger.net/web-security/cross-site-scripting/reflected/lab-html-context-nothing-encoded"},
+        {"level": "APPRENTICE", "title": "DOM XSS in document.write sink using source location.search", "url": "https://portswigger.net/web-security/cross-site-scripting/dom-based/lab-document-write-sink"},
+        {"level": "PRACTITIONER", "title": "DOM XSS in jQuery href attribute sink", "url": "https://portswigger.net/web-security/cross-site-scripting/dom-based/lab-jquery-href-attribute-sink"}
+      ],
+      "detection": [
+        "Submit a unique alphanumeric marker and locate its reflection or DOM flow.",
+        "Identify the exact HTML/JavaScript/attribute context and whether the value reaches an executable sink.",
+        "For DOM XSS, trace URL source data such as location.search or location.hash to a dangerous sink; a reflection alone is not XSS."
+      ],
+      "signals": ["marker reflected in a dangerous context", "URL source reaches a DOM sink", "script/attribute execution in a controlled browser", "encoding differs by context"],
+      "safe_validation": "Use a harmless proof marker in the Academy lab or a test page. Do not target third-party users, steal sessions or persist a payload.",
+      "false_positives": ["encoded reflection", "HTML-only context", "a sink that is never reached", "CSP or framework escaping", "server-side reflection with no browser execution"],
+      "validation_tools": ["dalfox", "kxss"],
+      "exploit_intent": "Demonstrate controlled script execution in an authorized lab browser; no credential theft or victim interaction.",
+      "manual_review": "Require a browser-context proof and confirm that the vulnerable parameter is client-reachable before promoting a candidate."
+    },
+    {
+      "id": "traversal",
+      "label": "Path traversal / local file inclusion",
+      "bucket": "traversal",
+      "topic": "https://portswigger.net/web-security/file-path-traversal",
+      "input_shapes": ["query", "form", "path", "multipart"],
+      "parameter_examples": ["filename", "path", "file", "download"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "File path traversal, simple case", "url": "https://portswigger.net/web-security/file-path-traversal/lab-simple"},
+        {"level": "PRACTITIONER", "title": "File path traversal, validation of start of path", "url": "https://portswigger.net/web-security/file-path-traversal/lab-validate-start-of-path"},
+        {"level": "PRACTITIONER", "title": "File path traversal, traversal sequences stripped with superfluous URL-decode", "url": "https://portswigger.net/web-security/file-path-traversal/lab-superfluous-url-decode"}
+      ],
+      "detection": [
+        "Compare a normal file request with a controlled test path and verify that a known-safe canary file is actually returned.",
+        "Test encoded and normalized variants only within the authorized lab; look for file-content evidence, not merely a status change.",
+        "Do not use the test to read credentials, configuration or unrelated user files."
+      ],
+      "signals": ["known canary file content", "path normalization difference", "cross-directory access in the lab", "different file type/content than baseline"],
+      "safe_validation": "Use a canary file supplied by the lab; stop at proof of traversal. Do not enumerate arbitrary files.",
+      "false_positives": ["missing-file handler", "ordinary routing", "cached response", "a different image representation", "normalization that still confines the path"],
+      "validation_tools": [],
+      "exploit_intent": "Prove access to a known harmless lab file; no data exfiltration.",
+      "manual_review": "Review the file-content proof and path context; manual playbook because no reviewed traversal scanner is installed by default."
+    },
+    {
+      "id": "xxe",
+      "label": "XML external entity injection",
+      "bucket": "xxe",
+      "topic": "https://portswigger.net/web-security/xxe",
+      "input_shapes": ["xml-body", "soap", "xinclude"],
+      "parameter_examples": ["productId", "XML element", "XInclude value"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "Exploiting XXE using external entities to retrieve files", "url": "https://portswigger.net/web-security/xxe/lab-exploiting-xxe-to-retrieve-files"},
+        {"level": "PRACTITIONER", "title": "Blind XXE with out-of-band interaction", "url": "https://portswigger.net/web-security/xxe/blind/lab-xxe-with-out-of-band-interaction"},
+        {"level": "PRACTITIONER", "title": "Exploiting XInclude to retrieve files", "url": "https://portswigger.net/web-security/xxe/lab-xinclude-attack"}
+      ],
+      "detection": [
+        "Identify XML parsing and establish a normal document response first.",
+        "For a controlled blind case, use a unique OAST callback and correlate the interaction; do not read local files on production systems.",
+        "Parser errors alone do not establish external-entity resolution."
+      ],
+      "signals": ["unexpected entity value in the response", "controlled OAST DNS/HTTP interaction", "XML parser error change", "XInclude behavior"],
+      "safe_validation": "Use a unique controlled callback or the lab's canary file. Do not retrieve secrets or system files.",
+      "false_positives": ["generic XML parse error", "unrelated outbound application traffic", "entity syntax rejected", "a callback without parsed XML"],
+      "validation_tools": [],
+      "exploit_intent": "Prove external entity resolution with a harmless lab canary/callback; no arbitrary file read outside the lab.",
+      "manual_review": "XXE is often body-driven, not query-driven; route it only when the upstream endpoint carries an XML body or an XInclude parameter."
+    },
+    {
+      "id": "ssrf",
+      "label": "Server-side request forgery",
+      "bucket": "ssrf",
+      "topic": "https://portswigger.net/web-security/ssrf",
+      "input_shapes": ["query", "form", "json", "xml", "header"],
+      "parameter_examples": ["stockApi", "url", "uri", "image", "feed"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "Basic SSRF against the local server", "url": "https://portswigger.net/web-security/ssrf/lab-basic-ssrf-against-localhost"},
+        {"level": "PRACTITIONER", "title": "Blind SSRF with out-of-band detection", "url": "https://portswigger.net/web-security/ssrf/blind/lab-out-of-band-detection"},
+        {"level": "PRACTITIONER", "title": "SSRF with whitelist-based input filter", "url": "https://portswigger.net/web-security/ssrf/lab-ssrf-with-whitelist-filter"}
+      ],
+      "detection": [
+        "Replace a supplied URL with a destination whose response you can recognize, or use a unique controlled OAST callback for blind cases.",
+        "Confirm that the request originates server-side; browser-side fetching or simple URL reflection is not SSRF.",
+        "A DNS callback without a subsequent HTTP fetch may only prove DNS egress, not full SSRF."
+      ],
+      "signals": ["controlled callback resolved/fetched", "server-side response from a known internal lab endpoint", "URL parser discrepancy", "whitelist behavior change"],
+      "safe_validation": "Use a harmless same-origin/lab endpoint or a controlled OAST callback. Do not scan internal ranges or access sensitive services.",
+      "false_positives": ["browser-side fetch", "URL reflection only", "DNS-only egress", "a blocked request that was never made server-side", "partial URL control"],
+      "validation_tools": [],
+      "exploit_intent": "Prove server-side fetching to a controlled destination in the lab; no internal network scanning or credential access.",
+      "manual_review": "No reviewed SSRF scanner is enabled by default; use a controlled callback and record the server-side proof."
+    },
+    {
+      "id": "redirect",
+      "label": "Open redirection",
+      "bucket": "redirect",
+      "topic": "https://portswigger.net/web-security/dom-based/open-redirection",
+      "input_shapes": ["query", "fragment", "path"],
+      "parameter_examples": ["url", "next", "return", "returnUrl", "redirect", "path", "destination"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "DOM-based open redirection", "url": "https://portswigger.net/web-security/dom-based/open-redirection/lab-dom-open-redirection"},
+        {"level": "PRACTITIONER", "title": "SSRF filter bypass via open redirection", "url": "https://portswigger.net/web-security/ssrf/lab-ssrf-filter-bypass-via-open-redirection"}
+      ],
+      "detection": [
+        "Inspect the raw redirect response without following it; check whether the target is actually controlled by the parameter.",
+        "First use a benign same-origin path, then a harmless domain you control or the Academy exploit server.",
+        "For DOM cases, trace URL source data to a navigation sink; a reflected URL is not proof of redirection."
+      ],
+      "signals": ["controlled Location header", "cross-origin navigation to a controlled destination", "DOM source-to-location sink", "allowlist inconsistency"],
+      "safe_validation": "Use a harmless controlled destination and stop at navigation proof. Do not redirect victims, capture tokens or test third parties.",
+      "false_positives": ["reflection without navigation", "relative URL resolving same-origin", "click-only DOM flow not triggered", "validation that keeps the original host", "redirect allowed only to fixed destinations"],
+      "validation_tools": [],
+      "exploit_intent": "Prove navigation to a harmless controlled host; no credential capture or victim interaction.",
+      "manual_review": "Manual browser/proxy review is required because no reviewed open-redirect scanner is enabled by default."
+    },
+    {
+      "id": "crlf",
+      "label": "CRLF / HTTP response-header injection",
+      "bucket": "crlf",
+      "topic": "https://portswigger.net/kb/issues/00200200_http-response-header-injection",
+      "input_shapes": ["query", "form", "header"],
+      "parameter_examples": ["url", "redirect", "return", "next", "lang"],
+      "labs": [
+        {"level": "PRACTITIONER", "title": "HTTP/2 request smuggling via CRLF injection (related primitive, not a response-header lab)", "url": "https://portswigger.net/web-security/request-smuggling/advanced/lab-request-smuggling-h2-request-smuggling-via-crlf-injection"}
+      ],
+      "detection": [
+        "Determine whether input reaches a response header such as Location, Set-Cookie or Content-Disposition.",
+        "Use an encoded newline followed by a unique harmless marker header, then inspect raw response headers; stop before a blank-line/body breakout.",
+        "A newline visible only in the body is not response-header injection."
+      ],
+      "signals": ["new marker header outside the intended value", "header-block change", "Location/Set-Cookie value manipulation", "framework rejection of control characters"],
+      "safe_validation": "Use a local/authorized lab and a harmless marker header only. Do not test cache poisoning, response splitting or victim-facing attacks.",
+      "false_positives": ["control characters stripped or encoded", "newline only in the body", "proxy normalization", "HTTP/2 header handling differing from HTTP/1", "one ignored injected header"],
+      "validation_tools": ["crlfuzz"],
+      "exploit_intent": "Prove a harmless extra response header is interpreted outside the intended value; no splitting or cache poisoning.",
+      "manual_review": "PortSwigger has no dedicated query-parameter response-header lab; treat the request-smuggling CRLF lab as a related but different primitive."
+    },
+    {
+      "id": "idor",
+      "label": "Insecure direct object reference / access control",
+      "bucket": "idor",
+      "topic": "https://portswigger.net/web-security/access-control/idor",
+      "input_shapes": ["query", "path", "form", "json"],
+      "parameter_examples": ["id", "user_id", "account", "invoice", "customer_number"],
+      "labs": [
+        {"level": "APPRENTICE", "title": "User ID controlled by request parameter", "url": "https://portswigger.net/web-security/access-control/lab-user-id-controlled-by-request-parameter"},
+        {"level": "APPRENTICE", "title": "User ID controlled by request parameter with unpredictable user IDs", "url": "https://portswigger.net/web-security/access-control/lab-user-id-controlled-by-request-parameter-with-unpredictable-user-ids"},
+        {"level": "APPRENTICE", "title": "User ID controlled by request parameter with data leakage in redirect", "url": "https://portswigger.net/web-security/access-control/lab-user-id-controlled-by-request-parameter-with-data-leakage-in-redirect"}
+      ],
+      "detection": [
+        "Use two accounts or the Academy lab users and record a request for your own object.",
+        "Substitute another known test object's identifier and compare status, body and sensitive fields; inspect redirect bodies too.",
+        "A different page or a numeric ID is not proof; proof is seeing a field that belongs to the other test account."
+      ],
+      "signals": ["other test account's data returned", "authorization decision changes with identifier", "leakage in redirect body", "inconsistent object ownership checks"],
+      "safe_validation": "Use read-only GETs and a second test account. Do not modify or delete another user's data.",
+      "false_positives": ["public/shared objects", "different representation of your own data", "a 403/redirect with no leaked data", "predictable IDs with ownership checks"],
+      "validation_tools": [],
+      "exploit_intent": "Prove access to a harmless object belonging to a second test account; no modification or bulk enumeration.",
+      "manual_review": "Manual two-identity review is required; Warden routes IDOR candidates but has no automatic IDOR verifier."
+    },
+    {
+      "id": "parameter_pollution",
+      "label": "Server-side parameter pollution / HPP",
+      "bucket": "generic",
+      "topic": "https://portswigger.net/web-security/api-testing/server-side-parameter-pollution",
+      "input_shapes": ["query", "form", "json", "path", "header"],
+      "parameter_examples": ["name", "username", "query", "redirect", "filter"],
+      "labs": [
+        {"level": "PRACTITIONER", "title": "Exploiting server-side parameter pollution in a query string", "url": "https://portswigger.net/web-security/api-testing/server-side-parameter-pollution/lab-exploiting-server-side-parameter-pollution-in-query-string"},
+        {"level": "PRACTITIONER", "title": "Exploiting server-side parameter pollution in a REST URL", "url": "https://portswigger.net/web-security/api-testing/server-side-parameter-pollution/lab-exploiting-server-side-parameter-pollution-in-rest-url"}
+      ],
+      "detection": [
+        "Establish a stable baseline, then test encoded query delimiters and compare response/error behavior.",
+        "Use an inert value; observe whether a server-side request is truncated, gains a duplicate parameter, or changes parsing.",
+        "Encoded # must be sent URL-encoded; ordinary front-end validation can look similar."
+      ],
+      "signals": ["internal parameter error", "server-side query truncation", "duplicate-parameter behavior", "route/path parsing difference"],
+      "safe_validation": "Use inert values and read-only responses. Do not attempt to log in as another user or alter another account outside the lab.",
+      "false_positives": ["front-end consumes the delimiter", "technology-specific duplicate handling", "generic 500/error", "parameter injected but ignored", "client-side parameter pollution"],
+      "validation_tools": [],
+      "exploit_intent": "Prove that encoded syntax changes an internal server-side request; stop at parsing evidence in the lab.",
+      "manual_review": "PortSwigger folds HPP into server-side parameter pollution; this playbook is a manual review even when triage lands in the generic bucket."
+    }
+  ]
+}

@@ -1,0 +1,1008 @@
+"""Check and install every tool Warden can drive, on any Kali WSL install.
+
+Two rules shape this module.
+
+*Discovery, never assumption*: an apt package is used only when this image's own
+apt index actually offers it. Otherwise the declared upstream module is used, and
+a tool with no declared source is reported as ``unavailable`` instead of being
+guessed at.
+
+*No failure is fatal*: a tool that cannot be installed becomes one degraded
+report entry. Every other tool, and the daemon itself, keeps working, so Warden
+still runs its own adapters and can still run partial recipes.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from . import bootstrap as engine
+from .environment import configure_path, managed_bin
+
+# Upstream sources for tools Kali does not package (or packages too old to keep
+# the reviewed CLI contract). Verified by execution, not by reputation: a tool
+# only leaves ``unverified`` after its own smoke check.
+# Pinned, not floating. A mutable branch or ``@latest`` means the next setup on
+# any host can pull different code into a tool that runs against live targets, so
+# every module carries the tagged release it was reviewed at. Resolved from the
+# module server on 2026-11-11 (``go list -m <module>@latest``) and installed here;
+# raise a value only together with a smoke check of that tool.
+GO_MODULES: dict[str, str] = {
+    **{spec.name: spec.source for spec in engine.EXTENDED_REQUIRED if spec.method == "go"},
+    "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@v0.1.0",
+    "asnmap": "github.com/projectdiscovery/asnmap/cmd/asnmap@v1.2.0",
+    "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.5",
+    "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@v0.0.3",
+    "shuffledns": "github.com/projectdiscovery/shuffledns/cmd/shuffledns@v1.2.1",
+    "cdncheck": "github.com/projectdiscovery/cdncheck/cmd/cdncheck@v1.4.0",
+    "notify": "github.com/projectdiscovery/notify/cmd/notify@v1.0.7",
+    # Discovered from the module itself: main lives at cmd/kiterunner, so this is
+    # also the binary name (there is no cmd/kr package).
+    "kiterunner": "github.com/assetnote/kiterunner/cmd/kiterunner@v1.0.2",
+    "kr": "github.com/assetnote/kiterunner/cmd/kiterunner@v1.0.2",
+    "trickest": "github.com/trickest/trickest-cli@v1.9.4",
+    "subzy": "github.com/PentestPad/subzy@v1.2.1",
+    "puredns": "github.com/d3mondev/puredns/v2@v2.1.1",
+    # Resolved and installed 2026-11-11 (go version -m of the built binary). cero
+    # scrapes TLS-certificate SANs; kxss is a pipeline reflected-parameter checker.
+    "cero": "github.com/glebarez/cero@v1.3.0",
+    "kxss": "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840",
+}
+
+# Kali renames a few binaries to avoid collisions with similarly named tools.
+APT_PACKAGES: dict[str, tuple[str, ...]] = {
+    "httpx": ("httpx-toolkit", "httpx"),
+}
+
+PIPX_PACKAGES: dict[str, str] = {
+    "bbot": "bbot==2.7.1",
+    "cloud_enum": "git+https://github.com/initstring/cloud_enum.git@21af4f9b0899bebb8f0b6dd4c0839eec33d2bb19",
+    "ghauri": "ghauri",
+    "waymore": "waymore",
+}
+
+# x8 is the Rust parameter-discovery tool, not a same-named PyPI project.
+RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186facb00decb94d61c'}
+
+# A binary is only satisfied by the name the adapter's argv actually runs. A
+# differently named shim (for example a hand-built `kr` next to `kiterunner`) is
+# not an alias: the job would die with "command not found".
+
+# No trustworthy unattended source: installing these needs a manual decision
+# (a repo clone, a licence, a credential). Reported, never silently guessed.
+MANUAL_SOURCES: dict[str, str] = {}
+SECRETFINDER_SOURCE = "https://github.com/m4ll0k/SecretFinder.git"
+LINKFINDER_SOURCE = "https://github.com/GerbenJavado/LinkFinder.git"
+CTFR_SOURCE = "https://github.com/UnaPibaGeek/ctfr.git"
+
+DISABLE_ENV = "WARDEN_AUTO_INSTALL"
+OFFLINE_ENV = "WARDEN_OFFLINE"
+
+
+def _binary_for(name: str, adapter) -> str:
+    """The binary an adapter really executes: spec-declared first, then class, then name.
+
+    The declarative adapters carry the binary on ``spec`` (``kiterunner`` runs `kr`,
+    ``secretfinder`` runs `SecretFinder`), so reading only the adapter object would
+    silently probe the wrong name.
+    """
+    spec = getattr(adapter, "spec", None)
+    declared = getattr(spec, "binary", None) or getattr(adapter, "binary", None)
+    return declared or name
+
+
+def shipped_tools() -> dict[str, str]:
+    """Every tool name Warden can drive, mapped to the binary it executes."""
+    from .adapters.registry import ADAPTERS
+    from .core import TOOLS
+
+    mapping = dict.fromkeys(TOOLS)
+    mapping = {name: _binary_for(name, ADAPTERS.get(name)) for name in mapping}
+    mapping.setdefault("bbot", "bbot")
+    mapping.setdefault("trickest", "trickest-cli")
+    mapping.setdefault("notify", "notify")
+    mapping.setdefault("proxychains4", "proxychains4")
+    mapping.setdefault("massdns", "massdns")
+    mapping.setdefault("testssl-openssl", "warden-testssl-openssl")
+    mapping.setdefault("gitleaks", "gitleaks")
+    mapping.setdefault("trufflehog", "trufflehog")
+    return mapping
+
+
+def _binary_path(binary: str) -> str | None:
+    """Locate exactly the binary the adapter runs, never a differently named shim."""
+    return shutil.which(binary)
+
+
+def _apt_available(package: str, cache: dict[str, bool]) -> bool:
+    if package not in cache:
+        try:
+            result = subprocess.run(["apt-cache", "show", "--no-all-versions", package],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=20, check=False)
+            cache[package] = result.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            cache[package] = False
+    return cache[package]
+
+
+def resolve(name: str, binary: str | None = None, cache: dict[str, bool] | None = None) -> dict:
+    """Decide how to obtain one tool. Never invents a source."""
+    binary = binary or name
+    cache = {} if cache is None else cache
+    found = _binary_path(binary)
+    if found:
+        return {"method": "present", "binary": binary, "detail": found}
+    return _source_plan(name, binary, cache)
+
+
+def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool = False) -> dict:
+    """Choose a declared repair source even when an existing launcher is broken."""
+    if name == "testssl-openssl":
+        return {"method": "testssl-runtime", "binary": "warden-testssl-openssl"}
+    if name == "kxss":
+        return {"method": "kxss-metered", "binary": "warden-kxss", "source": GO_MODULES["kxss"]}
+    if name == "subzy":
+        return {"method": "subzy-metered", "binary": "warden-subzy", "source": GO_MODULES['subzy']}
+    if name == 'masscan':
+        from .config.masscan import SOURCE_COMMIT, SOURCE_URL
+
+        return {'method': 'masscan-native', 'binary': 'masscan', 'source': SOURCE_URL + '@' + SOURCE_COMMIT}
+    if name == "secretfinder":
+        return {"method": "secretfinder", "binary": binary,
+                "source": SECRETFINDER_SOURCE}
+    if name == "linkfinder":
+        return {"method": "linkfinder", "binary": binary,
+                "source": LINKFINDER_SOURCE}
+    if name == "ctfr":
+        return {"method": "ctfr", "binary": binary, "source": CTFR_SOURCE}
+    if name == "dmarc-recon":
+        return {"method": "dmarc-recon", "binary": binary, "source": "warden/data/dmarc_recon.py"}
+    if name == "tracking-relations":
+        return {"method": "tracking-relations", "binary": binary, "source": "warden/data/tracking_relations.py"}
+    if repair and name in RUST_MODULES:
+        return {'method': 'cargo', 'binary': binary, 'source': RUST_MODULES[name]}
+    if repair and name in GO_MODULES:
+        return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
+    if repair and name in PIPX_PACKAGES:
+        return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
+    for package in APT_PACKAGES.get(name, ()) or (()):
+        if _apt_available(package, cache):
+            return {"method": "apt", "binary": binary, "source": package}
+    if _apt_available(name, cache):
+        return {"method": "apt", "binary": binary, "source": name}
+    if name in GO_MODULES:
+        return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
+    if name in RUST_MODULES:
+        return {'method': 'cargo', 'binary': binary, 'source': RUST_MODULES[name]}
+    if name in PIPX_PACKAGES:
+        return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
+    if name in MANUAL_SOURCES:
+        return {"method": "manual", "binary": binary, "detail": MANUAL_SOURCES[name]}
+    return {"method": "unknown", "binary": binary,
+            "detail": "no apt package and no declared upstream source"}
+
+
+def _probe(name: str, binary: str) -> dict:
+    """Presence plus a launch check on the real binary name; never raises."""
+    path = _binary_path(binary)
+    if not path:
+        return {"state": "missing", "path": None}
+    reviewed = next((spec for spec in engine.EXTENDED_REQUIRED
+                     if spec.name == name and not spec.built_name), None)
+    if reviewed is not None:
+        return engine._probe(reviewed)
+    try:
+        if name == 'subzy':
+            from .config.inputs import read_text
+            from .config.subzy import (
+                BUILD_VERSION,
+                default_fingerprints,
+                validate_fingerprints,
+            )
+
+            version = subprocess.run([path, '--version'], capture_output=True, text=True, timeout=10, check=False)
+            if version.returncode or BUILD_VERSION not in version.stdout:
+                return {'state': 'incompatible', 'path': path, 'detail': 'reviewed proxy-required Subzy build is missing'}
+            try:
+                validate_fingerprints(read_text(default_fingerprints(), 2_000_000))
+            except ValueError:
+                return {'state': 'incompatible', 'path': path, 'detail': 'local Subzy fingerprint data is missing or invalid'}
+        if name == "testssl-openssl":
+            with Path(path).open("rb") as stream:
+                prefix = stream.read(512)
+            if b"# warden-testssl-runtime-v2\n" not in prefix:
+                return {"state": "incompatible", "path": path, "detail": "TestSSL runtime wrapper needs an update"}
+        if name == "proxychains4":
+            result = subprocess.run([path, "-q", "/usr/bin/true"], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=10, check=False)
+            return {"state": "ready" if result.returncode == 0 else "incompatible", "path": path}
+        if name == "masscan":
+            from .config.masscan import BUILD_VERSION
+
+            result = subprocess.run([path, "--version"], capture_output=True,
+                                    text=True, timeout=10, check=False)
+            good = result.returncode in {0, 1} and BUILD_VERSION in result.stdout + result.stderr
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    'detail': '' if good else 'reviewed nonblocking-capture Masscan build is required; run setup'}
+        result = subprocess.run([path, "--help"], capture_output=True,
+                                text=True, timeout=10, check=False)
+        text = (result.stdout + result.stderr).lower()
+        broken = any(marker in text for marker in (
+            "traceback (most recent call last)", "modulenotfounderror:", "importerror:",
+            "please pip install requirements.txt", "error while loading shared libraries"))
+        return {"state": "ready" if result.returncode == 0 and not broken else "incompatible", "path": path}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"state": "incompatible", "path": path}
+
+
+def _install_enabled() -> tuple[bool, str]:
+    if os.environ.get(OFFLINE_ENV):
+        return False, f"{OFFLINE_ENV} is set; only checking, not installing"
+    disabled = os.environ.get(DISABLE_ENV, "").strip().lower()
+    if disabled in {"0", "false", "no", "off"}:
+        return False, f"{DISABLE_ENV}={disabled}; only checking, not installing"
+    if os.geteuid() != 0 and shutil.which("sudo") is None:
+        return False, "installing system packages requires root or passwordless sudo"
+    return True, ""
+
+
+def _apt_batch(packages: list[str]) -> None:
+    """One apt transaction for every apt-installable tool."""
+    engine._apt(sorted(set(packages)))
+
+
+def _prefer_working_apt_launcher(binary: str) -> None:
+    """Use a working apt binary when a broken /usr/local shim shadows it."""
+    from .core import Rejected
+
+    candidate = Path("/usr/bin") / binary
+    if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        return
+    # Kali's dirsearch launcher invokes ambient `python3`. A private Warden
+    # venv on PATH can make that interpreter miss apt's requests dependency.
+    command = (["/usr/bin/python3", "/usr/lib/python3/dist-packages/dirsearch/dirsearch.py"]
+               if binary == "dirsearch" else [str(candidate)])
+    try:
+        probe = subprocess.run([*command, "--help"], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if probe.returncode != 0:
+        return
+    launcher = managed_bin() / binary
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if binary == "dirsearch":
+        script = '#!/bin/sh\nexec /usr/bin/python3 /usr/lib/python3/dist-packages/dirsearch/dirsearch.py "$@"\n'
+        if launcher.is_file() and not launcher.is_symlink() and launcher.read_text() == script:
+            return
+        if launcher.is_symlink() and launcher.resolve() == candidate.resolve():
+            launcher.unlink()
+        elif launcher.exists() or launcher.is_symlink():
+            raise Rejected("managed dirsearch launcher already exists and differs from apt binary")
+        launcher.write_text(script)
+        launcher.chmod(0o700)
+        return
+    if launcher.is_symlink() and launcher.resolve() == candidate.resolve():
+        return
+    if launcher.exists() or launcher.is_symlink():
+        raise Rejected(f"managed {binary} launcher already exists and differs from apt binary")
+    launcher.symlink_to(candidate)
+
+
+def _go_install(name: str, module: str) -> None:
+    env = os.environ.copy()
+    env["GOBIN"] = str(managed_bin())
+    env["GOTOOLCHAIN"] = "auto"
+    env["CGO_ENABLED"] = "1"
+    engine._command(["go", "install", module], env=env, timeout=1800)
+
+
+def _pipx_install(module: str) -> None:
+    env = os.environ.copy()
+    env["PIPX_HOME"] = str(engine.data_root() / "pipx")
+    env["PIPX_BIN_DIR"] = str(managed_bin())
+    engine._command(["pipx", "install", "--force", module], env=env, timeout=1800)
+
+
+def _cargo_install(name: str, source: str) -> None:
+    import hashlib
+    from importlib import resources
+
+    from .core import Rejected
+
+    repository, revision = source.rsplit('@', 1)
+    with tempfile.TemporaryDirectory(prefix='warden-cargo-', dir=engine._private_root()) as stage:
+        env = os.environ.copy()
+        env.update(CARGO_NET_GIT_FETCH_WITH_CLI='true', GIT_TERMINAL_PROMPT='0',
+                   CARGO_TARGET_DIR=str(Path(stage) / 'target'), CARGO_BUILD_JOBS=str(min(4, os.cpu_count() or 1)))
+        checkout = Path(stage) / 'source'
+        for args in (['init', str(checkout)], ['-C', str(checkout), 'fetch', '--depth', '1', repository, revision],
+                     ['-C', str(checkout), 'checkout', '--detach', 'FETCH_HEAD']):
+            engine._command(['git', '-c', 'core.hooksPath=/dev/null', *args], env=env, timeout=120)
+        if name == 'x8':
+            # Upstream's time 0.3.20 fails on modern Rust. This reviewed lock
+            # changes it to 0.3.36 and pins the complete compatible dependency set.
+            lock = resources.files('warden').joinpath('data/x8.Cargo.lock').read_bytes().replace(b'\r\n', b'\n')
+            if hashlib.sha256(lock).hexdigest() != '2237cd53bc671db47be492b46dbcd9d63db5ded467377a6be358654541c12f10':
+                raise Rejected('x8 compatibility lockfile failed integrity verification')
+            (checkout / 'Cargo.lock').write_bytes(lock)
+        engine._command(['cargo', 'install', '--locked', '--path', str(checkout),
+                         '--root', stage, '--bin', name], env=env, timeout=3600)
+        candidate = Path(stage) / 'bin' / name
+        if _probe(name, str(candidate))['state'] != 'ready':
+            raise Rejected('built Rust tool does not match the reviewed interface')
+        managed_bin().mkdir(parents=True, exist_ok=True)
+        os.replace(candidate, managed_bin() / name)
+
+
+def _install_metered_kxss() -> None:
+    """Build the pinned upstream with an explicit, mandatory proxy transport.
+
+    Upstream's custom Go Transport ignores HTTP_PROXY. The reviewed change only
+    adds its Proxy callback, leaving the scanner and parser contract intact.
+    The original kxss executable is never replaced.
+    """
+    from .core import Rejected
+
+    module = "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840"
+    result = subprocess.run(["go", "mod", "download", "-json", module], capture_output=True,
+                            text=True, timeout=180, check=False)
+    if result.returncode or len(result.stdout) > 100_000:
+        raise Rejected("cannot obtain the pinned kxss source")
+    import json
+
+    source = Path(json.loads(result.stdout)["Dir"])
+    main = (source / "main.go").read_text()
+    marker = "var transport = &http.Transport{"
+    if main.count(marker) != 1:
+        raise Rejected("pinned kxss transport no longer matches the reviewed patch")
+    callback = '''
+    Proxy: func(req *http.Request) (*url.URL, error) {
+        proxy := os.Getenv("HTTP_PROXY")
+        if proxy == "" { return nil, fmt.Errorf("Warden HTTP proxy is required") }
+        return url.Parse(proxy)
+    },'''
+    main = main.replace(marker, marker + callback, 1)
+    directory = engine._private_root()
+    with tempfile.TemporaryDirectory(prefix="warden-kxss-build-", dir=directory) as temporary:
+        build = Path(temporary)
+        (build / "main.go").write_text(main)
+        for name in ("go.mod", "go.sum", "LICENSE"):
+            if (source / name).is_file():
+                shutil.copyfile(source / name, build / name)
+        output = build / "warden-kxss"
+        env = {**os.environ, "GOTOOLCHAIN": "auto", "CGO_ENABLED": "0"}
+        engine._command(["go", "-C", str(build), "build", "-trimpath", "-o", str(output), "."], env=env)
+        target = managed_bin() / "warden-kxss"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output.chmod(0o700)
+        os.replace(output, target)
+
+
+def _install_metered_subzy() -> None:
+    """Build proxy-required Subzy without changing the operator's upstream binary."""
+    import hashlib
+    import json
+    import urllib.request
+
+    from .config.subzy import (
+        FINGERPRINT_SHA256,
+        FINGERPRINT_URL,
+        default_fingerprints,
+        patch_source,
+        validate_fingerprints,
+    )
+    from .core import Rejected
+
+    result = subprocess.run(['go', 'mod', 'download', '-json', GO_MODULES['subzy']],
+                            capture_output=True, text=True, timeout=180, check=False)
+    if result.returncode or len(result.stdout) > 100_000:
+        raise Rejected('cannot obtain pinned Subzy source')
+    source = Path(json.loads(result.stdout)['Dir'])
+    private = engine._private_root()
+    with tempfile.TemporaryDirectory(prefix='warden-subzy-build-', dir=private) as temporary:
+        build = Path(temporary) / 'source'
+        shutil.copytree(source, build, copy_function=shutil.copyfile)
+        build.chmod(0o700)
+        for path in build.rglob('*'):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        patch_source(build)
+        binary = Path(temporary) / 'warden-subzy'
+        engine._command(['go', '-C', str(build), 'build', '-trimpath', '-o', str(binary), '.'],
+                         env={**os.environ, 'GOTOOLCHAIN': 'auto', 'CGO_ENABLED': '0'})
+        # Dataset acquisition happens only during setup, never during a scan.
+        with urllib.request.urlopen(FINGERPRINT_URL, timeout=30) as response:
+            content = response.read(2_000_001)
+        if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != FINGERPRINT_SHA256:
+            raise Rejected('Subzy fingerprint download differs from the pinned dataset')
+        validate_fingerprints(content.decode('utf-8'))
+        destination = default_fingerprints()
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, staged = tempfile.mkstemp(prefix='.fingerprints-', dir=destination.parent)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(content)
+            os.replace(staged, destination)
+        finally:
+            Path(staged).unlink(missing_ok=True)
+        binary.chmod(0o700)
+        target = managed_bin() / 'warden-subzy'
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
+
+
+def _install_secretfinder() -> None:
+    """Install upstream's script and requirements in a private, repairable venv."""
+    from .core import Rejected
+
+    root = engine._private_root() / "third-party"
+    root.mkdir(mode=0o700, exist_ok=True)
+    source = root / "SecretFinder"
+    if source.is_symlink():
+        raise Rejected("SecretFinder checkout must not be a symlink")
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix="warden-secretfinder-", dir=root) as temporary:
+            staged = Path(temporary) / "SecretFinder"
+            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
+                             "--", SECRETFINDER_SOURCE, str(staged)])
+            if not (staged / "SecretFinder.py").is_file() or not (staged / "requirements.txt").is_file():
+                raise Rejected("SecretFinder checkout lacks its script or requirements")
+            staged.rename(source)
+    if not source.is_dir() or not (source / ".git").is_dir():
+        raise Rejected("SecretFinder destination is not a Git checkout")
+    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if remote.returncode != 0 or remote.stdout.strip() != SECRETFINDER_SOURCE:
+        raise Rejected("SecretFinder checkout origin differs from the declared source")
+    python = source / "venv" / "bin" / "python"
+    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           timeout=10, check=False).returncode != 0:
+        stale = source / ("venv.stale." + str(int(time.time())))
+        (source / "venv").rename(stale)
+    if not python.is_file():
+        try:
+            engine._command(["python3", "-m", "venv", str(source / "venv")])
+        except Rejected:
+            engine._apt(["python3-venv"])
+            engine._command(["python3", "-m", "venv", str(source / "venv")])
+    engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                     "-r", str(source / "requirements.txt")])
+    engine._command([str(python), str(source / "SecretFinder.py"), "--help"], timeout=30)
+    launcher = managed_bin() / "SecretFinder"
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".SecretFinder-", dir=launcher.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\nexec " + shlex.quote(str(python)) + " " +
+                         shlex.quote(str(source / "SecretFinder.py")) + ' "$@"\n')
+        os.chmod(temporary, 0o700)
+        os.replace(temporary, launcher)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _install_linkfinder() -> None:
+    """Install upstream LinkFinder with its requirements in an isolated venv."""
+    from .core import Rejected
+
+    root = engine._private_root() / "third-party"
+    root.mkdir(mode=0o700, exist_ok=True)
+    source = root / "LinkFinder"
+    if source.is_symlink():
+        raise Rejected("LinkFinder checkout must not be a symlink")
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix="warden-linkfinder-", dir=root) as temporary:
+            staged = Path(temporary) / "LinkFinder"
+            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
+                             "--", LINKFINDER_SOURCE, str(staged)])
+            if not (staged / "linkfinder.py").is_file() or not (staged / "requirements.txt").is_file():
+                raise Rejected("LinkFinder checkout lacks its script or requirements")
+            staged.rename(source)
+    if not source.is_dir() or not (source / ".git").is_dir():
+        raise Rejected("LinkFinder destination is not a Git checkout")
+    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if remote.returncode != 0 or remote.stdout.strip() != LINKFINDER_SOURCE:
+        raise Rejected("LinkFinder checkout origin differs from the declared source")
+    python = source / "venv" / "bin" / "python"
+    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           timeout=10, check=False).returncode != 0:
+        (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
+    if not python.is_file():
+        engine._command(["python3", "-m", "venv", str(source / "venv")])
+    engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                     "-r", str(source / "requirements.txt")])
+    engine._command([str(python), str(source / "linkfinder.py"), "--help"], timeout=30)
+    launcher = managed_bin() / "linkfinder"
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".linkfinder-", dir=launcher.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\nexec " + shlex.quote(str(python)) + " " +
+                         shlex.quote(str(source / "linkfinder.py")) + ' "$@"\n')
+        os.chmod(temporary, 0o700)
+        os.replace(temporary, launcher)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _install_ctfr() -> None:
+    """Install upstream CTFR (crt.sh CT-log subdomain query) in an isolated venv."""
+    from .core import Rejected
+
+    root = engine._private_root() / "third-party"
+    root.mkdir(mode=0o700, exist_ok=True)
+    source = root / "ctfr"
+    if source.is_symlink():
+        raise Rejected("CTFR checkout must not be a symlink")
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix="warden-ctfr-", dir=root) as temporary:
+            staged = Path(temporary) / "ctfr"
+            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
+                             "--", CTFR_SOURCE, str(staged)])
+            if not (staged / "ctfr.py").is_file() or not (staged / "requirements.txt").is_file():
+                raise Rejected("CTFR checkout lacks its script or requirements")
+            staged.rename(source)
+    if not source.is_dir() or not (source / ".git").is_dir():
+        raise Rejected("CTFR destination is not a Git checkout")
+    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if remote.returncode != 0 or remote.stdout.strip() != CTFR_SOURCE:
+        raise Rejected("CTFR checkout origin differs from the declared source")
+    python = source / "venv" / "bin" / "python"
+    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           timeout=10, check=False).returncode != 0:
+        (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
+    if not python.is_file():
+        engine._command(["python3", "-m", "venv", str(source / "venv")])
+    engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                     "-r", str(source / "requirements.txt")])
+    engine._command([str(python), str(source / "ctfr.py"), "--help"], timeout=30)
+    launcher = managed_bin() / "ctfr"
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".ctfr-", dir=launcher.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\nexec " + shlex.quote(str(python)) + " " +
+                         shlex.quote(str(source / "ctfr.py")) + ' "$@"\n')
+        os.chmod(temporary, 0o700)
+        os.replace(temporary, launcher)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _stage_bundled_script(data_name: str, stage_name: str) -> Path:
+    """Copy a Warden-authored script from package data into a private, writable staging path."""
+    from importlib import resources
+
+    from .core import Rejected
+
+    content = resources.files('warden').joinpath(f'data/{data_name}').read_bytes()
+    if not content.startswith(b'#!'):
+        raise Rejected(f'{data_name} is missing its shebang line')
+    root = engine._private_root() / 'warden-scripts'
+    root.mkdir(mode=0o700, exist_ok=True)
+    destination = root / stage_name
+    if destination.is_symlink():
+        raise Rejected(f'{stage_name} staging path must not be a symlink')
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{stage_name}-', dir=root)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(content)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return destination
+
+
+def _write_script_launcher(binary_name: str, python: str, script: Path) -> None:
+    launcher = managed_bin() / binary_name
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{binary_name}-', dir=launcher.parent)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            stream.write('#!/bin/sh\nexec ' + shlex.quote(python) + ' ' +
+                         shlex.quote(str(script)) + ' "$@"\n')
+        os.chmod(temporary, 0o700)
+        os.replace(temporary, launcher)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _install_dmarc_recon() -> None:
+    """Stage Warden's own reverse-DMARC script; stdlib-only, so system python3 is enough."""
+    from .core import Rejected
+
+    python = shutil.which('python3')
+    if python is None:
+        raise Rejected('dmarc-recon requires a system python3')
+    script = _stage_bundled_script('dmarc_recon.py', 'dmarc_recon.py')
+    engine._command([python, str(script), '--help'], timeout=30)
+    _write_script_launcher('warden-dmarc-recon', python, script)
+
+
+def _install_tracking_relations() -> None:
+    """Stage Warden's own tracking-ID extractor; needs httpx, so pin Warden's own interpreter."""
+    script = _stage_bundled_script('tracking_relations.py', 'tracking_relations.py')
+    engine._command([sys.executable, str(script), '--help'], timeout=30)
+    _write_script_launcher('warden-tracking-relations', sys.executable, script)
+
+
+def _install_testssl_runtime():
+    """Keep TestSSL's no-target feature probes away from localhost:443."""
+    from .core import Rejected
+
+    native = shutil.which("openssl")
+    if native is None:
+        raise Rejected("TestSSL runtime requires the system openssl command")
+    native = str(Path(native).resolve())
+    probe = subprocess.run([native, "s_client", "-help"], capture_output=True, text=True, timeout=10, check=False)
+    if "-unix" not in probe.stdout + probe.stderr:
+        raise Rejected("TestSSL runtime requires system OpenSSL with Unix-socket support")
+    script = '''#!/usr/bin/python3
+# warden-testssl-runtime-v2
+import os
+import sys
+
+arguments = sys.argv[1:]
+if arguments and arguments[0] == "s_client":
+    destination = False
+    sentinels = {"127.0.0.1:0", "invalid.", "invalid.:0"}
+    for index, argument in enumerate(arguments):
+        if argument in {"-connect", "-unix", "-proxy"}:
+            destination = True
+            if argument == "-connect" and index + 1 < len(arguments) and arguments[index + 1] in sentinels:
+                arguments[index:index + 2] = ["-unix", "/dev/null"]
+        elif argument.startswith(("-connect=", "-unix=", "-proxy=")):
+            destination = True
+            if argument.startswith("-connect=") and argument.partition("=")[2] in sentinels:
+                arguments[index:index + 1] = ["-unix", "/dev/null"]
+    if not destination:
+        arguments.extend(["-unix", "/dev/null"])
+os.execv(''' + repr(native) + ", [" + repr(native) + ", *arguments])\n"
+    destination = managed_bin() / "warden-testssl-openssl"
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".testssl-runtime-", dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(script)
+        os.chmod(temporary, 0o700)
+        os.replace(temporary, destination)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
+    """Ensure the build chain the chosen methods need. Failure is not fatal."""
+    needed: list[str] = []
+    if any(plan["method"] == "testssl-runtime" for plan in plans.values()) and shutil.which("openssl") is None:
+        needed.append("openssl")
+    if any(plan['method'] == 'masscan-native' for plan in plans.values()):
+        for binary, package in (('git', 'git'), ('make', 'make'), ('gcc', 'build-essential')):
+            if shutil.which(binary) is None:
+                needed.append(package)
+        if not Path('/usr/include/pcap/pcap.h').exists():
+            needed.append('libpcap-dev')
+    if any(plan["method"] in {"go", "kxss-metered", "subzy-metered"} for plan in plans.values()):
+        if not engine._go_compatible():
+            needed.append("golang-go")
+        if shutil.which("git") is None:
+            needed.append("git")
+        if shutil.which("gcc") is None:
+            needed.append("build-essential")
+        if not Path("/usr/include/pcap/pcap.h").exists():
+            needed.append("libpcap-dev")
+    if any(plan["method"] == "pipx" for plan in plans.values()) and shutil.which("pipx") is None:
+        needed.append("pipx")
+    if any(plan['method'] == 'cargo' for plan in plans.values()):
+        for binary, package in (('cargo', 'cargo'), ('rustc', 'rustc'), ('git', 'git'),
+                                ('cc', 'build-essential'), ('pkg-config', 'pkg-config')):
+            if shutil.which(binary) is None:
+                needed.append(package)
+        if not Path('/usr/include/openssl/ssl.h').exists():
+            needed.append('libssl-dev')
+    if any(plan["method"] in {"secretfinder", "linkfinder", "ctfr"} for plan in plans.values()):
+        needed.extend(("python3-venv", "python3-pip"))
+        if shutil.which("git") is None:
+            needed.append("git")
+        if shutil.which("python3") is None:
+            needed.append("python3")
+    if not engine._wordlists_ready():
+        needed.append("seclists")
+    if not needed:
+        return True, ""
+    if progress:
+        progress(f"Installing build prerequisites: {', '.join(needed)}")
+    try:
+        engine._apt(needed)
+    except Exception as exc:  # noqa: BLE001 - degraded, never fatal
+        return False, f"prerequisites failed: {exc}"
+    return True, ""
+
+
+def inspect_tools(names: list[str] | None = None) -> dict:
+    """Report what is present, absent and how each absent tool would be obtained."""
+    configure_path()
+    mapping = shipped_tools()
+    selected = set(names or mapping)
+    if "testssl" in selected:
+        selected.add("testssl-openssl")
+    if selected & {"puredns", "shuffledns"}:
+        selected.add("massdns")
+    names = sorted(selected)
+    cache: dict[str, bool] = {}
+    rows = {}
+    for name in names:
+        binary = mapping.get(name, name)
+        plan = resolve(name, binary, cache)
+        present = plan["method"] == "present"
+        launch = _probe(name, binary) if present else {"state": "missing"}
+        if name in {"puredns", "shuffledns"} and _binary_path("massdns") is None:
+            launch = {"state": "incompatible", "detail": "massdns dependency is missing"}
+        if name == "testssl" and _binary_path("warden-testssl-openssl") is None:
+            launch = {"state": "incompatible", "detail": "TestSSL capability-probe wrapper is missing"}
+        rows[name] = {**plan, "present": present, "launch": launch,
+                      "ready": launch["state"] == "ready"}
+    return {"tools": rows, "total": len(rows),
+            "present": sorted(name for name, row in rows.items() if row["present"]),
+            "ready": sorted(name for name, row in rows.items() if row["ready"]),
+            "unready": sorted(name for name, row in rows.items() if not row["ready"]),
+            "missing": sorted(name for name, row in rows.items() if not row["present"])}
+
+
+def ensure_tools(names: list[str] | None = None, install: bool = True,
+                 progress=None) -> dict:
+    """Serialize repair operations across daemon, doctor and setup processes."""
+    try:
+        enabled = _install_enabled()[0] and install
+        supported = engine.require_kali_wsl().get("supported") is True if enabled else False
+        if enabled and supported:
+            root = engine._private_root()
+            descriptor = os.open(root / "setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "a") as lock:
+                info = os.fstat(lock.fileno())
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise ValueError("setup lock must be owned by this user and private")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return _ensure_tools(names, install, progress)
+    except Exception as exc:  # noqa: BLE001 - check-only report still available after a setup failure
+        report = _ensure_tools(names, False, progress)
+        report["notes"].append(f"automatic repair disabled: {exc}")
+        return report
+    return _ensure_tools(names, install, progress)
+
+
+def _ensure_tools(names: list[str] | None = None, install: bool = True,
+                  progress=None) -> dict:
+    """Check every tool, install what can be installed, and never raise.
+
+    The returned ``degraded`` flag is the only signal callers need: it is true
+    when at least one tool is not runnable, and the daemon is still expected to
+    start and serve every other tool.
+    """
+    report: dict = {"tools": {}, "installed": [], "missing": [], "unavailable": [],
+                    "failed": [], "degraded": False, "install_enabled": False,
+                    "notes": []}
+    try:
+        configure_path()
+        try:
+            report["platform"] = engine.require_kali_wsl()
+        except Exception as exc:  # noqa: BLE001 - still report, never abort
+            report["platform"] = {"supported": False, "detail": str(exc)}
+            report["notes"].append(f"platform check failed: {exc}")
+        mapping = shipped_tools()
+        selected = set(names or mapping)
+        if "testssl" in selected:
+            selected.add("testssl-openssl")
+        if selected & {"puredns", "shuffledns"}:
+            selected.add("massdns")
+        names = sorted(selected)
+        enabled, reason = _install_enabled()
+        enabled = enabled and install and report["platform"].get("supported") is True
+        if not report["platform"].get("supported"):
+            report["notes"].append("installation disabled outside Kali WSL")
+        report["install_enabled"] = enabled
+        if reason:
+            report["notes"].append(reason)
+
+        plans: dict[str, dict] = {}
+        for name in names:
+            binary = mapping.get(name, name)
+            from .adapters.registry import get
+
+            custom = get(name)
+            if hasattr(custom, 'definition'):
+                row = {'method': 'custom', 'binary': binary, 'state': 'ready' if _binary_path(binary) else 'missing',
+                       'path': _binary_path(binary)}
+                if row['state'] == 'missing' and enabled and custom.definition.get('auto_install'):
+                    import asyncio
+
+                    from .custom_tool_setup import install as install_custom
+
+                    if progress:
+                        progress('Installing custom tool: ' + name)
+                    try:
+                        result = asyncio.run(install_custom(custom.definition))
+                        if result['installed'] and all(item['returncode'] == 0 for item in result['results']):
+                            row.update(state='installed', path=_binary_path(binary))
+                            report['installed'].append(name)
+                        else:
+                            row.update(state='failed', detail='installer did not produce a working executable; use tool-install for diagnostics')
+                            report['failed'].append(name)
+                    except Exception as error:  # noqa: BLE001 - isolate a custom installer
+                        row.update(state='failed', detail=str(error))
+                        report['failed'].append(name)
+                report['tools'][name] = row
+                continue
+            if name == "dirsearch" and enabled:
+                try:
+                    _prefer_working_apt_launcher(binary)
+                except Exception as exc:  # noqa: BLE001 - report degradation below
+                    report["notes"].append(f"dirsearch launcher repair failed: {exc}")
+            plan = resolve(name, binary)
+            if plan["method"] == "present":
+                checked = _probe(name, binary)
+                if checked["state"] != "ready":
+                    plan = _source_plan(name, binary, {}, repair=True)
+                    report["notes"].append(f"{name} launcher is present but broken; repair requested")
+            plans[name] = plan
+            if plan["method"] == "present":
+                report["tools"][name] = {"state": "ready", "method": "present",
+                                         "binary": binary, "path": plan.get("detail")}
+        pending = {name: plan for name, plan in plans.items() if plan["method"] != "present"}
+        report["missing"] = sorted(pending)
+
+        if pending and not enabled:
+            for name, plan in pending.items():
+                report["tools"][name] = {"state": "skipped", "method": plan["method"],
+                                         "binary": plan["binary"],
+                                         "detail": plan.get("detail") or reason}
+            report["degraded"] = bool(pending)
+            for name, plan in pending.items():
+                if plan["method"] in {"manual", "unknown"}:
+                    report["unavailable"].append(name)
+            if _binary_path("massdns") is None:
+                for name in {"puredns", "shuffledns"} & report["tools"].keys():
+                    report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
+            report['missing'] = sorted(name for name, row in report['tools'].items() if row['state'] not in {'ready', 'installed'})
+            report['degraded'] = bool(report['missing'])
+            return report
+
+        if pending:
+            ok, detail = _prerequisites(pending, progress)
+            if not ok:
+                report["notes"].append(detail)
+
+        # One apt transaction, then one build per remaining tool.
+        apt_packages = [plan["source"] for plan in pending.values() if plan["method"] == "apt"]
+        if "wfuzz" in pending and pending["wfuzz"]["method"] == "apt":
+            apt_packages.append("python3-pkg-resources")
+        if apt_packages:
+            if progress:
+                progress(f"Installing apt packages: {', '.join(sorted(set(apt_packages)))}")
+            try:
+                _apt_batch(apt_packages)
+            except Exception as exc:  # noqa: BLE001 - degraded, never fatal
+                report["notes"].append(f"apt install failed: {exc}")
+
+        for name, plan in pending.items():
+            if progress:
+                progress(f"Installing {name} ({plan['method']})")
+            try:
+                if plan["method"] == "go":
+                    _go_install(name, plan["source"])
+                elif plan["method"] == "kxss-metered":
+                    _install_metered_kxss()
+                elif plan["method"] == "subzy-metered":
+                    _install_metered_subzy()
+                elif plan['method'] == 'masscan-native':
+                    from .config.masscan import install as install_masscan
+
+                    install_masscan()
+                elif plan["method"] == "pipx":
+                    _pipx_install(plan["source"])
+                elif plan['method'] == 'cargo':
+                    _cargo_install(name, plan['source'])
+                elif plan["method"] == "secretfinder":
+                    _install_secretfinder()
+                elif plan["method"] == "linkfinder":
+                    _install_linkfinder()
+                elif plan["method"] == "ctfr":
+                    _install_ctfr()
+                elif plan["method"] == "dmarc-recon":
+                    _install_dmarc_recon()
+                elif plan["method"] == "tracking-relations":
+                    _install_tracking_relations()
+                elif plan["method"] == "testssl-runtime":
+                    _install_testssl_runtime()
+                elif plan["method"] == "apt":
+                    if _probe(name, plan["binary"])["state"] != "ready":
+                        _prefer_working_apt_launcher(plan["binary"])
+                else:
+                    report["tools"][name] = {"state": "unavailable", "method": plan["method"],
+                                             "binary": plan["binary"],
+                                             "detail": plan.get("detail", "no installation source")}
+                    report["unavailable"].append(name)
+                    continue
+                found = _binary_path(plan["binary"])
+                after = _probe(name, plan["binary"]) if found else {"state": "missing"}
+                if after.get("state") != "ready" and plan["method"] == "apt":
+                    repair = _source_plan(name, plan["binary"], {}, repair=True)
+                    if repair["method"] in {"go", "pipx", 'cargo'}:
+                        report["notes"].append(f"{name} apt package is incompatible; using its reviewed upstream source")
+                        ok, detail = _prerequisites({name: repair}, progress)
+                        if not ok:
+                            report["notes"].append(detail)
+                        if repair["method"] == "go":
+                            _go_install(name, repair["source"])
+                        elif repair['method'] == 'cargo':
+                            _cargo_install(name, repair['source'])
+                        else:
+                            _pipx_install(repair["source"])
+                        plan = repair
+                        found = _binary_path(plan["binary"])
+                        after = _probe(name, plan["binary"]) if found else {"state": "missing"}
+                if after.get("state") == "ready":
+                    report["tools"][name] = {"state": "installed", "method": plan["method"],
+                                             "binary": plan["binary"], "path": found,
+                                             "launch": "ready"}
+                    report["installed"].append(name)
+                elif found:
+                    # On PATH but it never launched cleanly: present is not compatible.
+                    report["tools"][name] = {"state": "incompatible", "method": plan["method"],
+                                             "binary": plan["binary"], "path": found,
+                                             "detail": "binary is on PATH but did not run cleanly"}
+                else:
+                    report["tools"][name] = {"state": "failed", "method": plan["method"],
+                                             "binary": plan["binary"],
+                                             "detail": "installer finished but the binary is not on PATH"}
+                    report["failed"].append(name)
+            except Exception as exc:  # noqa: BLE001 - one broken tool never stops the rest
+                report["tools"][name] = {"state": "failed", "method": plan["method"],
+                                         "binary": plan["binary"], "detail": str(exc)}
+                report["failed"].append(name)
+    except Exception as exc:  # noqa: BLE001 - the caller must always get a report
+        report["notes"].append(f"environment check aborted: {exc}")
+        report["degraded"] = True
+        return report
+
+    # Recompute from what actually landed: a tool installed during this run is no
+    # longer missing, whatever the pre-install plan said.
+    if _binary_path("massdns") is None:
+        for name in {"puredns", "shuffledns"} & report["tools"].keys():
+            report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
+    report["missing"] = sorted(name for name, row in report["tools"].items()
+                               if row["state"] not in {"ready", "installed"})
+    report["incompatible"] = sorted(name for name, row in report["tools"].items()
+                                    if row["state"] == "incompatible")
+    report["degraded"] = bool(report["missing"])
+    return report
+
+
+def summary(report: dict) -> str:
+    """One line an operator can act on."""
+    ready = sum(1 for row in report["tools"].values() if row["state"] in {"ready", "installed"})
+    total = len(report["tools"])
+    parts = [f"{ready}/{total} tools ready"]
+    if report["installed"]:
+        parts.append(f"installed: {', '.join(report['installed'])}")
+    if report["failed"]:
+        parts.append(f"failed: {', '.join(report['failed'])}")
+    if report["unavailable"]:
+        parts.append(f"no source: {', '.join(report['unavailable'])}")
+    if report["notes"]:
+        parts.append(f"notes: {'; '.join(report['notes'])}")
+    return " | ".join(parts)

@@ -1,0 +1,1210 @@
+"""Disk-backed live candidate log with a bounded in-memory window.
+
+The daemon no longer keeps every normalized candidate dictionary in a Python
+list. Each accepted result is appended to a private SQLite log as it arrives;
+console pages, exports, diffs and the periodic archive stream from that log.
+Only a small recent window is cached for repeat sightings and the finding UI.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+DEFAULT_WINDOW = 2_000
+DEFAULT_INDEX_LIMIT = 2_000
+DEFAULT_SEEN_LIMIT = 5_000
+FETCH_CHUNK = 256
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS candidates(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key TEXT,
+    finding_id TEXT,
+    run_id TEXT,
+    kind TEXT,
+    job TEXT,
+    tool TEXT,
+    norm TEXT,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS candidates_kind ON candidates(kind);
+CREATE INDEX IF NOT EXISTS candidates_job ON candidates(job);
+CREATE INDEX IF NOT EXISTS candidates_dedup ON candidates(dedup_key);
+CREATE INDEX IF NOT EXISTS candidates_finding ON candidates(finding_id);
+CREATE TABLE IF NOT EXISTS candidate_jobs(
+    candidate_id INTEGER NOT NULL,
+    job TEXT NOT NULL,
+    PRIMARY KEY(candidate_id, job)
+);
+CREATE INDEX IF NOT EXISTS candidate_jobs_job ON candidate_jobs(job);
+CREATE TABLE IF NOT EXISTS surface_assets(
+    value TEXT PRIMARY KEY,
+    candidate_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS surface_endpoints(
+    value TEXT PRIMARY KEY,
+    candidate_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS surface_parameters(
+    value TEXT NOT NULL,
+    name TEXT NOT NULL,
+    candidate_id INTEGER NOT NULL,
+    PRIMARY KEY(value, name)
+);
+CREATE TABLE IF NOT EXISTS surface_services(
+    value TEXT PRIMARY KEY,
+    candidate_id INTEGER NOT NULL
+);
+-- Small durable facts about the log itself, such as the last automatic prune.
+-- Kept here so they survive a daemon restart with the workspace.
+CREATE TABLE IF NOT EXISTS meta(
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+def _encode(candidate: dict) -> str:
+    return json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+
+
+def _dedup_key(key) -> str | None:
+    if key is None:
+        return None
+    try:
+        return json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return json.dumps(str(key))
+
+
+def _decode(payload: str) -> dict | None:
+    try:
+        value = json.loads(payload)
+    except (ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _surface_host(value: str) -> str:
+    """Extract the host used by the in-memory surface bookkeeping."""
+    try:
+        parsed = urlsplit(value if "://" in value else "//" + value)
+        host = parsed.hostname
+    except ValueError:
+        return ""
+    return host.removesuffix(".").lower() if host else ""
+
+
+def _surface_table(kind: str) -> str:
+    tables = {"assets": "surface_assets", "endpoints": "surface_endpoints",
+              "parameters": "surface_parameters", "services": "surface_services"}
+    try:
+        return tables[kind]
+    except KeyError as exc:
+        raise ValueError(f"unknown surface kind: {kind}") from exc
+
+
+def _job_values(candidate: dict) -> list[str]:
+    """Return a candidate's own job and every valid observation job."""
+    values = [candidate.get("job")]
+    observations = candidate.get("observations")
+    if isinstance(observations, list):
+        values.extend(row.get("job") for row in observations
+                      if isinstance(row, dict))
+    return list(dict.fromkeys(value for value in values
+                              if isinstance(value, str) and value))
+
+
+class CandidateStore(Sequence):
+    """Append-only candidate log implementing enough of ``list`` for clients.
+
+    ``:memory:`` is used when no path is supplied, so library/test controllers
+    keep their existing single-process behaviour. The daemon always supplies a
+    private file path, which moves the full result set out of process memory.
+    """
+
+    def __init__(self, path: Path | str | None = None, window: int = DEFAULT_WINDOW):
+        self.path = Path(path).expanduser() if path is not None else None
+        self.window = max(1, int(window))
+        if self.path is not None:
+            parent = self.path.parent
+            parent_existed = parent.exists()
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not parent_existed:
+                # Never tighten permissions on an existing operator directory.
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
+            self._db = sqlite3.connect(str(self.path), isolation_level=None,
+                                       check_same_thread=False)
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        else:
+            self._db = sqlite3.connect(":memory:", isolation_level=None,
+                                       check_same_thread=False)
+        self._lock = threading.RLock()
+        with self._lock:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            # Long crawls can append for hours between checkpoints. Cap the WAL
+            # file at 64 MiB after each checkpoint so it cannot grow to GBs and
+            # slow every page read.
+            self._db.execute("PRAGMA journal_size_limit=67108864")
+            self._db.executescript(SCHEMA)
+        self._cache: OrderedDict[int, dict] = OrderedDict()
+        self._stored: dict[int, str] = {}
+        self._rowids: dict[int, int] = {}
+        self._total = 0
+        self._max_id = 0
+        # Monotonic counter for read caches keyed on the candidate log.
+        self._version = 0
+        self._refresh_counts()
+        self._backfill_surfaces()
+
+    # -- internal -----------------------------------------------------
+    def _refresh_counts(self) -> None:
+        row = self._db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM candidates").fetchone()
+        self._total, self._max_id = int(row[0]), int(row[1])
+
+    def _remember(self, rowid: int, candidate: dict, payload: str | None = None) -> None:
+        previous = self._cache.get(rowid)
+        if previous is not None and previous is not candidate:
+            if self._rowids.get(id(previous)) == rowid:
+                self._rowids.pop(id(previous), None)
+        self._cache[rowid] = candidate
+        self._cache.move_to_end(rowid)
+        if payload is not None:
+            self._stored[rowid] = payload
+        self._rowids[id(candidate)] = rowid
+        while len(self._cache) > self.window:
+            old_id, old = self._cache.popitem(last=False)
+            self._stored.pop(old_id, None)
+            if self._rowids.get(id(old)) == old_id:
+                self._rowids.pop(id(old), None)
+
+    def _jobs(self, candidate: dict) -> list[str]:
+        return _job_values(candidate)
+
+    def _add_surface(self, kind: str, value, candidate_id: int) -> None:
+        table = _surface_table(kind)
+        with self._transaction():
+            if kind == "parameters":
+                if not isinstance(value, (tuple, list)) or len(value) != 2:
+                    return
+                url, name = str(value[0]), str(value[1])
+                self._db.execute(
+                    f"INSERT OR IGNORE INTO {table}(value,name,candidate_id)"
+                    " VALUES(?,?,?)", (url, name, candidate_id))
+            else:
+                if not isinstance(value, str):
+                    return
+                self._db.execute(
+                    f"INSERT OR IGNORE INTO {table}(value,candidate_id) VALUES(?,?)",
+                    (value, candidate_id))
+
+    def _record_surfaces(self, candidate: dict, candidate_id: int,
+                         normalized=None, include_urls: bool = False) -> None:
+        """Derive the four surface sets while the candidate is written."""
+        kind = candidate.get("kind")
+        value = candidate.get("value")
+        if not isinstance(value, str):
+            return
+        if kind == "service":
+            self._add_surface("services", value, candidate_id)
+            host = _surface_host(value)
+            if host:
+                self._add_surface("assets", host, candidate_id)
+        elif include_urls and value.startswith(("http://", "https://")):
+            endpoint = normalized if isinstance(normalized, str) and normalized else value
+            self._add_surface("endpoints", endpoint, candidate_id)
+            host = _surface_host(value)
+            if host:
+                self._add_surface("assets", host, candidate_id)
+            try:
+                query = urlsplit(value).query
+            except ValueError:
+                return
+            for name, _value in parse_qsl(query, keep_blank_values=True):
+                self._add_surface("parameters", (endpoint, name), candidate_id)
+        elif kind == "endpoint" and value.startswith(("http://", "https://")):
+            endpoint = normalized if isinstance(normalized, str) and normalized else value
+            self._add_surface("endpoints", endpoint, candidate_id)
+            host = _surface_host(value)
+            if host:
+                self._add_surface("assets", host, candidate_id)
+            try:
+                query = urlsplit(value).query
+            except ValueError:
+                return
+            for name, _value in parse_qsl(query, keep_blank_values=True):
+                self._add_surface("parameters", (endpoint, name), candidate_id)
+        elif kind == "asset" and not value.startswith(("http://", "https://")):
+            self._add_surface("assets", value.lower(), candidate_id)
+
+    def _backfill_surfaces(self) -> None:
+        """Populate surface tables for a log created before they existed."""
+        if not self._total:
+            return
+        with self._lock:
+            count = sum(
+                int(self._db.execute(f"SELECT COUNT(*) FROM {_surface_table(kind)}")
+                    .fetchone()[0])
+                for kind in ("assets", "endpoints", "parameters", "services"))
+            if count:
+                return
+            with self._transaction():
+                for rowid, payload in self._db.execute(
+                        "SELECT id,payload FROM candidates ORDER BY id"):
+                    candidate = _decode(payload)
+                    if candidate is not None:
+                        self._record_surfaces(candidate, int(rowid), include_urls=True)
+
+    @contextmanager
+    def _transaction(self):
+        """Make the candidate row and its job index commit atomically."""
+        started = not self._db.in_transaction
+        if started:
+            self._db.execute("BEGIN")
+        try:
+            yield
+        except BaseException:
+            if started:
+                try:
+                    self._db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        else:
+            if started:
+                self._db.execute("COMMIT")
+
+    def _insert(self, candidate: dict, *, key=None, normalized=None,
+                run_id=None) -> int:
+        payload = _encode(candidate)
+        finding_id = (candidate.get("finding_id")
+                      if candidate.get("kind") == "finding_candidate" else None)
+        norm = normalized if isinstance(normalized, str) else str(candidate.get("value", ""))
+        with self._transaction():
+            cursor = self._db.execute(
+                "INSERT INTO candidates(dedup_key,finding_id,run_id,kind,job,tool,norm,payload)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (_dedup_key(key), finding_id, run_id, candidate.get("kind"),
+                 candidate.get("job"), candidate.get("tool"), norm, payload))
+            rowid = int(cursor.lastrowid)
+            self._db.executemany(
+                "INSERT OR IGNORE INTO candidate_jobs(candidate_id,job) VALUES(?,?)",
+                [(rowid, job) for job in self._jobs(candidate)])
+            self._record_surfaces(candidate, rowid, normalized=norm)
+        self._remember(rowid, candidate, payload)
+        self._total += 1
+        self._max_id = max(self._max_id, rowid)
+        self._version += 1
+        return rowid
+
+    def _persist_row(self, rowid: int, candidate: dict) -> bool:
+        payload = _encode(candidate)
+        if payload == self._stored.get(rowid):
+            return False
+        finding_id = (candidate.get("finding_id")
+                      if candidate.get("kind") == "finding_candidate" else None)
+        with self._transaction():
+            self._db.execute(
+                "UPDATE candidates SET payload=?, finding_id=?, kind=?, job=?, tool=?,"
+                " norm=? WHERE id=?",
+                (payload, finding_id, candidate.get("kind"), candidate.get("job"),
+                 candidate.get("tool"), str(candidate.get("value", "")), rowid))
+            self._db.execute("DELETE FROM candidate_jobs WHERE candidate_id=?", (rowid,))
+            self._db.executemany(
+                "INSERT OR IGNORE INTO candidate_jobs(candidate_id,job) VALUES(?,?)",
+                [(rowid, job) for job in self._jobs(candidate)])
+            self._record_surfaces(candidate, rowid)
+        self._stored[rowid] = payload
+        return True
+
+    def _reader(self) -> sqlite3.Connection:
+        if self.path is None:
+            return self._db
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        return sqlite3.connect(uri, uri=True, check_same_thread=False)
+
+    def _iter_query_with_ids(self, sql: str, params=(), *,
+                             use_cache: bool = True) -> Iterator[tuple[int, dict]]:
+        """Stream ``(candidate_id, candidate)`` pairs for a SQL query."""
+        connection = self._reader()
+        try:
+            if connection is self._db:
+                # A memory database shares one connection with the writer. Hold
+                # the lock for the consumer's pass so a save thread cannot use
+                # two cursors on the connection at once.
+                with self._lock:
+                    cursor = connection.execute(sql, params)
+                    while True:
+                        rows = cursor.fetchmany(FETCH_CHUNK)
+                        if not rows:
+                            break
+                        for rowid, payload in rows:
+                            cached = self._cache.get(int(rowid)) if use_cache else None
+                            if cached is not None:
+                                yield int(rowid), cached
+                                continue
+                            candidate = _decode(payload)
+                            if candidate is None:
+                                continue
+                            if use_cache:
+                                self._remember(int(rowid), candidate, payload)
+                            yield int(rowid), candidate
+                return
+            cursor = connection.execute(sql, params)
+            while True:
+                rows = cursor.fetchmany(FETCH_CHUNK)
+                if not rows:
+                    break
+                for rowid, payload in rows:
+                    cached = self._cache.get(int(rowid)) if use_cache else None
+                    if cached is not None:
+                        yield int(rowid), cached
+                        continue
+                    candidate = _decode(payload)
+                    if candidate is None:
+                        continue
+                    if use_cache:
+                        self._remember(int(rowid), candidate, payload)
+                    yield int(rowid), candidate
+        finally:
+            if connection is not self._db:
+                connection.close()
+
+    def _iter_query(self, sql: str, params=(), *, use_cache: bool = True) -> Iterator[dict]:
+        for _rowid, candidate in self._iter_query_with_ids(sql, params, use_cache=use_cache):
+            yield candidate
+
+    def _page_query(self, sql: str, params=(), offset: int = 0,
+                    limit: int = 100, *, use_cache: bool = True) -> list[tuple[int, dict]]:
+        connection = self._reader()
+        query = sql + " LIMIT ? OFFSET ?"
+        arguments = (*params, max(0, limit), max(0, offset))
+        try:
+            if connection is self._db:
+                with self._lock:
+                    rows = connection.execute(query, arguments).fetchall()
+            else:
+                rows = connection.execute(query, arguments).fetchall()
+        finally:
+            if connection is not self._db:
+                connection.close()
+        result = []
+        for rowid, payload in rows:
+            cached = self._cache.get(int(rowid)) if use_cache else None
+            if cached is not None:
+                result.append((int(rowid), cached))
+                continue
+            candidate = _decode(payload)
+            if candidate is None:
+                continue
+            if use_cache:
+                self._remember(int(rowid), candidate, payload)
+            result.append((int(rowid), candidate))
+        return result
+
+    # -- sequence / list compatibility --------------------------------
+    @property
+    def version(self) -> int:
+        """Changes whenever rows are added or replaced (for read caches)."""
+        return self._version
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def __iter__(self) -> Iterator[dict]:
+        return self._iter_query("SELECT id,payload FROM candidates ORDER BY id")
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._total)
+            if step != 1:
+                return [self[position] for position in range(start, stop, step)]
+            amount = max(0, stop - start)
+            rows = self._page_query("SELECT id,payload FROM candidates ORDER BY id",
+                                    (), start, amount)
+            return [candidate for _rowid, candidate in rows]
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("candidate indices must be integers")
+        position = index + self._total if index < 0 else index
+        if position < 0 or position >= self._total:
+            raise IndexError("candidate index out of range")
+        rows = self._page_query("SELECT id,payload FROM candidates ORDER BY id",
+                                (), position, 1)
+        if not rows:
+            raise IndexError("candidate index out of range")
+        return rows[0][1]
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, CandidateStore):
+            return self is other
+        if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
+            if len(self) != len(other):
+                return False
+            return all(left == right for left, right in zip(self, other))
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return (f"CandidateStore(path={str(self.path) if self.path else ':memory:'!r}, "
+                f"total={self._total}, cached={len(self._cache)})")
+
+    # -- writer API ----------------------------------------------------
+    def append(self, candidate: dict, *, key=None, normalized=None,
+               run_id=None) -> None:
+        if not isinstance(candidate, dict):
+            raise TypeError("candidate must be a mapping")
+        with self._lock:
+            self._insert(candidate, key=key, normalized=normalized, run_id=run_id)
+
+    def extend(self, rows) -> None:
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                for candidate in rows:
+                    if isinstance(candidate, dict):
+                        self._insert(candidate)
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                self._cache.clear()
+                self._stored.clear()
+                self._rowids.clear()
+                self._refresh_counts()
+                raise
+            else:
+                self._db.execute("COMMIT")
+
+    def replace(self, rows) -> None:
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                self._db.execute("DELETE FROM candidates")
+                self._db.execute("DELETE FROM candidate_jobs")
+                for table in ("surface_assets", "surface_endpoints",
+                              "surface_parameters", "surface_services"):
+                    self._db.execute(f"DELETE FROM {table}")
+                self._db.execute("DELETE FROM sqlite_sequence WHERE name='candidates'")
+                for candidate in rows:
+                    if isinstance(candidate, dict):
+                        self._insert(candidate)
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                self._cache.clear()
+                self._stored.clear()
+                self._rowids.clear()
+                self._refresh_counts()
+                raise
+            else:
+                self._db.execute("COMMIT")
+        self._cache.clear()
+        self._stored.clear()
+        self._rowids.clear()
+        self._refresh_counts()
+        self._version += 1
+
+    def clear(self) -> None:
+        self.replace(())
+        with self._lock:
+            self._reclaim()
+
+    def _reclaim(self) -> dict:
+        """Return deleted pages to the filesystem after a destructive rewrite.
+
+        VACUUM needs a moment of exclusivity; a background surface walk or an
+        archive reader can hold a read transaction, so a busy timeout is set
+        and the failure is reported instead of being hidden from the caller.
+        """
+        try:
+            self._db.execute("PRAGMA busy_timeout=30000")
+            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._db.execute("VACUUM")
+        except sqlite3.Error as exc:
+            return {"vacuumed": False, "vacuum_error": str(exc)[:200]}
+        return {"vacuumed": True, "vacuum_error": ""}
+
+    def prune(self, predicate) -> dict:
+        """Delete candidates the caller marks stale, streaming from disk.
+
+        A campaign with millions of rows cannot be walked inside one lock hold,
+        so the scan uses a separate read-only connection and deletions commit
+        in bounded batches. Surface rows and job links for a deleted candidate
+        go with it, so a later run can add the same value again.
+        """
+        if not callable(predicate):
+            raise TypeError("candidate predicate must be callable")
+        if self.path is None:
+            source = [(int(row[0]), row[1]) for row in
+                      self._db.execute("SELECT id,payload FROM candidates ORDER BY id")]
+            connection = None
+        else:
+            connection = self._reader()
+            source = connection.execute("SELECT id,payload FROM candidates ORDER BY id")
+        removed = kept = 0
+        batch: list[int] = []
+        tables = ("candidate_jobs", "surface_assets", "surface_endpoints",
+                  "surface_parameters", "surface_services")
+
+        def flush() -> None:
+            nonlocal removed
+            if not batch:
+                return
+            marks = ",".join("?" * len(batch))
+            with self._lock:
+                self._db.execute("BEGIN")
+                try:
+                    for table in tables:
+                        self._db.execute(
+                            f"DELETE FROM {table} WHERE candidate_id IN ({marks})", batch)
+                    self._db.execute(
+                        f"DELETE FROM candidates WHERE id IN ({marks})", batch)
+                except BaseException:
+                    self._db.execute("ROLLBACK")
+                    raise
+                else:
+                    self._db.execute("COMMIT")
+                for rowid in batch:
+                    candidate = self._cache.pop(rowid, None)
+                    self._stored.pop(rowid, None)
+                    if candidate is not None and self._rowids.get(id(candidate)) == rowid:
+                        self._rowids.pop(id(candidate), None)
+            removed += len(batch)
+            batch.clear()
+
+        try:
+            for rowid, payload in source:
+                candidate = _decode(payload)
+                if candidate is not None and predicate(candidate):
+                    batch.append(int(rowid))
+                    if len(batch) >= 2_000:
+                        flush()
+                else:
+                    kept += 1
+        finally:
+            if connection is not None:
+                connection.close()
+        flush()
+        reclaimed = {"vacuumed": True, "vacuum_error": ""}
+        if removed:
+            with self._lock:
+                self._refresh_counts()
+                self._version += 1
+                # VACUUM needs the writer lock; an append arriving mid-vacuum
+                # would otherwise race the rewrite of the same file.
+                reclaimed = self._reclaim()
+        return {"removed": removed, "kept": kept, **reclaimed}
+
+    def kind_counts(self) -> dict[str, int]:
+        """Rows per candidate kind in the durable log."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT COALESCE(kind, 'unknown'), COUNT(*) FROM candidates"
+                " GROUP BY kind").fetchall()
+        return {str(kind): int(count) for kind, count in rows}
+
+    def persist(self, candidate: dict) -> bool:
+        """Write back operator mutations (verification, triage, evidence)."""
+        if not isinstance(candidate, dict):
+            return False
+        with self._lock:
+            rowid = self._rowids.get(id(candidate))
+            if rowid is None and candidate.get("finding_id"):
+                # A finding anchor can outlive the bounded cache window; its
+                # durable group id still identifies the row to update.
+                row = self._db.execute(
+                    "SELECT id FROM candidates WHERE finding_id=? ORDER BY id LIMIT 1",
+                    (candidate["finding_id"],)).fetchone()
+                if row is not None:
+                    rowid = int(row[0])
+            if rowid is None:
+                return False
+            # A read may have decoded the same row into a newer dictionary.
+            # Keep the operator's object as the canonical copy so a later
+            # finding-anchor mutation cannot write an older payload back.
+            if self._cache.get(rowid) is not candidate:
+                self._remember(rowid, candidate, self._stored.get(rowid))
+            return self._persist_row(rowid, candidate)
+
+    def sync(self) -> int:
+        """Persist every cached candidate whose dictionary was mutated."""
+        changed = 0
+        with self._lock:
+            for rowid, candidate in list(self._cache.items()):
+                changed += int(self._persist_row(rowid, candidate))
+        return changed
+
+    # -- lookup / query API -------------------------------------------
+    def find(self, key) -> dict | None:
+        encoded = _dedup_key(key)
+        if encoded is None:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id,payload FROM candidates WHERE dedup_key=?"
+                " ORDER BY id LIMIT 1", (encoded,)).fetchone()
+        if row is None:
+            return None
+        candidate = _decode(row[1])
+        if candidate is not None:
+            self._remember(int(row[0]), candidate, row[1])
+        return candidate
+
+    def candidate_at(self, index: int) -> dict | None:
+        """Return the candidate whose canonical console index is ``index``.
+
+        Console indices are stable row identities (``rowid - 1``) exposed by
+        ``CandidateSelection``. They are deliberately not list positions: after
+        a prune leaves gaps, the surviving row keeps the same index the console
+        already links to, and fetching it must still resolve to that row.
+        """
+        if type(index) is not int or isinstance(index, bool) or index < 0:
+            return None
+        rowid = index + 1
+        with self._lock:
+            row = self._db.execute(
+                "SELECT payload FROM candidates WHERE id=?", (rowid,)).fetchone()
+        if row is None:
+            return None
+        candidate = _decode(row[0])
+        if candidate is not None:
+            self._remember(rowid, candidate, row[0])
+        return candidate
+
+    def find_finding(self, finding_id: str | None) -> dict | None:
+        """Return one representative row for a finding group."""
+        if not finding_id:
+            return None
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id,payload FROM candidates WHERE finding_id=?"
+                " ORDER BY id LIMIT 100", (finding_id,)).fetchall()
+        best = None
+        for rowid, payload in rows:
+            candidate = self._cache.get(int(rowid))
+            if candidate is None:
+                candidate = _decode(payload)
+                if candidate is None:
+                    continue
+                self._remember(int(rowid), candidate, payload)
+            if candidate.get("verified"):
+                return candidate
+            best = best or candidate
+        return best
+
+    def finding_rows(self) -> Iterator[dict]:
+        """Stream finding rows in group order without caching the group."""
+        return self._iter_query(
+            "SELECT id,payload FROM candidates WHERE kind='finding_candidate'"
+            " AND finding_id IS NOT NULL ORDER BY finding_id,id", use_cache=False)
+
+    def update_finding_group(self, finding_id: str | None, mutate) -> int:
+        """Apply ``mutate`` to every row in a finding group on disk.
+
+        This is used for operator actions such as verification and triage. It
+        streams rows in bounded chunks and never retains the group in memory.
+        """
+        if not finding_id:
+            return 0
+        changed = 0
+        with self._lock:
+            connection = None
+            rows = None
+            if self.path is None:
+                rows = self._db.execute(
+                    "SELECT id,payload FROM candidates WHERE finding_id=? ORDER BY id",
+                    (finding_id,)).fetchall()
+            else:
+                connection = self._reader()
+            try:
+                if rows is None:
+                    assert connection is not None
+                    cursor = connection.execute(
+                        "SELECT id,payload FROM candidates WHERE finding_id=? ORDER BY id",
+                        (finding_id,))
+                    while True:
+                        chunk = cursor.fetchmany(FETCH_CHUNK)
+                        if not chunk:
+                            break
+                        changed += self._apply_group_rows(chunk, mutate)
+                else:
+                    changed += self._apply_group_rows(rows, mutate)
+            finally:
+                if connection is not None and connection is not self._db:
+                    connection.close()
+        return changed
+
+    def _apply_group_rows(self, rows, mutate) -> int:
+        changed = 0
+        for raw_id, payload in rows:
+            candidate = _decode(payload)
+            if candidate is None or not mutate(candidate):
+                continue
+            rowid = int(raw_id)
+            self._persist_row(rowid, candidate)
+            self._remember(rowid, candidate, _encode(candidate))
+            changed += 1
+        return changed
+
+    def for_jobs(self, job_ids, kind: str | None = None) -> Iterator[dict]:
+        identities = {job for job in job_ids if isinstance(job, str)}
+        if not identities:
+            return iter(())
+        if len(identities) <= 900:
+            marks = ",".join("?" for _ in identities)
+            sql = ("SELECT DISTINCT c.id,c.payload FROM candidates c"
+                   " JOIN candidate_jobs cj ON cj.candidate_id=c.id"
+                   f" WHERE cj.job IN ({marks})")
+            params = tuple(identities)
+            if kind is not None:
+                sql += " AND c.kind=?"
+                params += (kind,)
+            sql += " ORDER BY c.id"
+            return self._iter_query(sql, params)
+
+        def stream():
+            for candidate in self:
+                if set(_job_values(candidate)) & identities and (
+                        kind is None or candidate.get("kind") == kind):
+                    yield candidate
+
+        return stream()
+
+    def count_until(self, max_id: int) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COUNT(*) FROM candidates WHERE id<=?", (max_id,)).fetchone()
+        return int(row[0])
+
+    def page_until(self, max_id: int, offset: int, limit: int) -> list[dict]:
+        rows = self._page_query(
+            "SELECT id,payload FROM candidates WHERE id<=? ORDER BY id",
+            (max_id,), offset, limit, use_cache=False)
+        return [candidate for _rowid, candidate in rows]
+
+    def snapshot_view(self) -> "CandidateView":
+        self.sync()
+        return CandidateView(self)
+
+    # -- surface API ---------------------------------------------------
+    def surface_rows(self, kind: str, max_id: int | None = None):
+        """Stream a surface set, optionally pinned to a candidate cutoff."""
+        table = _surface_table(kind)
+        columns = "value,name" if kind == "parameters" else "value"
+        sql = f"SELECT {columns} FROM {table}"
+        params = ()
+        if max_id is not None:
+            sql += " WHERE candidate_id<=?"
+            params = (max_id,)
+        sql += " ORDER BY value" + (",name" if kind == "parameters" else "")
+        connection = self._reader()
+        try:
+            if connection is self._db:
+                with self._lock:
+                    cursor = connection.execute(sql, params)
+                    for row in cursor:
+                        yield tuple(row) if kind == "parameters" else row[0]
+                return
+            cursor = connection.execute(sql, params)
+            for row in cursor:
+                yield tuple(row) if kind == "parameters" else row[0]
+        finally:
+            if connection is not self._db:
+                connection.close()
+
+    def surface_count(self, kind: str, max_id: int | None = None) -> int:
+        table = _surface_table(kind)
+        sql = f"SELECT COUNT(*) FROM {table}"
+        params = ()
+        if max_id is not None:
+            sql += " WHERE candidate_id<=?"
+            params = (max_id,)
+        with self._lock:
+            return int(self._db.execute(sql, params).fetchone()[0])
+
+    def surface_has(self, kind: str, value, max_id: int | None = None) -> bool:
+        table = _surface_table(kind)
+        if kind == "parameters":
+            if not isinstance(value, (tuple, list)) or len(value) != 2:
+                return False
+            sql = f"SELECT 1 FROM {table} WHERE value=? AND name=?"
+            params = (str(value[0]), str(value[1]))
+        else:
+            if not isinstance(value, str):
+                return False
+            sql = f"SELECT 1 FROM {table} WHERE value=?"
+            params = (value,)
+        if max_id is not None:
+            sql += " AND candidate_id<=?"
+            params += (max_id,)
+        sql += " LIMIT 1"
+        with self._lock:
+            return self._db.execute(sql, params).fetchone() is not None
+
+    def add_surface(self, kind: str, value) -> None:
+        with self._lock:
+            self._add_surface(kind, value, self._max_id)
+
+    def get_meta(self, key: str):
+        """Read a small JSON value stored beside the log, or ``None``."""
+        with self._lock:
+            row = self._db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+
+    def set_meta(self, key: str, value) -> None:
+        """Persist a small JSON value; the candidate rows remain untouched."""
+        payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                             (key, payload))
+
+    def delete_meta(self, key: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM meta WHERE key=?", (key,))
+
+    def stats(self) -> dict:
+        size = None
+        if self.path is not None:
+            size = 0
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    size += Path(str(self.path) + suffix).stat().st_size
+                except OSError:
+                    pass
+        return {"backend": "sqlite", "path": str(self.path) if self.path else ":memory:",
+                "total": self._total, "cached": len(self._cache),
+                "window": self.window, "bytes": size}
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._db.close()
+            except sqlite3.Error:
+                pass
+
+
+class CandidateView(Sequence):
+    """Point-in-time read-only view used by snapshot capture/export threads."""
+
+    def __init__(self, store: CandidateStore):
+        self._store = store
+        self._max_id = store._max_id
+        self._total = store.count_until(self._max_id)
+
+    def __len__(self) -> int:
+        return self._total
+
+    def __bool__(self) -> bool:
+        return self._total > 0
+
+    def __iter__(self) -> Iterator[dict]:
+        return self._store._iter_query(
+            "SELECT id,payload FROM candidates WHERE id<=? ORDER BY id",
+            (self._max_id,), use_cache=False)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._total)
+            if step != 1:
+                return [self[position] for position in range(start, stop, step)]
+            return self._store.page_until(self._max_id, start, max(0, stop - start))
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("candidate indices must be integers")
+        position = index + self._total if index < 0 else index
+        if position < 0 or position >= self._total:
+            raise IndexError("candidate index out of range")
+        rows = self._store.page_until(self._max_id, position, 1)
+        if not rows:
+            raise IndexError("candidate index out of range")
+        return rows[0]
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
+            if len(self) != len(other):
+                return False
+            return all(left == right for left, right in zip(self, other))
+        return NotImplemented
+
+
+class CandidateSelection(Sequence):
+    """Lazy filtered view over the store; never materialises the full result."""
+
+    def __init__(self, source, *, kind: str | None = None,
+                 params_only: bool = False, job: str | None = None,
+                 run_jobs=None, scripts: bool = False):
+        if isinstance(source, CandidateView):
+            self._store = source._store
+            self._max_id = source._max_id
+            self._use_cache = False
+        else:
+            self._store = source
+            self._max_id = None
+            self._use_cache = True
+        self._kind = kind
+        self._params_only = bool(params_only)
+        self._job = job
+        self._run_jobs = set(run_jobs) if run_jobs is not None else None
+        self._scripts = bool(scripts)
+        self._sql, self._params, self._count_sql = self._build()
+        # Kind, job and script predicates are pushed into SQLite.  Params-only
+        # and run membership still need the decoded candidate.  Counts use the
+        # SQL predicate whenever no Python-only check remains.
+        self._sql_complete = (self._run_jobs is None and not self._params_only
+                              and not self._scripts)
+
+    def _build(self):
+        # Push the cheap predicates into SQLite so a filtered view does not
+        # decode every campaign candidate.  Iteration still yields ``id - 1``
+        # as the canonical index, which is exactly the candidate's position in
+        # the append-only log and keeps console links stable across filters.
+        clauses = []
+        params = []
+        if self._max_id is not None:
+            clauses.append("c.id<=?")
+            params.append(self._max_id)
+        if self._kind is not None:
+            clauses.append("c.kind=?")
+            params.append(self._kind)
+        if self._job is not None:
+            clauses.append("EXISTS (SELECT 1 FROM candidate_jobs cj"
+                           " WHERE cj.candidate_id=c.id AND cj.job=?)")
+            params.append(self._job)
+        if self._scripts:
+            # Match a JavaScript path suffix, including a query or fragment.
+            # A broad ``%.js%`` would drag in hosts such as jsc.nasa.gov; the
+            # suffix shape lets SQLite skip the JSON decode for those rows.
+            suffixes = []
+            for extension in ("js", "mjs", "cjs"):
+                suffixes.append(f"lower(c.norm) LIKE '%.{extension}'")
+                suffixes.append(f"lower(c.norm) LIKE '%.{extension}?%'")
+                suffixes.append(f"lower(c.norm) LIKE '%.{extension}#%'")
+            clauses.append("(" + " OR ".join(suffixes) + ")")
+        if self._params_only:
+            # Parameters live in a URL query or a client-side route fragment.
+            # The normalized value can drop a fragment, so also inspect the
+            # original candidate value stored in the payload. String search is
+            # cheaper than parsing the payload as JSON for every campaign row;
+            # _accept still applies url_has_parameters, which rejects a lone
+            # '?' and non-HTTP values.
+            clauses.append("(instr(c.norm, '?') > 0 OR instr(c.norm, '#') > 0"
+                           " OR instr(c.payload, '?') > 0 OR instr(c.payload, '#') > 0)")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return (f"SELECT c.id,c.payload FROM candidates c{where} ORDER BY c.id",
+                tuple(params), f"SELECT COUNT(*) FROM candidates c{where}")
+
+    def _accept(self, candidate: dict) -> bool:
+        if self._kind is not None and candidate.get("kind") != self._kind:
+            return False
+        if self._job is not None or self._run_jobs is not None:
+            jobs = set(_job_values(candidate))
+            if self._job is not None and self._job not in jobs:
+                return False
+            if self._run_jobs is not None and not jobs & self._run_jobs:
+                return False
+        if self._scripts:
+            from ..core import is_script_url
+
+            if not is_script_url(candidate.get("value", "")):
+                return False
+        if self._params_only:
+            from ..core import url_has_parameters
+
+            if not url_has_parameters(candidate.get("value", "")):
+                return False
+        return True
+
+    def __iter__(self) -> Iterator[tuple[int, dict]]:
+        # Indices are canonical positions in the full candidate log, not
+        # positions inside this filtered view. The console and exports use
+        # them to fetch the same candidate after changing a filter.
+        for rowid, candidate in self._store._iter_query_with_ids(
+                self._sql, self._params, use_cache=self._use_cache):
+            if self._accept(candidate):
+                yield int(rowid) - 1, candidate
+
+    def __len__(self) -> int:
+        if self._sql_complete:
+            connection = self._store._reader()
+            try:
+                if connection is self._store._db:
+                    with self._store._lock:
+                        row = connection.execute(
+                            self._count_sql, self._params).fetchone()
+                else:
+                    row = connection.execute(
+                        self._count_sql, self._params).fetchone()
+                return int(row[0])
+            finally:
+                if connection is not self._store._db:
+                    connection.close()
+        return sum(1 for _index, _candidate in self)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            if step != 1:
+                return [self[position] for position in range(start, stop, step)]
+            return self._page(start, max(0, stop - start))
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise TypeError("candidate indices must be integers")
+        total = len(self)
+        position = index + total if index < 0 else index
+        if position < 0 or position >= total:
+            raise IndexError("candidate index out of range")
+        rows = self._page(position, 1)
+        return rows[0]
+
+    def _page(self, offset: int, limit: int) -> list[tuple[int, dict]]:
+        page = []
+        skipped = 0
+        for index, candidate in self:
+            if skipped < offset:
+                skipped += 1
+                continue
+            page.append((index, candidate))
+            if len(page) >= limit:
+                break
+        return page
+
+
+class CandidateIndex(dict):
+    """Bounded dedup index; a miss falls back to the persistent log."""
+
+    def __init__(self, store: CandidateStore, limit: int = DEFAULT_INDEX_LIMIT):
+        super().__init__()
+        self.store = store
+        self.limit = max(1, int(limit))
+
+    def __setitem__(self, key, value) -> None:
+        if key not in self and len(self) >= self.limit:
+            self.pop(next(iter(self)))
+        super().__setitem__(key, value)
+
+    def get(self, key, default=None):
+        value = super().get(key)
+        if value is not None:
+            return value
+        value = self.store.find(key)
+        if value is None:
+            return default
+        self[key] = value
+        return value
+
+
+class BoundedSet(set):
+    """Small LRU-ish set for presence-only state such as seen keys."""
+
+    def __init__(self, limit: int = DEFAULT_SEEN_LIMIT):
+        super().__init__()
+        self.limit = max(1, int(limit))
+
+    def add(self, value) -> None:
+        if value not in self and len(self) >= self.limit:
+            self.pop()
+        super().add(value)
+
+
+class SurfaceSet:
+    """Set-like view of a surface table in the candidate log.
+
+    Only the existing public set operations are provided. Values stream from
+    SQLite, so endpoints, assets, parameters and services no longer grow the
+    daemon's resident set with the length of the scan.
+    """
+
+    def __init__(self, store: CandidateStore, kind: str, max_id: int | None = None):
+        _surface_table(kind)
+        self.store = store
+        self.kind = kind
+        self.max_id = max_id
+
+    def __iter__(self):
+        return self.store.surface_rows(self.kind, self.max_id)
+
+    def __len__(self) -> int:
+        return self.store.surface_count(self.kind, self.max_id)
+
+    def __bool__(self) -> bool:
+        return bool(len(self))
+
+    def __contains__(self, value) -> bool:
+        return self.store.surface_has(self.kind, value, self.max_id)
+
+    def add(self, value) -> None:
+        self.store.add_surface(self.kind, value)
+
+    def update(self, values) -> None:
+        if isinstance(values, SurfaceSet) and values.store is self.store \
+                and values.kind == self.kind:
+            return
+        for value in values:
+            self.add(value)
+
+    def copy(self) -> set:
+        return set(self)
+
+    def snapshot(self, max_id: int | None) -> "SurfaceSet":
+        return SurfaceSet(self.store, self.kind, max_id)
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, SurfaceSet) and other.store is self.store \
+                and other.kind == self.kind and other.max_id == self.max_id:
+            return len(self) == len(other)
+        if not isinstance(other, (set, frozenset, SurfaceSet)):
+            return NotImplemented
+        return set(self) == set(other)
+
+    def __le__(self, other) -> bool:
+        return all(value in other for value in self)
+
+    def __ge__(self, other) -> bool:
+        return all(value in self for value in other)
+
+    def __lt__(self, other) -> bool:
+        return len(self) < len(other) and self <= other
+
+    def __gt__(self, other) -> bool:
+        return len(self) > len(other) and self >= other
+
+    def __sub__(self, other) -> set:
+        return set(self) - set(other)
+
+    def __rsub__(self, other) -> set:
+        return set(other) - set(self)
+
+    def __or__(self, other) -> set:
+        return set(self) | set(other)
+
+    def __and__(self, other) -> set:
+        return set(self) & set(other)
+
+    def isdisjoint(self, other) -> bool:
+        return not any(value in other for value in self)
+
+    def __repr__(self) -> str:
+        return f"SurfaceSet({self.kind!r}, size={len(self)})"
+
+
+__all__ = ["BoundedSet", "CandidateIndex", "CandidateSelection", "CandidateStore",
+           "CandidateView", "DEFAULT_INDEX_LIMIT", "DEFAULT_SEEN_LIMIT",
+           "DEFAULT_WINDOW", "SurfaceSet"]

@@ -1,0 +1,240 @@
+"""Recon band: asset, DNS, port and URL discovery specs.
+
+Flags are the ones Warden intends to use and are recorded for doctor to
+verify against each binary's own ``-h`` output. Until a smoke check passes on
+an authorised lab target the adapter is reported ``unverified``.
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import urlsplit
+
+from .base import ParsedLine
+from .spec import (
+    ToolSpec,
+    bare_host,
+    http_url,
+    json_line,
+    literal_ip,
+    packet_rate,
+    plain_line,
+    ports,
+    rate,
+    resolver_list,
+    service,
+    threads,
+    url_line,
+    wordlist,
+)
+
+MASSCAN = re.compile(r"Discovered open port (\d{1,5})/\w+ on ([0-9A-Fa-f:.]+)")
+NMAP = re.compile(r"Host:\s+(\S+)\s+\([^)]*\)\s+Ports:\s+(.+?)(?:\s+Ignored State:|$)")
+RUSTSCAN = re.compile(r"^(\S+)\s*->\s*\[([^\]]*)\]")
+
+
+def masscan_line(line: str) -> ParsedLine | None:
+    match = MASSCAN.search(line)
+    if not match:
+        return None
+    port, host = int(match[1]), match[2]
+    if not 1 <= port <= 65535:
+        return None
+    return ParsedLine(service(host, port))
+
+
+def nmap_line(line: str) -> ParsedLine | None:
+    records = nmap_records(line)
+    return records[0] if records else None
+
+
+def nmap_records(line: str) -> list[ParsedLine]:
+    match = NMAP.search(line)
+    if not match:
+        return []
+    host, listing = match[1], match[2]
+    records = []
+    for item in re.split(r',\s*(?=\d{1,5}/)', listing):
+        fields = item.strip().split("/")
+        if len(fields) >= 3 and fields[0].isdigit() and fields[1:3] == ["open", "tcp"]:
+            port = int(fields[0])
+            if 1 <= port <= 65535:
+                record = {'host': host, 'port': port, 'protocol': 'tcp', 'state': 'open',
+                          'service': fields[4] if len(fields) > 4 else '',
+                          'version': fields[6] if len(fields) > 6 else ''}
+                records.append(ParsedLine(service(host, port), record, 'OPEN_TCP_PORT'))
+    return records
+
+
+def rustscan_argv(target: str, options: dict, rate_cap: int) -> list[str]:
+    command = ["rustscan", "-a", bare_host(target, "rustscan"),
+               "-b", str(threads(options))]
+    command += ["-p", ports(options)]
+    return [*command, "--greppable"]
+
+
+def rustscan_line(line: str) -> ParsedLine | None:
+    records = rustscan_records(line)
+    return records[0] if records else None
+
+
+def rustscan_records(line: str) -> list[ParsedLine]:
+    match = RUSTSCAN.search(line.strip())
+    if not match:
+        return []
+    host, listing = match[1], match[2]
+    return [ParsedLine(service(host, int(item.strip()))) for item in listing.split(",")
+            if item.strip().isdigit() and 1 <= int(item.strip()) <= 65535]
+
+
+GOBUSTER_PROGRESS = re.compile(r"Progress:\s*(\d+)\s*/\s*(\d+)")
+
+def puredns_command(target: str, options: dict, cap: int) -> list[str]:
+    from warden.core import Rejected
+
+    selected_rate = str(rate(options, cap))
+    command = ["puredns", "bruteforce", wordlist(options, "puredns"), bare_host(target, "puredns"),
+               "--resolvers", resolver_list(options, "puredns"), "--rate-limit", selected_rate,
+               "--rate-limit-trusted", selected_rate, "--threads", str(threads(options, default=1)), "-q"]
+    if options.get("trusted_resolvers") is not None:
+        command.extend(["--resolvers-trusted", resolver_list(options, "puredns", "trusted_resolvers")])
+    if type(options.get("trusted_only", False)) is not bool:
+        raise Rejected("trusted_only must be a boolean")
+    if options.get("trusted_only"):
+        if options.get("trusted_resolvers") is None:
+            raise Rejected("trusted_only requires an explicitly selected trusted_resolvers list")
+        command.append("--trusted-only")
+    return command
+
+
+def shuffledns_command(target: str, options: dict, cap: int) -> list[str]:
+    import os
+
+    command = ["shuffledns", "-d", bare_host(target, "shuffledns"), "-mode", "bruteforce",
+               "-w", wordlist(options, "shuffledns"), "-r", resolver_list(options, "shuffledns"),
+               "-t", str(threads(options, default=1)), "-wt", "1", "-duc", "-silent"]
+    if options.get("trusted_resolvers") is not None:
+        command.extend(["-tr", resolver_list(options, "shuffledns", "trusted_resolvers")])
+    if os.geteuid() == 0:
+        # Massdns otherwise drops to nobody and cannot read the daemon's
+        # private temporary input directory. No user-provided command text.
+        command.extend(['-mcmd', '--root'])
+    return command
+
+
+def nmap_command(target: str, options: dict, cap: int) -> list[str]:
+    import ipaddress
+
+    from .options import OPTION_META
+
+    scan = OPTION_META['scan_type'].validate(options.get('scan_type', 'connect'))
+    command = ['nmap', '-sT' if scan == 'connect' else '-sS', '-Pn', '-n',
+               *(['-p', ports(options)] if 'ports' in options else ['--top-ports', '100']),
+               '--max-rate', '50', '--max-retries', '2', '--host-timeout', '300s',
+               '-oG', '-', bare_host(target, 'nmap')]
+    if 'timing' in options:
+        command.append('-T' + str(OPTION_META['timing'].validate(options['timing'])))
+    try:
+        if ipaddress.ip_address(target).version == 6:
+            command.insert(1, '-6')
+    except ValueError:
+        pass
+    return command
+
+
+SPECS = (
+    # amass passive is the executable's default: its own help says -passive is
+    # "Deprecated since passive is the default setting", while -active (zone
+    # transfers, certificate grabs) and -brute are opt-in. We never pass either,
+    # and -norecursive pins recursion off in case a future default changes.
+    ToolSpec("amass", "amass",
+             lambda t, o, r: ["amass", "enum", "-d", bare_host(t, "amass"),
+                              "-norecursive", "-silent"],
+             plain_line,
+             options=frozenset(),
+             notes="passive by the tool's own default; -active/-brute never passed, "
+                   "-norecursive pinned"),
+    ToolSpec("puredns", "puredns",
+             puredns_command,
+             plain_line,
+             options=frozenset({"wordlist", "resolvers", "trusted_resolvers", "trusted_only", "rate", "threads"}),
+             notes="explicit resolver inputs; public and trusted DNS query rates capped; optional explicitly trusted-only mode"),
+    ToolSpec("shuffledns", "shuffledns",
+             shuffledns_command,
+             plain_line,
+             options=frozenset({"wordlist", "resolvers", "trusted_resolvers", "threads"}),
+             notes="explicit bruteforce mode and bounded native concurrency; this binary has no DNS requests-per-second flag"),
+    ToolSpec("dnsgen", "dnsgen",
+             lambda t, o, r: ["dnsgen", "-"], plain_line,
+             options=frozenset(), stdin=True,
+             notes="reads the seed host on stdin"),
+    ToolSpec("alterx", "alterx",
+             lambda t, o, r: ["alterx", "-silent"], plain_line,
+             options=frozenset(), stdin=True,
+             notes="reads the seed host on stdin"),
+    ToolSpec("asnmap", "asnmap",
+             lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
+             plain_line,
+             options=frozenset(),
+             notes="domain-to-network mapping; consumes one page per query"),
+    ToolSpec("tlsx", "tlsx",
+             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '5', '-retry', '1'],
+             json_line,
+             options=frozenset(),
+             http=True,
+             notes="certificate and TLS metadata; JSON output"),
+    ToolSpec("urlfinder", "urlfinder",
+             lambda t, o, r: ["urlfinder", "-d", bare_host(t, "urlfinder"),
+                              "-rl", str(rate(o, r)), "-duc", "-silent"],
+             plain_line,
+             options=frozenset({"rate"}),
+             notes="passive URL archive query; no packets reach the target"),
+    ToolSpec("waymore", "waymore",
+             lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
+                              "-oU", "/dev/stdout"],
+             plain_line,
+             options=frozenset(),
+             notes="passive archive query; this build has no -silent, URL output goes to -oU"),
+    ToolSpec("gospider", "gospider",
+             lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
+                              "-t", "1", "-c", str(threads(o)), "-d", "1",
+                              "-k", "1", "--no-redirect", "--whitelist-domain",
+                              urlsplit(t).hostname or ""],
+             url_line,
+             options=frozenset({"threads"}),
+             proxy_flag="-p",
+             http=True,
+             notes="crawler; crawls only the submitted in-scope URL"),
+    ToolSpec("hakrawler", "hakrawler",
+             lambda t, o, r: ["hakrawler", "-d", "1", "-t", "1", "-i", "-dr"], url_line,
+             options=frozenset(), stdin=True, http=True, proxy_flag="-proxy",
+             notes="depth pinned to 1 so the crawl cannot wander off-scope"),
+    # masscan understands socket addresses only: a hostname is resolved once here
+    # instead of being handed to the scanner (which would fail and quarantine).
+    ToolSpec("masscan", "masscan",
+             lambda t, o, r: ["masscan", literal_ip(bare_host(t, "masscan")),
+                              "-p", ports(o), "--rate", str(packet_rate(o)), '--wait', '10'],
+             masscan_line,
+             options=frozenset({"ports", "rate"}),
+             rate_unit="packets",
+             notes="SYN scan needs raw socket privileges; --rate is packets/sec with its "
+                   "own band (default 1000) and reserves one scheduler slot; ports capped at 1000"),
+    # -sT (connect scan) rather than the default SYN scan: on WSL/containers the
+    # SYN scan reports a genuinely listening loopback port as "filtered", while
+    # -sT reports it open, and -sT also works without raw-socket privileges.
+    ToolSpec("nmap", "nmap",
+             nmap_command,
+             nmap_line,
+             parse_many=nmap_records,
+             options=frozenset({"ports", 'scan_type', 'timing'}),
+             notes="greppable output only; top-100 TCP unless --ports is supplied"),
+    ToolSpec("rustscan", "rustscan",
+             rustscan_argv,
+             rustscan_line,
+             parse_many=rustscan_records,
+             options=frozenset({"threads", "ports"}),
+             notes="greppable output; a --ports list keeps the scan inside one fixture "
+                   "budget instead of sweeping all 65535 ports"),
+)
+
+__all__ = ["GOBUSTER_PROGRESS", "SPECS", "masscan_line", "nmap_line", "rustscan_line"]

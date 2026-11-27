@@ -1,0 +1,101 @@
+"""Typed, bounded option metadata shared by forms and reviewed adapters."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class OptionMeta:
+    kind: str
+    label: str
+    minimum: int = 1
+    maximum: int = 86400
+    choices: tuple[str, ...] = ()
+    required: bool = False
+    help: str = ''
+    directory: bool = False
+
+    def validate(self, value):
+        from warden.errors import Rejected
+
+        if self.kind == 'bool':
+            good = type(value) is bool
+        elif self.kind == 'int':
+            good = type(value) is int and self.minimum <= value <= self.maximum
+        else:
+            good = isinstance(value, str) and 0 < len(value) <= 4096 and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            if self.kind == 'choice':
+                good = good and value in self.choices
+        if not good:
+            bounds = f' ({self.minimum}–{self.maximum})' if self.kind == 'int' else ''
+            raise Rejected(f'Invalid {self.label}{bounds}')
+        return value
+
+
+# One contract for every tool: core, declarative adapters, CLI, TUI and IPC all
+# accept these names, so a shared runtime setting never depends on the tool kind.
+COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'meter_http', 'exact_args'})
+
+OPTION_META = {
+    'exact_args': OptionMeta('str', 'Exact native arguments (optional; use {target})',
+        help='Complete native argument list. Overrides generated argv; include input/output flags yourself. No shell evaluation.'),
+    'meter_http': OptionMeta('bool', 'Measure HTTP requests through Warden (optional)'),
+    'rate': OptionMeta('int', 'Rate (requests/sec)', maximum=100000, help='Native rate or shared HTTP meter; the daemon enforces its caps.'),
+    'threads': OptionMeta('int', 'Concurrency', maximum=100),
+    'timeout': OptionMeta('int', 'Job timeout (seconds)'),
+    'stall_timeout': OptionMeta('int', 'No-output timeout (seconds)'),
+    'attempt_timeout': OptionMeta('int', 'Attempt timeout (seconds, never above the job timeout)'),
+    'wordlist': OptionMeta('path', 'Wordlist file', help='A path, @common, @quick-hits, or an available @trickest/wordlists/... selection.'),
+    'fuzz_url': OptionMeta('str', 'FFUF URL template (uppercase FUZZ)', help='Use https://host/FUZZ, https://host/?q=FUZZ or https://FUZZ.authorized-domain/. Each generated request is scope checked.'),
+    'request_body': OptionMeta('str', 'FFUF request body (optional FUZZ)', help='Native -d. Defaults to POST; use verb to choose another method.'),
+    'headers': OptionMeta('str', 'FFUF headers (JSON array)', help='For example ["Host: FUZZ.example.com"]. Native -H can be repeated. Use an auth profile for credentials.'),
+    'resolvers': OptionMeta('path', 'Resolver list'),
+    'trusted_resolvers': OptionMeta('path', 'Trusted resolver list'),
+    'trusted_only': OptionMeta('bool', 'Use explicitly trusted resolvers only'),
+    'ports': OptionMeta('str', 'TCP ports (80,443,8000-8010)'),
+    'fingerprints': OptionMeta('path', 'Local Subzy fingerprint JSON'),
+    'scheme': OptionMeta('choice', 'Protocol', choices=('http', 'https')),
+    'templates': OptionMeta('path', 'Reviewed local Nuclei templates', directory=True),
+    'dmarc_db': OptionMeta('path', 'Local DMARC reverse-lookup SQLite database',
+        help='A read-only SQLite file the operator built or supplied; never bundled or fetched by Warden.'),
+    'templates_approved': OptionMeta('bool', 'I reviewed and approve these HTTP-only templates'),
+    'sensitive_approved': OptionMeta('bool', 'Explicitly approve sensitive HTTP paths for this run'),
+    'unsafe_verb_approved': OptionMeta('bool', 'Explicitly approve state-changing HTTP methods'),
+    'verb': OptionMeta('choice', 'HTTP method', choices=('GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE')),
+    'profile': OptionMeta('str', 'HTTP auth profile name', help='An existing unauth, low-priv or role-NAME identity; not a workspace.'),
+    'proxy': OptionMeta('str', 'Upstream proxy URL', help='Optional; metered HTTP traffic still passes through Warden.'),
+    'recursion': OptionMeta('bool', 'FFUF recursive discovery'),
+    'recursion_depth': OptionMeta('int', 'FFUF maximum recursion depth', maximum=5),
+    'recursion_strategy': OptionMeta('choice', 'FFUF recursion strategy', choices=('default', 'greedy')),
+    'depth': OptionMeta('int', 'Crawl depth', maximum=5),
+    'js_crawl': OptionMeta('bool', 'Parse JavaScript endpoints during crawling'),
+    'severity': OptionMeta('str', 'Nuclei severities (comma-separated)'),
+    'tags': OptionMeta('str', 'Nuclei tags (comma-separated)'),
+    'scan_type': OptionMeta('choice', 'Nmap TCP scan type', choices=('connect', 'syn'), help='SYN scans need raw-socket privileges and may be unreliable on WSL loopback.'),
+    'timing': OptionMeta('int', 'Nmap timing template (0–4)', minimum=0, maximum=4),
+    'haddix_preset': OptionMeta('bool', 'Haddix wide-probe preset',
+        help='HTTPX: adds status, title, content length, server, ASN, redirect location, all-IP probing and common alternate web ports.'),
+    'body_hash': OptionMeta('bool', 'Record SHA-256 body hash',
+        help='HTTPX: adds -hash sha256; continuous diff can then detect a changed body at the same URL.'),
+    'screenshot': OptionMeta('bool', 'Capture headless screenshots',
+        help='HTTPX: adds -ss and saves screenshots for the authenticated Results gallery; requires Chrome/Chromium.'),
+}
+
+
+def metadata_error(meta) -> str:
+    if not isinstance(meta, OptionMeta) or meta.kind not in {'int', 'bool', 'choice', 'str', 'path'}:
+        return 'option metadata must be OptionMeta with a supported kind'
+    if (not isinstance(meta.label, str) or not 1 <= len(meta.label) <= 120
+            or any(ord(c) < 32 or ord(c) == 127 for c in meta.label)):
+        return 'option label must be short text'
+    if type(meta.minimum) is not int or type(meta.maximum) is not int or meta.minimum > meta.maximum:
+        return 'invalid option bounds'
+    if type(meta.required) is not bool or type(meta.directory) is not bool:
+        return 'option required/directory switches must be booleans'
+    if not isinstance(meta.help, str) or len(meta.help) > 1000:
+        return 'option help must be short text'
+    if (not isinstance(meta.choices, tuple) or len(meta.choices) > 100 or
+            any(not isinstance(c, str) or not 1 <= len(c) <= 128
+                or any(ord(char) < 32 or ord(char) == 127 for char in c) for c in meta.choices)
+            or meta.kind == 'choice' and not meta.choices):
+        return 'choice metadata needs bounded text choices'
+    return ''

@@ -1,0 +1,133 @@
+"""Failure taxonomy: turn a dead tool into a cause and a remediation.
+
+The classification order matters. A missing binary that also printed
+"connection refused" is a missing binary, not a network fault, so the checks
+run from most specific to most general. Every entry is re-checkable: the cause
+comes from the captured stderr tail and return code, never from a narrative.
+"""
+
+from __future__ import annotations
+
+import re
+
+# A bare "403" substring is not evidence of a WAF: it appears in printed URLs,
+# ports and paths. Only a status code in a response-shaped context counts.
+STATUS = re.compile(    r"(?:http/\d(?:\.\d)?\s+|\bstatus(?:[_ ]?code)?\s*[:=]?\s*|\bcode\s*[:=]\s*|"
+    r"\breturned\s+|^\s*)(\d{3})\b", re.IGNORECASE | re.MULTILINE)
+WAF_WORDS = ("cloudflare", "akamai", "incapsula", "imperva", "sucuri",
+             "waf block", "web application firewall")
+AUTH_WORDS = ("unauthorized", "api key", "invalid token", "auth failure",
+              "authentication failed", "not logged in")
+NETWORK_WORDS = ("timed out", "connection refused", "network unreachable",
+                 "nxdomain", "no such host", "temporary failure in name resolution",
+                 "connection reset by peer")
+RESOURCE_WORDS = ("out of memory", "cannot allocate memory",
+                  "resource temporarily unavailable", "too many open files")
+BAD_INPUT_WORDS = ("invalid input", "invalid target", "invalid wordlist",
+                   "unsupported option")
+
+# Per-tool signatures. Generic words are ambiguous across tools - "invalid" is
+# printed by successful runs - so a signature is only added here from output this
+# build actually produced, and it wins over the generic vocabulary below.
+SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "ctfr": ((re.compile(r"^\[x\]\s+information not available", re.IGNORECASE | re.MULTILINE), "network"),),
+    "kiterunner": ((re.compile(r"failed to decode kite file", re.IGNORECASE), "bad_input"),),
+    "sqlmap": ((re.compile(r"unable to connect to the target url", re.IGNORECASE), "network"),
+               (re.compile(r"target url is not reachable", re.IGNORECASE), "network")),
+    "testssl": ((re.compile(r"engine problem|openssl (?:is )?not (?:installed|found)",
+                            re.IGNORECASE), "missing"),),
+    "nuclei": ((re.compile(r"could not load templates", re.IGNORECASE), "bad_input"),),
+    "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
+}
+
+REMEDIATIONS = {
+    "missing": "Install or repair the executable, then run fix",
+    "rate_limit": "Lower the rate and retry after backoff",
+    "waf": "Review WAF policy, lower the rate or configure an approved proxy",
+    "network": "Check DNS or connectivity, then retry",
+    "stall": "Increase the stall interval or inspect the target/tool",
+    "auth": "Refresh the required API key or session before retrying",
+    "bad_input": "Correct the target, wordlist or tool option before retrying",
+    "resource": "Reduce parallel jobs and tool threads before retrying",
+    "crash": "Inspect stderr and tool version before retrying",
+    "timeout": "Increase the job timeout or reduce work per job",
+    "runner": "Inspect runner error and retry after correction",
+}
+
+
+def tail_of(stderr) -> str:
+    return "\n".join(stderr).lower()
+
+
+def statuses(tail: str) -> set[int]:
+    return {int(match) for match in STATUS.findall(tail)}
+
+
+def has(tail: str, words) -> bool:
+    return any(word in tail for word in words)
+
+
+def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
+    """Human-readable diagnosis recorded on the job and printed by ``why``."""
+    tail = tail_of(stderr)
+    codes = statuses(tail)
+    if tool == "ctfr" and signature(tail, tool) == "network":
+        return "Certificate Transparency provider did not return usable data"
+    if "stalled" in tail:
+        return "stalled with no output"
+    if "wall clock timeout" in tail:
+        return "wall clock timeout"
+    if 429 in codes or "rate limit" in tail:
+        return "rate limited; reduce rate and retry"
+    if 403 in codes or has(tail, WAF_WORDS):
+        return "WAF or forbidden response; review access policy and rate"
+    if 401 in codes or has(tail, AUTH_WORDS):
+        return "authentication or API key failure"
+    if has(tail, NETWORK_WORDS):
+        return "network failure"
+    return f"tool exited with code {returncode}"
+
+
+def signature(tail: str, tool: str | None) -> str:
+    """The tool's own failure signature, when one matches its captured stderr."""
+    for pattern, cause in SIGNATURES.get(tool or "", ()):
+        if pattern.search(tail):
+            return cause
+    return ""
+
+
+def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
+    """Map a failure onto one cause in :data:`REMEDIATIONS`.
+
+    A known per-tool signature is decided first: it is the most specific evidence
+    available and cannot be confused with prose that mentions a status code.
+    """
+    tail = tail_of(stderr)
+    codes = statuses(tail)
+    known = signature(tail, tool)
+    if known:
+        return known
+    if (returncode == 127 or "command not found" in tail or "no such file or directory" in tail
+            or "modulenotfounderror:" in tail or "importerror:" in tail):
+        return "missing"
+    if 429 in codes or "rate limit" in tail:
+        return "rate_limit"
+    if 403 in codes or has(tail, WAF_WORDS):
+        return "waf"
+    if has(tail, NETWORK_WORDS):
+        return "network"
+    if "stalled" in tail:
+        return "stall"
+    if "wall clock timeout" in tail:
+        return "timeout"
+    if 401 in codes or has(tail, AUTH_WORDS):
+        return "auth"
+    if has(tail, RESOURCE_WORDS):
+        return "resource"
+    if has(tail, BAD_INPUT_WORDS):
+        return "bad_input"
+    return "crash"
+
+
+__all__ = ["REMEDIATIONS", "SIGNATURES", "classify", "diagnose", "signature",
+           "statuses", "tail_of"]

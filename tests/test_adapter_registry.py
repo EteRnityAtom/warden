@@ -1,0 +1,162 @@
+"""Adapter registry contracts: no tool is invoked by these checks."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from warden.adapters import registry
+from warden.adapters.base import Adapter
+from warden.adapters.recon import masscan_line, nmap_line, rustscan_line
+from warden.adapters.spec import ToolSpec
+from warden.core import TOOLS, Rejected
+
+
+class RegistryTests(unittest.TestCase):
+    def test_every_adapter_satisfies_the_four_method_contract(self):
+        self.assertGreaterEqual(len(registry.names()), 40)
+        for name in registry.names():
+            adapter = registry.get(name)
+            self.assertIsInstance(adapter, Adapter)
+            for method in ("build_cmd", "parse_line", "progress", "smoke_test"):
+                self.assertTrue(callable(getattr(adapter, method)), f"{name}.{method}")
+
+    def test_registry_names_are_runnable_tools(self):
+        self.assertEqual(set(registry.names()), TOOLS)
+        self.assertEqual(len(set(registry.names())), len(registry.names()))
+
+    def test_spec_categories_come_from_the_reviewed_catalog(self):
+        self.assertEqual(registry.get("sstimap").spec.category, "candidate-testing")
+        self.assertEqual(registry.get("deep-crawler").spec.category, "asset-discovery")
+
+    def test_no_adapter_spec_duplicates_a_phase_one_proof_adapter(self):
+        overlap = set(registry.SPEC_BY_NAME) & {"subfinder", "httpx", "ffuf", "nuclei", "katana"}
+        self.assertEqual(overlap, set())
+
+    def test_http_tools_are_flagged_for_the_sensitive_endpoint_guard(self):
+        http = registry.http_tools()
+        for name in ("feroxbuster", "gobuster", "dalfox", "sqlmap", "hakrawler"):
+            self.assertIn(name, http)
+        for name in ("amass", "dnsgen", "masscan"):
+            self.assertNotIn(name, http)
+
+    def test_stdin_tools_declare_their_input_mode(self):
+        stdin = registry.stdin_tools()
+        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "waybackurls"})
+
+    def test_spec_adapter_rejects_unknown_options(self):
+        spec = ToolSpec("demo", "demo", lambda t, o, r: ["demo"], lambda line: None)
+        from warden.adapters.spec import SpecAdapter
+
+        adapter = SpecAdapter(spec)
+        with self.assertRaises(Rejected):
+            adapter.build_cmd("example.com", {"nonsense": 1}, 5)
+        self.assertEqual(adapter.build_cmd("example.com", {"rate": 1, "timeout": 30}, 5), ["demo"])
+        self.assertIsNone(adapter.parse_line("anything"))
+        self.assertIsNone(adapter.progress("anything"))
+
+    def test_wordlist_and_resolvers_are_required_before_launch(self):
+        with self.assertRaises(Rejected):
+            registry.get("puredns").build_cmd("example.com", {}, 5)
+        with self.assertRaises(Rejected):
+            registry.get("shuffledns").build_cmd("example.com", {}, 5)
+        with self.assertRaises(Rejected):
+            registry.get("feroxbuster").build_cmd("https://example.com", {}, 5)
+
+    def test_http_adapters_require_a_url_and_dns_adapters_require_a_bare_host(self):
+        with self.assertRaises(Rejected):
+            registry.get("gobuster").build_cmd("example.com", {"wordlist": "x"}, 5)
+        with self.assertRaises(Rejected):
+            registry.get("amass").build_cmd("https://example.com/path", {}, 5)
+
+    def test_parsers_extract_only_real_candidates(self):
+        self.assertEqual(registry.get("tlsx").parse_line(
+            '{"host":"a.example.com","subject_an":["a.example.com"]}').value, "a.example.com")
+        self.assertIsNone(registry.get("tlsx").parse_line("not json"))
+        self.assertEqual(registry.get("gospider").parse_line(
+            "[url] - [200] - https://a.example.com/x").value, "https://a.example.com/x")
+        self.assertIsNone(registry.get("gospider").parse_line("[info] no url here"))
+        self.assertEqual(registry.get("x8").parse_line(
+            "http://a.example.com/search?q=1").value, "http://a.example.com/search?q=1")
+        self.assertIsNone(registry.get("x8").parse_line(
+            "GET http://a.example.com/search?q=1&%s (200) [12] {0}"))
+
+    def test_service_parsers_build_host_port_values(self):
+        self.assertEqual(masscan_line(
+            "Discovered open port 443/tcp on 192.0.2.4").value, "192.0.2.4:443")
+        self.assertEqual(nmap_line(
+            "Host: 192.0.2.4 (demo)\tPorts: 80/open/tcp//http///").value, "192.0.2.4:80")
+        self.assertEqual(rustscan_line("192.0.2.4 -> [80,443]").value, "192.0.2.4:80")
+        self.assertIsNone(masscan_line("nothing open"))
+        self.assertIsNone(nmap_line("Host: 192.0.2.4 (demo)\tPorts: closed"))
+        self.assertIsNone(rustscan_line("no ports"))
+
+    def test_progress_is_parsed_only_when_the_tool_reports_it(self):
+        progress = registry.get("gobuster").progress("Progress: 12 / 40")
+        self.assertEqual((progress.current, progress.total), (12, 40))
+        self.assertIsNone(registry.get("gobuster").progress("Progress: 41 / 40"))
+        self.assertIsNone(registry.get("amass").progress("Progress: 1 / 2"))
+
+    def test_compatibility_stays_unverified_until_a_smoke_result_is_recorded(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v1"})):
+            path = Path(directory) / "smoke.json"
+            rows = {row["name"]: row for row in registry.compatibility(path)}
+            self.assertEqual(rows["amass"]["compatibility"], "unverified")
+            registry.record_smoke(path, [{"tool": "amass", "compatible": True, "expected_kind": "asset",
+                                          "state": "succeeded",
+                                          "produced_expected_output": True}])
+            rows = {row["name"]: row for row in registry.compatibility(path)}
+            self.assertEqual(rows["amass"]["compatibility"], "verified")
+            with patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v2"}):
+                stale = {row["name"]: row for row in registry.compatibility(path)}
+                self.assertEqual(stale["amass"]["compatibility"], "unverified")
+            self.assertEqual(rows["sqlmap"]["compatibility"], "unverified")
+            registry.record_smoke(path, [{"tool": "sqlmap", "compatible": False,
+                                          "state": "failed",
+                                          "produced_expected_output": False}])
+            rows = {row["name"]: row for row in registry.compatibility(path)}
+            self.assertEqual(rows["sqlmap"]["compatibility"], "unverified")
+
+    def test_spec_catalogue_is_json_ready(self):
+        rows = registry.specs()
+        self.assertEqual(len(rows), len(registry.SPEC_BY_NAME))
+        self.assertTrue(all(set(row) == {"name", "binary", "stdin", "http", "options", "notes", "launchable", "blocked_reason"}
+                            for row in rows))
+
+    def test_legacy_parsers_are_exposed_without_replacing_service_attribution(self):
+        for tool, line, value in (
+                ("assetfinder", "api.example.com", "api.example.com"),
+                ("waybackurls", "https://example.com/public", "https://example.com/public"),
+                ("dnsx", '{"host":"example.com","a":["192.0.2.1"]}', "example.com"),
+                ("gau", '{"url":"https://example.com/public"}', "https://example.com/public"),
+                ("whatweb", "https://example.com [200 OK]", "https://example.com"),
+                ("naabu", '{"host":"example.com","port":443}', "example.com:443")):
+            self.assertEqual(registry.get(tool).parse_line(line).value, value)
+        from warden.core import Controller, Job, Scope
+        controller = Controller(Scope(["example.com"]), True)
+        job = Job("job", "naabu", "example.com", [], resolved_ips=frozenset({"192.0.2.1"}))
+        controller._candidate(job, '{"host":"example.com","ip":"192.0.2.2","port":443}')
+        self.assertEqual(job.candidates, 0)
+        self.assertEqual(job.dropped, 1)
+
+    def test_changed_execution_fingerprint_cannot_be_recorded_as_a_pass(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("warden.adapters.registry._fingerprint", return_value={"code_sha256": "new"})):
+            path = Path(directory) / "smoke.json"
+            result = {"tool": "amass", "compatible": True, "state": "succeeded",
+                      "produced_expected_output": True, "expected_kind": "asset",
+                      "execution_fingerprint": {"code_sha256": "old"}}
+            registry.record_smoke(path, [result])
+            self.assertFalse(registry.smoke_results(path)["amass"]["compatible"])
+
+    def test_process_with_stale_loaded_source_cannot_attest_to_new_disk_code(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("warden.adapters.registry.shutil.which", return_value=str(Path(directory) / "tool")),
+              patch("warden.adapters.registry._LOADED_PACKAGE_SHA256", "stale-code")):
+            (Path(directory) / "tool").write_bytes(b"fixture executable")
+            self.assertIsNone(registry._fingerprint("subfinder"))
+
+
+if __name__ == "__main__":
+    unittest.main()

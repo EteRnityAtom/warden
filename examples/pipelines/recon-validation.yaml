@@ -1,0 +1,87 @@
+# Explicit discovery -> URL triage -> validation workflow.
+# Preview first; replace the target and caps for the engagement. Nothing here
+# confirms a finding: candidate-verify is still a manual step.
+version: 1
+name: lab-recon-validation
+target: lab.example
+max_targets: 500
+max_jobs: 80
+timeout: 3600
+nodes:
+  - id: subdomains
+    tool: subfinder
+    input: target
+    output: asset
+
+  - id: passive-urls
+    tool: gau
+    input:
+      from: [subdomains]
+      kind: asset
+      transform: host
+    on_upstream_failure: skip
+    output: endpoint
+
+  - id: crawl
+    tool: katana
+    input:
+      from: [subdomains]
+      kind: asset
+      transform: url
+    on_upstream_failure: skip
+    output: endpoint
+    options:
+      disable_unique_filter: true
+      native_args: -d 2
+
+  # One request per distinct path for parameter discovery. Local transform.
+  - id: triage-endpoints
+    tool: url-triage
+    input:
+      from: [passive-urls, crawl]
+      kind: endpoint
+    output: endpoint
+    max_targets: 30
+    options:
+      unique: endpoint
+
+  # Active discovery of undocumented parameters on a bounded endpoint set.
+  - id: params
+    tool: arjun
+    input:
+      from: [triage-endpoints]
+      kind: endpoint
+    on_upstream_failure: skip
+    output: endpoint
+    max_targets: 10
+
+  # Local transform only: normalise/dedupe and keep one URL per parameter
+  # signature. It sends no traffic and creates no candidate by itself.
+  - id: triage
+    tool: url-triage
+    input:
+      from: [passive-urls, crawl, params]
+      kind: endpoint
+    output: endpoint
+    max_targets: 50
+    options:
+      unique: param
+      params_only: true
+
+  - id: xss
+    tool: dalfox
+    input:
+      from: [triage]
+      kind: endpoint
+    on_upstream_failure: skip
+    output: finding_candidate
+    max_targets: 10
+
+  - id: sqli
+    tool: sqlmap
+    input:
+      from: [triage]
+      kind: endpoint
+    on_upstream_failure: skip
+    output: finding_candidate
+    max_targets: 5

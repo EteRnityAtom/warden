@@ -1,0 +1,23 @@
+version: 1
+name: local-web
+target: http://127.0.0.1:8000/
+max_targets: 10
+max_jobs: 20
+timeout: 120
+nodes:
+  - id: web-probe
+    tool: httpx
+    input: target
+    output: endpoint
+    options:
+      native_args: -title -sc
+  - id: crawl
+    tool: katana
+    input:
+      from: [web-probe]
+      kind: endpoint
+      transform: url
+    on_upstream_failure: skip
+    output: endpoint
+    options:
+      depth: 2

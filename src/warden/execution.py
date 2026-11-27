@@ -1,0 +1,102 @@
+"""Native argv handling. Tool syntax belongs to the selected executable."""
+
+import shlex
+
+
+def raw_arguments(value):
+    from .core import Rejected
+
+    try:
+        values = shlex.split(value) if isinstance(value, str) else list(value)
+    except (TypeError, ValueError) as error:
+        raise Rejected('Native arguments need balanced quotes or a JSON array') from error
+    if (len(values) > 2048 or any(not isinstance(item, str) or '\x00' in item for item in values)
+            or sum(len(item) for item in values) > 131072):
+        raise Rejected('Native argv exceeds the IPC argument bounds or contains a NUL byte')
+    return values
+
+
+def expand_native(tool, options):
+    from .adapters.native_args import BASE, expand
+    from .core import Rejected
+
+    if not isinstance(options, dict):
+        raise Rejected('options must be an object')
+    from .adapters.registry import get
+
+    adapter = get(tool)
+    if hasattr(adapter, 'definition'):
+        result = dict(options)
+        extra = raw_arguments(result.pop('native_args', result.get('native_extra', [])))
+        controls = {option['flag']: (key, option) for key, option in adapter.definition['options'].items()}
+        for index, token in enumerate(extra):
+            flag, equal, inline = token.partition('=')
+            if flag in controls:
+                key, option = controls[flag]
+                value = True if option.get('type') == 'bool' else inline if equal else extra[index + 1] if index + 1 < len(extra) else ''
+                if option.get('type') == 'int':
+                    try:
+                        value = int(value)
+                    except (ValueError, TypeError):
+                        pass
+                result.setdefault(key, value)
+        if extra:
+            result['native_extra'] = extra
+        return result
+    try:
+        return expand(tool, options)
+    except Rejected:
+        if 'native_args' not in options:
+            raise
+    result = dict(options)
+    extra = raw_arguments(result.pop('native_args'))
+    result['native_extra'] = extra
+    # Keep required file controls usable when an otherwise unfamiliar switch is
+    # present. The complete original argv still reaches the native parser.
+    files = {'wordlist', 'templates', 'resolvers', 'trusted_resolvers', 'fuzz_url', 'request_body', 'verb'}
+    for index, token in enumerate(extra):
+        flag, equals, inline = token.partition('=')
+        key = BASE.get(tool, {}).get(flag)
+        if key in files:
+            value = inline if equals else extra[index + 1] if index + 1 < len(extra) else ''
+            if key == 'wordlist' and ':' in value:
+                from pathlib import Path
+
+                path, _colon, _keyword = value.rpartition(':')
+                if Path(path).is_file():
+                    value = path
+            result.setdefault(key, value)
+    return result
+
+
+POSITIONAL = {'assetfinder', 'gau', 'whatweb', 'nmap', 'rustscan', 'sslscan', 'testssl', 'cero'}
+
+
+def compose(tool, command, extra, target, keep_rate=True):
+    from .adapters.native_args import PINNED, bindings
+
+    rules = bindings(tool)
+    flags = {item.partition('=')[0] for item in extra if item.startswith('-')}
+    overridden = {rules[flag][0] for flag in flags if flag in rules}
+    removals = set(flags)
+    removals.update(flag for flag, binding in rules.items() if binding[0] in overridden)
+    if not keep_rate:
+        removals.update(flag for flag, binding in rules.items() if binding[0] == 'rate')
+        if tool == 'nomore403':
+            removals.update({'--delay', '--rate-limit'})
+    booleans = set(PINNED.get(tool, ())) | {flag for flag, binding in rules.items() if binding[1].meta.kind == 'bool'}
+    output, index = [command[0]], 1
+    while index < len(command):
+        token = command[index]
+        flag = token.partition('=')[0]
+        if flag in removals:
+            index += 1
+            if ('=' not in token and flag not in booleans and index < len(command)
+                    and not command[index].startswith('-')):
+                index += 1
+            continue
+        output.append(token)
+        index += 1
+    position = output.index(target) if tool in POSITIONAL and target in output else len(output)
+    output[position:position] = extra
+    return output

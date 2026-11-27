@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "selected-url-discovery",
+  "target": "lab.example",
+  "max_targets": 100,
+  "max_jobs": 300,
+  "timeout": 3600,
+  "params_only": true,
+  "nodes": [
+    {"id": "discover", "tool": "subfinder", "output": "asset"},
+    {"id": "crawl", "tool": "katana", "input": {
+      "from": ["discover"], "kind": "asset", "transform": "url", "include_target": true
+    }, "options": {"depth": 2}, "output": "endpoint"}
+  ]
+}

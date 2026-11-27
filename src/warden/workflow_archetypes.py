@@ -1,0 +1,467 @@
+"""Curated, reviewable workflow archetypes for profile-scoped operation.
+
+An archetype is deliberately only data: the web builder loads its pipeline
+nodes, the operator reviews and edits them, and the existing preset store
+validates and persists the result.  No archetype launches work by itself.
+
+The four shapes match the operator workflow this project is built around:
+
+* ``haddix-deep-recon``: the broad Haddix-style discovery baseline, followed
+  by parameter-bucket triage and the matching validation playbooks.
+* ``haddix-app-deep-dive``: the deep-application half of the same methodology
+  for one authorized app: HTTP/technology/JS/GraphQL/content/parameter mapping
+  followed by bounded validation.
+* ``quick-urls-inject``: a deliberately small URL/parameter chain for a
+  profile that wants only archive URLs, crawling, JavaScript discovery and
+  injection checks.
+* ``continuous-asset-monitor``: a recon subset intended for the daemon's
+  recurring pipeline scheduler, with no automatic exploitation.
+
+Directory and ASN discovery use Warden's existing local adapters. The bundled
+``@quick-hits`` wordlist keeps the default recon templates runnable without a
+SecLists checkout; a SecLists name such as ``@common`` may be selected in the
+builder when that larger list is installed. The readiness/preview path reports
+a missing wordlist instead of silently skipping the stage.
+"""
+
+from __future__ import annotations
+
+import copy
+
+ARCHETYPE_IDS = frozenset({"haddix-deep-recon", "haddix-app-deep-dive",
+                           "quick-urls-inject", "continuous-asset-monitor"})
+MODES = frozenset({"oneshot", "continuous"})
+
+# Bucket names shared with triage.py.  Keeping the map here makes the
+# generated DAG auditable without importing the network layer.
+PLAYBOOKS = {
+    "xss": ("dalfox",),
+    "sqli": ("sqlmap", "ghauri"),
+    "ssti": ("sstimap",),
+    "cmdi": ("commix",),
+    "ssrf": (),
+    "redirect": (),
+    "traversal": (),
+    "xxe": (),
+    "crlf": ("crlfuzz",),
+    "nosql": (),
+    "idor": (),
+    "generic": (),
+}
+
+# The regular validation handoffs. Manual buckets are created as local
+# url-triage stages with no validator, so operators can review them without a
+# false claim that Warden has an automatic IDOR/SSRF/redirect scanner.
+_HANDOFFS = (
+    ("sqli", "sqlmap", 5),
+    ("xss", "dalfox", 20),
+    ("ssti", "sstimap", 5),
+    ("cmdi", "commix", 5),
+    ("crlf", "crlfuzz", 10),
+    ("traversal", None, 50),
+    ("xxe", None, 50),
+    ("nosql", None, 50),
+    ("idor", None, 50),
+    ("ssrf", None, 50),
+    ("redirect", None, 50),
+    ("generic", None, 50),
+)
+
+
+def _handoff_nodes(source="triage"):
+    nodes = []
+    for bucket, tool, cap in _HANDOFFS:
+        bucket_id = "bucket-" + bucket
+        nodes.append(_bucket_node(bucket_id, bucket, source))
+        if tool is not None:
+            nodes.append(_validation_node(bucket, tool, bucket_id, max_targets=cap))
+    return nodes
+
+
+def _node(identity, tool, input_value="target", *, output=None, options=None,
+          max_targets=None, on_upstream_failure=None):
+    value = {"id": identity, "tool": tool, "input": input_value}
+    if output is not None:
+        value["output"] = output
+    if options:
+        value["options"] = options
+    if max_targets is not None:
+        value["max_targets"] = max_targets
+    if on_upstream_failure is not None:
+        value["on_upstream_failure"] = on_upstream_failure
+    return value
+
+
+def _from(*identities, kind=None, transform=None, params_only=False, include_target=False):
+    value = {"from": list(identities)}
+    if kind:
+        value["kind"] = kind
+    if transform:
+        value["transform"] = transform
+    if params_only:
+        value["params_only"] = True
+    if include_target:
+        value["include_target"] = True
+    return value
+
+
+def _bucket_node(identity, bucket, source, *, max_targets=50):
+    """Create a local bucket filter over the shared parameter triage."""
+    return _node(identity, "url-triage", _from(source, kind="endpoint"),
+                 output="endpoint", max_targets=max_targets,
+                 options={"unique": "param", "params_only": True, "bucket": bucket})
+
+
+def _validation_node(identity, tool, source, *, max_targets=5):
+    # on_upstream_failure=skip keeps an empty bucket from turning the whole run
+    # into a failure; the triage node itself still records its counts.
+    return _node(identity, tool, _from(source, kind="endpoint", params_only=True),
+                 output="finding_candidate", max_targets=max_targets,
+                 on_upstream_failure="skip")
+
+
+def _unbounded(nodes):
+    """Ship archetypes without per-stage caps; the builder can add them back."""
+    return [{key: value for key, value in node.items() if key != "max_targets"}
+            for node in nodes]
+
+
+def _deep_recon_nodes():
+    nodes = [
+        _node("asn", "asnmap", output="asset", max_targets=1),
+        _node("subdomains", "subfinder", output="asset"),
+        _node("amass", "amass", output="asset"),
+        _node("assetfinder", "assetfinder", output="asset"),
+        _node("permutations", "alterx",
+              _from("subdomains", "amass", "assetfinder", kind="asset", transform="host"),
+              output="asset", max_targets=50, on_upstream_failure="skip"),
+        _node("dns", "dnsx",
+              _from("subdomains", "amass", "assetfinder", "permutations", kind="asset"),
+              output="asset"),
+        _node("ports", "naabu", _from("dns", kind="asset"), output="service",
+              options={"ports": "80,443,8000-8100"}, max_targets=20),
+        _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
+              max_targets=100, options={"haddix_preset": True, "body_hash": True}),
+        _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
+              output="asset", max_targets=50),
+        _node("passive", "gau", _from("subdomains", "amass", "assetfinder", "permutations",
+              kind="asset", transform="host"),
+              output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
+        _node("wayback", "waybackurls", _from("subdomains", "amass", "assetfinder", "permutations",
+              kind="asset", transform="host"),
+              output="endpoint", max_targets=100),
+        _node("urlfinder", "urlfinder", _from("subdomains", "amass", "assetfinder",
+              kind="asset", transform="host"), output="endpoint", max_targets=100,
+              on_upstream_failure="skip"),
+        _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=100,
+              options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
+        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+              options={"max_urls": 2000, "max_runtime": 10}),
+        _node("scripts", "subjs",
+              _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+        _node("jslinks", "linkfinder",
+              _from("scripts", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+        _node("secrets", "secretfinder",
+              _from("scripts", kind="endpoint", transform="url"),
+              output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
+        _node("tech", "whatweb",
+              _from("passive", "crawl", "deepjs", "scripts", "jslinks",
+                    kind="endpoint", transform="url"),
+              output="endpoint", max_targets=50),
+        _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+        _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+        _node("dirs", "dirsearch", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=20,
+              options={"wordlist": "@quick-hits", "threads": 2}),
+        _node("endpoints", "url-triage",
+              _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
+                    "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
+              output="endpoint", max_targets=200, options={"unique": "endpoint"}),
+        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=20),
+        _node("triage", "url-triage",
+              _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
+                    "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),
+              output="endpoint", max_targets=200,
+              options={"unique": "param", "params_only": True}),
+    ]
+    return _unbounded(nodes + _handoff_nodes())
+
+
+def _quick_nodes():
+    nodes = [
+        _node("gau", "gau", output="endpoint", max_targets=100,
+              options={"providers": "wayback,commoncrawl,otx,urlscan"}),
+        _node("katana", "katana", output="endpoint", max_targets=100),
+        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+              options={"max_urls": 1500, "max_runtime": 5}),
+        _node("tech", "whatweb", _from("gau", "katana", "deepjs", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=30),
+        _node("endpoints", "url-triage", _from("gau", "katana", "deepjs", "tech", kind="endpoint"),
+              output="endpoint", max_targets=100, options={"unique": "endpoint"}),
+        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=20),
+        _node("triage", "url-triage",
+              _from("gau", "katana", "deepjs", "tech", "params", kind="endpoint"),
+              output="endpoint", max_targets=100,
+              options={"unique": "param", "params_only": True}),
+    ]
+    return _unbounded(nodes + _handoff_nodes())
+
+
+def _app_deep_nodes():
+    """One application, not a whole apex: map the app, then validate it."""
+    nodes = [
+        _node("probe", "httpx", output="endpoint", max_targets=5,
+              options={"haddix_preset": True, "body_hash": True}),
+        _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
+              output="asset", max_targets=5, on_upstream_failure="skip"),
+        _node("tech", "whatweb", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+        _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=5, on_upstream_failure="skip"),
+        _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=5, on_upstream_failure="skip"),
+        _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=100,
+              options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
+        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+              options={"max_urls": 2000, "max_runtime": 10}),
+        _node("scripts", "subjs",
+              _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+        _node("jslinks", "linkfinder",
+              _from("scripts", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+        _node("secrets", "secretfinder",
+              _from("scripts", kind="endpoint", transform="url"),
+              output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
+        _node("dirs", "dirsearch", _from("probe", "crawl", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=20,
+              options={"wordlist": "@quick-hits", "threads": 2}),
+        _node("endpoints", "url-triage",
+              _from("probe", "tech", "waf", "graphql", "crawl", "deepjs",
+                    "scripts", "jslinks", "dirs", kind="endpoint"),
+              output="endpoint", max_targets=200, options={"unique": "endpoint"}),
+        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=20),
+        _node("triage", "url-triage",
+              _from("probe", "tech", "waf", "graphql", "crawl", "deepjs", "scripts",
+                    "jslinks", "dirs", "params", kind="endpoint"),
+              output="endpoint", max_targets=200,
+              options={"unique": "param", "params_only": True}),
+    ]
+    return _unbounded(nodes + _handoff_nodes())
+
+
+def _continuous_nodes():
+    nodes = [
+        _node("asn", "asnmap", output="asset", max_targets=1),
+        _node("subdomains", "subfinder", output="asset"),
+        _node("dns", "dnsx", _from("subdomains", kind="asset"), output="asset"),
+        # The seed is always probed: a single-host target has no subdomains,
+        # so a dns-only handoff used to leave probe, katana and tech empty.
+        _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
+              output="endpoint", max_targets=100,
+              options={"haddix_preset": True, "body_hash": True}),
+        _node("passive", "gau", _from("dns", kind="asset", transform="host"),
+              output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
+        _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=100),
+        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+              options={"max_urls": 1500, "max_runtime": 5}),
+        _node("tech", "whatweb",
+              _from("passive", "crawl", "deepjs", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=30),
+        _node("triage", "url-triage",
+              _from("passive", "crawl", "deepjs", "tech", kind="endpoint"),
+              output="endpoint", max_targets=100,
+              options={"unique": "param", "params_only": True}),
+        _bucket_node("bucket-idor", "idor", "triage", max_targets=50),
+    ]
+    return _unbounded(nodes)
+
+
+_ARCHETYPES = (
+    {
+        "id": "haddix-deep-recon",
+        "name": "Haddix Deep Recon -> Exploit",
+        "mode": "oneshot",
+        "interval": 86400,
+        "description": (
+            "Broad discovery baseline: ASN/CIDR, subdomains, DNS, ports, TLS/CT, "
+            "HTTP fingerprints, archive URLs, crawl/JS, content discovery, "
+            "parameter discovery, then parameter-bucket validation."
+        ),
+        "phases": (
+            {"id": "seeds", "name": "Seeds, ASN and certificate metadata", "nodes": (
+                "asn", "subdomains", "amass", "assetfinder", "permutations", "dns")},
+            {"id": "surface", "name": "Ports, HTTP, technology and edge", "nodes": (
+                "ports", "probe", "tls", "tech", "waf", "graphql")},
+            {"id": "urls", "name": "Archive, crawl, JavaScript and secrets", "nodes": (
+                "passive", "wayback", "urlfinder", "crawl", "deepjs", "scripts", "jslinks", "secrets")},
+            {"id": "content", "name": "Directory and parameter discovery", "nodes": ("dirs", "endpoints", "params")},
+            {"id": "triage", "name": "Normalise, deduplicate and classify", "nodes": ("triage",)},
+            {"id": "review", "name": "Manual review queues", "nodes": (
+                "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
+                "bucket-ssrf", "bucket-redirect", "bucket-generic")},
+            {"id": "exploit", "name": "Bucket-matched validation", "nodes": (
+                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
+                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+        ),
+        "playbooks": {
+            "xss": ["dalfox"],
+            "sqli": ["sqlmap", "ghauri"],
+            "ssti": ["sstimap"],
+            "cmdi": ["commix"],
+            "crlf": ["crlfuzz"],
+            "ssrf": ["nuclei with reviewed SSRF templates (optional; not enabled by default)"],
+            "redirect": ["nuclei with reviewed redirect templates (optional; not enabled by default)"],
+            "generic": ["nuclei DAST with reviewed templates (optional; not enabled by default)"],
+        },
+        "notes": (
+            ("The default template validates SQLi, XSS, SSTI, command injection and CRLF only. "
+             "SSRF, open redirect and generic Nuclei DAST require an explicitly reviewed local "
+             "template directory and are intentionally not prefilled."),
+            ("Archive, crawl, JavaScript, technology, WAF and GraphQL stages are separate so an "
+             "operator can remove any source that is not authorized or not installed before preview."),
+            "dirsearch uses the bundled @quick-hits wordlist; replace it with @common in the builder if desired.",
+            "Every finding remains a candidate until manual verification.",
+        ),
+        # 0 means unlimited: no total job budget and no stage target truncation.
+        "pipeline": {"version": 1, "name": "haddix-deep-recon", "max_targets": 0,
+                     "max_jobs": 1000, "timeout": 0, "nodes": _deep_recon_nodes()},
+    },
+    {
+        "id": "haddix-app-deep-dive",
+        "name": "Haddix Application Deep Dive",
+        "mode": "oneshot",
+        "interval": 3600,
+        "description": (
+            "The deep half of the Haddix loop for one authorized application: "
+            "HTTP/TLS/technology/WAF/GraphQL mapping, crawl and JavaScript endpoint "
+            "extraction, hidden-parameter discovery, then bounded validation."
+        ),
+        "phases": (
+            {"id": "surface", "name": "HTTP, TLS, technology and edge", "nodes": (
+                "probe", "tls", "tech", "waf", "graphql")},
+            {"id": "routes", "name": "Crawl, JavaScript and secrets", "nodes": (
+                "crawl", "deepjs", "scripts", "jslinks", "secrets")},
+            {"id": "content", "name": "Content and parameter discovery", "nodes": (
+                "dirs", "endpoints", "params")},
+            {"id": "triage", "name": "Normalise and classify", "nodes": ("triage",)},
+            {"id": "review", "name": "Manual application-review queues", "nodes": (
+                "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
+                "bucket-ssrf", "bucket-redirect", "bucket-generic")},
+            {"id": "exploit", "name": "Bounded validation", "nodes": (
+                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
+                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+        ),
+        "playbooks": {
+            "xss": ["dalfox"],
+            "sqli": ["sqlmap", "ghauri"],
+            "ssti": ["sstimap"],
+            "cmdi": ["commix"],
+            "crlf": ["crlfuzz"],
+            "ssrf": ["manual review; add reviewed Nuclei SSRF templates only if approved"],
+            "redirect": ["manual review; add reviewed Nuclei redirect templates only if approved"],
+            "generic": ["manual review; add reviewed Nuclei DAST templates only if approved"],
+            "idor": ["manual two-identity comparison; no automatic IDOR scanner"],
+        },
+        "notes": (
+            ("Use an in-scope application URL and an authorized auth profile. The workflow "
+             "maps the app; it does not authenticate for you or decide that a route is vulnerable."),
+            ("JavaScript stages use subjs, linkfinder and secretfinder. SecretFinder output is a "
+             "finding candidate, not a verified credential or vulnerability."),
+            ("IDOR, SSRF, open redirect and generic buckets are manual queues. Validation "
+             "stages are bounded and still require candidate-verify for any report."),
+            ("Screenshots are opt-in on the HTTPX stage and require a local browser runtime."),
+        ),
+        "pipeline": {"version": 1, "name": "haddix-app-deep-dive", "max_targets": 0,
+                     "max_jobs": 1000, "timeout": 0, "nodes": _app_deep_nodes()},
+    },
+    {
+        "id": "quick-urls-inject",
+        "name": "Quick URLs -> Inject",
+        "mode": "oneshot",
+        "interval": 3600,
+        "description": (
+            "A small, explicit chain for profiles that need only archive URLs, "
+            "crawling, JavaScript discovery, endpoint/parameter sorting and "
+            "matched injection checks."
+        ),
+        "phases": (
+            {"id": "urls", "name": "Archive and crawl", "nodes": ("gau", "katana", "deepjs", "tech")},
+            {"id": "sort", "name": "Sort endpoints and parameters", "nodes": (
+                "endpoints", "params", "triage", "bucket-idor", "bucket-traversal",
+                "bucket-xxe", "bucket-nosql", "bucket-ssrf", "bucket-redirect", "bucket-generic")},
+            {"id": "inject", "name": "Bucket-matched injection checks", "nodes": (
+                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
+                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+        ),
+        "playbooks": {
+            "xss": ["dalfox"],
+            "sqli": ["sqlmap", "ghauri"],
+            "ssti": ["sstimap"],
+            "cmdi": ["commix"],
+            "crlf": ["crlfuzz"],
+            "ssrf": ["nuclei with reviewed SSRF templates (optional; not enabled by default)"],
+            "redirect": ["nuclei with reviewed redirect templates (optional; not enabled by default)"],
+            "generic": ["nuclei DAST with reviewed templates (optional; not enabled by default)"],
+        },
+        "notes": (
+            "No subdomain brute force, ports, ASN or directory enumeration run in this chain.",
+            ("SSRF and open-redirect stages are not prefilled because Warden has no reviewed "
+             "default template bundle for them; add a reviewed Nuclei stage if you have one."),
+        ),
+        "pipeline": {"version": 1, "name": "quick-urls-inject", "max_targets": 0,
+                     "max_jobs": 1000, "timeout": 0, "nodes": _quick_nodes()},
+    },
+    {
+        "id": "continuous-asset-monitor",
+        "name": "Continuous Asset Monitor",
+        "mode": "continuous",
+        "interval": 86400,
+        "description": (
+            "A recon-only workflow designed for the daemon's recurring scheduler. "
+            "Each tick records newly observed assets and emits a set-level diff event; "
+            "it never launches validation automatically."
+        ),
+        "phases": (
+            {"id": "surface", "name": "ASN, subdomains, DNS and HTTP", "nodes": ("asn", "subdomains", "dns", "probe")},
+            {"id": "urls", "name": "Archive, crawl and JavaScript", "nodes": ("passive", "crawl", "deepjs")},
+            {"id": "sort", "name": "Technology and parameter triage", "nodes": ("tech", "triage", "bucket-idor")},
+        ),
+        "playbooks": {},
+        "notes": (
+            ("Use 'Schedule continuous' in the web console; the daemon repeats the workflow "
+             "on the selected interval and attaches last_diff to the schedule view."),
+            ("HTTPX records a SHA-256 body hash and ASN label here, so the same-URL ~changed "
+             "dimension covers JavaScript body drift and network-owner changes; new/removed "
+             "values still cover new subdomains, URLs and CIDR assets."),
+            ("IDOR is a manual two-identity review bucket; no automatic IDOR scanner is claimed."),
+        ),
+        "pipeline": {"version": 1, "name": "continuous-asset-monitor", "max_targets": 0,
+                     "max_jobs": 1000, "timeout": 0, "nodes": _continuous_nodes()},
+    },
+)
+
+
+def list_archetypes() -> list[dict]:
+    """Return deep copies so callers can edit a template without mutating it."""
+    return copy.deepcopy(list(_ARCHETYPES))
+
+
+def get_archetype(identity: str) -> dict:
+    for archetype in list_archetypes():
+        if archetype["id"] == identity:
+            return archetype
+    raise ValueError("unknown workflow archetype")
+
+
+__all__ = ["ARCHETYPE_IDS", "MODES", "PLAYBOOKS", "get_archetype", "list_archetypes"]

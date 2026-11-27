@@ -1,0 +1,354 @@
+import asyncio
+import http.client
+import json
+import socket
+from unittest.mock import patch
+
+import pytest
+
+from warden.adapters.base import ParsedLine
+from warden.core import Controller, Job, Scope
+from warden.daemon import serve
+from warden.web import MAX_BODY, Dashboard
+
+
+def _get(dashboard, path, *, token=None, host=None, method='GET'):
+    connection = http.client.HTTPConnection('127.0.0.1', dashboard.port, timeout=30)
+    headers = {}
+    if token:
+        headers['X-Warden-Token'] = token
+    if host:
+        headers['Host'] = host
+    connection.request(method, path, headers=headers)
+    response = connection.getresponse()
+    body = response.read()
+    cookie = response.getheader('Set-Cookie')
+    connection.close()
+    return response.status, cookie, body
+
+
+def _post(dashboard, payload, *, header=True, cookie=None, origin=None,
+          content_type='application/json', path='/api/action'):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    connection = http.client.HTTPConnection('127.0.0.1', dashboard.port, timeout=60)
+    headers = {'Content-Type': content_type}
+    if header:
+        headers['X-Warden-Token'] = dashboard.token
+    if cookie:
+        headers['Cookie'] = 'warden_token=' + cookie
+    if origin:
+        headers['Origin'] = origin
+    connection.request('POST', path, body=body, headers=headers)
+    response = connection.getresponse()
+    reply = response.read()
+    connection.close()
+    return response.status, reply
+
+
+def _start(tmp_path):
+    scope = tmp_path / 'scope.txt'
+    scope.write_text('lab.invalid\n')
+    socket = tmp_path / 'daemon.sock'
+    dashboard = Dashboard(socket)
+    dashboard.start()
+    return scope, socket, dashboard
+
+
+async def _wait_for_socket(socket):
+    for _ in range(600):
+        if socket.exists():
+            return
+        await asyncio.sleep(.02)
+    raise AssertionError('daemon socket did not appear')
+
+
+def test_dashboard_requires_a_token_and_serves_views(tmp_path):
+    scope, socket, dashboard = _start(tmp_path)
+
+    async def scenario():
+        daemon = asyncio.create_task(serve(socket, scope, True, 2, 5))
+        try:
+            await _wait_for_socket(socket)
+
+            status, _cookie, body = await asyncio.to_thread(_get, dashboard, '/api/status')
+            assert status == 401 and b'token' in body
+
+            status, _cookie, _body = await asyncio.to_thread(
+                _get, dashboard, '/api/status', token='wrong')
+            assert status == 401
+
+            status, _cookie, body = await asyncio.to_thread(
+                _get, dashboard, '/api/status', token=dashboard.token)
+            assert status == 200
+            result = json.loads(body)
+            assert result['protocol']['version'] >= 2 and 'capabilities' in result
+            assert result['capabilities']['tool_write'] is True
+
+            status, _cookie, body = await asyncio.to_thread(
+                _get, dashboard, '/api/status', token=dashboard.token, method='HEAD')
+            assert status == 200 and body == b''
+
+            status, _cookie, body = await asyncio.to_thread(
+                _get, dashboard, '/', token=dashboard.token)
+            assert status == 200 and b'Launch' in body and b'Read-only view' not in body
+
+            status, _cookie, icon = await asyncio.to_thread(
+                _get, dashboard, '/favicon.svg', token=dashboard.token)
+            assert status == 200 and icon.startswith(b'<svg')
+        finally:
+            daemon.cancel()
+            await asyncio.gather(daemon, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        dashboard.stop()
+
+
+def test_dashboard_html_sets_an_httponly_cookie_and_limits_methods(tmp_path):
+    dashboard = Dashboard(tmp_path / 'missing.sock')
+    dashboard.start()
+    try:
+        status, cookie, body = _get(dashboard, '/?token=' + dashboard.token)
+        assert status == 200 and b'Warden console' in body
+        assert cookie and 'HttpOnly' in cookie and 'SameSite=Strict' in cookie
+
+        status, _cookie, _body = _get(dashboard, '/api/jobs?limit=10',
+                                      token=cookie.split(';', 1)[0].split('=', 1)[1])
+        # The daemon is intentionally absent; the dashboard reports the outage.
+        assert status in {200, 503}
+
+        status, _cookie, _body = _get(dashboard, '/', method='POST')
+        assert status == 405
+        status, _cookie, _body = _get(dashboard, '/', method='DELETE')
+        assert status == 405
+        status, _cookie, _body = _get(dashboard, '/api/status', method='POST')
+        assert status == 405
+    finally:
+        dashboard.stop()
+
+
+def test_dashboard_rejects_rebinding_hosts_and_unknown_routes(tmp_path):
+    dashboard = Dashboard(tmp_path / 'missing.sock')
+    dashboard.start()
+    try:
+        status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
+                                      host='attacker.example')
+        assert status == 403
+        status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
+                                      host=f'localhost:{dashboard.port}')
+        assert status in {200, 503}
+        status, _cookie, _body = _get(dashboard, '/api/nope', token=dashboard.token)
+        assert status == 404
+        status, _cookie, _body = _get(dashboard, '/api/candidates?limit=5000',
+                                      token=dashboard.token)
+        assert status == 400
+        status, _cookie, _body = _get(dashboard, '/api/candidates?kind=unknown',
+                                      token=dashboard.token)
+        assert status == 400
+    finally:
+        dashboard.stop()
+
+
+def test_dashboard_action_api_rejects_untrusted_requests(tmp_path):
+    dashboard = Dashboard(tmp_path / 'missing.sock')
+    dashboard.start()
+    try:
+        status, body = _post(dashboard, {'action': 'pause'}, header=False)
+        assert status == 401 and b'token header' in body
+
+        status, body = _post(dashboard, {'action': 'pause'}, header=False, cookie=dashboard.token)
+        assert status == 401
+
+        status, body = _post(dashboard, {'action': 'pause'}, origin='https://attacker.example')
+        assert status == 403 and b'same-origin' in body
+
+        status, body = _post(dashboard, {'action': 'pause'}, content_type='text/plain')
+        assert status == 415
+
+        status, body = _post(dashboard, {'action': 'launch-everything'})
+        assert status == 400 and b'unknown action' in body
+
+        status, body = _post(dashboard, b'[' * 8, path='/api/action')
+        assert status in {400, 413}
+
+        status, body = _post(dashboard, {'action': 'pause', 'pad': 'x' * (MAX_BODY + 24)})
+        assert status == 413 and str(MAX_BODY).encode() in body
+
+        status, body = _post(dashboard, {'action': 'pause'}, path='/api/other')
+        assert status == 405
+    finally:
+        dashboard.stop()
+
+
+def test_dashboard_rejects_without_waiting_for_the_request_body(tmp_path):
+    dashboard = Dashboard(tmp_path / 'missing.sock')
+    dashboard.start()
+    try:
+        with socket.create_connection(('127.0.0.1', dashboard.port), timeout=5) as connection:
+            connection.sendall(
+                f"POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{dashboard.port}\r\n"
+                "Content-Type: application/json\r\nContent-Length: 1000000\r\n\r\n".encode())
+            response = b""
+            while b"\r\n\r\n" not in response:
+                chunk = connection.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        assert b" 401 " in response
+    finally:
+        dashboard.stop()
+
+
+def test_dashboard_rejected_post_closes_the_connection(tmp_path):
+    dashboard = Dashboard(tmp_path / 'missing.sock')
+    dashboard.start()
+    try:
+        cases = [
+            ('POST', '/api/action', {'Content-Type': 'application/json'}, 401),
+            ('POST', '/api/action', {'Content-Type': 'text/plain', 'X-Warden-Token': dashboard.token}, 415),
+            ('POST', '/api/other', {'Content-Type': 'application/json', 'X-Warden-Token': dashboard.token}, 405),
+            ('PUT', '/api/action', {'Content-Type': 'application/json', 'X-Warden-Token': dashboard.token}, 405),
+        ]
+        for method, path, headers, expected in cases:
+            connection = http.client.HTTPConnection('127.0.0.1', dashboard.port, timeout=30)
+            connection.request(method, path, body=json.dumps({'action': 'pause'}).encode(), headers=headers)
+            response = connection.getresponse()
+            assert response.status == expected
+            assert response.getheader('Connection', '').lower() == 'close'
+            assert response.read()
+            connection.close()
+
+        # The rejected socket is closed; a fresh connection still works.
+        status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token)
+        assert status in {200, 503}
+    finally:
+        dashboard.stop()
+
+
+def test_dashboard_refuses_non_loopback_binding():
+    with pytest.raises(ValueError, match='loopback'):
+        Dashboard('unused.sock', '0.0.0.0')
+    with pytest.raises(ValueError, match='port'):
+        Dashboard('unused.sock', '127.0.0.1', 70000)
+
+
+def test_dashboard_actions_reach_the_daemon(tmp_path, monkeypatch):
+    monkeypatch.setattr('warden.custom_tools.directory', lambda: tmp_path / 'custom-tools')
+    scope, socket, dashboard = _start(tmp_path)
+
+    async def scenario():
+        daemon = asyncio.create_task(serve(socket, scope, True, 2, 5))
+        try:
+            await _wait_for_socket(socket)
+
+            # Non-executing preparation returns the daemon's readiness verdict.
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'prepare', 'tool': 'httpx', 'target': 'lab.invalid', 'options': {}})
+            assert status == 200, body
+            prepared = json.loads(body)['result']
+            assert 'valid' in prepared and prepared['tool'] == 'httpx'
+
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'set-parallel', 'value': 2, 'host_parallel': 1})
+            assert status == 200, body
+            assert json.loads(body)['result']['parallel'] == 2
+
+            status, body = await asyncio.to_thread(_post, dashboard, {'action': 'pause'})
+            assert status == 200, body
+            status, body = await asyncio.to_thread(_post, dashboard, {'action': 'resume'})
+            assert status == 200, body
+
+            snapshot = tmp_path / 'state.sqlite'
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'save', 'path': str(snapshot)})
+            assert status == 200, body
+            assert snapshot.exists()
+            assert json.loads(body)['result']['path'] == str(snapshot)
+
+            export = tmp_path / 'candidates.ndjson'
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'export', 'path': str(export), 'format': 'ndjson'})
+            assert status == 200, body
+            assert export.exists()
+
+            definition = {'schema': 1, 'name': 'webprobe', 'executable': 'echo',
+                          'args': ['{target}'], 'input': {'kind': 'url', 'mode': 'argument'},
+                          'output': {'format': 'lines', 'kind': 'auto', 'source': 'stdout'}}
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'custom-tool-save', 'definition': definition})
+            assert status == 200, body
+            saved = json.loads(body)['result']
+            assert (tmp_path / 'custom-tools' / 'webprobe.yaml').exists()
+            assert saved['reload']
+
+            status, _cookie, body = await asyncio.to_thread(_get, dashboard, '/api/tools',
+                                                            token=dashboard.token)
+            assert status == 200, body
+            assert 'webprobe' in [row['name'] for row in json.loads(body)['custom']]
+
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'custom-tool-remove', 'name': 'webprobe'})
+            assert status == 200, body
+            assert not (tmp_path / 'custom-tools' / 'webprobe.yaml').exists()
+
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'custom-tool-save', 'definition': {'schema': 1, 'name': 'bad'}})
+            assert status == 400 and b'Custom tool' in body
+
+            status, body = await asyncio.to_thread(_post, dashboard, {
+                'action': 'candidate-verify', 'index': 0, 'proof': 'x'})
+            assert status == 400
+
+            status, _cookie, body = await asyncio.to_thread(_get, dashboard, '/api/audit',
+                                                            token=dashboard.token)
+            entries = json.loads(body)
+            assert status == 200 and any(row['action'] == 'save' and row['ok'] for row in entries)
+            assert all('secret' not in json.dumps(row) for row in entries)
+        finally:
+            daemon.cancel()
+            await asyncio.gather(daemon, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        dashboard.stop()
+
+
+def test_web_candidates_api_includes_canonical_finding_metadata(tmp_path):
+    record = {"template-id": "exposed-panel", "severity": "high"}
+    source = Controller(Scope(["lab.invalid"]), True)
+    job = Job("source-job", "nuclei", "https://lab.invalid", [], state="succeeded")
+    source.jobs[job.id] = job
+    source._candidate(job, json.dumps(record), ParsedLine(
+        "https://lab.invalid/app", record, "FINDING"))
+    source.candidate_triage(0, "accepted", "reviewed in saved report")
+    snapshot = tmp_path / "finding.sqlite"
+    source.save(str(snapshot))
+
+    controller = Controller(Scope(["lab.invalid"]), True)
+    asyncio.run(controller.restore_async(str(snapshot)))
+    scope, socket, dashboard = _start(tmp_path)
+
+    async def scenario():
+        with patch("warden.daemon.Controller", return_value=controller):
+            daemon = asyncio.create_task(serve(socket, scope, True, 2, 5))
+            try:
+                await _wait_for_socket(socket)
+                status, _cookie, body = await asyncio.to_thread(
+                    _get, dashboard, "/api/candidates?kind=finding_candidate",
+                    token=dashboard.token)
+                assert status == 200, body
+                row = json.loads(body)["rows"][0]
+                assert row["finding_id"] == controller.candidates[0]["finding_id"]
+                assert row["triage"]["state"] == "accepted"
+                assert row["provenance"]["origin"] == "restored"
+                assert row["provenance"]["snapshot_sha256"]
+            finally:
+                daemon.cancel()
+                await asyncio.gather(daemon, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        dashboard.stop()

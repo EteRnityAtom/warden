@@ -1,0 +1,362 @@
+"""Declarative adapter engine.
+
+One :class:`SpecAdapter` implements the four contract methods for every tool
+that only differs by argument vector and output shape. Each tool's argv and
+parser live in a :class:`ToolSpec` in the sibling modules, so adding a tool
+never means copying runner, scope or progress plumbing.
+
+A tool is *compatible* only after its smoke check produced the expected
+candidate against an authorised lab target. Nothing here records compatibility:
+the registry reports ``unverified`` until :meth:`SpecAdapter.smoke_test`
+actually succeeds.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import re
+import socket
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+from .base import Adapter, ParsedLine, Progress
+from .options import COMMON_OPTIONS, OPTION_META, OptionMeta
+
+VALUE_KEYS = ("url", "matched-at", "data", "host", "hostname", "domain", "ip",
+              "name", "input", "endpoint", "result", "line")
+URL_PATTERN = re.compile(r"https?://[^\s\"'<>\\]+")
+MAX_VALUE = 4096
+
+
+def extract(record, keys: tuple[str, ...] = VALUE_KEYS) -> str:
+    """Pull the first non-empty candidate value out of a decoded record."""
+    if isinstance(record, str):
+        value = record.strip()
+        return value if 0 < len(value) <= MAX_VALUE else ""
+    if isinstance(record, dict):
+        for key in keys:
+            value = extract(record.get(key), keys)
+            if value:
+                return value
+        request = record.get("request")
+        if isinstance(request, dict):
+            return extract(request.get("endpoint"), keys)
+    return ""
+
+
+def literal_ip(target: str) -> str:
+    """Tools that take a socket address (masscan) reject or misread hostnames."""
+    from warden.core import Rejected
+
+    host = target.strip("[]")
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        answers = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise Rejected(f"cannot resolve target address: {exc}") from exc
+    for answer in answers:
+        try:
+            return str(ipaddress.ip_address(answer[4][0]))
+        except ValueError:
+            continue
+    raise Rejected("target resolved to no addresses")
+
+
+def packet_rate(values: dict, default: int = 1000) -> int:
+    """masscan's --rate is packets per second, not requests; it has its own band."""
+    from warden.core import positive_int
+
+    return positive_int(values.get("rate", default), "packet rate", 100_000)
+
+
+def plain_line(line: str) -> ParsedLine | None:
+    value = line.strip()
+    return ParsedLine(value) if value and len(value) <= MAX_VALUE else None
+
+
+def json_line(line: str, keys: tuple[str, ...] = VALUE_KEYS) -> ParsedLine | None:
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    value = extract(record, keys)
+    if not value:
+        return None
+    return ParsedLine(value, record, str(record.get("type", "")).upper())
+
+
+def url_line(line: str) -> ParsedLine | None:
+    match = URL_PATTERN.search(line)
+    return ParsedLine(match.group(0)) if match else None
+
+
+def service(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+# --- option helpers used by the tool tables -----------------------------
+
+def bare_host(target: str, tool: str) -> str:
+    from warden.core import Rejected, host_of, is_bare_host
+
+    host = host_of(target)
+    if not is_bare_host(target, host):
+        raise Rejected(f"{tool} requires a bare hostname or IP address")
+    return host
+
+
+def host_port(target: str, tool: str) -> str:
+    """``host:port`` as the TLS scanners expect it (sslyze rejects a URL outright)."""
+    from warden.core import Rejected, host_of
+
+    if "://" not in target:
+        raise Rejected(f"{tool} requires an HTTP(S) URL so the port is explicit")
+    parts = urlsplit(target)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return service(host_of(target), port)
+
+
+def http_url(target: str, tool: str) -> str:
+    from warden.core import Rejected
+
+    if "://" not in target or urlsplit(target).scheme not in {"http", "https"}:
+        raise Rejected(f"{tool} requires an HTTP(S) URL")
+    return target
+
+
+def parameterized_url(target: str, tool: str) -> str:
+    """Require a URL that actually carries at least one query parameter.
+
+    Injection scanners (dalfox, sqlmap, commix, SSTImap) cannot test a bare
+    endpoint: they need a named parameter to place a payload into. Reject early
+    with the tool's name instead of letting the scanner report a misleading
+    "no parameters" failure after launch.
+    """
+    from warden.core import Rejected
+
+    url = http_url(target, tool)
+    query = urlsplit(url).query
+    if not any(name for name, _value in parse_qsl(query, keep_blank_values=True)):
+        raise Rejected(f"{tool} requires a URL with at least one query parameter")
+    return url
+
+
+def rate(values: dict, cap: int, default: int = 1) -> int:
+    from warden.core import Rejected
+
+    value = values.get("rate", default)
+    if type(value) is not int or not 1 <= value <= cap:
+        raise Rejected(f"rate must be an integer from 1 to {cap}")
+    return value
+
+
+def threads(values: dict, default: int = 5, ceiling: int = 100) -> int:
+    from warden.core import Rejected
+
+    value = values.get("threads", default)
+    if type(value) is not int or not 1 <= value <= ceiling:
+        raise Rejected(f"threads must be an integer from 1 to {ceiling}")
+    return value
+
+
+def wordlist(values: dict, tool: str) -> str:
+    from warden.core import Rejected
+
+    path = values.get("wordlist")
+    if not isinstance(path, str) or not Path(path).is_file():
+        raise Rejected(f"{tool} requires an existing wordlist")
+    return str(Path(path).resolve())
+
+
+def dmarc_db(values: dict, tool: str) -> str:
+    """The operator's own reverse-DMARC SQLite file; Warden never supplies one."""
+    from warden.core import Rejected
+
+    path = values.get("dmarc_db")
+    if not isinstance(path, str) or not Path(path).is_file():
+        raise Rejected(f"{tool} requires an existing dmarc_db SQLite file")
+    return str(Path(path).resolve())
+
+
+def resolver_list(values: dict, tool: str, field: str = "resolvers") -> str:
+    from warden.core import Rejected
+
+    path = values.get(field)
+    if isinstance(path, str) and path.startswith("@trickest/resolvers/"):
+        from warden.config.trickest_assets import resolve_asset
+
+        return resolve_asset(path, "resolvers")
+    if not isinstance(path, str) or not Path(path).is_file():
+        raise Rejected(f"{tool} requires an existing {field} list")
+    return str(Path(path).resolve())
+
+
+def ports(values: dict, default: str = "80,443") -> str:
+    from warden.core import validated_ports
+
+    return validated_ports(values.get("ports", default))
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Everything Warden needs to launch and read one external tool."""
+
+    name: str
+    binary: str
+    argv: Callable[[str, dict, int], list[str]]
+    parse: Callable[[str], ParsedLine | None]
+    parse_target: Callable[[str, str], ParsedLine | None] | None = None
+    parse_many: Callable[[str], list[ParsedLine]] | None = None
+    options: frozenset[str] = field(default_factory=frozenset)
+    progress_re: re.Pattern | None = None
+    # Exit codes the tool documents as "scan finished, findings present". Only
+    # codes proven by execution belong here; anything else stays a failure.
+    nonzero_ok: frozenset[int] = frozenset()
+    stdin: bool = False
+    http: bool = False
+    # "requests" tools share the controller's aggregate RPS reservation;
+    # "packets" tools (masscan) run at their own packet rate and reserve one
+    # scheduler slot, because 5 packets/s is not a usable port scan.
+    rate_unit: str = "requests"
+    # Collectors such as interactsh-client never finish on their own: the operator
+    # stops them. A silence stall check would quarantine a healthy listener, so
+    # these run until stopped and are not retried or circuit-broken.
+    long_running: bool = False
+    proxychains: bool = False
+    proxy_flag: str | None = None
+    proxy_env: bool = False
+    notes: str = ""
+    parse_many_target: Callable[[str, str], list[ParsedLine] | None] | None = None
+    stdin_kind: str = "host"
+    # A tool that opens an interactive shell after a confirmed hit has nothing to
+    # read in a batch job and loops forever. This constant answer is written to
+    # its stdin once so the process can exit; it never feeds targets.
+    prompt_reply: str | None = None
+    blocked_reason: str = ""
+    option_meta: dict[str, OptionMeta] = field(default_factory=dict)
+
+    @property
+    def category(self) -> str:
+        """The reviewed catalog group for this tool, if it has one."""
+        from ..catalog import GROUPS
+        for category, names in GROUPS.items():
+            if self.name in names:
+                return category
+        return "other"
+
+
+class SpecAdapter(Adapter):
+    def __init__(self, spec: ToolSpec):
+        self.spec = spec
+        self.name = spec.name
+        self.stdin = spec.stdin
+        self.http = spec.http
+        self.stdin_kind = spec.stdin_kind
+        self.prompt_reply = spec.prompt_reply
+
+    def build_cmd(self, target: str, options: dict, rate_cap: int) -> list[str]:
+        from warden.core import Rejected
+
+        from .native_args import expand
+        from .native_options import NATIVE_OPTIONS, apply, validate
+
+        options = expand(self.name, options)
+        if not isinstance(options, dict):
+            raise Rejected("options must be an object")
+        # `rate` is always present as the controller's reservation. A spec
+        # without a native rate flag may only reserve one unit; it must not
+        # imply that an ignored user rate was applied to the subprocess. `proxy`
+        # is accepted framework-wide: tools with native support consume it, others
+        # are routed through proxychains by the controller when available.
+        allowed = (set(self.spec.options) | set(NATIVE_OPTIONS.get(self.name, {}))
+                   | COMMON_OPTIONS | {"rate", "proxy"})
+        unknown = set(options) - allowed
+        if unknown:
+            raise Rejected(f"unsupported options: {', '.join(sorted(unknown))}")
+        validate(self.name, options)
+        for key, meta in self.spec.option_meta.items():
+            if meta.required and (key not in options or options[key] is None or options[key] == ''
+                                  or meta.kind == 'bool' and options[key] is not True):
+                raise Rejected(f'{meta.label} is required')
+        for key in self.spec.options & options.keys():
+            meta = self.spec.option_meta.get(key, OPTION_META.get(key))
+            if meta is not None:
+                meta.validate(options[key])
+        if options.get("proxy") is not None:
+            from warden.core import validated_proxy
+            validated_proxy(options["proxy"])
+        if "rate" not in self.spec.options and options.get("rate", 1) != 1:
+            raise Rejected(f"{self.name} has no native rate control; rate must be 1")
+        command = self.spec.argv(target, options, rate_cap)
+        # Check a plugin's base argv before manipulating it.
+        if (not isinstance(command, list) or not 1 <= len(command) <= 1000 or
+                any(not isinstance(value, str) or "\x00" in value or len(value) > 65536
+                    for value in command) or not command[0]):
+            raise Rejected("adapter argv must produce a bounded list of text arguments")
+        if self.spec.proxy_flag and options.get("proxy"):
+            command.extend([self.spec.proxy_flag, options["proxy"]])
+        return apply(self.name, command, options)
+
+    def parse_line(self, line: str) -> ParsedLine | None:
+        return self.spec.parse(line)
+
+    def parse_for_target(self, line: str, target: str) -> ParsedLine | None:
+        if self.spec.parse_target is not None:
+            return self.spec.parse_target(line, target)
+        return self.parse_line(line)
+
+    def parse_many(self, line: str) -> list[ParsedLine] | None:
+        return self.spec.parse_many(line) if self.spec.parse_many is not None else None
+
+    def parse_many_for_target(self, line: str, target: str) -> list[ParsedLine] | None:
+        return (self.spec.parse_many_target(line, target) if self.spec.parse_many_target is not None
+                else self.parse_many(line))
+
+    def progress(self, line: str) -> Progress | None:
+        if self.spec.progress_re is None:
+            return None
+        match = None
+        for match in self.spec.progress_re.finditer(line):
+            pass
+        if not match:
+            return None
+        try:
+            current, total = int(match[1]), int(match[2])
+        except (ValueError, TypeError):
+            return None
+        return Progress(current, total) if 0 <= current <= total and total > 0 else None
+
+    async def smoke_test(self, controller, target: str, options: dict,
+                         expected_kind: str) -> dict:
+        """Run on an explicitly supplied lab target and check expected output."""
+        from warden.core import Rejected
+
+        from .registry import _fingerprint
+
+        if controller.jobs or controller.candidates or controller.seen_candidates:
+            raise Rejected("smoke test requires a fresh isolated lab controller")
+        fingerprint = await asyncio.to_thread(_fingerprint, self.name)
+        submitted = await controller.submit(self.name, target, options)
+        job = controller.jobs[submitted["id"]]
+        await job.task
+        produced = any(candidate["job"] == job.id and candidate["kind"] == expected_kind
+                       for candidate in controller.candidates)
+        return {"tool": self.name, "job": job.id, "state": job.state,
+                "execution_fingerprint": fingerprint,
+                "expected_kind": expected_kind, "progress_observed": job.progress_total > 0,
+                "meter_required": controller._metered(self.name, job.options), "requests_sent": job.requests_sent,
+                "reason": job.reason, "dropped": job.dropped, "stderr_tail": list(job.stderr)[-5:],
+                "output_tail": [event["line"] for event in controller.events
+                                if event["kind"] == "output" and event.get("job") == job.id][-5:],
+                "produced_expected_output": produced,
+                "compatible": job.state == "succeeded" and produced and
+                              (not controller._metered(self.name, job.options) or job.requests_sent > 0)}

@@ -27,9 +27,6 @@ jobs:
         # Extension modules carry the CPython ABI tag, so each interpreter needs
         # its own build. 3.13 is what current Kali rolling ships.
         python-version: ["3.13", "3.14"]
-    defaults:
-      run:
-        working-directory: warden-audit/copy-20261108-174647
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +34,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: warden-audit/copy-20261108-174647/pyproject.toml
+          cache-dependency-path: pyproject.toml
 
       # ffuf keeps the native-workflow test real: without the binary it skips
       # itself instead of exercising the adapter, which would make the gate lie.
@@ -63,23 +60,18 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.python-version }}
-          path: warden-audit/copy-20261108-174647/dist/*.whl
+          path: dist/*.whl
           if-no-files-found: error
 
   publish:
     needs: [build, kali-tests]
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: warden-audit/copy-20261108-174647
     steps:
       - uses: actions/checkout@v4
 
-      # download-artifact resolves path against the workspace root, not the
-      # job's working-directory, so it has to name the project's dist dir.
       - uses: actions/download-artifact@v4
         with:
-          path: warden-audit/copy-20261108-174647/dist
+          path: dist
           merge-multiple: true
 
       - name: Confirm the release carries no source

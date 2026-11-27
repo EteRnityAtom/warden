@@ -14,9 +14,6 @@ jobs:
   kali:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    defaults:
-      run:
-        working-directory: warden-audit/copy-20261108-174647
     steps:
       - uses: actions/checkout@v4
 

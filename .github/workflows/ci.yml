@@ -5,7 +5,7 @@ on:
   pull_request:
 
 env:
-  PYTHONPATH: ${{ github.workspace }}/warden-audit/copy-20261108-174647/src
+  PYTHONPATH: ${{ github.workspace }}/src
 
 jobs:
   # Same split as the release: the daemon tests run on Kali, not skipped.
@@ -15,9 +15,6 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: warden-audit/copy-20261108-174647
     steps:
       - uses: actions/checkout@v4
 
@@ -25,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: warden-audit/copy-20261108-174647/pyproject.toml
+          cache-dependency-path: pyproject.toml
 
       - name: Install project and dev tools
         run: pip install -e ".[dev]"

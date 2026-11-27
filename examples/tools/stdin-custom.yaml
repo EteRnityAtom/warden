@@ -1,0 +1,8 @@
+schema: 1
+name: stdin-custom
+description: Example stdin URL pipeline; replace the executable with your own tool
+executable: cat
+args: []
+input: {kind: path, mode: stdin}
+output: {format: lines, kind: endpoint}
+help_args: [--help]

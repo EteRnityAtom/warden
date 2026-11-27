@@ -1,0 +1,207 @@
+"""Versioned, non-executing tool contracts and daemon-authoritative previews."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import asdict
+from functools import lru_cache
+from pathlib import Path
+
+API_VERSION = 2
+REQUIRED_KEYS = {"asnmap": ("PDCP_API_KEY",), "trickest": ("TRICKEST_TOKEN",)}
+DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
+                "testssl": ("warden-testssl-openssl",)}
+INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),
+                "trickest": ("trickest-cli", "run-trickest")}
+# A bare command name is not enough: Python's HTTP client also installs an
+# ``httpx`` executable that accepts different flags. These tokens are present
+# in ProjectDiscovery's help and absent from the Python client's help.
+BINARY_SIGNATURES = {"httpx": ("-u", "-silent", "-duc")}
+
+
+def readiness_tools():
+    from .adapters.registry import names
+    from .source_jobs import TOOLS as source_tools
+
+    return tuple(sorted(set(names()) | source_tools | set(INTEGRATIONS)))
+
+
+@lru_cache(maxsize=1)
+def schema_id():
+    from .adapters.registry import names
+    from .tool_options import tool_schema
+
+    schemas = {name: {key: asdict(value) for key, value in tool_schema(name).items()}
+               for name in names()}
+    return hashlib.sha256(json.dumps(schemas, sort_keys=True).encode()).hexdigest()
+
+
+def protocol():
+    return {"version": API_VERSION, "tool_schema": schema_id()}
+
+
+@lru_cache(maxsize=64)
+def _binary_signature_error(executable: str, mtime_ns: int, size: int,
+                            required: tuple[str, ...]) -> str:
+    """Return a readiness reason when a binary is not the expected tool.
+
+    The cache key includes the path, size and mtime so an upgraded binary is
+    re-probed. ``--help`` works for both ProjectDiscovery and the Python httpx
+    CLI; the required tokens distinguish them. No target is contacted.
+    """
+    try:
+        result = subprocess.run([executable, "--help"], capture_output=True,
+                                text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        return f"{Path(executable).name} compatibility probe failed: {type(exc).__name__}"
+    help_text = result.stdout + result.stderr
+    missing = [flag for flag in required
+               if not re.search(rf"(?<![A-Za-z0-9-]){re.escape(flag)}(?![A-Za-z0-9-])", help_text)]
+    if missing:
+        return (f"{Path(executable).name} is not the expected ProjectDiscovery httpx; "
+                f"help is missing {', '.join(missing)}")
+    return ""
+
+
+def _binary_signature_check(tool: str, executable: str | None) -> str:
+    required = BINARY_SIGNATURES.get(tool)
+    if not required or not executable:
+        return ""
+    path = Path(executable)
+    try:
+        info = path.stat()
+    except OSError:
+        return ""
+    if not path.is_file():
+        return ""
+    return _binary_signature_error(str(path), info.st_mtime_ns, info.st_size, required)
+
+
+def readiness(controller, tool: str, options: dict | None = None):
+    from .adapters.registry import get
+    from .environment import installed_binary
+    from .source_jobs import TOOLS as source_tools
+
+    def tool_path(name: str) -> str | None:
+        # Keep shutil.which patchable by callers/tests, with a managed-bin
+        # fallback for tools installed by setup but not yet on this PATH.
+        found = shutil.which(name) or installed_binary(name)
+        if found is None and name == "deep_crawler":
+            # The bridge itself also accepts a reviewed local build at
+            # ~/deep-crawler-go or WARDEN_DEEP_CRAWLER; readiness must not
+            # report "not installed" for a binary the bridge would still find.
+            from .deep_crawler_bridge import find_binary
+
+            found = find_binary()
+        return found
+    from .tool_options import tool_schema
+    from .traffic import contract
+
+    options = options or {}
+    canonical = 'trickest' if tool == 'trickest-cli' else tool
+    adapter = get(tool)
+    spec = getattr(adapter, "spec", None)
+    integration = INTEGRATIONS.get(canonical)
+    binary = integration[0] if integration else getattr(spec, "binary", tool)
+    executable = tool_path(binary)
+    blocked = getattr(spec, "blocked_reason", "")
+    if controller.native_mode:
+        blocked = ''
+    missing_keys = [] if controller.native_mode else [key for key in REQUIRED_KEYS.get(canonical, ()) if not controller.secrets.get(key)]
+    missing_dependencies = [name for name in DEPENDENCIES.get(tool, ()) if tool_path(name) is None]
+    signature_error = _binary_signature_check(canonical, executable)
+    effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
+    required = [key for key, meta in tool_schema(tool).items()
+                if meta.required and (effective.get(key) is None or effective.get(key) == ""
+                                     or meta.kind == "bool" and effective.get(key) is not True)] if adapter and not options.get('exact_args') else []
+    reasons = ([blocked] if blocked else [])
+    if not controller.authorized:
+        reasons.append('authorization gate is closed')
+    if controller.closing:
+        reasons.append('workspace is closing')
+    if not executable:
+        reasons.append(f"{binary} is not installed on the daemon PATH; run setup")
+    if signature_error:
+        reasons.append(signature_error)
+    if missing_keys:
+        reasons.append("missing keys: " + ", ".join(missing_keys))
+    if missing_dependencies:
+        reasons.append("missing dependencies: " + ", ".join(missing_dependencies))
+    if required:
+        reasons.append("required options: " + ", ".join(required))
+    if adapter is None and tool not in source_tools and integration is None:
+        reasons.append("no launch adapter is implemented")
+    traffic = contract(tool) if adapter else {'mode': 'source' if tool in source_tools else 'integration'}
+    if adapter:
+        if controller._metered(tool, effective):
+            traffic = {**traffic, 'mode': 'shared-http-meter', 'http_requests_measured': True,
+                       'note': 'HTTP requests pass through the selected shared request meter.'}
+        elif controller.native_mode or traffic.get('http_requests_measured'):
+            traffic = {**traffic, 'mode': 'native', 'http_requests_measured': False,
+                       'note': 'Native tool execution; shared HTTP request measurement is disabled.'}
+    return {"tool": tool, "binary": binary, "path": executable, "installed": bool(executable),
+            "ready": not reasons, "blocked_reason": blocked, "reasons": reasons,
+            "missing_keys": missing_keys, "missing_dependencies": missing_dependencies,
+            "required_options": required, "execution": "unverified",
+            'launch_command': integration[1] if integration else 'run-source' if tool in source_tools else 'run',
+            'requires_reviewed_binding': canonical == 'trickest',
+            "traffic": traffic}
+
+
+async def prepare(controller, tool: str, target: str, options: dict):
+    from .core import Rejected
+
+    rotating = isinstance(options, dict) and options.get("rotate_ip") is True
+    try:
+        # Same validators as submit. No tool process, installation, or scan runs.
+        async with asyncio.timeout(60):
+            effective, command, addresses = await controller._prepare_target(tool, target, options)
+            await controller._check_wordlist(tool, effective)
+        state = readiness(controller, tool, effective)
+    except (Rejected, OSError, ValueError, TimeoutError) as exc:
+        return {"valid": False, "tool": tool, "target": target,
+                "errors": [str(exc) or "preparation timed out"], "protocol": protocol()}
+    safe_command = [controller.secrets.redact(str(token)) for token in command]
+    safe_options = json.loads(controller.secrets.redact(json.dumps(effective)))
+    executable = state["path"]
+    binary_identity = None
+    if executable:
+        try:
+            info = Path(executable).stat()
+        except OSError:
+            return {"valid": False, "tool": tool, "target": target,
+                    "errors": ["tool executable changed during preparation"], "protocol": protocol()}
+        binary_identity = (str(Path(executable).resolve()), info.st_size, info.st_mtime_ns)
+    material_options, material_argv = effective, command
+    if rotating:
+        # The exit proxies are chosen at launch. Hash stable placeholders so a
+        # prepare receipt remains valid when run picks the next live pair.
+        chosen = effective.get("proxy")
+        secure = effective.get("secure_proxy")
+        replacements = {}
+        if isinstance(chosen, str):
+            replacements[chosen] = "iprotator://selected-at-launch"
+        if isinstance(secure, str):
+            replacements[secure] = "iprotator://secure-at-launch"
+        if replacements:
+            material_options = dict(effective)
+            if isinstance(chosen, str):
+                material_options["proxy"] = "iprotator://selected-at-launch"
+            if isinstance(secure, str):
+                material_options["secure_proxy"] = "iprotator://secure-at-launch"
+            material_argv = [replacements.get(token, token) for token in command]
+    material = {"tool": tool, "target": target, "options": material_options, "argv": material_argv,
+                "addresses": sorted(addresses), "scope": [str(rule) for rule in controller.scope.rules],
+                'scope_enforced': controller.scope.enforce, 'native_mode': controller.native_mode,
+                "protocol": protocol(), "binary": binary_identity}
+    receipt = hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest()
+    return {"valid": state["ready"], "tool": tool, "target": target,
+            "options": safe_options, "argv": safe_command, "plan": receipt,
+            "readiness": state, "errors": state["reasons"], "protocol": protocol(),
+            "runtime_additions": (["optional meter route/CA, authentication and provider files are added at launch"]
+                                  if controller._metered(tool, effective) else ["native tool execution; no forced HTTP proxy"])}

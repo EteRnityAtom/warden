@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "version": 1,
+  "description": "Curated parameter-name routing hints for Warden URL triage. A match is a heuristic handoff to a validation playbook, never a vulnerability claim. The catalog intentionally keeps high-signal names instead of importing every generic UI field.",
+  "sources": [
+    {
+      "name": "PortSwigger Web Security Academy",
+      "url": "https://portswigger.net/web-security",
+      "topics": [
+        "https://portswigger.net/web-security/ssrf",
+        "https://portswigger.net/web-security/sql-injection",
+        "https://portswigger.net/web-security/cross-site-scripting",
+        "https://portswigger.net/web-security/os-command-injection",
+        "https://portswigger.net/web-security/xxe",
+        "https://portswigger.net/web-security/dom-based/open-redirection"
+      ],
+      "note": "Lab request examples and sink descriptions, including stockApi, path, url, message and search-style parameters."
+    },
+    {
+      "name": "SecLists burp-parameter-names",
+      "url": "https://github.com/danielmiessler/SecLists/blob/master/Discovery/Web-Content/burp-parameter-names.txt",
+      "note": "Broad application parameter vocabulary used to fill identifier, file, redirect and object-reference categories."
+    },
+    {
+      "name": "PayloadsAllTheThings",
+      "url": "https://github.com/swisskyrepo/PayloadsAllTheThings",
+      "note": "Cross-check vocabulary for traversal, XXE, CRLF, NoSQL and open-redirect handoffs."
+    },
+    {
+      "name": "gf-patterns (Haddix) vocabulary",
+      "url": "https://github.com/1ndianl33t/Gf-Patterns",
+      "note": "Curated SQLi, redirect, SSRF, traversal and SSTI parameter names plus interesting file extensions; not imported wholesale."
+    }
+  ],
+  "labels": {
+    "sqli": "SQL injection",
+    "xss": "Cross-site scripting",
+    "ssrf": "Server-side request forgery",
+    "redirect": "Open redirect",
+    "traversal": "Path traversal / local file inclusion",
+    "xxe": "XML external entity",
+    "crlf": "CRLF / header injection",
+    "nosql": "NoSQL injection",
+    "idor": "Object reference / IDOR",
+    "ssti": "Server-side template injection",
+    "cmdi": "OS command injection",
+    "generic": "Other parameter-bearing URL"
+  },
+  "categories": {
+    "sqli": [
+      "id", "ids", "pid", "nid", "cid", "sid", "uid", "aid", "bid", "gid", "tid", "rid", "mid",
+      "acct", "account", "account_id", "account_no", "author", "author_id", "blog", "blog_id",
+      "board", "brand", "campaign", "cat", "cat_id", "category", "category_id", "client",
+      "client_id", "code", "comment_id", "company", "company_id", "content_id", "country",
+      "customer", "customer_id", "date", "date_from", "date_to", "department", "dept", "doc",
+      "doc_id", "document", "document_id", "email", "employee", "event", "event_id", "file",
+      "file_id", "filter", "folder", "folder_id", "form", "forum", "group", "group_id", "hotel",
+      "image", "invoice", "invoice_id", "issue", "item", "item_id", "job", "job_id", "key",
+      "lang", "language", "limit", "list", "locale", "mail", "member", "member_id", "menu",
+      "message_id", "module", "month", "news", "news_id", "note", "num", "number", "offset",
+      "order", "order_by", "order_id", "org", "org_id", "page", "page_id", "page_no", "parent",
+      "parent_id", "period", "post", "post_id", "price", "product", "product_id", "profile",
+      "project", "project_id", "q", "query", "record", "ref", "region", "report", "report_id",
+      "role", "role_id", "row", "search", "sector", "section", "select", "service", "session",
+      "shop", "site", "sort", "source", "start", "state", "status", "store", "store_id",
+      "subject", "table", "tag", "task", "team", "ticket", "ticket_id", "title", "token", "type",
+      "user", "user_id", "userid", "username", "vendor", "version", "view", "week", "year",
+      "sel", "results", "sleep", "fetch", "from", "where", "update", "delete", "string",
+      "field", "column", "keyword", "params", "process"
+    ],
+    "xss": [
+      "address", "author", "bio", "body", "callback", "caption", "city", "comment", "company",
+      "content", "country", "description", "displayname", "email", "error", "firstname", "html",
+      "lang", "lastname", "link", "location", "message", "msg", "name", "nickname", "note",
+      "notice", "phone", "post", "profile", "q", "query", "ref", "search", "s", "subject", "tag",
+      "term", "text", "title", "url", "user", "username", "value", "website", "keywords",
+      "jsonp", "emailto", "unsubscribe_token"
+    ],
+    "ssrf": [
+      "url", "uri", "u", "link", "target", "dest", "destination", "redirect", "redirect_url",
+      "redirect_uri", "return", "return_url", "returnurl", "next", "continue", "callback",
+      "webhook", "host", "hostname", "domain", "site", "ip", "address", "port", "image", "img",
+      "image_url", "avatar", "fetch", "feed", "proxy", "src", "source", "load", "resource",
+      "file", "path", "page", "site_url", "endpoint", "api", "api_url", "webhook_url", "stockApi",
+      "stock_api", "navigation", "php_path"
+    ],
+    "redirect": [
+      "url", "redirect", "redirect_url", "redirect_uri", "return", "return_url", "returnurl",
+      "next", "continue", "dest", "destination", "target", "link", "callback", "goto", "out",
+      "view", "ref", "referer", "referrer", "return_to", "redirect_to", "back", "backurl", "r",
+      "u", "path", "file", "site", "domain", "returnpath", "return_path", "exit", "exit_url",
+      "success", "success_url", "img_url", "load_file", "load_url", "login_url", "logout",
+      "page_url", "redir", "rt", "rurl", "returnto", "forward", "from_url", "checkout_url",
+      "checkout", "redirectto"
+    ],
+    "traversal": [
+      "file", "filename", "file_name", "filepath", "file_path", "path", "pathname", "path_info",
+      "page", "template", "include", "inc", "dir", "directory", "folder", "doc", "document",
+      "download", "load", "read", "src", "source", "asset", "module", "view", "content", "config",
+      "conf", "backup", "log", "zip", "archive", "export", "import", "attachment", "image", "img",
+      "avatar", "theme", "layout", "resource", "media", "current", "target",
+      "root", "locate", "php_path"
+    ],
+    "xxe": [
+      "xml", "xmlfile", "xml_file", "data", "file", "document", "upload", "content", "body",
+      "payload", "feed", "import", "export", "soap", "wsdl", "request", "response", "parser",
+      "transform", "xslt", "xsl", "dtd", "entity", "template", "report", "svg", "image"
+    ],
+    "crlf": [
+      "url", "redirect", "return", "next", "path", "file", "name", "host", "header", "headers",
+      "cookie", "location", "referer", "referrer", "user_agent", "useragent", "lang", "charset",
+      "callback", "dest", "destination", "target", "page", "site", "domain", "email",
+      "redirect_uri", "return_to", "continue", "q", "query", "search", "subject", "message",
+      "title"
+    ],
+    "nosql": [
+      "id", "user", "username", "email", "password", "pass", "pwd", "login", "query", "filter",
+      "where", "search", "token", "key", "role", "admin", "auth", "session", "data", "json",
+      "object", "expr", "remember", "api_key", "apikey", "access_token", "refresh_token",
+      "username_or_email", "email_address", "remember"
+    ],
+    "idor": [
+      "id", "ids", "uid", "uuid", "guid", "user", "user_id", "userid", "account", "account_id",
+      "customer", "customer_id", "profile", "profile_id", "member", "member_id", "tenant",
+      "tenant_id", "org", "org_id", "organization", "organization_id", "group", "group_id",
+      "project", "project_id", "order", "order_id", "invoice", "invoice_id", "doc", "document",
+      "document_id", "file", "file_id", "object", "object_id", "record", "record_id", "item",
+      "item_id", "number", "num", "ref", "reference", "slug", "key",
+      "notification_id", "merchant_id", "coupon_code", "advertiser_id", "business_id",
+      "phone_number", "email_address", "last_name", "application_id", "ssn", "premise_id",
+      "itinerary_id", "confirmation_code", "reservation_id", "ticket_id", "policy_id",
+      "bank_account_number", "meter_number", "account_number", "loan_number",
+      "mortgage_number", "employee_id", "vin", "campaign_id", "board_id"
+    ],
+    "ssti": [
+      "template", "tpl", "view", "theme", "layout", "render", "format", "page_template",
+      "page", "content", "name", "message", "subject", "email", "body", "text", "filename",
+      "path", "include", "debug", "lang", "error", "preview"
+    ],
+    "cmdi": [
+      "cmd", "command", "exec", "execute", "shell", "ping", "system", "run", "process", "daemon",
+      "hostname", "ip", "domain", "url", "path", "file", "dir", "log", "download", "upload",
+      "action", "do", "func", "function", "method", "query", "q", "search", "target", "dest",
+      "port", "cli", "reg", "arg", "exe"
+    ],
+    "generic": []
+  },
+  "extensions": {
+    "image": ["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "tif", "tiff", "avif", "heic"],
+    "archive": ["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "tar.gz", "zipx"],
+    "document": ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "md", "csv", "tsv",
+                 "eml", "mbox", "mbx"],
+    "script": ["js", "mjs", "cjs", "jsx", "ts", "tsx", "map", "cgi", "pl", "java", "axd", "asmx", "ascx"],
+    "style": ["css", "scss", "sass", "less"],
+    "font": ["woff", "woff2", "ttf", "otf", "eot"],
+    "media": ["mp3", "wav", "ogg", "flac", "aac", "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv"],
+    "backup": ["bak", "old", "orig", "save", "swp", "tmp", "sql", "db", "sqlite", "sqlite3", "dump",
+               "bkf", "bkp", "bok"],
+    "database": ["mdb", "nsf", "ora", "accdb"],
+    "log": ["log", "lst"],
+    "crypto": ["crt", "csr", "key", "pem", "pgp"],
+    "config": ["env", "ini", "conf", "config", "yaml", "yml", "toml", "xml", "json",
+               "cfg", "cnf", "passwd", "pwd", "reg", "ica", "pcf", "plist"]
+  }
+}

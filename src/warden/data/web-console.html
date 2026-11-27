@@ -1,0 +1,1095 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="warden-session-token" content="__WARDEN_SESSION_TOKEN__">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>Warden console</title>
+<style>
+*{box-sizing:border-box}
+:root{
+  color-scheme:dark;
+  --bg:#080d12;--stage:#0b1118;--panel:#101821;--panel-2:#131d27;--panel-3:#182431;
+  --line:#223040;--line-2:#2d3e51;--ink:#e6eef7;--muted:#8d9db2;--dim:#627388;
+  --accent:#5ce0b2;--accent-2:#8bf0ca;--accent-ink:#06271e;
+  --blue:#74acff;--blue-bg:#13243a;--amber:#e8b75c;--amber-bg:#2b2314;
+  --red:#ff7d89;--red-bg:#2d171c;--purple:#b699ff;--purple-bg:#241d36;
+  --radius:10px;--radius-sm:7px;
+  --sans:"Segoe UI Variable","Segoe UI",Inter,system-ui,-apple-system,sans-serif;
+  --mono:"Cascadia Code","SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:13px;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+a{color:var(--blue);text-decoration:none}
+svg{display:block}
+.icon{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.icon-sm{width:13px;height:13px}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.dim{color:var(--dim)}
+.tiny{font-size:8.5px;line-height:1.45}
+.live-dot{width:6px;height:6px;border-radius:50%;background:var(--amber);flex:none;box-shadow:0 0 0 3px #e8b75c14}
+.live-dot.ok{background:var(--accent);box-shadow:0 0 0 3px #5ce0b214}
+.live-dot.bad{background:var(--red);box-shadow:0 0 0 3px #ff7d8914}
+.ok{color:var(--accent)}
+.warn{color:var(--amber)}
+.bad{color:var(--red)}
+.nowrap{white-space:nowrap}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.icon-sprite{position:absolute;width:0;height:0;overflow:hidden}
+
+/* app frame */
+.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.sidebar-backdrop{display:none}
+.sidebar{position:sticky;top:0;height:100vh;display:flex;flex-direction:column;background:linear-gradient(180deg,#0b1219,#090f15);
+  border-right:1px solid #1e2a37;padding:14px 11px 12px;z-index:40;overflow:auto}
+.brand{display:flex;align-items:center;gap:9px;padding:2px 8px 13px}
+.brand-mark{width:29px;height:29px;border-radius:8px;display:grid;place-items:center;color:var(--accent);
+  background:linear-gradient(145deg,#173029,#0e1a1a);border:1px solid #2d5f50;font-weight:800;font-size:11px;letter-spacing:.02em}
+.brand-name{display:grid;line-height:1.1}
+.brand-name b{font-size:10.5px;letter-spacing:.22em}
+.brand-name span{font-size:8px;letter-spacing:.13em;color:var(--dim);margin-top:3px}
+.engagement-card{border:1px solid #233140;background:linear-gradient(145deg,#121c26,#0d151d);border-radius:8px;padding:9px;margin:0 2px 12px;min-width:0}
+.engagement-card .top{display:flex;align-items:center;gap:6px;min-width:0}
+.engagement-card .top b{font-size:11.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.engagement-card .scope{display:flex;align-items:center;gap:5px;margin-top:7px;padding-top:7px;border-top:1px solid #1e2a38;font-size:9px;color:var(--accent);min-width:0}
+.engagement-card .scope span:last-child{margin-left:auto;color:var(--dim);white-space:nowrap}
+.side-nav{display:grid;gap:2px;overflow:auto;padding-bottom:6px}
+.nav-group{margin-top:8px}
+.nav-group:first-child{margin-top:0}
+.nav-label{font-size:8px;letter-spacing:.16em;text-transform:uppercase;color:#56667a;padding:6px 9px 4px;font-weight:650}
+.nav-item{display:flex;align-items:center;gap:9px;width:100%;height:30px;padding:0 9px;border:1px solid transparent;border-radius:6px;
+  background:transparent;color:#93a4b8;font-size:11.5px;text-align:left;transition:.13s;position:relative;min-width:0}
+.nav-item .icon{width:14px;height:14px;color:#63758a}
+.nav-item span.label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nav-item:hover{background:#111b25;color:#d5e0eb}
+.nav-item.active{background:linear-gradient(90deg,#143027,#10241e);border-color:#265442;color:#c9f6e6}
+.nav-item.active .icon{color:var(--accent)}
+.nav-item.active:before{content:"";position:absolute;left:-11px;top:6px;bottom:6px;width:2px;border-radius:2px;background:var(--accent)}
+.nav-count{margin-left:auto;min-width:18px;height:17px;padding:0 4px;border-radius:4px;display:grid;place-items:center;
+  background:#2b2014;border:1px solid #5b4524;color:var(--amber);font-size:8px;font-weight:700;font-family:var(--mono)}
+.nav-count.blue{background:#14243a;border-color:#29466b;color:var(--blue)}
+.nav-count.zero{display:none}
+.sidebar-foot{margin-top:auto;padding:9px 5px 0;border-top:1px solid #1c2835;display:grid;gap:7px}
+.sidebar-daemon{display:flex;align-items:center;gap:7px;padding:7px 7px;border:1px solid #1e2b38;background:#0c141c;
+  border-radius:6px;font-size:9px;color:var(--muted);min-width:0}
+.sidebar-daemon b{display:block;font-size:9px;color:#b6c4d3;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sidebar-daemon .meta{min-width:0;flex:1}
+.sidebar-help{display:flex;align-items:center;gap:7px;padding:2px 7px;color:#65768a;font-size:9px}
+.app-main{min-width:0;display:flex;flex-direction:column;background:
+  radial-gradient(900px 460px at 48% -8%,#101c25 0%,transparent 70%),#0a1017}
+
+/* top bar */
+.topbar{position:sticky;top:0;z-index:30;min-height:58px;display:flex;align-items:center;gap:10px;padding:7px 18px;
+  background:rgba(10,16,23,.94);backdrop-filter:blur(16px);border-bottom:1px solid #1e2a37}
+.nav-toggle{display:none;width:32px;height:32px;align-items:center;justify-content:center;border:1px solid var(--line);
+  border-radius:6px;background:#111a24;color:var(--muted)}
+.workspace-control{display:flex;align-items:center;gap:5px;min-width:0;flex:none}
+.workspace-control label{display:flex;align-items:center;gap:6px;color:#63758a;font-size:8.5px;letter-spacing:.12em;text-transform:uppercase}
+.workspace-control select{height:29px;max-width:190px;border:1px solid #263544;background:#0d151d;border-radius:6px;padding:0 24px 0 8px;
+  color:#c2d0de;font-size:10.5px;text-transform:none;letter-spacing:0;min-width:0}
+.icon-button{width:29px;height:29px;display:inline-flex;align-items:center;justify-content:center;border:1px solid #263544;
+  border-radius:6px;background:#0d151d;color:#8091a5;flex:none}
+.icon-button:hover{border-color:#40536b;color:var(--ink);background:#131e28}
+.global-search{position:relative;flex:1;max-width:420px;margin-left:6px;min-width:120px}
+.global-search .searchbox{display:flex;align-items:center;gap:8px;height:31px;padding:0 8px;border:1px solid #263544;
+  background:#0c141c;border-radius:6px;color:#617286}
+.global-search input{width:100%;min-width:0;border:0;outline:0;background:transparent;font-size:11px;color:var(--ink)}
+.global-search input::placeholder{color:#5c6d80}
+.global-search kbd{font-family:var(--mono);font-size:8px;border:1px solid #2c3b4c;background:#111b25;border-radius:3px;padding:2px 4px;color:#6d7e92;white-space:nowrap}
+.search-results{position:absolute;top:37px;left:0;right:0;background:#0e1720;border:1px solid #2c3d50;border-radius:8px;
+  box-shadow:0 18px 50px #000a;overflow:hidden;z-index:100;max-height:390px;overflow-y:auto}
+.search-results[hidden]{display:none}
+.search-result{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;border:0;border-bottom:1px solid #1b2835;
+  background:transparent;text-align:left;color:#a8b8c8;font-size:10px;min-width:0}
+.search-result:last-child{border-bottom:0}
+.search-result:hover{background:#14212c;color:#e0ebf4}
+.search-result .icon{color:#6c7f93}
+.search-result .copy{display:grid;gap:2px;min-width:0;flex:1}
+.search-result b{font-size:10px;color:#cbd8e4;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.search-result span{font-size:8.5px;color:#66788c;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.search-result kbd{font-family:var(--mono);font-size:8px;color:#5c6d80}
+.top-status{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none}
+.rotator-control{display:flex;align-items:center;gap:5px;flex:none;padding-left:7px;border-left:1px solid #223040}
+.rotator-control .status-pill .dot{background:currentColor}
+.rotator-control .control-btn.on{color:var(--accent);border-color:#2b5748;background:#0f241e}
+.status-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 7px;border:1px solid #2b3949;border-radius:5px;
+  background:#111a24;color:#8d9db2;font-size:8.5px;white-space:nowrap}
+.status-pill.ok{color:var(--accent);border-color:#2b5748;background:#0f241e}
+.status-pill.bad{color:var(--red);border-color:#5b3036;background:#2a161a}
+.status-pill.warn{color:var(--amber);border-color:#594621;background:#271f13}
+.status-pill .dot{width:5px;height:5px;border-radius:50%;background:currentColor}
+.control-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:29px;padding:0 8px;border:1px solid #263544;
+  border-radius:6px;background:#0d151d;color:#8799ad;font-size:9.5px;white-space:nowrap}
+.control-btn:hover{border-color:#40536b;color:var(--ink);background:#131e28}
+.control-btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:700}
+.control-btn.danger{color:var(--red)}
+.control-btn:disabled{opacity:.45;cursor:not-allowed}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.notice[hidden]{display:none}
+#stamp{font-family:var(--mono);font-size:8px;color:#506175;white-space:nowrap}
+.avatar{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:#1d3b33;border:1px solid #356454;
+  color:#b9f2df;font-size:8px;font-weight:700;flex:none}
+
+/* main pages */
+.main{flex:1;min-width:0;padding:20px 22px 54px;max-width:1680px;width:100%;margin:0 auto}
+.page{display:none;animation:page-in .18s ease}
+.page.active{display:block}
+@keyframes page-in{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.page-head{display:flex;align-items:flex-start;gap:18px;margin:2px 0 16px;min-width:0}
+.page-head .copy{flex:1;min-width:0}
+.eyebrow{font-size:9px;letter-spacing:.18em;text-transform:uppercase;color:#63758a;font-weight:650}
+.page-head h1{font-size:25px;letter-spacing:-.035em;line-height:1.15;margin:4px 0 5px;font-weight:650}
+.page-head p{margin:0;color:var(--muted);font-size:11.5px;line-height:1.55;max-width:760px}
+.page-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end;padding-top:4px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 10px;border:1px solid var(--line-2);
+  border-radius:6px;background:#121b25;color:#c8d5e2;font-size:10.5px;font-weight:550;white-space:nowrap;transition:.14s}
+.btn:hover{border-color:#44576f;background:#17222e}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:700}
+.btn.primary:hover{background:var(--accent-2);border-color:var(--accent-2)}
+.btn.ghost{background:transparent;border-color:transparent;color:#8294a8}
+.btn.ghost:hover{background:#121c26;border-color:#263544;color:var(--ink)}
+.btn.danger{color:var(--red)}
+.btn.sm{height:25px;padding:0 8px;font-size:9.5px}
+.btn.icon-only{width:30px;padding:0}
+.btn[hidden]{display:none}
+.section{margin-top:13px}
+.panel{border:1px solid #202e3d;border-radius:9px;background:linear-gradient(170deg,#101821,#0d141c);overflow:hidden;min-width:0}
+.panel-head{display:flex;align-items:center;gap:8px;min-height:42px;padding:9px 12px;border-bottom:1px solid #1d2936;flex-wrap:wrap}
+.panel-head .t{display:grid;gap:2px;min-width:0;flex:1}
+.panel-head .t b{font-size:11.5px;font-weight:650;color:#d3dee9}
+.panel-head .t span{font-size:9px;color:#65778b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.panel-head>.icon{color:#65788c}
+.panel-body{padding:11px 12px;min-width:0}
+.panel-body.tight{padding:8px 10px}
+.panel-foot{display:flex;align-items:center;gap:9px;padding:8px 12px;border-top:1px solid #1d2936;font-size:9px;color:#66788c;flex-wrap:wrap}
+.panel-foot .btn{margin-left:auto}
+.grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:start}
+.dashboard-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(290px,.9fr);gap:12px;align-items:start}
+.stack{display:grid;gap:12px}
+.split{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(300px,.8fr);gap:12px;align-items:start}
+.rule{height:1px;background:#1b2835;margin:10px 0}
+.empty{padding:20px 12px;text-align:center;color:#63758a;font-size:10px;line-height:1.55}
+.empty b{display:block;color:#9babbd;font-size:11px;margin-bottom:4px;font-weight:600}
+.notice{display:flex;gap:8px;align-items:flex-start;padding:9px 10px;border:1px solid #284052;background:#0e1a23;border-radius:6px;
+  color:#8da1b5;font-size:9.5px;line-height:1.5}
+.notice .icon{color:#79b6dd;margin-top:1px;flex:none}
+.notice.amber{border-color:#4b3a20;background:#1b1811;color:#b9a480}
+.notice.amber .icon{color:var(--amber)}
+.notice.good{border-color:#285443;background:#0f221d;color:#90c8b5}
+.notice.good .icon{color:var(--accent)}
+.notice b{color:#d2dee9;font-weight:600}
+
+/* KPI and attention */
+.attention-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.alert-card{display:flex;align-items:center;gap:8px;min-height:48px;padding:8px 9px;border:1px solid #2c3b4c;border-radius:7px;
+  background:#0f1720;text-align:left;min-width:0;color:inherit}
+.alert-card:hover{background:#131e29;border-color:#3c5065}
+.alert-card .ico{width:26px;height:26px;border-radius:6px;display:grid;place-items:center;background:#182430;color:#8fa2b6;flex:none}
+.alert-card.amber{border-color:#4c3b20;background:linear-gradient(120deg,#1f1a11,#10171e 64%)}
+.alert-card.amber .ico{background:#2a2213;color:var(--amber)}
+.alert-card.blue{border-color:#27415d;background:linear-gradient(120deg,#131f2c,#10171e 64%)}
+.alert-card.blue .ico{background:#14243a;color:var(--blue)}
+.alert-card.red{border-color:#4d2b31;background:linear-gradient(120deg,#211417,#10171e 64%)}
+.alert-card.red .ico{background:#2a161a;color:var(--red)}
+.alert-card.green{border-color:#274d3f;background:linear-gradient(120deg,#10231d,#10171e 64%)}
+.alert-card.green .ico{background:#10261f;color:var(--accent)}
+.alert-copy{display:grid;gap:2px;min-width:0;flex:1}
+.alert-copy b{font-size:10px;color:#d4dfe9;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.alert-copy span{font-size:8.5px;color:#64768a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.alert-card>.icon{color:#53657a;flex:none}
+.kpi-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.kpi{border:1px solid #202e3c;border-radius:8px;background:linear-gradient(160deg,#111a24,#0d151d);padding:9px 10px;min-width:0;position:relative;overflow:hidden}
+.kpi-label{font-size:8.5px;letter-spacing:.1em;text-transform:uppercase;color:#6a7c91;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.kpi-value{font-size:20px;font-weight:650;letter-spacing:-.04em;line-height:1;margin:5px 0 5px;font-variant-numeric:tabular-nums}
+.kpi-foot{display:flex;align-items:center;gap:4px;font-size:8px;color:#607286;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:12px}
+.kpi-foot .up{color:var(--accent)}
+.kpi-link{position:absolute;inset:0;border:0;background:transparent;cursor:pointer}
+.kpi:hover{border-color:#355267}
+
+/* tables */
+.table-wrap{overflow:auto;max-width:100%}
+table.data{width:100%;border-collapse:collapse;min-width:540px}
+.data th{text-align:left;padding:7px 10px;background:#0c141c;border-bottom:1px solid #1d2a37;color:#607287;
+  font-size:8px;letter-spacing:.1em;text-transform:uppercase;font-weight:650;white-space:nowrap}
+.data td{text-align:left;padding:7px 10px;border-bottom:1px solid #182431;color:#a9b9c9;font-size:9.5px;white-space:nowrap;max-width:470px;overflow:hidden;text-overflow:ellipsis}
+.data tbody tr:last-child td{border-bottom:0}
+.data tbody tr:hover td{background:#111b25}
+.data td.mono{font-family:var(--mono);font-size:9px;color:#9eb0c3}
+.data td.wrap{white-space:normal;overflow-wrap:anywhere;min-width:220px;max-width:620px}
+.data td.actions{text-align:right;padding-right:8px}
+.data td.actions .btn{height:22px;padding:0 6px;font-size:8.5px;margin-left:3px}
+.data .url{display:block;max-width:430px;overflow:hidden;text-overflow:ellipsis;font-family:var(--mono);font-size:9px;color:#c0cedd}
+.data .sub{display:block;font-size:8px;color:#63758a;margin-top:2px;max-width:430px;overflow:hidden;text-overflow:ellipsis}
+.tag{display:inline-flex;align-items:center;gap:4px;height:18px;padding:0 5px;border:1px solid #2c3b4c;border-radius:4px;
+  background:#111b25;color:#8fa1b5;font-size:8px;letter-spacing:.03em;white-space:nowrap;line-height:1}
+.tag.green{color:var(--accent);border-color:#2b5949;background:#0f241e}
+.tag.blue{color:var(--blue);border-color:#29466a;background:#13243a}
+.tech-tags .tag{margin-right:4px}
+.tag.amber{color:var(--amber);border-color:#5b4724;background:#2a2213}
+.tag.red{color:var(--red);border-color:#5c3036;background:#2a161b}
+.tag.purple{color:var(--purple);border-color:#45366a;background:#231d35}
+.tag .dot{width:4px;height:4px;border-radius:50%;background:currentColor}
+.mono-tag{font-family:var(--mono);font-size:8px;color:#8fa2b6;border:1px solid #2c3b4c;border-radius:3px;padding:2px 4px;white-space:nowrap}
+.scope-mark{display:inline-flex;align-items:center;gap:4px;font-size:8.5px;color:#8fcbb7;white-space:nowrap}
+.scope-mark i{width:5px;height:5px;border-radius:50%;background:var(--accent)}
+.pager{display:flex;align-items:center;gap:8px;padding:8px 11px;border-top:1px solid #1d2936;font-size:9px;color:#66788c}
+
+/* forms */
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:9px;align-items:start}
+.form-grid.three{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+.field{display:grid;gap:4px;min-width:0;color:#75879b;font-size:8.5px;letter-spacing:.07em;text-transform:uppercase;font-weight:600}
+.field.wide{grid-column:1/-1}
+.field small{font-size:8px;line-height:1.35;letter-spacing:0;text-transform:none;color:#5c6e82;font-weight:400}
+input[type=text],input[type=number],input[type=search],input[type=password],select,textarea{width:100%;min-width:0;border:1px solid #293848;
+  background:#0c141c;color:#cbd8e5;border-radius:5px;padding:6px 7px;font-size:10.5px;outline:0}
+input[type=text],input[type=number],input[type=search],input[type=password],select{height:30px}
+input::placeholder,textarea::placeholder{color:#526477}
+input:focus,select:focus,textarea:focus{border-color:#3f7d6a;box-shadow:0 0 0 2px #5ce0b216}
+textarea{min-height:72px;resize:vertical;font-family:var(--mono);font-size:9.5px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,#6d7e91 50%),linear-gradient(135deg,#6d7e91 50%,transparent 50%);
+  background-position:calc(100% - 13px) 13px,calc(100% - 9px) 13px;background-size:4px 4px;background-repeat:no-repeat;padding-right:24px}
+.check{display:flex;align-items:flex-start;gap:6px;color:#91a2b5;font-size:9px;line-height:1.45;text-transform:none;letter-spacing:0;font-weight:400}
+.check input{width:13px;height:13px;margin:1px 0 0;accent-color:var(--accent);flex:none}
+.inline-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:9px}
+.inline-actions .spacer{flex:1}
+.option-help{display:block;color:#65778b;font-size:8px;letter-spacing:0;text-transform:none;line-height:1.35;font-weight:400}
+.search-line{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.search-line .searchbox{flex:1;min-width:180px;max-width:360px;display:flex;align-items:center;gap:6px;height:28px;padding:0 7px;
+  border:1px solid #293848;background:#0c141c;border-radius:5px;color:#65778b}
+.search-line .searchbox input{height:auto;border:0;background:transparent;padding:0;font-size:9.5px}
+.chips{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:4px;height:21px;padding:0 7px;border:1px solid #2b3a4a;border-radius:4px;
+  background:#101a23;color:#7d8fa3;font-size:8.5px;white-space:nowrap}
+.chip b{font-family:var(--mono);font-size:8px;color:#9aabbe;font-weight:500}
+.chip:hover{color:#c3d1de;border-color:#3d5268}
+.chip.active{border-color:#2b5c4c;background:#11251f;color:var(--accent)}
+.chip.active b{color:var(--accent)}
+
+/* entity workbench */
+.workbench{display:grid;grid-template-columns:320px minmax(0,1fr) 282px;border:1px solid #202e3d;border-radius:10px;
+  overflow:hidden;background:#0b1219;min-height:680px}
+.entity-list-pane{background:#0c141c;border-right:1px solid #1d2a37;display:flex;flex-direction:column;min-width:0}
+.entity-list-head{padding:11px;border-bottom:1px solid #1c2936}
+.entity-list-head .title{display:flex;align-items:center;gap:7px;margin:2px 0 8px}
+.entity-list-head .title h2{font-size:15px;margin:0;font-weight:640;letter-spacing:-.02em}
+.entity-list-head .title .count{font-family:var(--mono);font-size:8px;color:#76899d;border:1px solid #2b3a4b;border-radius:4px;padding:2px 5px}
+.entity-list-head .filters{margin-top:7px}
+.entity-list{overflow:auto;max-height:760px;min-height:0}
+.entity-row{display:block;width:100%;text-align:left;padding:8px 11px;border:0;border-top:1px solid #172330;background:transparent;min-width:0;transition:.12s}
+.entity-row:hover{background:#101a24}
+.entity-row.active{background:linear-gradient(90deg,#14291f,#101a23 88%);box-shadow:inset 2px 0 0 var(--accent)}
+.entity-row .row-top{display:flex;align-items:center;gap:5px;min-width:0}
+.entity-row .path{flex:1;min-width:0;font-family:var(--mono);font-size:9.5px;color:#c3d1df;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.entity-row.active .path{color:#e1f5ee}
+.entity-row .meta{display:flex;align-items:center;gap:5px;margin-top:4px;color:#617387;font-size:8px;white-space:nowrap;overflow:hidden}
+.entity-row .meta span{overflow:hidden;text-overflow:ellipsis}
+.entity-row .meta .sep{width:2px;height:2px;border-radius:50%;background:#3e5062;flex:none}
+.entity-row .meta .param{color:#b9a067}
+.entity-list-group{font-size:8px;letter-spacing:.12em;text-transform:uppercase;color:#536578;padding:9px 11px 5px;border-top:1px solid #172330}
+.entity-detail{min-width:0;background:radial-gradient(650px 300px at 50% -10%,#111e27,transparent 75%),#0b1118;display:flex;flex-direction:column}
+.entity-detail-head{padding:13px 15px 0;border-bottom:1px solid #1d2a37}
+.breadcrumbs{display:flex;align-items:center;gap:5px;color:#607286;font-size:8px;margin-bottom:7px;min-width:0;white-space:nowrap;overflow:hidden}
+.breadcrumbs .icon{width:10px;height:10px}
+.breadcrumbs span{overflow:hidden;text-overflow:ellipsis}
+.detail-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.detail-title h2{font-family:var(--mono);font-size:17px;font-weight:600;letter-spacing:-.03em;margin:0;color:#e2edf6;overflow:hidden;text-overflow:ellipsis;word-break:break-all}
+.detail-url{margin:7px 0 8px;padding:6px 7px;border:1px solid #202e3d;background:#0c141c;border-radius:4px;font-family:var(--mono);
+  font-size:9px;color:#8295aa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.detail-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-bottom:8px}
+.detail-tabs{display:flex;align-items:center;gap:1px;overflow:auto}
+.detail-tab{border:0;background:transparent;color:#788b9f;font-size:9.5px;padding:8px 8px 8px;border-bottom:2px solid transparent;white-space:nowrap}
+.detail-tab:hover{color:#c4d2df}
+.detail-tab.active{color:var(--accent);border-bottom-color:var(--accent)}
+.detail-tab .n{font-family:var(--mono);font-size:7.5px;color:#607286;margin-left:2px}
+.entity-detail-body{padding:11px 15px 15px;display:grid;gap:10px;min-width:0}
+.detail-section{min-width:0}
+.detail-section h3{font-size:8.5px;text-transform:uppercase;letter-spacing:.12em;color:#71849a;margin:0 0 6px;font-weight:650}
+.param-table,.request-table{border:1px solid #202e3d;border-radius:5px;overflow:hidden}
+.param-row{display:grid;grid-template-columns:minmax(80px,.7fr) 65px minmax(0,1.2fr) 50px 90px;align-items:center;background:#0e161f;border-bottom:1px solid #172330}
+.param-row:last-child{border-bottom:0}
+.param-row.head{background:#0c141c;color:#607286;font-size:7.5px;letter-spacing:.08em;text-transform:uppercase;border-bottom:1px solid #202e3d}
+.param-row span{padding:6px 7px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:8.5px;color:#8fa1b5}
+.param-row .name{font-family:var(--mono);font-size:9px;color:#c6d4e1}
+.param-row .sample{font-family:var(--mono);font-size:8px;color:#71859a}
+.param-row .flag{color:var(--amber);display:flex;align-items:center;gap:4px}
+.param-row .flag i{width:4px;height:4px;border-radius:50%;background:var(--amber)}
+.request-row{display:grid;grid-template-columns:48px 50px 55px minmax(0,1fr) 60px;background:#0e161f;border-bottom:1px solid #172330;align-items:center}
+.request-row:last-child{border-bottom:0}
+.request-row.head{background:#0c141c;color:#607286;font-size:7.5px;letter-spacing:.08em;text-transform:uppercase;border-bottom:1px solid #202e3d}
+.request-row span{padding:6px 7px;font-size:8px;color:#8497aa;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.request-row .path{font-family:var(--mono);color:#7d91a6}
+.review-prompt{border:1px solid #413723;background:linear-gradient(120deg,#1b1811,#0f161d 70%);border-radius:6px;padding:9px}
+.review-prompt .top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.review-prompt .top b{font-size:9.5px;color:#dfc28b;font-weight:600;flex:1;min-width:120px}
+.review-prompt p{margin:4px 0 7px;font-size:8.5px;color:#9b907c;line-height:1.5}
+.entity-inspector{background:#0c141c;border-left:1px solid #1d2a37;padding:12px 11px;display:flex;flex-direction:column;gap:9px;min-width:0}
+.inspector-block{padding-bottom:9px;border-bottom:1px solid #192531;min-width:0}
+.inspector-block:last-child{border-bottom:0;padding-bottom:0}
+.inspector-title{display:flex;align-items:center;gap:5px;font-size:8px;text-transform:uppercase;letter-spacing:.11em;color:#63758a;font-weight:650;margin-bottom:6px}
+.inspector-title .icon{width:11px;height:11px}
+.scope-box{border:1px solid #285443;background:#0f211c;border-radius:6px;padding:7px}
+.scope-box .line{display:flex;align-items:center;gap:5px;color:var(--accent);font-size:8.5px;font-weight:600}
+.scope-box .rule{font-family:var(--mono);font-size:8px;color:#91cdb9;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scope-box .sub{font-size:7.5px;color:#648575;margin-top:4px;line-height:1.45}
+.kv{display:grid;gap:4px}
+.kv div{display:flex;align-items:center;gap:6px;font-size:8.5px;color:#7c8ea2;min-width:0}
+.kv b{margin-left:auto;font-family:var(--mono);font-size:8px;color:#abbacb;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mini-list{display:grid;gap:6px}
+.mini-item{display:flex;gap:6px;align-items:flex-start;min-width:0}
+.mini-item .dot{width:5px;height:5px;border-radius:50%;background:#4d7768;margin-top:4px;flex:none}
+.mini-item .copy{display:grid;gap:1px;min-width:0}
+.mini-item b{font-size:8px;color:#8fa2b5;font-weight:500;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mini-item span{font-size:7.5px;color:#536579}
+
+/* run board */
+.run-head{display:flex;gap:15px;align-items:flex-start;margin-bottom:10px}
+.run-head .copy{flex:1;min-width:0}
+.run-head h1{font-size:22px;letter-spacing:-.03em;margin:3px 0 5px;font-weight:640}
+.run-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:8.5px;color:#687a8e}
+.run-meta .mono{font-family:var(--mono);font-size:8px;color:#9eb1c4;border:1px solid #263544;background:#0c141c;border-radius:3px;padding:2px 5px;max-width:330px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-meta .dot{width:2px;height:2px;border-radius:50%;background:#45576a}
+.phase-rail{display:flex;border:1px solid #202e3d;border-radius:8px;background:#0c141c;overflow:auto;margin-bottom:12px}
+.phase-rail[hidden]{display:none}
+.phase-step{position:relative;flex:1;min-width:140px;padding:9px 11px;display:flex;align-items:center;gap:7px}
+.phase-step+.phase-step{border-left:1px solid #1a2734}
+.phase-node{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;background:#111c26;border:1px solid #2a394a;color:#6d8094;flex:none}
+.phase-node .icon{width:11px;height:11px}
+.phase-step.done .phase-node{background:#10261f;border-color:#2d5f4e;color:var(--accent)}
+.phase-step.active{background:linear-gradient(180deg,#13231e,#0d1718)}
+.phase-step.active .phase-node{background:#17382e;border-color:var(--accent);color:var(--accent);box-shadow:0 0 0 3px #5ce0b217}
+.phase-step.active:after{content:"";position:absolute;left:0;right:0;bottom:0;height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent)}
+.phase-step.queued{opacity:.56}
+.phase-step.failed{background:linear-gradient(180deg,#251a14,#121416)}
+.phase-step.failed .phase-node{background:#38241b;border-color:#7d5033;color:var(--amber)}
+.phase-step.failed .phase-copy b{color:var(--amber)}
+.phase-copy{display:grid;gap:1px;min-width:0}
+.phase-copy b{font-size:8.5px;color:#b9c7d5;font-weight:600}
+.phase-step.done .phase-copy b{color:#9ed6c2}
+.phase-step.active .phase-copy b{color:var(--accent)}
+.phase-copy span{font-size:7.5px;color:#5c6d80;white-space:nowrap}
+.board-wrap{display:grid;grid-template-columns:minmax(0,1fr) 278px;gap:12px;align-items:start}
+.board{border:1px solid #202e3d;border-radius:8px;background:#0d151d;overflow:hidden}
+.board-head{display:flex;align-items:center;gap:8px;padding:9px 11px;border-bottom:1px solid #1c2936}
+.board-head .t{display:grid;gap:1px;flex:1;min-width:0}
+.board-head b{font-size:11px;color:#d0dce7;font-weight:650}
+.board-head span{font-size:8.5px;color:#617286}
+.board-body{padding:9px;display:grid;gap:9px}
+.stage-group{display:grid;gap:6px}
+.stage-group-head{display:flex;align-items:center;gap:6px}
+.stage-group-head .icon{width:11px;height:11px;color:#627488}
+.stage-group-head b{font-size:8px;text-transform:uppercase;letter-spacing:.11em;color:#71849a;font-weight:650}
+.stage-group-head span{margin-left:auto;font-family:var(--mono);font-size:7.5px;color:#4f6175}
+.stage-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.stage-card{border:1px solid #223140;border-radius:6px;background:#101923;padding:8px;display:grid;gap:6px;min-width:0;min-height:118px}
+.stage-card.running{border-color:#2d6252;background:linear-gradient(145deg,#12231e,#101923 70%);box-shadow:0 0 0 1px #5ce0b208}
+.stage-card.done{opacity:.9}
+.stage-card.queued{opacity:.7;border-style:dashed}
+.stage-card.failed,.stage-card.blocked{border-color:#5b4524;background:linear-gradient(145deg,#201b12,#101923 70%)}
+.sc-top{display:flex;align-items:center;gap:5px;min-width:0}
+.sc-top .icon{width:11px;height:11px;color:#617387}
+.sc-tool{flex:1;min-width:0;font-family:var(--mono);font-size:9.5px;color:#cbd8e5;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sc-desc{font-size:8px;color:#728599;line-height:1.4;min-height:22px}
+.sc-meta{display:flex;align-items:center;gap:4px;font-family:var(--mono);font-size:7.5px;color:#7b8fa3;white-space:nowrap}
+.sc-meta span:last-child{margin-left:auto;color:#5f7084}
+.sc-bar{height:2px;border-radius:2px;background:#1b2734;overflow:hidden}
+.sc-bar i{display:block;height:100%;border-radius:2px;background:#3e7462}
+.stage-card.running .sc-bar i{background:var(--accent)}
+.stage-card.failed .sc-bar i{background:var(--red)}
+.stage-card.blocked .sc-bar i{background:var(--amber)}
+.sc-foot{display:flex;align-items:center;gap:4px;margin-top:auto;font-size:7.5px;color:#607286;min-width:0}
+.sc-foot span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sc-foot .btn{margin-left:auto;height:19px;padding:0 5px;font-size:7.5px}
+.manual-band{display:flex;align-items:center;gap:8px;padding:9px 10px;border:1px solid #413723;background:linear-gradient(90deg,#1c1912,#0f161d);border-radius:6px;flex-wrap:wrap}
+.manual-band .ico{width:25px;height:25px;border-radius:5px;display:grid;place-items:center;background:#2a2213;color:var(--amber);flex:none}
+.manual-band .copy{display:grid;gap:1px;flex:1;min-width:180px}
+.manual-band b{font-size:9px;color:#dfc28b;font-weight:600}
+.manual-band span{font-size:8px;color:#887b66}
+.run-rail{display:grid;gap:9px}
+.rail-card{border:1px solid #202e3d;border-radius:8px;background:#0d151d;overflow:hidden}
+.rail-head{display:flex;align-items:center;gap:6px;padding:8px 9px;border-bottom:1px solid #1b2734}
+.rail-head b{flex:1;font-size:8.5px;text-transform:uppercase;letter-spacing:.1em;color:#74869b;font-weight:650}
+.rail-head .icon{width:11px;height:11px;color:#5d6f83}
+.rail-body{padding:9px}
+.plan-head{display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}
+.plan-input{display:flex;align-items:center;gap:4px;min-width:0;padding-top:3px;flex-wrap:wrap}
+.plan-input .mono{font-size:7.5px;color:#7f93a7;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plain-list{margin:3px 0 0;padding-left:14px;display:grid;gap:2px}
+.summary-flex{display:flex;align-items:center;gap:10px}
+.progress-ring{--p:0;width:62px;height:62px;border-radius:50%;display:grid;place-items:center;flex:none;
+  background:conic-gradient(var(--accent) calc(var(--p)*1%),#1c2a38 0)}
+.progress-ring .inner{width:50px;height:50px;border-radius:50%;background:#0d151d;display:grid;place-items:center;text-align:center}
+.progress-ring b{font-family:var(--mono);font-size:13px;color:#def7ee;line-height:1;font-weight:500}
+.progress-ring span{font-size:6px;text-transform:uppercase;letter-spacing:.1em;color:#607286;margin-top:2px}
+.summary-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;flex:1;min-width:0}
+.summary-grid div{display:grid;gap:1px;min-width:0}
+.summary-grid span{font-size:7px;text-transform:uppercase;letter-spacing:.07em;color:#5c6e82;white-space:nowrap}
+.summary-grid b{font-family:var(--mono);font-size:8.5px;color:#b6c5d4;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gates{display:grid;gap:6px}
+.gate{display:flex;align-items:center;gap:5px;font-size:8px;color:#8c9eaf;min-width:0}
+.gate .icon{width:10px;height:10px;color:var(--accent);flex:none}
+.gate.warn .icon{color:var(--amber)}
+.gate span:last-child{margin-left:auto;font-family:var(--mono);font-size:7.5px;color:#607286;white-space:nowrap}
+.caps{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.caps div{background:#0b1219;border:1px solid #1d2a37;border-radius:4px;padding:5px;min-width:0}
+.caps span{display:block;font-size:7px;text-transform:uppercase;letter-spacing:.06em;color:#56687c;white-space:nowrap}
+.caps b{display:block;font-family:var(--mono);font-size:8px;color:#a7b8c9;font-weight:500;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.feed{display:grid;gap:6px}
+.feed-item{display:flex;gap:6px;min-width:0}
+.feed-dot{width:5px;height:5px;border-radius:50%;background:#4d7768;margin-top:4px;flex:none}
+.feed-copy{display:grid;gap:1px;min-width:0}
+.feed-copy b{font-size:7.5px;color:#91a4b7;font-weight:500;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.feed-copy span{font-family:var(--mono);font-size:7px;color:#526477}
+
+/* workflow library and builder */
+.archetype-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px}
+.archetype-card{border:1px solid #243343;background:linear-gradient(145deg,#111b25,#0e161e);border-radius:7px;padding:10px;display:grid;gap:6px;min-width:0}
+.archetype-card:hover{border-color:#355166}
+.archetype-card .top{display:flex;align-items:flex-start;gap:6px;min-width:0}
+.archetype-card .top b{flex:1;font-size:10.5px;color:#d1dde8;font-weight:650;line-height:1.3}
+.archetype-card p{margin:0;font-size:8.5px;color:#73869a;line-height:1.5;min-height:38px}
+.archetype-card .foot{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.guided-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:7px}
+.guided-group{border:1px solid #223140;border-radius:6px;padding:7px;min-width:0}
+.guided-group .g-title{font-size:8px;text-transform:uppercase;letter-spacing:.09em;color:#6f8297;font-weight:650;margin-bottom:5px}
+.guided-tool{display:flex;align-items:center;gap:5px;color:#aab9c8;font-size:8.5px;padding:2px 0;min-width:0}
+.guided-tool input{width:12px;height:12px;accent-color:var(--accent);flex:none}
+.guided-tool .state{margin-left:auto;font-size:7px;color:var(--amber);text-transform:uppercase;white-space:nowrap}
+.guided-tool.ready .state{color:var(--accent)}
+.guided-tool.missing{opacity:.62}
+.guided-tool.missing .state{color:var(--red)}
+.preset-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:7px}
+.preset-card{border:1px solid #243343;background:#0e171f;border-radius:6px;padding:8px;display:grid;gap:5px;min-width:0}
+.preset-card .name{font-family:var(--mono);font-size:9.5px;color:#c8d6e3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.preset-card .meta{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:8px;color:#64778b}
+.preset-card .actions{display:flex;gap:4px}
+.builder-layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(290px,.75fr);gap:12px;align-items:start}
+.builder-main{display:grid;gap:12px;min-width:0}
+.builder-side{display:grid;gap:12px;min-width:0}
+.stage-table-wrap{border:1px solid #1f2d3b;border-radius:6px;overflow:auto;max-height:330px}
+.stage-table-wrap table{min-width:720px}
+.wf-graph{display:flex;gap:5px;flex-wrap:wrap;padding:7px;border:1px solid #1f2d3b;background:#0b1219;border-radius:6px;min-height:38px}
+.graph-node{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 6px;border:1px solid #2a3a4b;border-radius:4px;
+  background:#111b25;font-family:var(--mono);font-size:7.5px;color:#8fa2b5;white-space:nowrap}
+.graph-node b{font-weight:600;color:#c3d1de}
+.graph-node .phase{font-family:var(--sans);font-size:6.5px;text-transform:uppercase;letter-spacing:.06em;color:#5f7286}
+.graph-arrow{color:#4a5d71;display:flex;align-items:center;font-size:10px}
+.binding-box{border:1px solid #223140;background:#0e171f;border-radius:6px;padding:8px}
+.binding-box .line{display:flex;align-items:center;gap:5px;font-size:8.5px;color:#91a3b6;line-height:1.45}
+.binding-box .line .icon{color:#617387}
+.binding-box p{margin:5px 0 0;font-size:8px;color:#617387;line-height:1.5}
+.form-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px}
+.form-actions .status{font-size:8.5px;color:#71849a;margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.form-actions .status.ok{color:var(--accent)}
+.form-actions .status.bad{color:var(--red)}
+.section-label{font-size:8px;text-transform:uppercase;letter-spacing:.11em;color:#71849a;font-weight:650;margin:1px 0 6px}
+
+/* review, evidence, misc */
+.review-buckets{display:flex;gap:5px;flex-wrap:wrap;margin-bottom:9px}
+.review-buckets .chip{height:24px;padding:0 8px;font-size:9px}
+.risk-note{display:flex;gap:6px;align-items:flex-start;font-size:8.5px;color:#9e927d;line-height:1.45}
+.risk-note .icon{color:var(--amber);margin-top:1px;flex:none}
+.evidence-layout{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(300px,.75fr);gap:12px;align-items:start}
+.result{white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;margin:0;background:#0a1118;border:1px solid #1d2a37;
+  border-radius:5px;padding:8px;font-family:var(--mono);font-size:9px;line-height:1.5;color:#9baec1}
+.metrics-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:7px}
+.metric{border:1px solid #202e3d;border-radius:6px;background:#0e171f;padding:7px 8px;min-width:0}
+.metric span{display:block;font-size:7.5px;text-transform:uppercase;letter-spacing:.08em;color:#627488;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric b{display:block;font-size:16px;letter-spacing:-.03em;color:#c5d3e1;margin-top:3px;font-weight:640;line-height:1}
+.metric small{display:block;font-size:7.5px;color:#5f7185;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.category-list{display:grid;gap:5px}
+.category-row{display:grid;grid-template-columns:130px minmax(0,1fr) 35px;align-items:center;gap:6px;font-size:8.5px;color:#8295a8}
+.category-bar{height:4px;background:#1b2734;border-radius:2px;overflow:hidden}
+.category-bar i{display:block;height:100%;background:#3d7563;border-radius:2px}
+.category-row span:last-child{text-align:right;font-family:var(--mono);font-size:7.5px;color:#617286}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px}
+.gallery figure{margin:0;border:1px solid #223140;border-radius:6px;overflow:hidden;background:#0d151d}
+.gallery img{display:block;width:100%;height:120px;object-fit:cover;background:#060a0e}
+.gallery figcaption{padding:5px 7px;font-size:8px;color:#71849a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tool-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px}
+.tool-card{display:grid;gap:2px;text-align:left;padding:7px 8px;border:1px solid #243343;border-radius:6px;background:#0e171f;min-width:0}
+.tool-card:hover{border-color:#38536a;background:#111d27}
+.tool-card .tool-top{display:flex;align-items:center;gap:5px;min-width:0}
+.tool-card .name{font-family:var(--mono);font-size:9px;color:#c5d3e0;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.tool-card .state{font-size:7px;text-transform:uppercase;letter-spacing:.05em;color:var(--amber);white-space:nowrap}
+.tool-card.ready .state{color:var(--accent)}
+.tool-card .cat{font-size:7.5px;color:#5f7286;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.integration-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;align-items:start}
+
+/* dialogs, drawer, toast */
+dialog{color:var(--ink);background:#101821;border:1px solid #2b3b4e;border-radius:10px;width:min(760px,94vw);max-height:90vh;overflow:auto;padding:0;
+  box-shadow:0 26px 80px #000b}
+dialog::backdrop{background:#000a}
+dialog.launch{width:min(900px,95vw)}
+.dialog-head{display:flex;align-items:flex-start;gap:12px;padding:13px 15px;border-bottom:1px solid #223140;position:sticky;top:0;background:#101821;z-index:1}
+.dialog-head .copy{flex:1;min-width:0}
+.dialog-head h2{font-size:15px;margin:0 0 3px;font-weight:640}
+.dialog-head p{margin:0;font-size:9px;color:#75879b;line-height:1.45}
+.dialog-body{padding:13px 15px;display:grid;gap:10px}
+.dialog-foot{display:flex;align-items:center;gap:7px;padding:10px 15px;border-top:1px solid #223140;background:#0d151d;position:sticky;bottom:0;flex-wrap:wrap}
+.dialog-foot .status{font-size:9px;color:#71849a;margin-left:auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.dialog-foot .status.ok{color:var(--accent)}.dialog-foot .status.bad{color:var(--red)}
+.drawer-backdrop{position:fixed;inset:0;background:#0008;z-index:60;opacity:0;pointer-events:none;transition:.2s}
+.drawer-backdrop.open{opacity:1;pointer-events:auto}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(520px,94vw);z-index:70;background:#0d151d;border-left:1px solid #2a3a4c;
+  box-shadow:-24px 0 70px #0008;display:flex;flex-direction:column;transform:translateX(102%);transition:.22s}
+.drawer.open{transform:none}
+.drawer-head{display:flex;align-items:center;gap:8px;padding:12px 13px;border-bottom:1px solid #202e3d}
+.drawer-head .copy{display:grid;gap:2px;flex:1;min-width:0}
+.drawer-head b{font-size:11px;color:#d3dfea}
+.drawer-head span{font-size:8.5px;color:#65778b}
+.drawer-body{padding:12px 13px;overflow:auto;display:grid;gap:10px}
+.drawer-body .result{max-height:340px}
+.drawer-section{display:grid;gap:5px}
+.drawer-section h3{font-size:8px;text-transform:uppercase;letter-spacing:.1em;color:#65778b;margin:0;font-weight:650}
+.toast{position:fixed;left:50%;bottom:20px;z-index:120;transform:translate(-50%,10px);opacity:0;pointer-events:none;display:flex;align-items:center;gap:7px;
+  max-width:min(620px,92vw);padding:8px 12px;border:1px solid #355266;border-radius:6px;background:#13202b;color:#c6d6e4;
+  box-shadow:0 12px 35px #000a;font-size:10px;transition:.2s}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.toast .icon{color:var(--accent)}
+.toast.bad{border-color:#5c3036}.toast.bad .icon{color:var(--red)}
+.footer{display:flex;align-items:center;gap:8px;padding:12px 22px 20px;color:#56687b;font-size:9px;border-top:1px solid #182430;margin-top:20px}
+.footer .grow{flex:1}
+
+/* responsive */
+@media(max-width:1380px){
+  .kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .workbench{grid-template-columns:300px minmax(0,1fr) 260px}
+  .stage-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:1180px){
+  .app{grid-template-columns:204px minmax(0,1fr)}
+  .dashboard-grid,.split,.builder-layout,.evidence-layout{grid-template-columns:1fr}
+  .attention-row{grid-template-columns:1fr}
+  .grid-2{grid-template-columns:1fr}
+  .board-wrap{grid-template-columns:minmax(0,1fr)}
+  .run-rail{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .workbench{grid-template-columns:290px minmax(0,1fr)}
+  .entity-inspector{grid-column:1/-1;border-left:0;border-top:1px solid #1d2a37;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .entity-inspector .inspector-block{border-bottom:0;padding-bottom:0}
+}
+@media(max-width:900px){
+  .app{grid-template-columns:1fr}
+  .sidebar{position:fixed;left:0;top:0;width:235px;transform:translateX(-102%);transition:.2s}
+  .app.nav-open .sidebar{transform:none;box-shadow:24px 0 60px #0009}
+  .nav-toggle{display:inline-flex}
+  .sidebar-backdrop{position:fixed;inset:0;background:#0008;z-index:35;display:none}
+  .app.nav-open .sidebar-backdrop{display:block}
+  .topbar{flex-wrap:wrap;padding:7px 12px}
+  .global-search{order:5;flex-basis:100%;max-width:none;margin-left:0}
+  .top-status .status-pill:nth-child(2),.top-status .status-pill:nth-child(3){display:none}
+  .main{padding:16px 13px 44px}
+  .page-head{flex-direction:column;gap:8px}
+  .page-actions{justify-content:flex-start;padding-top:0}
+  .workbench{grid-template-columns:265px minmax(0,1fr);min-height:0}
+  .entity-list{max-height:600px}
+  .entity-inspector{grid-template-columns:1fr 1fr}
+  .run-rail{grid-template-columns:1fr}
+}
+@media(max-width:680px){
+  .top-status{display:none}
+  .workspace-control label{display:none}
+  .workspace-control select{max-width:145px}
+  .topbar .control-btn span{display:none}
+  .topbar .control-btn{padding:0 8px}
+  .kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .workbench{grid-template-columns:1fr}
+  .entity-list-pane{border-right:0;border-bottom:1px solid #1d2a37}
+  .entity-list{max-height:310px}
+  .entity-inspector{grid-column:auto;display:grid;grid-template-columns:1fr}
+  .stage-grid{grid-template-columns:1fr}
+  .grid-3{grid-template-columns:1fr}
+  .metric-strip{grid-template-columns:1fr 1fr}
+  .footer{padding:12px 13px 20px}
+}
+</style>
+</head>
+<body>
+<a class="sr-only" href="#main">Skip to content</a>
+<svg class="icon-sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 6 3.8 9S14.6 18.3 12 21M12 3c-2.6 2.7-3.8 6-3.8 9S9.4 18.3 12 21"/></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 20 6v6c0 5-3.4 7.8-8 9-4.6-1.2-8-4-8-9V6l8-3Z"/><path d="m8.5 12 2.2 2.2 4.8-5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+  <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4m0 0h10l-1.5 4L15 12H5"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 2h8l4 4v16H6V2Z"/><path d="M14 2v5h5M9 13h6M9 17h6"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 6h7M15 6h5M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 22 20H2L12 3Z"/><path d="M12 9v5M12 17h.01"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+  <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.7 2.7L16.5 9"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14L17 12h4"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5M12 17h7"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9"/><path d="M18 13v6H5V6h6"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18L14 13v6l-4 2v-8L3 5Z"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 7h4l1.5-2h5L16 7h4v12H4V7Z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+  <symbol id="i-crosshair" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 12 0v4l2 3H4l2-3V9Z"/><path d="M10 20h4"/></symbol>
+  <symbol id="i-braces" viewBox="0 0 24 24"><path d="M8 3H6a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v6a2 2 0 0 0 2 2h2M16 3h2a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v6a2 2 0 0 1-2 2h-2"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 19h16"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m0 0 4 4m-4-4L8 8M4 20h16"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 6v5h-5M4 18v-5h5"/><path d="M19 11a7 7 0 0 0-12-4L4 10M5 13a7 7 0 0 0 12 4l3-3"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 5a2 2 0 0 1 2-2h13v18H6a2 2 0 0 1-2-2V5Z"/><path d="M4 17h15"/></symbol>
+  <symbol id="i-plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8ZM12 17v4"/></symbol>
+</svg>
+
+<div class="app" id="app">
+  <aside class="sidebar" id="sidebar" aria-label="Primary navigation">
+    <div class="brand">
+      <div class="brand-mark">W</div>
+      <div class="brand-name"><b>WARDEN</b><span>OPERATOR CONSOLE</span></div>
+    </div>
+    <div class="engagement-card">
+      <div class="top"><span class="scope-mark"><i></i></span><b id="sidebar-workspace">No workspace</b><span class="tag" id="sidebar-mode">IDLE</span></div>
+      <div class="scope"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span id="sidebar-scope">Scope status</span><span id="sidebar-scope-count">—</span></div>
+    </div>
+    <nav class="side-nav">
+      <div class="nav-group">
+        <div class="nav-label">Command</div>
+        <button class="nav-item active" data-nav="mission"><svg class="icon"><use href="#i-grid"/></svg><span class="label">Mission control</span></button>
+        <button class="nav-item" data-nav="activity"><svg class="icon"><use href="#i-activity"/></svg><span class="label">Activity</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">Engagement</div>
+        <button class="nav-item" data-nav="scope"><svg class="icon"><use href="#i-shield"/></svg><span class="label">Scope &amp; readiness</span></button>
+        <button class="nav-item" data-nav="assets"><svg class="icon"><use href="#i-server"/></svg><span class="label">Assets &amp; services</span></button>
+        <button class="nav-item" data-nav="domains"><svg class="icon"><use href="#i-globe"/></svg><span class="label">Domains</span><span class="nav-count zero" id="nav-domains">0</span></button>
+        <button class="nav-item" data-nav="subdomains"><svg class="icon"><use href="#i-layers"/></svg><span class="label">Subdomains</span><span class="nav-count zero" id="nav-subdomains">0</span></button>
+        <button class="nav-item" data-nav="technologies"><svg class="icon"><use href="#i-layers"/></svg><span class="label">Technologies</span></button>
+        <button class="nav-item" data-nav="screenshots"><svg class="icon"><use href="#i-camera"/></svg><span class="label">Screenshots</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">OSINT</div>
+        <button class="nav-item" data-nav="osint"><svg class="icon"><use href="#i-search"/></svg><span class="label">OSINT crawler</span><span class="nav-count zero" id="nav-osint">0</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">Surface</div>
+        <button class="nav-item" data-nav="endpoints"><svg class="icon"><use href="#i-crosshair"/></svg><span class="label">Endpoints &amp; parameters</span><span class="nav-count zero" id="nav-endpoints">0</span></button>
+        <button class="nav-item" data-nav="parameters"><svg class="icon"><use href="#i-braces"/></svg><span class="label">Parameters</span><span class="nav-count zero" id="nav-parameters">0</span></button>
+        <button class="nav-item" data-nav="javascript"><svg class="icon"><use href="#i-code"/></svg><span class="label">JavaScript &amp; secrets</span></button>
+        <button class="nav-item" data-nav="content"><svg class="icon"><use href="#i-file"/></svg><span class="label">Content discovery</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">Testing</div>
+        <button class="nav-item" data-nav="workflows"><svg class="icon"><use href="#i-play"/></svg><span class="label">Workflows</span></button>
+        <button class="nav-item" data-nav="runs"><svg class="icon"><use href="#i-terminal"/></svg><span class="label">Runs</span><span class="nav-count zero" id="nav-runs">0</span></button>
+        <button class="nav-item" data-nav="jobs"><svg class="icon"><use href="#i-list"/></svg><span class="label">Jobs &amp; output</span><span class="nav-count blue zero" id="nav-jobs">0</span></button>
+        <button class="nav-item" data-nav="review"><svg class="icon"><use href="#i-flag"/></svg><span class="label">Review queue</span><span class="nav-count zero" id="nav-review">0</span></button>
+        <button class="nav-item" data-nav="validators"><svg class="icon"><use href="#i-check-circle"/></svg><span class="label">Validators</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">Output</div>
+        <button class="nav-item" data-nav="findings"><svg class="icon"><use href="#i-file"/></svg><span class="label">Findings &amp; evidence</span></button>
+        <button class="nav-item" data-nav="reports"><svg class="icon"><use href="#i-database"/></svg><span class="label">Reports &amp; exports</span></button>
+        <button class="nav-item" data-nav="coverage"><svg class="icon"><use href="#i-check-circle"/></svg><span class="label">Coverage</span></button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">System</div>
+        <button class="nav-item" data-nav="tools"><svg class="icon"><use href="#i-settings"/></svg><span class="label">Tools &amp; readiness</span><span class="nav-count zero" id="nav-tools">0</span></button>
+        <button class="nav-item" data-nav="rotator"><svg class="icon"><use href="#i-refresh"/></svg><span class="label">IP rotator</span><span class="nav-count zero" id="nav-rotator">0</span></button>
+        <button class="nav-item" data-nav="database"><svg class="icon"><use href="#i-database"/></svg><span class="label">Database</span></button>
+        <button class="nav-item" data-nav="settings"><svg class="icon"><use href="#i-layers"/></svg><span class="label">Settings</span></button>
+      </div>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="sidebar-daemon"><span class="live-dot" id="sidebar-dot"></span><div class="meta"><b id="sidebar-daemon">Connecting…</b><span id="sidebar-daemon-meta">loopback only</span></div></div>
+      <div class="sidebar-help"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Scope and readiness are enforced by the daemon.</span></div>
+    </div>
+  </aside>
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="app-main">
+    <header class="topbar">
+      <button class="nav-toggle" id="nav-toggle" type="button" aria-label="Open navigation"><svg class="icon"><use href="#i-menu"/></svg></button>
+      <div class="workspace-control">
+        <label for="ws-select">Workspace</label>
+        <select id="ws-select" aria-label="Workspace profile"></select>
+        <button class="icon-button" id="ws-new" type="button" aria-label="New workspace" title="New workspace"><svg class="icon"><use href="#i-plus"/></svg></button>
+      </div>
+      <div class="global-search">
+        <div class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="global-search" type="search" autocomplete="off" placeholder="Search pages, assets, endpoints, parameters…" aria-label="Global search"><kbd>⌘K</kbd></div>
+        <div class="search-results" id="search-results" hidden></div>
+      </div>
+      <div class="top-status">
+        <span class="status-pill" id="state"><span class="dot"></span>connecting</span>
+        <span class="status-pill" id="mode">—</span>
+        <span class="status-pill" id="proto">—</span>
+      </div>
+      <div class="rotator-control">
+        <span class="status-pill" id="rotator-state" title="Live egress-IP rotation"><span class="dot"></span>IP rotator off</span>
+        <button class="control-btn" id="rotator-toggle" type="button" title="Start or stop live IP rotation"><svg class="icon icon-sm"><use href="#i-refresh"/></svg><span id="rotator-toggle-label">Start</span></button>
+      </div>
+      <button class="control-btn" id="btn-pause" type="button" title="Pause new launches"><svg class="icon icon-sm"><use href="#i-pause"/></svg><span>Pause</span></button>
+      <button class="control-btn" id="btn-resume" type="button" title="Resume new launches"><svg class="icon icon-sm"><use href="#i-play"/></svg><span>Resume</span></button>
+      <button class="control-btn" id="activity-toggle" type="button" title="Open activity drawer"><svg class="icon icon-sm"><use href="#i-activity"/></svg><span>Activity</span></button>
+      <span id="stamp" class="mono"></span>
+      <div class="avatar" aria-hidden="true">OP</div>
+    </header>
+
+    <main class="main" id="main">
+      <!-- MISSION -->
+      <section class="page active" id="page-mission" data-page-panel="mission">
+        <div class="page-head">
+          <div class="copy">
+            <div class="eyebrow" id="mission-eyebrow">ENGAGEMENT / MISSION CONTROL</div>
+            <h1>Mission control</h1>
+            <p>One view of what ran, what changed, and what needs a human before the next stage can move.</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn" type="button" data-nav="reports"><svg class="icon icon-sm"><use href="#i-file"/></svg>Export</button>
+            <button class="btn primary" type="button" data-nav="workflows"><svg class="icon icon-sm"><use href="#i-play"/></svg>Run workflow</button>
+          </div>
+        </div>
+        <div class="attention-row" id="mission-alerts"></div>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-label">Assets</div><div class="kpi-value" id="c-assets">—</div><div class="kpi-foot" id="c-assets-foot">observed hosts</div><button class="kpi-link" type="button" data-nav="assets" aria-label="Open assets"></button></div>
+          <div class="kpi"><div class="kpi-label">Endpoints</div><div class="kpi-value" id="c-endpoints">—</div><div class="kpi-foot" id="c-endpoints-foot">normalized URLs</div><button class="kpi-link" type="button" data-nav="endpoints" aria-label="Open endpoints"></button></div>
+          <div class="kpi"><div class="kpi-label">Parameters</div><div class="kpi-value" id="c-params">—</div><div class="kpi-foot" id="c-params-foot">distinct names</div><button class="kpi-link" type="button" data-nav="parameters" aria-label="Open parameters"></button></div>
+          <div class="kpi"><div class="kpi-label">Candidates</div><div class="kpi-value" id="c-candidates">—</div><div class="kpi-foot" id="c-candidates-foot">unverified observations</div><button class="kpi-link" type="button" data-nav="review" aria-label="Open review"></button></div>
+          <div class="kpi"><div class="kpi-label">Workflow runs</div><div class="kpi-value" id="c-runs">—</div><div class="kpi-foot" id="c-runs-foot">this workspace</div><button class="kpi-link" type="button" data-nav="runs" aria-label="Open runs"></button></div>
+          <div class="kpi"><div class="kpi-label">Monitors</div><div class="kpi-value" id="c-monitors">—</div><div class="kpi-foot" id="c-monitors-foot">recurring</div><button class="kpi-link" type="button" data-nav="schedules" aria-label="Open schedules"></button></div>
+        </div>
+        <div class="dashboard-grid">
+          <section class="panel" id="mission-active"></section>
+          <section class="panel" id="mission-attention"></section>
+        </div>
+        <section class="panel section">
+          <div class="panel-head"><svg class="icon"><use href="#i-activity"/></svg><div class="t"><b>Recent observations</b><span id="mission-recent-note">Latest normalized candidates in this workspace.</span></div><span class="tag green"><span class="dot"></span>LIVE</span></div>
+          <div class="table-wrap"><table class="data"><thead><tr><th>Observation</th><th>Type</th><th>Source</th><th>Scope</th><th>Action</th></tr></thead><tbody id="mission-recent"></tbody></table></div>
+        </section>
+        <div class="grid-2 section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Coverage by test area</b><span>Observed coverage, not a vulnerability score.</span></div><button class="btn sm" type="button" data-nav="coverage">Open coverage</button></div><div class="panel-body" id="mission-coverage"></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Schedules &amp; monitors</b><span id="mission-schedule-note">Recurring work bound to this profile.</span></div><button class="btn sm" type="button" data-nav="schedules">Manage</button></div><div class="panel-body" id="mission-schedules"></div></section>
+        </div>
+      </section>
+
+      <!-- SCOPE -->
+      <section class="page" id="page-scope" data-page-panel="scope">
+        <div class="page-head"><div class="copy"><div class="eyebrow">ENGAGEMENT / SAFETY GATES</div><h1>Scope &amp; readiness</h1><p>The place to verify authorization context, scope rules, daemon limits and tool readiness before launching anything.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="tools"><svg class="icon icon-sm"><use href="#i-settings"/></svg>Tool readiness</button><button class="btn primary" type="button" data-nav="workflows">Open workflows</button></div></div>
+        <div class="grid-2">
+          <section class="panel"><div class="panel-head"><svg class="icon"><use href="#i-shield"/></svg><div class="t"><b>Scope &amp; execution</b><span>Daemon-enforced, not a browser preference.</span></div><span id="scope-state" class="tag">—</span></div><div class="panel-body"><div class="metrics-strip" id="scope-summary"></div><div class="section-label" style="margin-top:11px">Scope rules</div><div class="table-wrap"><table class="data"><thead><tr><th>#</th><th>Rule</th></tr></thead><tbody id="scope-rules"></tbody></table></div><div id="scope-warnings" class="section"></div><p class="notice section" id="scope-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Scope rules are read from the selected daemon. The browser cannot add, remove or bypass them.</span></p></div></section>
+          <div class="stack">
+            <section class="panel"><div class="panel-head"><div class="t"><b>Workspace profile</b><span>Managed sessions and external connections are separate daemons.</span></div></div><div class="panel-body"><div class="table-wrap"><table class="data"><thead><tr><th>Profile</th><th>State</th><th>Jobs</th><th>Candidates</th><th>Actions</th></tr></thead><tbody id="workspace-list"></tbody></table></div><div class="inline-actions"><button class="btn" id="ws-start" type="button">Start selected</button><button class="btn danger" id="ws-delete" type="button">Delete selected</button><button class="btn" id="ws-new-inline" type="button">New profile</button></div></div></section>
+            <section class="panel"><div class="panel-head"><svg class="icon"><use href="#i-settings"/></svg><div class="t"><b>Execution limits</b><span>Applied to new jobs by the daemon.</span></div></div><div class="panel-body"><div class="form-grid three"><label class="field">Parallel jobs<input id="scope-parallel" type="number" min="1" max="256" value="3"></label><label class="field">Parallel per host<input id="scope-host-parallel" type="number" min="1" max="256" value="3"></label><div class="field">&nbsp;<button class="btn primary" id="scope-apply" type="button">Apply limits</button></div></div><div class="metrics-strip section" id="scope-limits"></div></div></section>
+            <section class="panel"><div class="panel-head"><svg class="icon"><use href="#i-check-circle"/></svg><div class="t"><b>Readiness summary</b><span>Exact blockers are checked again at launch.</span></div><button class="btn sm" type="button" data-nav="tools">Open tools</button></div><div class="panel-body" id="scope-readiness"></div></section>
+          </div>
+        </div>
+      </section>
+
+      <!-- ACTIVITY -->
+      <section class="page" id="page-activity" data-page-panel="activity">
+        <div class="page-head"><div class="copy"><div class="eyebrow">COMMAND / AUDIT TRAIL</div><h1>Activity</h1><p>Daemon events, operator actions and recent workflow outcomes. Raw output and action receipts live in the Activity drawer.</p></div><div class="page-actions"><button class="btn" id="activity-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh</button><button class="btn" id="activity-open-drawer" type="button"><svg class="icon icon-sm"><use href="#i-terminal"/></svg>Open drawer</button></div></div>
+        <div class="grid-2">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Daemon events</b><span id="activity-events-note">Newest first, bounded.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Seq</th><th>Kind</th><th>Detail</th></tr></thead><tbody id="events"></tbody></table></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Action log</b><span id="activity-audit-note">Console mutations and workflow actions.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Time</th><th>Action</th><th>Result</th></tr></thead><tbody id="audit"></tbody></table></div></section>
+        </div>
+      </section>
+
+      <!-- ASSETS -->
+      <section class="page" id="page-assets" data-page-panel="assets">
+        <div class="page-head"><div class="copy"><div class="eyebrow">RECON / HOSTS</div><h1>Assets &amp; services</h1><p>Host-level relationships derived from candidates. Priority is a triage heuristic, not an exposure score.</p></div><div class="page-actions"><button class="btn" id="surface-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Reload surface</button></div></div>
+        <div class="metrics-strip section" id="asset-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Hosts</b><span id="surface-note">Loading surface…</span><span class="dim tiny" id="surface-fresh" role="status">Waiting for the first surface build.</span></div><span class="tag" id="surface-tag">READ-ONLY</span></div><div class="table-wrap"><table class="data"><thead><tr><th>Host</th><th>Priority</th><th>Assets</th><th>Services</th><th>Endpoints</th><th>Findings</th><th>Parameters</th><th>Technologies</th><th>ASN</th><th>WAF / CDN</th><th>Samples</th></tr></thead><tbody id="surface-rows"></tbody></table></div></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Endpoint → parameter edges</b><span>Read-only derived relationships. Parameters are names seen in query strings.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Endpoint</th><th>Host</th><th>Parameters</th><th>Technologies</th></tr></thead><tbody id="surface-endpoints"></tbody></table></div></section>
+      </section>
+
+      <!-- DOMAINS -->
+      <section class="page" id="page-domains" data-page-panel="domains">
+        <div class="page-head"><div class="copy"><div class="eyebrow">RECON / DOMAINS</div><h1>Domains</h1><p>One row per registrable domain observed in this workspace. Subdomains stay separate; select a domain or a technology to narrow the inventory.</p></div><div class="page-actions"><button class="btn" id="domain-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Reload surface</button><button class="btn" id="domain-open-subdomains" type="button">Matching subdomains</button></div></div>
+        <div class="metrics-strip section" id="domain-summary"></div>
+        <section class="panel"><div class="panel-head"><div class="t"><b>Registrable domains</b><span id="domain-note">Load the surface to group observed hosts by domain.</span></div><span class="tag" id="domain-tag">READ-ONLY</span></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="domain-search" type="search" autocomplete="off" placeholder="Filter domain…" aria-label="Filter domains"></label><label class="searchbox"><svg class="icon icon-sm"><use href="#i-layers"/></svg><input id="domain-tech" list="domain-tech-options" autocomplete="off" placeholder="Filter by technology" aria-label="Filter domains by technology"></label><datalist id="domain-tech-options"></datalist><button class="btn sm" id="domain-clear" type="button">Clear</button></div><div class="table-wrap"><table class="data"><thead><tr><th>Domain</th><th>Hosts</th><th>Subdomains</th><th>Assets</th><th>Services</th><th>Endpoints</th><th>Technologies</th><th>Scope</th><th>Actions</th></tr></thead><tbody id="domain-rows"></tbody></table></div><p class="notice section" id="domain-footnote"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Domain grouping is a local public-suffix heuristic over observed candidates. A technology match is a fingerprint observation, never a CVE or exploitation claim.</span></p></div></section>
+      </section>
+
+      <!-- SUBDOMAINS -->
+      <section class="page" id="page-subdomains" data-page-panel="subdomains">
+        <div class="page-head"><div class="copy"><div class="eyebrow">RECON / SUBDOMAINS</div><h1>Subdomains</h1><p>Strict child hosts beneath observed domains. Only hosts that answered with an HTTP status (2xx–5xx) are listed; dead inventory is hidden and can be purged from Database.</p></div><div class="page-actions"><button class="btn" id="subdomain-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Reload surface</button><button class="btn" id="subdomain-open-domains" type="button">Matching domains</button></div></div>
+        <div class="metrics-strip section" id="subdomain-summary"></div>
+        <section class="panel"><div class="panel-head"><div class="t"><b>Observed subdomains</b><span id="subdomain-note">Load the surface to list strict child hosts.</span></div><span class="tag" id="subdomain-tag">READ-ONLY</span></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="subdomain-search" type="search" autocomplete="off" placeholder="Filter subdomain or parent…" aria-label="Filter subdomains"></label><label class="searchbox"><svg class="icon icon-sm"><use href="#i-layers"/></svg><input id="subdomain-tech" list="subdomain-tech-options" autocomplete="off" placeholder="Filter by technology" aria-label="Filter subdomains by technology"></label><datalist id="subdomain-tech-options"></datalist><select id="subdomain-status" aria-label="Filter by HTTP status"><option value="">All statuses</option><option value="live">Live (any HTTP response)</option><option value="2">2xx · success</option><option value="3">3xx · redirect</option><option value="4">4xx · client error</option><option value="5">5xx · server error</option></select><button class="btn sm" id="subdomain-clear" type="button">Clear</button></div><div class="table-wrap"><table class="data"><thead><tr><th>Subdomain</th><th>Parent domain</th><th>Status</th><th>Assets</th><th>Services</th><th>Endpoints</th><th>Findings</th><th>Technologies</th><th>ASN / WAF</th><th>Actions</th></tr></thead><tbody id="subdomain-rows"></tbody></table></div><p class="notice section" id="subdomain-footnote"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Only strict child hosts with HTTP evidence are listed. A host appears when a probe recorded a 2xx–5xx status or the OSINT crawler fetched a page. Hosts that never answered are hidden from this view and counted in the note; purge them from Database to remove them from the store too, and a successful httpx probe prunes the hosts it targeted. Technology filters match host-level fingerprints.</span></p></div></section>
+      </section>
+
+      <!-- TECHNOLOGIES -->
+      <section class="page" id="page-technologies" data-page-panel="technologies">
+        <div class="page-head"><div class="copy"><div class="eyebrow">RECON / FINGERPRINTS</div><h1>Technologies</h1><p>Detected names and versions are observations, not CVE confirmations. Verify the affected range before acting.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="assets">Assets</button></div></div>
+        <div class="metrics-strip section" id="tech-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Fingerprints</b><span id="tech-note">Load the surface to show technology fingerprints.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Host</th><th>Status</th><th>URLs</th><th>Technologies</th><th>Fingerprints</th><th>Sources</th><th>CVE lookup</th><th>Exploit lookup</th></tr></thead><tbody id="tech-rows"></tbody></table></div></section>
+      </section>
+
+      <!-- SCREENSHOTS -->
+      <section class="page" id="page-screenshots" data-page-panel="screenshots">
+        <div class="page-head"><div class="copy"><div class="eyebrow">RECON / VISUAL TRIAGE</div><h1>Screenshots</h1><p>Visual triage captured by HTTPX. Images are served from this authenticated loopback console.</p></div></div>
+        <section class="panel"><div class="panel-head"><div class="t"><b>Captured pages</b><span id="gallery-note">No screenshots loaded. Enable “Capture headless screenshots” on HTTPX and run a probe.</span></div></div><div class="panel-body"><div class="gallery" id="gallery"></div></div></section>
+      </section>
+
+      <!-- ENDPOINTS -->
+      <section class="page" id="page-endpoints" data-page-panel="endpoints" data-module-panel="results">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SURFACE / ENDPOINTS</div><h1>Endpoints &amp; parameters</h1><p>Move from thousands of normalized URLs to one endpoint without losing scope, provenance or evidence.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="parameters"><svg class="icon icon-sm"><use href="#i-braces"/></svg>Parameter index</button><button class="btn" type="button" data-nav="review"><svg class="icon icon-sm"><use href="#i-flag"/></svg>Review queue</button></div></div>
+        <div class="workbench">
+          <aside class="entity-list-pane">
+            <div class="entity-list-head"><div class="eyebrow">Surface / Endpoints</div><div class="title"><h2>Endpoints</h2><span class="count" id="endpoint-count">0</span></div><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="endpoint-search" type="search" autocomplete="off" placeholder="Filter path, host, parameter…" aria-label="Filter endpoints"></label><div class="filters"><div class="chips" id="endpoint-filter"></div></div></div>
+            <div class="entity-list" id="endpoint-list"></div>
+          </aside>
+          <section class="entity-detail" id="endpoint-detail"><div class="empty"><b>Select an endpoint</b>Choose a normalized URL from the list to see parameters, provenance and evidence.</div></section>
+          <aside class="entity-inspector" id="endpoint-inspector"><div class="inspector-block"><div class="inspector-title"><svg class="icon"><use href="#i-shield"/></svg>Scope</div><div class="scope-box"><div class="line"><svg class="icon icon-sm"><use href="#i-check-circle"/></svg>Waiting for selection</div><div class="sub">Scope and candidate state will appear here.</div></div></div><div class="inspector-block"><div class="inspector-title"><svg class="icon"><use href="#i-globe"/></svg>Provenance</div><div class="empty">No endpoint selected.</div></div></aside>
+        </div>
+        <p class="notice section" id="endpoint-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Endpoints come from normalized candidates. Parameter names and review prompts are routing hints; they are not vulnerability claims.</span></p>
+      </section>
+
+      <!-- PARAMETERS -->
+      <section class="page" id="page-parameters" data-page-panel="parameters">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SURFACE / PARAMETERS</div><h1>Parameters</h1><p>A read-only index of observed parameter names, where they appear, and the review playbooks that match them.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="review"><svg class="icon icon-sm"><use href="#i-flag"/></svg>Open review queue</button></div></div>
+        <div class="panel"><div class="panel-head"><div class="t"><b>Parameter index</b><span id="parameter-summary">No observations.</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="parameter-search" type="search" autocomplete="off" placeholder="Filter parameter names or hosts…" aria-label="Filter parameters"></label><select id="parameter-bucket" aria-label="Parameter bucket"><option value="">All buckets</option></select></div><div class="table-wrap"><table class="data"><thead><tr><th>Parameter</th><th>Endpoints</th><th>Hosts</th><th>Bucket</th><th>Examples</th><th>Action</th></tr></thead><tbody id="parameter-rows"></tbody></table></div><p class="notice section" id="parameter-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Parameter names are observations. A matching bucket routes the endpoint to a manual playbook; it does not prove a vulnerability.</span></p></div></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Review playbooks</b><span>Detection and verification guidance only; no payload is launched.</span></div></div><div class="panel-body" id="parameter-playbooks"></div></section>
+      </section>
+
+      <!-- JAVASCRIPT -->
+      <section class="page" id="page-javascript" data-page-panel="javascript">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SURFACE / JAVASCRIPT</div><h1>JavaScript &amp; secrets</h1><p>Scripts, extracted routes and secret-shaped candidates. Secret values are redacted by the daemon before display.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="endpoints">Open endpoints</button></div></div>
+        <section class="panel"><div class="panel-head"><div class="t"><b>Script observations</b><span id="js-note">No JavaScript observations.</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="js-search" type="search" autocomplete="off" placeholder="Filter script URLs or source tool…" aria-label="Filter JavaScript rows"></label></div><div class="table-wrap"><table class="data"><thead><tr><th>Value</th><th>Tool</th><th>Kind</th><th>Host</th><th>Action</th></tr></thead><tbody id="js-rows"></tbody></table></div></div></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Secret-shaped candidates</b><span id="js-secret-note">No secret-shaped candidates.</span></div></div><div class="panel-body"><div class="table-wrap"><table class="data"><thead><tr><th>Value</th><th>Signature</th><th>Severity</th><th>Tool</th><th>Action</th></tr></thead><tbody id="js-secret-rows"></tbody></table></div></div></section>
+      </section>
+
+      <!-- CONTENT -->
+      <section class="page" id="page-content" data-page-panel="content">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SURFACE / CONTENT DISCOVERY</div><h1>Content discovery</h1><p>Bounded directory and file observations. Hidden paths are not automatically findings.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="endpoints">Open endpoints</button></div></div>
+        <section class="panel"><div class="panel-head"><div class="t"><b>Discovered content</b><span id="content-note">No content-discovery observations.</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="content-search" type="search" autocomplete="off" placeholder="Filter content URLs or source tool…" aria-label="Filter content rows"></label></div><div class="table-wrap"><table class="data"><thead><tr><th>Value</th><th>Tool</th><th>Host</th><th>Kind</th><th>Action</th></tr></thead><tbody id="content-rows"></tbody></table></div></div></section>
+      </section>
+
+      <!-- OSINT -->
+      <section class="page" id="page-osint" data-page-panel="osint">
+        <div class="page-head"><div class="copy"><div class="eyebrow">INTELLIGENCE / PUBLIC DETAILS</div><h1>OSINT crawler</h1><p>Emails, phone numbers, postal addresses, social profiles, documents and cloud buckets found on in-scope pages. The crawler starts automatically after recon and follows same-domain links only.</p></div><div class="page-actions"><button class="btn" id="osint-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh</button><button class="btn" id="osint-scan" type="button">Scan observed hosts</button><button class="btn" id="osint-stop" type="button">Stop crawler</button><button class="btn primary" id="osint-start" type="button"><svg class="icon icon-sm"><use href="#i-play"/></svg>Start crawler</button></div></div>
+        <div class="metrics-strip section" id="osint-summary"></div>
+        <div class="grid-2 section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>OSINT details</b><span id="osint-note">Loading…</span></div><span class="tag" id="osint-state">—</span></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="osint-search" type="search" autocomplete="off" placeholder="Filter value or host…" aria-label="Filter OSINT details"></label><select id="osint-kind" aria-label="OSINT kind"><option value="">All kinds</option><option value="email">Emails</option><option value="phone">Phone numbers</option><option value="address">Addresses</option><option value="social">Social profiles</option><option value="document">Documents</option><option value="bucket">Cloud buckets</option></select><button class="btn sm" id="osint-filter-clear" type="button">Clear</button><button class="btn sm danger" id="osint-reset" type="button">Clear data</button></div><div class="table-wrap"><table class="data"><thead><tr><th>Kind</th><th>Value</th><th>Host</th><th>Source page</th><th>Hits</th><th>Last seen</th><th></th></tr></thead><tbody id="osint-records"></tbody></table></div></div></section>
+          <div class="stack">
+            <section class="panel"><div class="panel-head"><div class="t"><b>Crawler status</b><span id="osint-crawl-note">The crawler is idle until recon produces in-scope pages.</span></div><span class="tag" id="osint-crawl-state">idle</span></div><div class="panel-body"><div class="kv" id="osint-status"></div><div class="form-actions section"><label class="field" style="flex:1">Scan one target<input id="osint-target" placeholder="example.com or https://app.example.com/" autocomplete="off"></label><button class="btn" id="osint-target-scan" type="button">Scan target</button></div></div></section>
+            <section class="panel"><div class="panel-head"><div class="t"><b>Top hosts</b><span>Hosts with the most extracted details.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Host</th><th>Details</th><th>Kinds</th></tr></thead><tbody id="osint-hosts"></tbody></table></div></section>
+          </div>
+        </div>
+        <p class="notice section" id="osint-footnote"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span id="osint-footnote-text">OSINT extraction is heuristic and observational. It does not prove identity, ownership or authorization, and sensitive-looking pages are skipped.</span></p>
+      </section>
+
+      <!-- IP ROTATOR -->
+      <section class="page" id="page-rotator" data-page-panel="rotator">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SYSTEM / EGRESS IP</div><h1>IP rotator</h1><p>Warden harvests public proxy lists from GitHub, validates each exit IP, and feeds the live pool to a loopback <b>mubeng</b> gateway that rotates upstream per request. Jobs opt in individually; stopping the rotator also stops mubeng.</p></div><div class="page-actions"><button class="btn" id="rotator-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Revalidate now</button><button class="btn danger" id="rotator-stop" type="button">Stop</button><button class="btn primary" id="rotator-start" type="button"><svg class="icon icon-sm"><use href="#i-play"/></svg>Start</button></div></div>
+        <div class="metrics-strip section" id="rotator-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>mubeng gateway</b><span id="rotator-gateway-note">Loopback-only HTTP proxy that rotates the upstream proxy per request.</span></div><span class="tag" id="rotator-gateway-state">—</span></div><div class="panel-body"><div class="kv" id="rotator-gateway"></div><p class="notice amber section" id="rotator-gateway-tls">mubeng rotates plain-HTTP requests per request. HTTPS requests in a rotated job use one validated proxy for the run, so destination TLS verification stays on; mubeng's TLS interception is never used.</p></div></section>
+        <div class="grid-2 section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>GitHub sources</b><span id="rotator-source-note">Every source is fetched and parsed locally; failures are reported per repository.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Repository</th><th>Parsed</th><th>Live</th><th>Error</th></tr></thead><tbody id="rotator-sources"></tbody></table></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Live pool</b><span id="rotator-pool-note">Only proxies that answered the check with a valid exit IP are handed to mubeng.</span></div><span class="tag" id="rotator-pool-state">—</span></div><div class="table-wrap"><table class="data"><thead><tr><th>Proxy</th><th>Exit IP</th><th>Latency</th><th>Checked</th></tr></thead><tbody id="rotator-pool"></tbody></table></div></section>
+        </div>
+        <p class="notice amber section" id="rotator-footnote"><svg class="icon icon-sm"><use href="#i-alert"/></svg><span>Public proxies are untrusted and can observe or modify traffic. mubeng listens on 127.0.0.1 only and rotates plain-HTTP requests; HTTPS jobs use one validated proxy for the run so destination TLS verification stays on. Rotation is never used automatically: enable “Route this job through the live IP rotator” in a tool run. Scope and rate limits still apply to every request.</span></p>
+      </section>
+
+      <!-- WORKFLOWS LIBRARY -->
+      <section class="page" id="page-workflows" data-page-panel="workflows" data-module-panel="workflows">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / WORKFLOWS</div><h1>Workflow library</h1><p>Reviewed archetypes, guided capability runs and saved presets. Open the builder when you need to change the graph.</p></div><div class="page-actions"><button class="btn primary" type="button" data-nav="workflows/builder"><svg class="icon icon-sm"><use href="#i-plus"/></svg>New workflow</button><button class="btn" type="button" data-nav="schedules">Schedules</button></div></div>
+        <section class="panel"><div class="panel-head"><svg class="icon"><use href="#i-play"/></svg><div class="t"><b>Archetypes</b><span>Reviewed starting points. Loading one never launches traffic.</span></div></div><div class="panel-body"><div class="archetype-grid" id="archetype-cards"></div><p class="notice section" id="archetype-note">Loading archetypes…</p></div></section>
+        <div class="grid-2 section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Start from capabilities</b><span>Only checked tools run. Validation receives parameter URLs only.</span></div></div><div class="panel-body"><div class="guided-grid" id="guided-groups"></div><p class="notice section" id="guided-note">Select a crawler or parameter tool.</p><div class="form-grid three section"><label class="field">Target seed<input id="guided-target" placeholder="example.com or https://app.example.test/"></label><label class="field">Max hosts (0 = unlimited)<input id="guided-max" type="number" min="0" max="1000000000" value="0" title="0 = unlimited"></label><label class="field">Timeout (s)<input id="guided-timeout" type="number" min="1" max="86400" value="3600"></label></div><div class="inline-actions"><button class="btn primary" id="guided-run" type="button"><svg class="icon icon-sm"><use href="#i-play"/></svg>Run selected tools</button></div></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Quick runs</b><span>Recipes and explicit pipeline files.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field">Recipe<select id="w-recipe"></select></label><label class="field">Target<input id="w-target" placeholder="example.com"></label><label class="field">Tools (explicit)<input id="w-tools" placeholder="subfinder,httpx,katana"></label><label class="field">Max hosts (0 = unlimited)<input id="w-max" type="number" min="0" max="1000000000" value="0" title="0 = unlimited"></label><label class="field">Timeout (s)<input id="w-timeout" type="number" min="1" max="86400" value="3600"></label><label class="field wide">Pipeline file<input id="w-path" placeholder="/path/pipeline.yaml"></label></div><div class="inline-actions"><button class="btn primary" id="btn-recipe" type="button">Run recipe</button><button class="btn" id="btn-preview" type="button">Preview pipeline</button><button class="btn" id="btn-pipeline" type="button">Run pipeline</button></div><p class="notice section" id="pipeline-msg" role="status" hidden></p></div></section>
+        </div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Saved presets</b><span id="preset-note">No presets loaded.</span></div><button class="btn sm" id="preset-refresh" type="button">Refresh</button></div><div class="panel-body"><div class="preset-grid" id="preset-cards"></div></div></section>
+      </section>
+
+      <!-- WORKFLOW BUILDER -->
+      <section class="page" id="page-builder" data-page-panel="builder">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / WORKFLOW BUILDER</div><h1 id="builder-title">Builder</h1><p>Define explicit stages, caps and dependencies. Preview validates readiness; saving and binding do not launch traffic.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="workflows"><svg class="icon icon-sm"><use href="#i-arrow-left"/></svg>Library</button><button class="btn" id="wf-schedule" type="button"><svg class="icon icon-sm"><use href="#i-clock"/></svg>Schedule</button><button class="btn primary" id="wf-run" type="button"><svg class="icon icon-sm"><use href="#i-play"/></svg>Save + run</button></div></div>
+        <div class="builder-layout">
+          <div class="builder-main">
+            <section class="panel"><div class="panel-head"><div class="t"><b>Run configuration</b><span>Target semantics depend on the workflow. A bare host is the safest seed.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field">Workflow name<input id="wf-name" maxlength="64" placeholder="lab-web-validation"></label><label class="field">Target seed<input id="wf-target" placeholder="lab.example"></label><label class="field">Mode<select id="wf-mode"><option value="oneshot">one-shot</option><option value="continuous">continuous</option></select></label><label class="field">Continuous interval (s)<input id="wf-interval" type="number" min="60" max="86400" value="86400"></label><label class="field">Max targets/stage (0 = unlimited)<input id="wf-max-targets" type="number" min="0" max="1000000000" value="0" title="0 = unlimited"></label><label class="field">Max jobs (0 = unlimited; default 1000)<input id="wf-max-jobs" type="number" min="0" max="1000000000" value="1000" title="Total job budget for this run. The pipeline default is 1000; set 0 only for a deliberately unlimited run."></label><label class="field">Timeout (s; 0 = none)<input id="wf-timeout" type="number" min="0" max="1000000000" value="0"></label></div></div></section>
+            <section class="panel"><div class="panel-head"><div class="t"><b>Stages</b><span id="wf-note">No stages yet.</span></div><div class="chips"><button class="btn sm" id="wf-template-recon" type="button">Recon template</button><button class="btn sm" id="wf-template-validation" type="button">Recon + XSS/SQLi</button><button class="btn sm danger" id="wf-clear" type="button">Clear</button></div></div><div class="panel-body"><div class="wf-graph" id="wf-graph"><span class="dim tiny">No stages to map.</span></div><div class="stage-table-wrap section"><table class="data"><thead><tr><th>ID</th><th>Phase</th><th>Tool</th><th>From</th><th>Output</th><th>Cap</th><th>Params</th><th>Options</th><th></th></tr></thead><tbody id="wf-rows"></tbody></table></div><p class="muted tiny section">FROM <b>target</b> means the stage reads the workflow target. Type upstream IDs to chain stages. Local <span class="mono">url-triage</span> sends no traffic.</p></div></section>
+            <section class="panel"><div class="panel-head"><div class="t"><b>Add a stage</b><span>Every stage is explicit. Invalid dependencies are rejected before save.</span></div></div><div class="panel-body"><div class="form-grid three"><label class="field">Stage ID<input id="wf-node-id" maxlength="40" placeholder="crawl"></label><label class="field">Tool<input id="wf-tool" list="tool-names" placeholder="katana or url-triage"></label><label class="field">From stage IDs<input id="wf-from" placeholder="subfinder,gau"></label><label class="field">Input kind<select id="wf-kind"><option value="">any upstream kind</option><option>asset</option><option>endpoint</option><option>service</option><option>finding_candidate</option></select></label><label class="field">Transform<select id="wf-transform"><option value="">identity</option><option>url</option><option>host</option></select></label><label class="field">Output kind<select id="wf-output"><option value="">default</option><option>asset</option><option>endpoint</option><option>service</option><option>finding_candidate</option></select></label><label class="field">Stage target cap<input id="wf-node-max" type="number" min="0" max="1000000000" placeholder="optional; 0 = unlimited"></label><label class="field">Options JSON<input id="wf-options" placeholder='{"unique":"param"}'></label></div><label class="check section"><input id="wf-params" type="checkbox"> Only pass URLs with query parameters</label><div class="inline-actions"><button class="btn primary" id="wf-add" type="button">Add stage</button><span class="dim tiny">Grey placeholder text is not data.</span></div><p class="notice section" id="wf-msg" role="status" aria-live="polite">Use Save + preview to validate the stages without launching anything.</p><p class="notice section" id="wf-checkpoint-note" role="status">Checking daemon checkpointing…</p></div></section>
+          </div>
+          <aside class="builder-side">
+            <section class="panel"><div class="panel-head"><div class="t"><b>Save &amp; binding</b><span>Binding does not launch traffic.</span></div></div><div class="panel-body"><div class="form-actions" style="margin-top:0"><button class="btn" id="wf-save" type="button">Save workflow</button><button class="btn" id="wf-preview" type="button">Save + preview</button></div><label class="check section"><input id="wf-overwrite" type="checkbox"> Replace a saved workflow with this name</label><div class="binding-box section"><div class="line"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span id="wf-binding-note">Select a profile to see its bound workflow.</span></div><div class="inline-actions"><button class="btn sm" id="wf-bind" type="button">Bind</button><button class="btn sm" id="wf-bound-load" type="button">Load bound</button><button class="btn sm danger" id="wf-unbind" type="button">Unbind</button></div></div></div></section>
+            <section class="panel"><div class="panel-head"><div class="t"><b>Presets</b><span>Saved pipeline files, not runs.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field wide">Preset<select id="preset-select"></select></label><label class="field">Target override<input id="preset-target" placeholder="blank uses saved target"></label><label class="field">Preset name<input id="preset-name" maxlength="64"></label><label class="field wide">Import file<input id="preset-path" placeholder="/path/pipeline.yaml"></label></div><label class="check section"><input id="preset-replace" type="checkbox"> Replace existing name</label><div class="inline-actions"><button class="btn sm" id="preset-load" type="button">Load into builder</button><button class="btn sm" id="preset-save" type="button">Save file</button><button class="btn sm" id="preset-preview" type="button">Preview</button><button class="btn sm primary" id="preset-run" type="button">Run preset</button><button class="btn sm danger" id="preset-remove" type="button">Remove</button></div><p class="notice section">Selection alone launches nothing. Removing a preset leaves jobs and results intact.</p></div></section>
+          </aside>
+        </div>
+      </section>
+
+      <!-- RUNS -->
+      <section class="page" id="page-runs" data-page-panel="runs">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / RUNS</div><h1>Workflow runs</h1><p>Supervise active operations, open a phase board, or stop a run. Stage completion is orchestration progress, not a traffic count.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="schedules"><svg class="icon icon-sm"><use href="#i-clock"/></svg>Schedules</button><button class="btn primary" type="button" data-nav="workflows">Start workflow</button></div></div>
+        <div class="metrics-strip section" id="run-summary"></div>
+        <section class="panel section" id="checkpoint-runs-panel" hidden><div class="panel-head"><div class="t"><b>Durable checkpoint runs</b><span id="checkpoint-runs-note">Loading durable runs…</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>ID</th><th>Actions</th><th>Target</th><th>State</th><th>Checkpointed</th></tr></thead><tbody id="checkpoint-runs"></tbody></table>
+</div><p class="muted tiny" style="padding:0 12px 10px">Read-only. This never resumes or launches work. Delete removes only this run's resume record.</p></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Run history</b><span id="runs-note">Loading runs…</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>ID</th><th>Workflow</th><th>Target</th><th>State</th><th>Stages</th><th>Actions</th></tr></thead><tbody id="runs"></tbody></table></div></section>
+      </section>
+
+      <!-- RUN DETAIL -->
+      <section class="page" id="page-run-detail" data-page-panel="run-detail">
+        <div class="breadcrumbs"><button class="btn ghost sm" id="run-detail-back" type="button"><svg class="icon icon-sm"><use href="#i-arrow-left"/></svg>Runs</button><span class="mono" id="run-detail-crumb">run</span></div>
+        <div class="run-head"><div class="copy"><div class="eyebrow">WORKFLOW RUN / OBSERVED STAGES</div><h1 id="run-detail-title">Run</h1><div class="run-meta" id="run-detail-meta"></div></div><div class="page-actions"><button class="btn" id="run-detail-log" type="button"><svg class="icon icon-sm"><use href="#i-terminal"/></svg>Run log</button><button class="btn" id="run-detail-export" type="button"><svg class="icon icon-sm"><use href="#i-download"/></svg>Export</button><button class="btn danger" id="run-detail-stop" type="button">Stop run</button></div></div>
+        <div class="phase-rail" id="run-detail-phases"></div>
+        <div class="board-wrap"><section class="board"><div class="board-head"><div class="t"><b>Stage board</b><span id="run-detail-board-note">Loading observed stages…</span></div><span class="tag" id="run-detail-state">—</span></div><div class="board-body" id="run-detail-board"></div></section><aside class="run-rail"><section class="rail-card"><div class="rail-head"><b>Run summary</b><svg class="icon"><use href="#i-activity"/></svg></div><div class="rail-body" id="run-detail-summary"></div></section><section class="rail-card"><div class="rail-head"><b>Resume plan</b><svg class="icon"><use href="#i-refresh"/></svg></div><div class="rail-body" id="run-detail-resume"></div></section><section class="rail-card"><div class="rail-head"><b>Safety gates</b><svg class="icon"><use href="#i-shield"/></svg></div><div class="rail-body" id="run-detail-gates"></div></section><section class="rail-card"><div class="rail-head"><b>Caps &amp; scope</b><svg class="icon"><use href="#i-target"/></svg></div><div class="rail-body" id="run-detail-caps"></div></section><section class="rail-card"><div class="rail-head"><b>Activity</b><svg class="icon"><use href="#i-clock"/></svg></div><div class="rail-body" id="run-detail-feed"></div></section></aside></div>
+      </section>
+
+      <!-- JOBS -->
+      <section class="page" id="page-jobs" data-page-panel="jobs">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / JOBS</div><h1>Jobs &amp; output</h1><p>Individual tool jobs, captured reports and stop/fix actions. Tool output remains bounded and redacted.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="runs">Workflow runs</button></div></div>
+        <div class="metrics-strip section" id="job-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Recent jobs</b><span id="jobs-note">Newest first.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>ID</th><th>PID</th><th>Tool</th><th>Target</th><th>State</th><th>Candidates</th><th>Requests</th><th></th><th></th></tr></thead><tbody id="jobs"></tbody></table></div></section>
+      </section>
+
+      <!-- SCHEDULES -->
+      <section class="page" id="page-schedules" data-page-panel="schedules">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / SCHEDULES</div><h1>Schedules &amp; monitors</h1><p>Recurring pipelines and single-tool monitors. Every tick rechecks scope, readiness and limits.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="workflows">Workflow library</button></div></div>
+        <div class="grid-2">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Scheduled workflows</b><span id="wf-schedule-note">Loading schedules…</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Name</th><th>Target</th><th>Interval</th><th>State</th><th>Last run</th><th>Diff</th><th></th></tr></thead><tbody id="wf-schedules-rows"></tbody></table></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Create a schedule</b><span>Uses a saved preset. Nothing is scheduled until you confirm.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field wide">Preset<select id="schedule-preset"></select></label><label class="field">Interval (s)<input id="schedule-interval" type="number" min="60" max="86400" value="86400"></label></div><div class="inline-actions"><button class="btn primary" id="schedule-add" type="button">Schedule selected preset</button></div><p class="notice section"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Each tick calls the same reviewed pipeline path as a manual run. Schedules live for the selected daemon's lifetime.</span></p></div></section>
+        </div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Monitors</b><span id="monitor-note">Single-tool recurring probes.</span></div><button class="btn sm" type="button" data-nav="tools">Start a monitor</button></div><div class="table-wrap"><table class="data"><thead><tr><th>Tool</th><th>Target</th><th>Interval</th><th>Last diff</th><th>Actions</th></tr></thead><tbody id="monitors"></tbody></table></div></section>
+      </section>
+
+      <!-- INTEGRATIONS -->
+      <section class="page" id="page-integrations" data-page-panel="integrations">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / INTEGRATIONS</div><h1>External integrations</h1><p>BBOT ingestion, reviewed Trickest bindings and explicit local DAG files. Cloud processing and Burp handoff require separate approval.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="workflows">Workflows</button></div></div>
+        <div class="integration-grid">
+          <section class="panel"><div class="panel-head"><div class="t"><b>BBOT</b><span>Attach an NDJSON file, launch a reviewed profile, or prune kept raw output.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field">Target<input id="bbot-target"></label><label class="field wide">NDJSON file<input id="bbot-path" placeholder="/path/output.ndjson"></label><label class="field">Launch profile<select id="bbot-profile"><option>passive-subdomains</option><option>active-http</option></select></label><label class="field">HTTP rate<input id="bbot-rate" type="number" min="1" max="100000" value="1"></label></div><label class="check section"><input id="bbot-keep-raw" type="checkbox"> Keep BBOT's raw NDJSON under the data root</label><label class="check"><input id="bbot-skip-keyless" type="checkbox" checked> Skip keyless modules that throttle (shodan_idb, ipneighbor)</label><div class="inline-actions"><button class="btn" id="bbot-attach" type="button">Attach file</button><button class="btn primary" id="bbot-launch" type="button">Launch BBOT</button><button class="btn" id="bbot-prune-raw" type="button" title="Apply the raw-run count and byte limits now; runs still active are kept.">Prune raw NDJSON</button></div></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Trickest</b><span>Hosted processing requires a reviewed binding, approved seeds and sign-off.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field">Workflow<input id="trickest-workflow"></label><label class="field">Space<input id="trickest-space"></label><label class="field">Project<input id="trickest-project"></label><label class="field">Workflow URL<input id="trickest-url"></label><label class="field wide">Binding file<input id="trickest-binding"></label><label class="field wide">Seeds (one per line)<textarea id="trickest-seeds"></textarea></label><label class="field">Client sign-off<input id="trickest-signoff"></label></div><label class="check section"><input id="trickest-approved" type="checkbox"> This workflow and cloud processing are approved for these seeds</label><div class="inline-actions"><button class="btn" id="trickest-inspect" type="button">Inspect workflow</button><button class="btn primary" id="trickest-run" type="button">Run reviewed binding</button></div></div></section>
+        </div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Explicit DAG</b><span>Local JSON only. The daemon validates every node and target.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field wide">DAG JSON file<input id="dag-path" placeholder="/path/dag.json"></label></div><div class="inline-actions"><button class="btn primary" id="dag-run" type="button">Run explicit DAG</button></div></div></section>
+      </section>
+
+      <!-- REVIEW -->
+      <section class="page" id="page-review" data-page-panel="review">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / MANUAL REVIEW</div><h1>Review queue</h1><p>Deterministic parameter buckets that deserve a human check. These are review prompts, not findings, and no automatic exploitation runs here.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="parameters"><svg class="icon icon-sm"><use href="#i-braces"/></svg>Playbooks</button><button class="btn" type="button" data-nav="endpoints">Endpoints</button></div></div>
+        <div class="metrics-strip section" id="review-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Manual queues</b><span>Bucket matches come from observed parameter names.</span></div><span class="tag amber">NOT VERIFIED</span></div><div class="panel-body"><div class="review-buckets" id="review-buckets"></div><div class="table-wrap"><table class="data"><thead><tr><th>Bucket</th><th>Target</th><th>Parameter</th><th>Source</th><th>Scope</th><th>Actions</th></tr></thead><tbody id="review-rows"></tbody></table></div><p class="risk-note section" id="review-note"><svg class="icon icon-sm"><use href="#i-alert"/></svg><span>A bucket match is a routing hint. Access control, injection and redirect behavior have not been tested unless a separate validator or operator evidence says so.</span></p></div></section>
+      </section>
+
+      <!-- VALIDATORS -->
+      <section class="page" id="page-validators" data-page-panel="validators">
+        <div class="page-head"><div class="copy"><div class="eyebrow">TESTING / VALIDATION</div><h1>Validators</h1><p>Bounded validation adapters and their candidate outputs. Validation adapters never auto-confirm a finding.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="tools">Tool readiness</button></div></div>
+        <div class="metrics-strip section" id="validator-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Validation adapters</b><span id="validator-note">Candidate-testing readiness from the selected daemon.</span></div></div><div class="panel-body"><div class="tool-grid" id="validator-tools"></div></div></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Candidate queue</b><span>Verify only after an operator has independently confirmed the issue.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Value</th><th>Signature</th><th>Severity</th><th>Tool</th><th>State</th><th>Proof</th><th>Actions</th></tr></thead><tbody id="validator-candidates"></tbody></table></div></section>
+      </section>
+
+      <!-- FINDINGS -->
+      <section class="page" id="page-findings" data-page-panel="findings">
+        <div class="page-head"><div class="copy"><div class="eyebrow">OUTPUT / FINDINGS</div><h1>Findings &amp; evidence</h1><p>Unreviewed and verified finding candidates with captured HTTP evidence. Evidence remains a candidate until an operator supplies proof.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="coverage">Coverage</button><button class="btn" type="button" data-nav="reports">Reports</button></div></div>
+        <div class="metrics-strip section" id="findings-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Unreviewed candidates</b><span>Signature and severity come from the tool record; verification is separate.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Value</th><th>Signature</th><th>Severity</th><th>Tool</th></tr></thead><tbody id="finding-rows"></tbody></table></div></section>
+        <div class="evidence-layout section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>HTTP evidence</b><span id="findings-evidence-note">Redacted request/response evidence.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field">Job ID<input id="evidence-job" placeholder="optional job filter"></label><div class="field">&nbsp;<button class="btn" id="evidence-refresh" type="button">Load evidence</button></div></div><div class="table-wrap section"><table class="data"><thead><tr><th>Evidence</th><th>Job</th><th>URL / kind</th><th>Status</th><th></th></tr></thead><tbody id="evidence-rows"></tbody></table></div></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Verified candidates</b><span>Proof is required before a candidate becomes a finding.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Value</th><th>Signature</th><th>Severity</th><th>Tool</th><th>Proof</th></tr></thead><tbody id="verified-rows"></tbody></table></div></section>
+        </div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Evidence detail</b><span>Select a row to inspect the captured record.</span></div></div><div class="panel-body"><pre id="evidence-detail" class="result">No evidence selected.</pre><p class="notice section" id="findings-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Evidence and tool output remain candidates until an operator supplies verification proof. Nothing here is promoted automatically.</span></p></div></section>
+      </section>
+
+      <!-- REPORTS -->
+      <section class="page" id="page-reports" data-page-panel="reports">
+        <div class="page-head"><div class="copy"><div class="eyebrow">OUTPUT / REPORTS</div><h1>Reports &amp; exports</h1><p>Save snapshots, export candidates and diff two workspaces. Paths are resolved by the daemon, not the browser.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="coverage">Coverage</button></div></div>
+        <div class="metrics-strip section" id="report-summary"></div>
+        <div class="grid-2 section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Snapshot &amp; export</b><span>Save before stopping a managed workspace.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field wide">Snapshot / report path<input id="d-path" placeholder="/path/warden.sqlite" autocomplete="off"></label><label class="field wide">Against snapshot<input id="d-against" placeholder="optional baseline" autocomplete="off"></label><label class="field">Export format<select id="d-format"><option>ndjson</option><option>csv</option><option>markdown</option><option>html</option><option>sarif</option></select></label><label class="field">Export run<input id="d-run" placeholder="optional run id" autocomplete="off"></label></div><div class="inline-actions"><button class="btn primary" id="btn-save" type="button">Save snapshot</button><label class="check"><input id="d-force" type="checkbox"> overwrite</label><button class="btn" id="btn-export" type="button">Export candidates</button><button class="btn" id="btn-diff" type="button">Diff snapshot</button></div></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Ingest a report</b><span>Prowler, ScoutSuite or Pacu JSON; auto-detection is supported.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field wide">Report path<input id="d-ingest" placeholder="/path/report.json" autocomplete="off"></label><label class="field">Format<input id="d-format-in" placeholder="auto" value="auto" autocomplete="off"><small>auto, prowler, scoutsuite or pacu.</small></label></div><div class="inline-actions"><button class="btn" id="btn-ingest" type="button">Ingest report</button></div><p class="notice section"><svg class="icon icon-sm"><use href="#i-file"/></svg><span>Report ingestion creates candidates under the normal scope and evidence rules. It does not create verified findings.</span></p></div></section>
+        </div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Export receipt</b><span id="report-note">Action results and paths appear in the Activity drawer.</span></div></div><div class="panel-body"><pre id="report-result" class="result">No export performed.</pre></div></section>
+      </section>
+
+      <!-- COVERAGE -->
+      <section class="page" id="page-coverage" data-page-panel="coverage">
+        <div class="page-head"><div class="copy"><div class="eyebrow">OUTPUT / COVERAGE</div><h1>Coverage</h1><p>Observed test coverage by category and evidence status. Attempts are not tested-clean, and automatic observations are partial.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="findings">Findings</button></div></div>
+        <div class="metrics-strip section" id="coverage-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Coverage matrix</b><span id="coverage-note">No coverage loaded.</span></div></div><div class="panel-body"><div class="search-line"><label class="field" style="max-width:340px;margin:0">Coverage target<input id="coverage-target" placeholder="blank shows all targets"></label><button class="btn" id="coverage-refresh" type="button">Load coverage</button></div><div class="table-wrap section"><table class="data"><thead><tr><th>#</th><th>Category</th><th>Severity</th><th>Status</th></tr></thead><tbody id="coverage-rows"></tbody></table></div></div></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Record coverage mark</b><span>Manual status for one category and in-scope target.</span></div></div><div class="panel-body"><div class="form-grid three"><label class="field">Target<input id="coverage-mark-target" placeholder="example.com" autocomplete="off"></label><label class="field">Category #<input id="coverage-mark-number" type="number" min="1" max="100000" value="1"></label><label class="field">Status<select id="coverage-mark-status"><option value="attempted">attempted</option><option value="candidate">candidate</option><option value="tested-clean">tested-clean</option><option value="not-applicable">not-applicable</option><option value="blocked">blocked</option><option value="verified">verified</option></select></label></div><label class="field section">Note<input id="coverage-mark-note" maxlength="2000" placeholder="manual evidence reference"></label><div class="inline-actions"><button class="btn primary" id="coverage-mark" type="button">Record mark</button></div><p class="notice section">A coverage mark records operator evidence; it does not verify a finding.</p></div></section>
+      </section>
+
+      <!-- TOOLS -->
+      <section class="page" id="page-tools" data-page-panel="tools">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SYSTEM / TOOLS</div><h1>Tools &amp; readiness</h1><p>Prepared tool controls, exact readiness and custom definitions. A card only loads a form; it launches nothing.</p></div><div class="page-actions"><button class="btn primary" id="tool-launch-open" type="button"><svg class="icon icon-sm"><use href="#i-play"/></svg>Run a tool</button><button class="btn" id="btn-tools" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh</button><button class="btn" id="btn-reload" type="button">Reload daemon</button></div></div>
+        <div class="split">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Tool deck</b><span id="deck-note">Loading tools…</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="deck-search" type="search" autocomplete="off" placeholder="Filter by tool or category…" aria-label="Filter tools"></label><button class="btn sm" id="deck-clear" type="button">Clear</button></div><div id="deck-groups" class="stack"></div></div></section>
+          <div class="stack">
+            <section class="panel"><div class="panel-head"><div class="t"><b>Readiness</b><span>Exact reasons are shown before launch.</span></div><select id="t-ready-filter" aria-label="Readiness filter" style="width:125px"><option value="">all</option><option value="ready">ready</option><option value="missing">not ready</option></select></div><div class="table-wrap"><table class="data"><thead><tr><th>Tool</th><th>Binary</th><th>Installed</th><th>Ready</th><th>Reasons</th></tr></thead><tbody id="t-ready"></tbody></table></div></section>
+            <section class="panel"><div class="panel-head"><div class="t"><b>Custom tools</b><span>Definitions are validated by the daemon.</span></div></div><div class="panel-body"><div class="form-grid"><label class="field wide">Custom tool<select id="t-custom"></select></label><label class="field wide">Definition (YAML or JSON)<textarea id="t-def" placeholder="schema: 1&#10;name: mytool&#10;executable: mytool&#10;args: [&quot;{target}&quot;]&#10;output: {format: lines, kind: auto}"></textarea></label></div><label class="check section"><input id="t-overwrite" type="checkbox"> overwrite</label><div class="inline-actions"><button class="btn primary" id="btn-tool-save" type="button">Save tool</button><button class="btn" id="btn-tool-load" type="button">Load selected</button><button class="btn" id="btn-tool-install" type="button">Install selected</button><button class="btn danger" id="btn-tool-remove" type="button">Remove selected</button></div></div></section>
+          </div>
+        </div>
+      </section>
+
+      <!-- DATABASE -->
+      <section class="page" id="page-database" data-page-panel="database">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SYSTEM / DATABASE</div><h1>Database</h1><p>The candidate log and its archive, read through the daemon. Pruning removes inventory that never answered; the live surface is kept.</p></div><div class="page-actions"><button class="btn" id="db-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh</button></div></div>
+        <div class="metrics-strip section" id="database-summary"></div>
+        <div class="grid-2 section">
+          <section class="panel"><div class="panel-head"><div class="t"><b>Candidate log</b><span id="database-note">Live results database.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Kind</th><th>Rows</th></tr></thead><tbody id="database-rows"></tbody></table></div></section>
+          <section class="panel"><div class="panel-head"><div class="t"><b>Retention</b><span>Only hosts that answered belong in the surface.</span></div></div><div class="panel-body"><p class="notice"><svg class="icon icon-sm"><use href="#i-database"/></svg><span>Purge deletes stored assets, services and endpoints whose host never returned an HTTP status. Every finding candidate is kept, verified or not: a validation stage only writes findings for targets that answered, so a dead host carries no finding to lose. The purge also runs automatically after a successful httpx probe (once per run), for the hosts that run targeted only.</span></p><div class="inline-actions"><button class="btn primary" id="db-prune" type="button" title="Delete assets, services and endpoints of hosts that never answered. Findings are always kept.">Purge dead subdomains</button><button class="btn" id="db-stop-jobs" type="button" title="Cancel queued and running jobs so Delete all data is allowed.">Stop active jobs</button><button class="btn danger" id="db-clear" type="button" title="Delete every candidate and OSINT record. Refused while jobs are queued or running.">Delete all data</button></div><div class="kv section" id="database-auto-prune"></div><p class="notice section" id="database-state">Every prune, stop and reset is recorded in the activity drawer; the last automatic prune is shown above.</p></div></section>
+        </div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Results archive</b><span>Periodic snapshot the daemon rewrites in place.</span></div></div><div class="panel-body"><div class="kv" id="database-archive"></div></div></section>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="page" id="page-settings" data-page-panel="settings">
+        <div class="page-head"><div class="copy"><div class="eyebrow">SYSTEM / SETTINGS</div><h1>Settings</h1><p>Daemon capabilities, execution mode and environment. Workspace lifecycle and scope rules live under Scope &amp; readiness.</p></div><div class="page-actions"><button class="btn" type="button" data-nav="scope">Scope &amp; readiness</button><button class="btn" type="button" data-nav="activity">Activity</button></div></div>
+        <div class="grid-2"><section class="panel"><div class="panel-head"><div class="t"><b>Daemon</b><span>Selected loopback session.</span></div></div><div class="panel-body"><div class="metrics-strip" id="settings-summary"></div></div></section><section class="panel"><div class="panel-head"><div class="t"><b>Capabilities</b><span>Advertised by the daemon.</span></div></div><div class="panel-body"><div class="kv" id="settings-capabilities"></div></div></section></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Operator controls</b><span>Auth headers, provider keys and notifications remain session-scoped.</span></div></div><div class="panel-body"><div class="grid-2"><div><h3>Auth profile</h3><div class="form-grid"><label class="field">Profile name<input id="settings-profile-name" maxlength="64" placeholder="low-priv or role-NAME"></label><label class="field wide">Headers file<input id="settings-profile-file" placeholder="/path/headers.txt"><small>Owned by you, mode 0600.</small></label></div><div class="inline-actions"><button class="btn primary" id="settings-profile-add" type="button">Add profile</button><button class="btn danger" id="settings-profile-remove" type="button">Remove profile</button></div><p class="notice section" id="settings-profile-note">No profiles loaded.</p></div><div><h3>Session key</h3><div class="form-grid"><label class="field">Key name<input id="settings-key-name" maxlength="128" placeholder="PDCP_API_KEY" list="warden-key-names"></label><label class="field wide">Value<input id="settings-key-value" type="password" autocomplete="new-password" placeholder="never displayed"></label></div><datalist id="warden-key-names"><option value="PDCP_API_KEY"><option value="GITHUB_TOKEN"><option value="GITHUB_API_KEY"><option value="SHODAN_API_KEY"><option value="TRICKEST_TOKEN"><option value="CENSYS_API_ID"><option value="CENSYS_API_SECRET"><option value="CENSYS_API_KEY"><option value="CENSYS_ORG_ID"><option value="CHAOS_API_KEY"><option value="SECURITYTRAILS_API_KEY"><option value="VIRUSTOTAL_API_KEY"><option value="URLSCAN_API_KEY"><option value="INTELX_API_KEY"></datalist><div class="inline-actions"><button class="btn primary" id="settings-key-add" type="button">Store key</button><button class="btn danger" id="settings-key-remove" type="button">Remove key</button></div><p class="notice section" id="settings-key-note">No provider keys stored.</p></div></div><h3 class="section">Notifications</h3><div class="form-grid"><label class="field wide">Notify config<input id="settings-notify-config" placeholder="/path/notify.yaml"></label><label class="field">Provider<input id="settings-notify-provider" maxlength="32" placeholder="optional"></label><label class="check section"><input id="settings-notify-approved" type="checkbox"> External delivery approved</label></div><div class="inline-actions"><button class="btn primary" id="settings-notify-enable" type="button">Enable notifications</button><button class="btn danger" id="settings-notify-disable" type="button">Disable notifications</button></div><p class="notice section" id="settings-notify-note">Notifications are disabled.</p></div></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Environment &amp; state limits</b><span>Read-only</span></div></div><div class="panel-body"><pre id="settings-environment" class="result">{}</pre><p class="notice section" id="settings-note">No credentials are displayed. Saved defaults and presets are stored in the operator's private Warden data root.</p></div></section>
+      </section>
+
+      <footer class="footer"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Loopback only. Scope, rate, readiness and verification gates are enforced by the daemon.</span><span class="grow"></span><span>Save before stopping a managed workspace.</span></footer>
+    </main>
+  </div>
+</div>
+
+<!-- Activity drawer -->
+<div class="drawer-backdrop" id="drawer-backdrop"></div>
+<aside class="drawer" id="activity-drawer" aria-hidden="true" aria-label="Activity drawer">
+  <div class="drawer-head"><svg class="icon"><use href="#i-activity"/></svg><div class="copy"><b>Activity</b><span id="drawer-meta">Action receipts and recent operator activity.</span></div><button class="icon-button" id="activity-close" type="button" aria-label="Close activity"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="drawer-body"><div class="drawer-section"><h3>Latest receipt</h3><pre id="action-result" class="result">Prepare, preview and action results appear here.</pre><div class="inline-actions"><button class="btn sm" id="result-clear" type="button">Clear receipt</button><button class="btn sm" id="activity-page-link" type="button">Open full activity</button></div></div><div class="drawer-section"><h3>Recent actions</h3><div class="mini-list" id="drawer-activity"></div></div></div>
+</aside>
+
+<!-- Tool launch dialog -->
+<dialog id="tool-launch-dialog" class="launch">
+  <form method="dialog" class="sr-only"><button>Close</button></form>
+  <div class="dialog-head"><svg class="icon"><use href="#i-terminal"/></svg><div class="copy"><h2>Run a tool</h2><p>Load the daemon's structured schema. Preview builds argv without launching a process.</p></div><button class="icon-button" id="tool-launch-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="dialog-body"><div class="form-grid"><label class="field">Tool<input id="a-tool" list="tool-names" placeholder="httpx" autocomplete="off"></label><label class="field">Target<input id="a-target" placeholder="https://lab.invalid/" autocomplete="off"></label><label class="field">Timeout (s)<input id="a-timeout" type="number" min="1" max="86400" value="3600"></label><label class="field">Monitor interval (s)<input id="a-interval" type="number" min="1" max="86400" value="3600"></label><label class="field">Expected kind<select id="a-expected"><option>asset</option><option>endpoint</option><option>service</option><option>finding_candidate</option></select></label></div><p class="notice" id="schema-note">Choose a tool to load its structured controls.</p><div class="form-grid" id="tool-form"></div><label class="field wide">Native flags<textarea id="a-native" placeholder="-title -sc" spellcheck="false" maxlength="8192"></textarea></label><details><summary class="muted tiny">Advanced options JSON</summary><div class="section"><label class="field">Additional options<textarea id="a-options" spellcheck="false">{}</textarea><small>Set a value in its structured field or this JSON, not both.</small></label></div></details><label class="check"><input id="a-rotate" type="checkbox"> Route this job through the live IP rotator (mubeng for HTTP; a validated proxy for HTTPS)</label><div class="inline-actions"><button class="btn" id="tool-default-load" type="button">Load saved default</button><button class="btn" id="tool-default-save" type="button">Save as default</button><button class="btn danger" id="tool-default-clear" type="button">Clear default</button></div><datalist id="tool-names"></datalist></div>
+  <div class="dialog-foot"><button class="btn" id="btn-prepare" type="button">Prepare (no launch)</button><button class="btn primary" id="btn-run" type="button">Run</button><button class="btn" id="btn-monitor" type="button">Start monitor</button><button class="btn" id="btn-smoke" type="button">Smoke test</button><span id="msg" class="status"></span></div>
+</dialog>
+
+<!-- Output dialog -->
+<dialog id="output-dialog">
+  <div class="dialog-head"><svg class="icon"><use href="#i-terminal"/></svg><div class="copy"><h2 id="output-title">Job output</h2><p id="out-meta">select Output on a job</p></div><button class="icon-button" id="output-close" type="button" aria-label="Close output"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="dialog-body"><pre id="out" class="result" style="max-height:60vh"></pre></div>
+  <div class="dialog-foot"><button class="btn" id="out-reset" type="button">First page</button><button class="btn" id="out-next" type="button" disabled>Next page</button></div>
+</dialog>
+
+<!-- Workspace new -->
+<dialog id="workspace-new-dialog">
+  <div class="dialog-head"><div class="copy"><h2>New engagement workspace</h2><p>Creates a separate daemon. It launches no scans.</p></div><button class="icon-button" id="new-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="dialog-body"><div class="form-grid"><label class="field wide">Name<input id="new-name" maxlength="32"></label><label class="field wide">Scope filter — one rule per line<textarea id="new-scope"></textarea></label><label class="field">Parallel jobs<input id="new-parallel" type="number" min="1" max="256" value="3"></label><label class="field">Parallel per host<input id="new-host-parallel" type="number" min="1" max="256" value="3"></label></div><label class="check"><input id="new-enforce" type="checkbox" checked> Enforce the scope filter</label><label class="check"><input id="new-setup" type="checkbox" checked> Check/install required tools</label><label class="check"><input id="new-switch" type="checkbox" checked> Switch here when ready</label></div>
+  <div class="dialog-foot"><button class="btn primary" id="new-create" type="button">Create workspace</button><button class="btn" id="new-cancel" type="button">Cancel</button></div>
+</dialog>
+
+<!-- Workspace delete -->
+<dialog id="workspace-delete-dialog">
+  <div class="dialog-head"><div class="copy"><h2>Delete profile</h2><p id="delete-description"></p></div><button class="icon-button" id="delete-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="dialog-body"><p id="delete-counts" class="muted tiny"></p><div id="delete-save-fields"><label class="field">Save the in-memory session to SQLite<input id="delete-save-path" placeholder="/path/session.sqlite"></label><label class="check section"><input id="delete-discard" type="checkbox"> Discard the unsaved in-memory session instead</label></div></div>
+  <div class="dialog-foot"><button class="btn danger" id="delete-confirm" type="button">Delete profile</button><button class="btn" id="delete-cancel" type="button">Cancel</button></div>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"><svg class="icon icon-sm"><use href="#i-check-circle"/></svg><span id="toast-text"></span></div>
+<script src="/console.js" defer></script>
+</body>
+</html>

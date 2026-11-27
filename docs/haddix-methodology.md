@@ -1,0 +1,179 @@
+# Haddix methodology coverage
+
+This is the working map from the Haddix wide-then-deep methodology to Warden's
+reviewed adapters, workflows and safety model. It is deliberately a coverage
+record, not a claim that Warden reproduces every external service or script.
+
+## Implemented in this pass
+
+### 1. HTTPX wide-probe preset
+
+`httpx` now has a structured **Haddix wide-probe preset** control. When enabled
+it runs the reviewed base probe with:
+
+```text
+-sc -title -cl -server -asn -location -fr -pa
+-ports 80,8080,443,8443,4443,8888 -random-agent -t 15
+```
+
+The target remains the single scoped URL/host. `-pa` probes addresses already
+resolved for that host; it does not add a new scope entry. The preset is opt-in,
+so existing probes keep their previous behavior.
+
+Two related controls are separate:
+
+- **Record SHA-256 body hash** adds `-hash sha256`.
+- **Capture headless screenshots** adds `-ss -esb -ehb`.
+
+The body hash is used by monitor/schedule diffs. The screenshot path is copied
+out of the disposable job workspace into Warden's private data directory and is
+served through the authenticated `/api/screenshot` route. It requires a working
+Chrome/Chromium runtime; a missing browser is an explicit job failure, not a
+silent skip. Capture is native-only: Warden rejects `-ss` on a metered job because
+the headless browser's page subrequests would bypass the loopback meter. The
+browser may also load page assets (fonts, scripts, images) from third-party
+origins; only enable capture where those asset fetches are in scope, or run it
+behind a scoped proxy. Warden does not claim the browser is a scoped crawler.
+
+### 2. Bundled quick-hits wordlist
+
+`@quick-hits` resolves to a bundled 419-path canary wordlist across
+administration, API, configuration, source-control, framework, cloud and
+object-reference categories. It is available without a SecLists checkout and is
+listed with the other wordlists in the console/API.
+
+Use it in a wordlist field:
+
+```text
+@quick-hits
+```
+
+SecLists-backed names (`@common`, etc.) still report a missing prerequisite when
+SecLists is absent.
+
+### 3. Attack buckets, including IDOR
+
+`url-triage` classifies parameter names into deterministic routing buckets:
+
+| Bucket | Example names | Handoff |
+| --- | --- | --- |
+| `sqli` | `id`, `item`, `product`, `order`, HUNT-style `author`, `ticket`, `view` | `sqlmap` / `ghauri` |
+| `xss` | `q`, `search`, `name`, `message`, `comment` | `dalfox` |
+| `ssrf` | `url`, `target`, `webhook`, `image`, `proxy` | reviewed Nuclei templates; not prefilled |
+| `redirect` | `redirect`, `return`, `next`, `dest`, `continue` | reviewed Nuclei templates; not prefilled |
+| `idor` | `id`, `account_id`, `user_id`, `order_id`, `tenant_id`, `document_id` | manual two-identity review; no automatic scanner |
+| `ssti` | `template`, `view`, `theme`, `render` | `sstimap` |
+| `cmdi` | `cmd`, `exec`, `shell`, `ping` | `commix` |
+| `crlf` | `url`, `redirect`, `next`, `header` | `crlfuzz` |
+| `generic` | any other parameter-bearing URL | reviewed Nuclei DAST; not prefilled |
+
+A URL can belong to multiple buckets. The stage accepts `bucket`, `unique` and
+`params_only`, and reports counts, filtered counts and samples. IDOR is a
+routing hint and a manual-review queue, not a vulnerability claim.
+
+### 4. Same-URL change dimensions
+
+Continuous monitors and scheduled workflows now compare:
+
+- the set of candidate values (`+added` / `-removed`), and
+- reviewed metadata for a value that still exists (`~changed`): SHA-256 body
+  hash, ASN label, or WAF/CDN label.
+
+The body hash is produced by the HTTPX job. Warden does not fetch JavaScript or
+HTML outside the job to compute a diff. ASN labels come from HTTPX's `-asn`
+output (included in the Haddix preset) or an ASNMap row. This catches a changed
+JavaScript body at the same URL and a changed network owner, not just a new URL.
+
+The existing notifier receives `monitor_diff` and `pipeline_schedule_diff` on
+its explicit opt-in channel; query values are stripped.
+
+### 5. WAF/CDN tagging
+
+HTTPX's `cdn_name` and WAF tool records are retained as display metadata on a
+candidate and in the host surface view. This is **tagging**, not a definitive
+WAF-403 versus application-403 classifier. Warden does not claim to reproduce
+the Haddix `httpx-waf` fork; a future reviewed comparator would need to vary a
+request and compare responses.
+
+## Existing coverage confirmed
+
+These were already present and remain the main wide/deep chain:
+
+- `asnmap`, `amass` intel, `subfinder`/`assetfinder` passive sources
+- `puredns`, `shuffledns`, `dnsgen`, `alterx`
+- `dnsx`, `naabu`, `nmap`, `masscan`, `tlsx`, `cero`, `ctfr`
+- `httpx`, `whatweb`, `wafw00f`, `nomore403`
+- `gau`, `waybackurls`, `waymore`, `urlfinder`
+- `katana`, `gospider`, `hakrawler`, `deep-crawler`
+- `jsluice`, `linkfinder`, `subjs`, `secretfinder`
+- `ffuf`, `feroxbuster`, `dirsearch`, `gobuster`
+- `arjun`, `x8`
+- `subzy`, `subjack`, `subdominator`
+- `dalfox`, `sqlmap`, `ghauri`, `sstimap`, `commix`
+- `nuclei` with local reviewed templates
+- SSWLR anomaly fields, coverage records, drift/monitor primitives
+
+The Haddix deep archetype opts the probe into the preset and body hash, adds
+the multi-source/permutation and JavaScript discovery stages, exposes manual
+review buckets for IDOR/SSRF/redirect/generic/traversal/XXE/NoSQL, adds the
+CRLF validator, and keeps the existing scope/rate/manual-verification gates.
+The separate **Haddix Application Deep Dive** archetype applies the deep half
+of the loop to one authorized application without running apex discovery.
+
+## Deliberately not implemented here
+
+These need an external API, a separate data set, a browser/runtime dependency,
+or a reviewed template collection:
+
+- M365 tenant interrogation, reverse WHOIS/Whoxy, Shodan/shosubgo,
+  credential-leak providers, ad/analytics relationships, OpenINTEL and
+  `ip.thc.org` offline data.
+- Reverse-DMARC over the 564 MB database, Crunchbase/Aleph acquisitions, and
+  mobile APK analysis.
+- DMARC, reverse-WHOIS or other provider plugins. The custom-tool mechanism can
+  host a local executable, but no key-bearing provider is enabled by default.
+- A definitive WAF-403 comparator or a fork of `httpx-waf`.
+- Child/related-ASN expansion beyond what the selected source returns, and
+  cert-SAN harvesting over arbitrary CIDRs. Those are separate seed-expansion
+  changes, not a preset flag.
+- `gowitness`-specific SQLite report serving. The gallery uses HTTPX's
+  screenshot path, avoiding a second headless-browser adapter and a second
+  unverified report database.
+
+No external tool is silently replaced by a demo or a stub. A missing
+prerequisite is reported by readiness/preview.
+
+## Operational use
+
+```text
+Workflows -> Haddix Deep Recon -> Load
+  review target/caps
+  Save + preview
+  Save + run
+```
+
+For one application, load **Haddix Application Deep Dive** instead. Use its
+authorized application URL and auth profile; remove any stage whose tool or
+data source is not approved for the engagement. Review the JavaScript/secret
+results and the manual queues before touching a validator result.
+
+For continuous monitoring, use a separate profile, select **Continuous Asset
+Monitor**, enable **Schedule continuous**, and keep auto-exploitation off. The
+archetype is recon-only.
+
+For visual triage, enable **Capture headless screenshots** on the HTTPX stage and
+open **Results -> Visual triage**. Screenshots are local and authenticated; they
+are not included in exports or notifications.
+
+For an IDOR review, run the deep or quick archetype, inspect the `idor` bucket in
+run progress, then test the same object reference with two authorized identities
+using the existing profile/Repeater workflow. Warden does not automate that
+comparison.
+
+## Verification contract
+
+The additions are covered by local tests for argv construction, wordlist
+resolution/count, bucket classification, metadata comparison, screenshot path
+containment and the web gallery contract. These tests do not launch HTTPX,
+Chrome or a target. A live screenshot test requires a browser runtime and an
+authorized lab URL.

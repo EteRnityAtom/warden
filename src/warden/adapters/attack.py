@@ -1,0 +1,273 @@
+"""Candidate-generation band.
+
+Every tool here only proposes candidates. None of them promotes a result to a
+finding: that requires manual proof through ``candidate-verify``. Active
+request-generating tools are marked ``http=True`` so the sensitive-endpoint
+guard in :mod:`warden.core` applies before launch.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import shutil
+
+from .base import ParsedLine
+from .spec import (
+    ToolSpec,
+    host_port,
+    http_url,
+    parameterized_url,
+    plain_line,
+    service,
+    wordlist,
+)
+
+# Discovered from real output: sslscan announces the endpoint as prose while
+# sslyze prints host:port pairs (and rejects a URL target outright).
+SSLSCAN_ENDPOINT = re.compile(r"Testing SSL server (\S+) on port (\d{1,5})")
+# Dalfox prints one POC per confirmed XSS, URL last:
+#   [POC][V][GET][inHTML-URL] http://host/echo?q=%22%3E%3Csvg...
+DALFOX_POC = re.compile(r"\[POC\].*?(https?://\S+)")
+GRAPHQL_HIT = re.compile(r"\[!\]\s+Found GraphQL at\s+(\S+)")
+# "[+] The site http://x is behind Cloudflare (Cloudflare Inc.) WAF."
+WAF_HIT = re.compile(r"\[\+\]\s+The site\s+\S+\s+is behind\s+(.+)", re.IGNORECASE)
+# Hit-only tools report a finding about the URL they were given, so the candidate
+# is that URL. A negative sentence must never look like a hit (sqlmap's
+# "might not be injectable" is not "is vulnerable").
+SQL_HIT = ("is vulnerable", "Type: boolean-based", "Type: error-based",
+           "Type: UNION query", "Type: time-based")
+COMMIX_HIT = ("is vulnerable", "seems to be injectable", "is injectable",
+              "is likely vulnerable")
+PARAM_HIT = ("[+] Valid parameter", "Parameters found")
+# SSTImap prints this block only after it has identified an injectable
+# template context. It runs in predetermined mode and exits without prompting.
+SSTI_HIT = ("SSTImap identified the following injection point", "Vulnerability confirmed")
+# crlfuzz -s prints only a confirmed hit, and what it prints is the injected URL.
+CRLF_URL = re.compile(r"https?://\S+")
+
+
+def crlf_line(line: str) -> ParsedLine | None:
+    match = CRLF_URL.search(line)
+    if not match:
+        return None
+    return ParsedLine(match[0].rstrip(".,;"), {"line": line.strip()[:200]}, "VULNERABILITY")
+
+
+def _target_hit(markers: tuple[str, ...], event_type: str = ""):
+    def parse(line: str, target: str | None = None) -> ParsedLine | None:
+        text = line.strip()
+        if not any(marker in text for marker in markers):
+            return None
+        if target is None:
+            match = CRLF_URL.search(text)
+            if match is None:
+                return None
+            target = match[0]
+        return ParsedLine(target, {"line": text[:200]}, event_type)
+
+    return parse
+
+
+def dalfox_line(line: str) -> ParsedLine | None:
+    match = DALFOX_POC.search(line)
+    if not match:
+        return None
+    return ParsedLine(match[1], {"url": match[1]}, "VULNERABILITY")
+
+
+def graphw00f_line(line: str) -> ParsedLine | None:
+    match = GRAPHQL_HIT.search(line)
+    return ParsedLine(match[1]) if match else None
+
+
+def wafw00f_line(line: str, target: str) -> ParsedLine | None:
+    match = WAF_HIT.search(line)
+    if not match:
+        return None
+    return ParsedLine(target, {"waf": match[1].strip()})
+
+
+def testssl_openssl() -> str:
+    """Resolve the reviewed wrapper from PATH or Warden's managed bin."""
+    from ..environment import installed_binary
+    return installed_binary("warden-testssl-openssl") or "warden-testssl-openssl"
+
+
+def sstimap_binary() -> str:
+    """Accept the upstream names without silently choosing a different tool."""
+    for name in ("SSTImap", "sstimap", "sstimap.py"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return "SSTImap"
+
+
+def testssl_line(line: str) -> ParsedLine | None:
+    match = re.search(r"TARGET:\s*(\S+):(\d{1,5})", line) or HOST_PORT.search(line)
+    return _service_line(match[1], match[2]) if match else None
+HOST_PORT = re.compile(r"(?<![A-Za-z0-9_.:-])(\[[0-9A-Fa-f:.]+\]|(?:\d{1,3}\.){3}\d{1,3}|"
+                       r"(?=[A-Za-z0-9.-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9.-]*):(\d{1,5})\b")
+
+
+def sslscan_line(line: str) -> ParsedLine | None:
+    match = SSLSCAN_ENDPOINT.search(line)
+    return _service_line(match[1], match[2]) if match else None
+
+
+def sslyze_line(line: str) -> ParsedLine | None:
+    match = HOST_PORT.search(line)
+    return _service_line(match[1], match[2]) if match else None
+
+
+def kite_wordlist(values: dict, tool: str) -> str:
+    """kiterunner decodes a protobuf ``.kite`` routes file; plain text fails
+    inside the tool with "failed to decode kite file"."""
+    from warden.core import Rejected
+
+    path = wordlist(values, tool)
+    if not path.endswith(".kite"):
+        raise Rejected(f"{tool} needs a .kite routes wordlist, not a text wordlist")
+    return path
+
+
+def _service_line(host: str, port: str) -> ParsedLine | None:
+    number = int(port)
+    if not 1 <= number <= 65535:
+        return None
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            address = ipaddress.ip_address(host[1:-1])
+        except ValueError:
+            return None
+        if address.version != 6:
+            return None
+        host = str(address)
+    return ParsedLine(service(host, number), event_type="OPEN_TCP_PORT")
+
+SPECS = (
+    ToolSpec("dalfox", "dalfox",
+             lambda t, o, r: ["dalfox", "url", parameterized_url(t, "dalfox"),
+                              "--silence", "--no-spinner"],
+             dalfox_line,
+             options=frozenset(),
+             proxy_flag="--proxy",
+             http=True,
+             notes="XSS probes; a [POC][V] line carries the vulnerable URL"),
+    ToolSpec("sqlmap", "sqlmap",
+             lambda t, o, r: ["sqlmap", "-u", parameterized_url(t, "sqlmap"), "--batch",
+                              "--level", "1", "--risk", "1", "--smart", "--flush-session"],
+             _target_hit(SQL_HIT, "VULNERABILITY"),
+             parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
+             options=frozenset(),
+             proxy_flag="--proxy",
+             http=True,
+             notes="level 1 / risk 1 only; a confirmed injection reports the tested URL"),
+    ToolSpec("ghauri", "ghauri",
+             lambda t, o, r: ["ghauri", "-u", parameterized_url(t, "ghauri"), "--batch",
+                              "--level", "1"],
+             _target_hit(SQL_HIT, "VULNERABILITY"),
+             parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
+             options=frozenset(),
+             proxy_flag="--proxy",
+             http=True,
+             notes="level 1 / risk 1 only; a confirmed injection reports the tested URL"),
+    ToolSpec("commix", "commix",
+             # Jobs run with stdin redirected, and commix then switches to
+             # "stdin" target parsing and ignores --url; --ignore-stdin keeps it
+             # on the URL the framework actually scoped.
+             # --technique=C keeps the classic (response-differential) check: with
+             # the default mix commix first attempts file-based output against the
+             # web root and aborts the batch run when that path is unavailable.
+             # A confirmed hit drops commix into its interactive os_shell, so the
+             # job writes one "quit" answer instead of leaving the process
+             # spinning on EOF. Detection itself is the reported finding.
+             lambda t, o, r: ["commix", "--url=" + parameterized_url(t, "commix"),
+                              "--batch", "--level=1", "--ignore-stdin", "--technique=C"],
+             _target_hit(COMMIX_HIT, "VULNERABILITY"),
+             parse_target=_target_hit(COMMIX_HIT, "VULNERABILITY"),
+             options=frozenset(),
+             proxy_flag="--proxy",
+             http=True,
+             prompt_reply="quit\n",
+             notes="non-interactive, level 1; a confirmed injection reports the tested URL"),
+    ToolSpec("sstimap", "sstimap",
+             lambda t, o, r: [sstimap_binary(), "-u", parameterized_url(t, "sstimap"),
+                              "--no-color", "--level", "1"],
+             _target_hit(SSTI_HIT, "VULNERABILITY"),
+             parse_target=_target_hit(SSTI_HIT, "VULNERABILITY"),
+             options=frozenset(),
+             proxy_flag="-p",
+             http=True,
+             notes="SSTI detection in predetermined mode; a confirmed injection reports the tested URL"),
+    ToolSpec("crlfuzz", "crlfuzz",
+             lambda t, o, r: ["crlfuzz", "-u", http_url(t, "crlfuzz"), "-s"],
+             crlf_line,
+             options=frozenset(),
+             proxy_flag="-x",
+             http=True,
+             notes="silent mode prints only the injected URL of a confirmed hit"),
+    ToolSpec("graphw00f", "graphw00f",
+             lambda t, o, r: ["graphw00f", "-d", "-t", http_url(t, "graphw00f")],
+             graphw00f_line,
+             options=frozenset(),
+             proxy_flag="-p",
+             http=True,
+             notes="[!] Found GraphQL at <url> is the one positive line"),
+    ToolSpec("wafw00f", "wafw00f",
+             lambda t, o, r: ["wafw00f", http_url(t, "wafw00f")],
+             plain_line,
+             parse_target=wafw00f_line,
+             options=frozenset(),
+             proxy_flag="-p",
+             http=True,
+             notes="only a '[+] The site ... is behind <waf>' line is a hit; the "
+                   "'No WAF detected' line must never match"),
+    # -p/-s bound the run to protocols and standard cipher categories: the full
+    # test suite exceeds a fixture budget and says nothing extra about the adapter.
+    ToolSpec("testssl", "testssl",
+             lambda t, o, r: ["testssl", "--openssl", testssl_openssl(),
+                              "--quiet", "--color", "0", "--warnings", "batch",
+                              "--socket-timeout", "5", "--openssl-timeout", "5",
+                              "-p", "-s", host_port(t, "testssl")],
+             testssl_line,
+             options=frozenset(),
+             http=True,
+             notes="TLS review of one host:port; protocols plus cipher categories only"),
+    # Evidence: against a self-signed fixture sslyze prints the full scan results
+    # and then exits 1 (trust-store errors), so 1 means "scan done, problems seen".
+    ToolSpec("sslyze", "sslyze",
+             lambda t, o, r: ["sslyze", host_port(t, "sslyze")],
+             sslyze_line,
+             options=frozenset(),
+             nonzero_ok=frozenset({1}),
+             http=True,
+             notes="TLS scan; sslyze takes host:port, not a URL"),
+    ToolSpec("sslscan", "sslscan",
+             lambda t, o, r: ["sslscan", "--no-colour", host_port(t, "sslscan")],
+             sslscan_line,
+             options=frozenset(),
+             http=True,
+             notes="TLS scan of one host:port"),
+    ToolSpec("kiterunner", "kiterunner",
+             lambda t, o, r: ["kiterunner", "scan", http_url(t, "kiterunner"),
+                              "-w", kite_wordlist(o, "kiterunner"), "-q",
+                              "--fail-status-codes", "404"],
+             plain_line,
+             options=frozenset({"wordlist"}),
+             http=True,
+             notes="API route discovery is gated until a request-metered scan transport is implemented",
+             blocked_reason="kiterunner scan uses a static HTTP client without a verified proxy route; "
+                            "shared request metering is required, and proxychains cannot intercept this build"),
+    # This build's help lists -json and -o but no -silent; passing an unknown
+    # flag would abort the collector before it registers a callback host.
+    ToolSpec("interactsh-client", "interactsh-client",
+             lambda t, o, r: ["interactsh-client", "-json"],
+             plain_line,
+             options=frozenset(),
+             long_running=True,
+             notes="out-of-band collector; it registers a callback host rather than scanning, "
+                   "and runs until the operator stops it"),
+)
+
+__all__ = ["SPECS"]

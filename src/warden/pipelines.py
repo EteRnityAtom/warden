@@ -1,0 +1,741 @@
+"""Explicit typed data-flow over the existing scoped job runner.
+
+Pipelines are data, never shell programs. Only listed tools run; each derived
+target passes submit() again. Intermediate candidates stay available, while a
+run-specific view can return only parameter URLs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import math
+import re
+import time
+import uuid
+from contextlib import nullcontext
+from urllib.parse import parse_qsl, urlsplit
+
+# These scanners place a payload into a named query parameter. Warden still
+# rejects a bare endpoint at the adapter boundary; this keeps a hand-written
+# graph from silently handing them non-parameter URLs in the first place.
+PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstimap"})
+# HTTP-facing stages must still see the operator's seed when a passive upstream
+# (for example subfinder on an exact-host scope) returns nothing. Otherwise a
+# single-host engagement silently starts probe, crawl and tech with zero inputs.
+SEED_FALLBACK_TOOLS = frozenset({"httpx", "katana", "tlsx", "whatweb"})
+# A pipeline is bounded by default: an unattended workflow cannot submit an
+# unbounded number of jobs. An explicit 0 in the specification is the
+# documented opt-out for an engagement that needs the whole fan-out.
+DEFAULT_MAX_JOBS = 1000
+# A stage can carry tens of thousands of inputs. One task per input kept every
+# job object and checkpoint write alive at once and starved the daemon loop, so
+# launches follow the configured parallel limit instead.
+
+def stage_width(controller) -> int:
+    """Concurrent launches allowed for one stage.
+
+    This follows the workspace's configured parallel limit, so raising
+    ``--parallel`` also widens the stage pool instead of hitting a fixed ceiling.
+    """
+    try:
+        parallel = int(getattr(controller, "parallel", 1) or 1)
+    except (TypeError, ValueError):
+        parallel = 1
+    return max(1, parallel)
+
+
+async def bounded_gather(factory, values, width: int, *, return_exceptions: bool = False):
+    """Run ``factory(value)`` over ``values`` with at most ``width`` tasks.
+
+    ``asyncio.gather`` over every stage input created one task per target; a
+    stage with 130k hosts held the whole result set and the daemon's loop at
+    once. Workers pull from the iterator, so only ``width`` coroutines exist.
+    """
+    pending = iter(values)
+    results: list = []
+
+    async def worker():
+        while True:
+            try:
+                value = next(pending)
+            except StopIteration:
+                return
+            try:
+                results.append(await factory(value))
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - mirrors gather(return_exceptions=True)
+                if not return_exceptions:
+                    raise
+                results.append(exc)
+
+    try:
+        count = len(values)
+    except TypeError:
+        count = max(1, int(width))
+    workers = max(1, min(max(1, int(width)), count))
+    await asyncio.gather(*(worker() for _ in range(workers)))
+    return results
+
+
+def bounded_job_options(options: dict, deadline_at: float | None) -> dict:
+    """Cap a job's timeout so a hung tool fails before the pipeline deadline.
+
+    One second is reserved for the controller to reap the job and record its
+    failure; otherwise the run-wide timeout would cancel the stage and hide
+    which tool consumed the budget. ``None`` means the run has no deadline.
+    """
+    capped = dict(options)
+    if deadline_at is None:
+        return capped
+    remaining = max(0.0, deadline_at - time.monotonic())
+    budget = max(1, math.ceil(remaining - 1.0))
+    configured = capped.get("timeout", 3600)
+    if isinstance(configured, int) and not isinstance(configured, bool):
+        capped["timeout"] = min(configured, budget)
+    return capped
+
+
+def target_priority(value: str, seed: str):
+    """Rank discovered inputs for bounded stages without network lookups.
+
+    The operator's seed host wins, then its apex/www form, then shallower
+    subdomains and short paths. This keeps a 50-target technology stage on the
+    main site instead of spending it alphabetically on an unrelated host.
+    """
+    from .core import host_of
+
+    try:
+        host = host_of(value)
+    except Exception:
+        return (9, 99, 99, 1, len(str(value)), str(value))
+    try:
+        base = host_of(seed)
+    except Exception:
+        base = ""
+    apex = base[4:] if base.startswith("www.") else base
+    if host == base:
+        rank = 0
+    elif apex and host == apex:
+        rank = 1
+    elif apex and host == "www." + apex:
+        rank = 2
+    elif apex and host.endswith("." + apex):
+        rank = 3
+    else:
+        rank = 4
+    try:
+        parts = urlsplit(value)
+        path_depth = parts.path.rstrip("/").count("/")
+        query = 1 if parts.query else 0
+    except ValueError:
+        path_depth, query = 99, 1
+    # Keep the previous lexical tie-break so deterministic stage order does not
+    # change for URLs on the same host.
+    return (rank, host.count("."), path_depth, query, str(value))
+
+
+def seed_domain(value: str, scope) -> str:
+    """Use the registrable domain for a passive subdomain seed.
+
+    ``subfinder www.example.com`` enumerates subdomains of that host and
+    returns nothing, which used to starve every downstream DNS/HTTP stage.
+    When the engagement covers the apex, seed the enumerator with the apex
+    instead; otherwise leave the operator's exact target untouched so an
+    exact-host engagement never widens its own scope.
+    """
+    from .core import host_of
+    from .domains import registrable_domain
+
+    try:
+        host = host_of(value)
+        apex = registrable_domain(host)
+    except Exception:
+        return value
+    if apex and apex != host and scope.allows(apex):
+        return apex
+    return value
+
+
+def validate(controller, specification: dict, *, check_tools=True,
+             skip_tool_ids=()) -> dict:
+    from .adapters.registry import get
+    from .core import Rejected, limit_int
+
+    if not controller.authorized:
+        raise Rejected("authorization gate is closed")
+    allowed = {"version", "target", "nodes", "max_targets", "max_jobs", "timeout", "params_only", "name"}
+    if not isinstance(specification, dict) or set(specification) - allowed:
+        raise Rejected("pipeline contains unknown fields")
+    spec = copy.deepcopy(specification)
+    if type(spec.get("version")) is not int or spec["version"] != 1:
+        raise Rejected("pipeline version must be 1")
+    target = spec.get("target")
+    if not isinstance(target, str) or not controller.scope.allows(target):
+        raise Rejected("pipeline target is invalid or out of scope")
+    nodes = spec.get("nodes")
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= 100:
+        raise Rejected("pipeline needs 1 to 100 nodes")
+    # A pipeline gets a total job budget by default. 0 is still accepted as the
+    # explicit no-limit value for max_targets and max_jobs; max_targets keeps
+    # its unbounded default because the stage caps live on the nodes.
+    for field, default in (("max_targets", 0), ("max_jobs", DEFAULT_MAX_JOBS),
+                           ("timeout", 3600)):
+        spec[field] = limit_int(spec.get(field, default), field, 10**9)
+    if type(spec.get("params_only", False)) is not bool:
+        raise Rejected("params_only must be a boolean")
+    spec.setdefault("params_only", False)
+    if not isinstance(spec.get("name", "pipeline"), str) or len(spec.get("name", "pipeline")) > 120:
+        raise Rejected("pipeline name must be short text")
+    ids = set()
+    for node in nodes:
+        if not isinstance(node, dict) or set(node) - {"id", "tool", "input", "options", "output", "max_targets", 'on_upstream_failure'}:
+            raise Rejected("pipeline nodes contain only id, tool, input, options, output, max_targets and on_upstream_failure")
+        identity = node.get("id")
+        if not isinstance(identity, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", identity) or identity in ids:
+            raise Rejected("pipeline IDs must be unique short names")
+        ids.add(identity)
+        if not isinstance(node.get('tool'), str):
+            raise Rejected('pipeline tool must be a name')
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', node['tool']):
+            raise Rejected('pipeline tool must be a short name')
+        virtual = node['tool'] == 'url-triage'
+        if virtual:
+            if node.get('output') not in (None, 'endpoint'):
+                raise Rejected('url-triage output must be endpoint')
+            node['output'] = 'endpoint'
+        elif check_tools and node['id'] not in skip_tool_ids:
+            adapter = get(node['tool'])
+            tool_spec = getattr(adapter, "spec", None)
+            if adapter is None or (getattr(tool_spec, "blocked_reason", "") and not controller.native_mode) or getattr(tool_spec, "long_running", False):
+                raise Rejected("pipeline tools need a finite launchable target adapter")
+        if not isinstance(node.get('on_upstream_failure', 'continue'), str) or node.get('on_upstream_failure', 'continue') not in {'continue', 'skip'}:
+            raise Rejected('on_upstream_failure must be continue or skip')
+        if not isinstance(node.get("options", {}), dict):
+            raise Rejected("node options must be an object")
+        node.setdefault("options", {})
+        if 'max_targets' in node:
+            node['max_targets'] = limit_int(node['max_targets'], 'node max_targets', 10**9)
+        if node.get("output") not in (None, "asset", "endpoint", "service", "finding_candidate"):
+            raise Rejected("invalid pipeline output kind")
+        source = node.get("input", "target")
+        node["input"] = source
+        if virtual and source == "target":
+            raise Rejected('url-triage needs an upstream node')
+        if source == "target":
+            continue
+        if not isinstance(source, dict) or set(source) - {"from", "kind", "transform", "include_target", "params_only"}:
+            raise Rejected("invalid pipeline input binding")
+        refs = source.get("from")
+        if (not isinstance(refs, list) or (not refs and source.get('include_target') is not True)
+                or any(not isinstance(ref, str) for ref in refs)):
+            raise Rejected("input.from needs node IDs")
+        if source.get("kind") not in (None, "asset", "endpoint", "service", "finding_candidate"):
+            raise Rejected("invalid pipeline input kind")
+        if source.get("transform", "identity") not in ("identity", "host", "url"):
+            raise Rejected("unknown input transform")
+        if any(type(source.get(field, False)) is not bool for field in ("include_target", "params_only")):
+            raise Rejected("pipeline input switches must be booleans")
+        if node['tool'] in PARAMETER_ONLY_TOOLS:
+            # Parameter-only validation is a property of the handoff, not an
+            # optional hint the builder can forget. It is still a local filter;
+            # the adapter independently rejects a direct bare URL.
+            source['params_only'] = True
+        if virtual:
+            from .triage import UNIQUE_MODES
+            if source.get('transform', 'identity') != 'identity':
+                raise Rejected('url-triage cannot transform its input twice')
+            options = node['options']
+            if set(options) - {'unique', 'params_only', 'drop_tracking', 'bucket', 'extension', 'exclude_static'}:
+                raise Rejected('url-triage options are unique, params_only, drop_tracking, bucket, extension and exclude_static')
+            if options.get('unique', 'url') not in UNIQUE_MODES:
+                raise Rejected('url-triage unique must be url, endpoint, param or host')
+            if any(type(options.get(field, False)) is not bool for field in ('params_only', 'drop_tracking')):
+                raise Rejected('url-triage switches must be booleans')
+            if type(options.get('exclude_static', False)) is not bool:
+                raise Rejected('url-triage exclude_static must be a boolean')
+            if options.get('extension') is not None and (not isinstance(options['extension'], str)
+                                                         or not options['extension'].strip()):
+                raise Rejected('url-triage extension must be a known suffix or family')
+            from .triage import BUCKETS, EXTENSION_GROUPS, EXTENSION_TO_FAMILY
+
+            if 'bucket' in options and (not isinstance(options['bucket'], str)
+                                        or options['bucket'] not in ({'all'} | BUCKETS)):
+                raise Rejected('url-triage bucket must be all or a known attack bucket')
+            if options.get('extension') is not None:
+                selected = options['extension'].strip().lower().lstrip('.')
+                if selected not in EXTENSION_GROUPS and selected not in EXTENSION_TO_FAMILY:
+                    raise Rejected('url-triage extension must be a known suffix or extension family')
+    graph = {node["id"]: ([] if node["input"] == "target" else node["input"]["from"]) for node in nodes}
+    visiting, done = set(), set()
+
+    def visit(identity):
+        if identity not in graph:
+            raise Rejected("pipeline references an unknown node")
+        if identity in visiting:
+            raise Rejected("pipeline contains a cycle")
+        if identity in done:
+            return
+        visiting.add(identity)
+        for dependency in graph[identity]:
+            visit(dependency)
+        visiting.remove(identity)
+        done.add(identity)
+
+    for identity in graph:
+        visit(identity)
+    return spec
+
+
+def with_tool_defaults(spec: dict, controller=None) -> dict:
+    """Apply each stage's saved tool defaults beneath its explicit options.
+
+    Every node still passes the same prepare/submit validation; this only
+    supplies the operator's saved wordlist, templates, resolvers and reviewed
+    flags so a workflow does not have to repeat them. Explicit node options
+    win, so a preset can override one field without losing the rest.
+    """
+    from .tool_defaults import apply_defaults
+
+    for node in spec.get('nodes', ()):
+        if node.get('tool') == 'url-triage':
+            continue
+        node['options'] = apply_defaults(node.get('tool'), node.get('options') or {}, controller)
+    return spec
+
+
+def url_params(target: str, tools: list[str], options=None, max_targets=0, timeout=3600) -> dict:
+    from .adapters.native_args import expand
+    from .core import Rejected
+
+    seeds = {"subfinder", "amass", "assetfinder"}
+    crawlers = {"katana", "deep-crawler", "gau", "waybackurls", "waymore", "urlfinder", "gospider", "hakrawler"}
+    parameters = {"arjun", "x8"}
+    tech = {"whatweb"}
+    validation = {"dalfox", "sqlmap", "ghauri", "commix", "sstimap", "nuclei", "crlfuzz"}
+    permitted = seeds | crawlers | parameters | tech | validation | {"httpx"}
+    if not isinstance(tools, list) or not tools or any(not isinstance(tool, str) or tool not in permitted for tool in tools):
+        raise Rejected("url-params needs explicitly selected discovery/crawl/tech/parameter/validation tools")
+    selected = list(dict.fromkeys(tools))
+    if not set(selected) & (crawlers | parameters | tech):
+        raise Rejected("select a crawler, technology or parameter tool for url-params")
+    options = options or {}
+    if not isinstance(options, dict) or set(options) - set(selected):
+        raise Rejected("recipe options must refer only to selected tools")
+    nodes = []
+    seed_ids = []
+    for tool in selected:
+        if tool in seeds:
+            seed_ids.append(tool)
+            nodes.append({"id": tool, "tool": tool, "input": "target", "options": options.get(tool, {}), "output": "asset"})
+    base = {"from": seed_ids, "kind": "asset", "include_target": True}
+    if "httpx" in selected:
+        nodes.append({"id": "httpx", "tool": "httpx", "input": base if seed_ids else "target",
+                      "options": options.get("httpx", {}), "output": "endpoint"})
+    collector_ids = []
+    parameter_ids = []
+    for tool in selected:
+        if tool not in crawlers:
+            continue
+        source = ({"from": ["httpx"], "kind": "endpoint"} if "httpx" in selected and tool not in {"gau", "waybackurls", "waymore", "urlfinder"}
+                  else dict(base) if seed_ids else {"from": [], "include_target": True})
+        if not source["from"]:
+            # A literal transform is represented by a target input plus the
+            # runner's per-tool URL conversion, without adding a probe tool.
+            source = "target"
+        else:
+            source["transform"] = "host" if tool in {"gau", "waybackurls", "waymore", "urlfinder"} else "url"
+        values = options.get(tool, {})
+        if tool == 'katana':
+            # Katana otherwise hides fetched URLs with identical response bodies,
+            # which silently removes parameter URLs from this recipe's results.
+            values = expand(tool, values)
+            values.setdefault('disable_unique_filter', True)
+        nodes.append({"id": tool, "tool": tool, "input": source, "options": values, "output": "endpoint"})
+        collector_ids.append(tool)
+    tech_ids = []
+    for tool in selected:
+        if tool not in tech:
+            continue
+        refs = collector_ids or (["httpx"] if "httpx" in selected else seed_ids)
+        source = {"from": refs, "transform": "url"} if refs else "target"
+        value = {"id": tool, "tool": tool, "input": source,
+                 "options": options.get(tool, {}), "output": "endpoint"}
+        if max_targets:
+            value["max_targets"] = min(50, max_targets)
+        nodes.append(value)
+        tech_ids.append(tool)
+    for tool in selected:
+        if tool in parameters:
+            parameter_refs = collector_ids + tech_ids
+            refs = parameter_refs or (["httpx"] if "httpx" in selected else seed_ids)
+            source = {"from": refs, "kind": "endpoint" if parameter_refs or "httpx" in selected else "asset", "transform": "url"} if refs else "target"
+            nodes.append({"id": tool, "tool": tool, "input": source, "options": options.get(tool, {}), "output": "endpoint"})
+            parameter_ids.append(tool)
+    for tool in selected:
+        if tool not in validation:
+            continue
+        refs = collector_ids + tech_ids + parameter_ids
+        if not refs and "httpx" in selected:
+            refs = ["httpx"]
+        if not refs:
+            raise Rejected("validation tools need a crawler, technology, parameter stage or httpx")
+        value = {"id": tool, "tool": tool,
+                 "input": {"from": refs, "kind": "endpoint", "params_only": True},
+                 "options": options.get(tool, {}), "output": "finding_candidate",
+                 "on_upstream_failure": "skip"}
+        if max_targets:
+            value["max_targets"] = min(10, max_targets)
+        nodes.append(value)
+    return {"version": 1, "name": "url-params", "target": target, "nodes": nodes,
+            "params_only": True, "max_targets": max_targets, "timeout": timeout}
+
+
+async def start(controller, specification, *, resume=None, resume_of=None):
+    from .core import Rejected
+    from .pipeline_inspect import sample_target
+
+    preserved = resume or {}
+    timeout = (specification.get('timeout', 3600)
+               if isinstance(specification, dict) else 3600)
+    if type(timeout) is not int or timeout < 0:
+        timeout = 3600
+    # A zero timeout means run until the work finishes; per-job timeouts still
+    # bound a single hung tool.
+    deadline = None if timeout == 0 else time.monotonic() + timeout
+    # A preserved stage must not block a resume just because its tool is no
+    # longer installed; only stages that will actually launch are validated.
+    spec = with_tool_defaults(validate(controller, specification, skip_tool_ids=preserved),
+                              controller)
+    try:
+        async with (asyncio.timeout(max(0, deadline - time.monotonic()))
+                    if deadline is not None else nullcontext()):
+            for node in spec['nodes']:
+                if node['id'] in preserved or node['tool'] == 'url-triage':
+                    continue
+                target = sample_target(controller, spec, node)
+                options, _command, _addresses = await controller._prepare_target(node['tool'], target, node['options'])
+                await controller._check_wordlist(node['tool'], options)
+    except TimeoutError:
+        raise Rejected('pipeline preparation exceeded its total budget') from None
+    spec['_deadline_at'] = deadline
+    controller._check_state_room("runs")
+    identity = uuid.uuid4().hex[:12]
+    started = time.time()
+    views = {}
+    for node in spec["nodes"]:
+        entry = preserved.get(node["id"])
+        if entry is None:
+            views[node["id"]] = {"tool": node["tool"], "state": "queued", "jobs": [], "reason": "",
+                                 'dependencies': [] if node['input'] == 'target' else node['input']['from'],
+                                 'started': None, 'ended': None}
+        else:
+            views[node["id"]] = {"tool": node["tool"], "state": entry["state"], "jobs": [],
+                                 "reason": f"preserved from run {resume_of}",
+                                 'dependencies': [] if node['input'] == 'target' else node['input']['from'],
+                                 'started': started, 'ended': started,
+                                 "output_count": len(entry.get("outputs") or ())}
+    run = {"id": identity, "kind": "pipeline", "recipe": spec.get("name", "pipeline"),
+           "target": spec["target"], "state": "running", "started": started, "ended": None,
+           "params_only": spec["params_only"], "job_ids": [], "max_hosts": spec["max_targets"],
+           "summary": {"submitted": 0, "truncated": 0, "held": 0, "params_only": spec['params_only']},
+           "nodes": views}
+    if resume_of:
+        run["resume_of"] = resume_of
+    controller._checkpoint_start_run(run, spec)
+    controller.runs[identity] = run
+    run["task"] = asyncio.create_task(execute(controller, run, spec, resume=preserved))
+    controller.event("run_started", run=identity, recipe=run["recipe"])
+    return controller._run_view(run)
+
+
+def as_url(value: str) -> str:
+    if '://' in value:
+        return value
+    authority = '[' + value + ']' if value.count(':') > 1 and not value.startswith('[') else value
+    return 'https://' + authority
+
+
+def adapt_input(tool: str, value: str) -> str:
+    """Coerce one upstream value into the shape the next adapter expects.
+
+    Pipelines deliberately allow a user to connect any output to any selected
+    stage.  Some handoffs are syntactically different rather than incompatible:
+    a port scanner emits ``host:port`` while an HTTP adapter needs a URL, and a
+    crawler emits URLs while DNS/port adapters need a bare host.  Apply the
+    smallest reversible conversion.  The adapter still validates the result,
+    and ``url-triage`` is left untouched because it has its own URL-only
+    contract.
+    """
+    from .core import HTTP_TOOLS, host_of
+
+    if tool == 'url-triage' or not isinstance(value, str) or not value:
+        return value
+    if '://' in value:
+        return value if tool in HTTP_TOOLS else host_of(value)
+    if tool in HTTP_TOOLS:
+        return as_url(value)
+    # A service row (host:port) is a host for DNS/port adapters.
+    if ':' in value and not value.startswith('['):
+        return host_of(value)
+    return value
+
+
+async def execute(controller, run, spec, *, resume=None):
+    from .core import Rejected, host_of
+
+    outputs = {}
+    tasks = {}
+    active = set()
+    stage_failures = []
+    preserved = resume or {}
+
+    async def stage(node):
+        identity, tool, source = node["id"], node["tool"], node["input"]
+        view = run["nodes"][identity]
+        entry = preserved.get(identity)
+        if entry is not None:
+            outputs[identity] = set(entry.get("outputs") or ())
+            view.update(state=entry["state"], reason=f"preserved from run {run.get('resume_of')}",
+                        input_count=None, output_count=len(outputs[identity]),
+                        started=time.time(), ended=time.time())
+            await controller._checkpoint_node_finished_async(
+                run["id"], identity, view["state"], outputs[identity],
+                producer_job="resume", reason=view["reason"])
+            controller.event("pipeline_stage", run=run["id"], node=identity,
+                             state=view["state"], output_count=view["output_count"],
+                             preserved=True)
+            return
+        if source == "target":
+            inputs = {spec["target"]}
+        else:
+            await asyncio.gather(*(tasks[ref] for ref in source["from"]))
+            failed = [ref for ref in source['from'] if run['nodes'][ref]['state'] not in {'succeeded', 'empty'}]
+            if failed and node.get('on_upstream_failure') == 'skip':
+                view.update(state='skipped', reason='upstream did not succeed: ' + ', '.join(failed), ended=time.time())
+                outputs[identity] = set()
+                stage_failures.append(view['reason'])
+                controller._checkpoint_node_finished(run['id'], identity, 'skipped',
+                                                     reason=view['reason'])
+                controller.event('pipeline_stage', run=run['id'], node=identity, state='skipped', reason=view['reason'])
+                return
+            inputs = {value for ref in source["from"] for kind, value in outputs[ref]
+                      if source.get("kind") is None or kind == source["kind"]}
+            if source.get("include_target"):
+                inputs.add(spec["target"])
+            if source.get("params_only"):
+                inputs = {value for value in inputs
+                          if any(name for name, _value in parse_qsl(
+                              urlsplit(value).query, keep_blank_values=True))}
+        transformed = set()
+        for value in inputs:
+            if not controller.scope.allows(value):
+                controller.event("pipeline_input_dropped", run=run["id"], node=identity, reason="out of scope")
+                continue
+            transform = source.get("transform", "identity") if isinstance(source, dict) else "identity"
+            if transform == "host":
+                value = host_of(value)
+            elif transform == "url":
+                value = as_url(value) if "://" not in value else value
+            else:
+                value = adapt_input(tool, value)
+                if tool in {"subfinder", "amass", "assetfinder"}:
+                    value = seed_domain(value, controller.scope)
+            transformed.add(value)
+        if (not transformed and isinstance(source, dict) and source.get("from")
+                and not source.get("params_only")
+                and tool in SEED_FALLBACK_TOOLS):
+            seed = adapt_input(tool, spec["target"])
+            if controller.scope.allows(seed):
+                transformed.add(seed)
+                controller.event("pipeline_seed_fallback", run=run["id"],
+                                 node=identity, tool=tool)
+        triage_summary = None
+        if tool == 'url-triage':
+            from .triage import triage
+            options = node.get('options', {})
+            triage_summary = triage(transformed, unique=options.get('unique', 'url'),
+                                    params_only=options.get('params_only', False),
+                                    drop_tracking=options.get('drop_tracking', False),
+                                    bucket=options.get('bucket'),
+                                    extension=options.get('extension'),
+                                    exclude_static=options.get('exclude_static', False))
+            ordered = triage_summary['urls']
+        else:
+            # Alphabetical order put oig.nasa.gov ahead of www.nasa.gov. Prefer
+            # the operator's seed, its apex and www host, then shallow hosts and
+            # short URLs, so a bounded stage spends its budget on the main site.
+            ordered = sorted(transformed, key=lambda value: target_priority(value, spec['target']))
+        limits = [value for value in (spec['max_targets'], node.get('max_targets')) if value]
+        limit = min(limits) if limits else None
+        if limit is not None and len(ordered) > limit:
+            dropped = len(ordered) - limit
+            run["summary"]["truncated"] += dropped
+            run["summary"].setdefault("truncated_stages", {})[identity] = {
+                "kept": limit, "dropped": dropped, "available": len(ordered)}
+            controller.event("recipe_truncated", run=run["id"], stage=identity, total=len(ordered), limit=limit)
+        if limit is not None:
+            ordered = ordered[:limit]
+        input_ids = await controller._checkpoint_inputs_async(run['id'], identity, ordered)
+        view.update(state="running" if ordered else "empty",
+                    input_count=triage_summary['input'] if triage_summary else len(ordered),
+                    output_count=len(ordered), started=time.time())
+        if ordered:
+            controller._checkpoint_node_state(run['id'], identity, 'running')
+        if triage_summary is not None:
+            view.update(samples=triage_summary['samples'], parameters=triage_summary['parameters'],
+                        collapsed=triage_summary['collapsed'], invalid=triage_summary['invalid'],
+                        without_params=triage_summary['without_params'],
+                        bucket=triage_summary['bucket'], bucket_counts=triage_summary['bucket_counts'],
+                        bucket_filtered=triage_summary['bucket_filtered'],
+                        extension=triage_summary['extension'],
+                        exclude_static=triage_summary['exclude_static'],
+                        extension_counts=triage_summary['extension_counts'],
+                        extension_families=triage_summary['extension_families'],
+                        static_count=triage_summary['static_count'],
+                        parameterized=triage_summary['parameterized'],
+                        endpoint_count=triage_summary['endpoint_count'],
+                        extension_filtered=triage_summary['extension_filtered'],
+                        static_filtered=triage_summary['static_filtered'])
+            outputs[identity] = {("endpoint", value) for value in ordered}
+            view.update(state='succeeded' if ordered else 'empty',
+                        ended=time.time(), output_count=len(ordered))
+            await controller._checkpoint_node_finished_async(
+                run['id'], identity, view['state'], outputs[identity],
+                producer_job='url-triage')
+            controller.event('pipeline_triage', run=run['id'], node=identity,
+                             input=triage_summary['input'], output=len(ordered),
+                             collapsed=triage_summary['collapsed'],
+                             invalid=triage_summary['invalid'],
+                             params=triage_summary['param_count'])
+            controller.event('pipeline_stage', run=run['id'], node=identity,
+                             state=view['state'], output_count=len(ordered))
+            return
+        controller.event('pipeline_stage', run=run['id'], node=identity, state=view['state'], input_count=len(ordered))
+
+        async def launch(value):
+            if spec["max_jobs"] and run["summary"]["submitted"] >= spec["max_jobs"]:
+                raise Rejected("pipeline job budget reached")
+            run["summary"]["submitted"] += 1
+            checkpoint_kwargs = ({}
+                if getattr(controller, 'checkpoints', None) is None else {
+                    'checkpoint_run_id': run['id'],
+                    'checkpoint_node_id': identity,
+                    'checkpoint_input_id': input_ids.get(value),
+                })
+            submitted = await controller.submit(
+                tool, value, bounded_job_options(node["options"], spec["_deadline_at"]),
+                run_id=run["id"], **checkpoint_kwargs)
+            job = controller.jobs[submitted["id"]]
+            view["jobs"].append(job.id)
+            run["job_ids"].append(job.id)
+            active.add(job.id)
+            try:
+                await asyncio.shield(job.task)
+            finally:
+                if job.task.done():
+                    active.discard(job.id)
+            if job.state != "succeeded":
+                raise Rejected(f"{tool}: {job.reason or job.state}")
+            return job.id
+
+        results = await bounded_gather(launch, ordered, stage_width(controller),
+                                       return_exceptions=True)
+        errors = [str(result) for result in results if isinstance(result, BaseException)]
+        if errors:
+            stage_failures.extend(errors)
+            view.update(state="partial" if view["jobs"] else "failed", reason="; ".join(errors)[:1000])
+        elif ordered:
+            view["state"] = "succeeded"
+        job_ids = set(view["jobs"])
+        collected: set[tuple[str, str]] = set()
+        for job_id in job_ids:
+            job = controller.jobs.get(job_id)
+            if job is not None:
+                collected.update((kind, value) for kind, value in getattr(job, "outputs", ())
+                                 if node.get("output") is None or kind == node["output"])
+        read_candidates = getattr(controller.candidates, "for_jobs", None)
+        if read_candidates is not None:
+            # Stream this stage's results from the durable candidate log. The
+            # per-job handoff set is capped, so it cannot be the only source
+            # when a stage produces a very large result set.
+            collected.update((candidate["kind"], candidate["value"])
+                             for candidate in read_candidates(job_ids, node.get("output")))
+        else:
+            collected.update((candidate["kind"], candidate["value"])
+                             for candidate in controller.candidates
+                             if (candidate["job"] in job_ids or any(
+                                 row.get("job") in job_ids
+                                 for row in candidate.get("observations", [])))
+                             and (node.get("output") is None
+                                  or candidate["kind"] == node["output"]))
+        outputs[identity] = collected
+        view.update(ended=time.time(), output_count=len(outputs[identity]))
+        if view["state"] == "succeeded" and not collected:
+            # The tool exited cleanly but produced nothing usable (an empty
+            # subfinder on a host seed, or every result dropped by policy).
+            # "succeeded" hides that from the stage board; "empty" does not.
+            view["state"] = "empty"
+        await controller._checkpoint_node_finished_async(
+            run['id'], identity, view['state'], collected,
+            producer_job=view['jobs'][0] if view['jobs'] else 'stage',
+            reason=view.get('reason', ''))
+        controller.event('pipeline_stage', run=run['id'], node=identity, state=view['state'], output_count=view['output_count'])
+
+    try:
+        async with (asyncio.timeout(max(0, spec['_deadline_at'] - time.monotonic()))
+                    if spec['_deadline_at'] is not None else nullcontext()):
+            for node in spec["nodes"]:
+                tasks[node["id"]] = asyncio.create_task(stage(node))
+            await asyncio.gather(*tasks.values())
+        run["state"] = "partial" if stage_failures or run["summary"]["truncated"] or run['summary']['held'] else "succeeded"
+        if run["state"] == "partial":
+            reasons = []
+            if stage_failures:
+                reasons.append("stage error: " + "; ".join(stage_failures)[:700])
+            if run["summary"]["truncated"]:
+                stages = run["summary"].get("truncated_stages") or {}
+                if stages:
+                    detail = "; ".join(
+                        f"{name} kept {row['kept']} of {row['available']}"
+                        for name, row in stages.items())
+                    reasons.append("stage target caps: " + detail)
+                else:
+                    reasons.append(f"target limit truncated {run['summary']['truncated']} input(s)")
+            if run["summary"]["held"]:
+                reasons.append(f"{run['summary']['held']} request(s) held by policy")
+            run["reason"] = "; ".join(reasons)[:1000]
+    except TimeoutError:
+        run.update(state="failed", reason="pipeline total deadline exceeded")
+    except asyncio.CancelledError:
+        run.update(state="killed", reason="cancelled by user")
+        raise
+    except Exception as exc:  # noqa: BLE001 - isolate one pipeline
+        run.update(state="failed", reason=str(exc)[:1000])
+    finally:
+        for task in tasks.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await asyncio.gather(*(controller.kill(identity) for identity in tuple(active)), return_exceptions=True)
+        for identity, view in run['nodes'].items():
+            if view['state'] in {'queued', 'running'}:
+                # A queued stage never started; a running stage was interrupted.
+                # Neither failed on its own, so do not label them failed.
+                state = ('blocked' if view['state'] == 'queued' and run['state'] != 'killed'
+                         else 'killed')
+                reason = run.get('reason', 'pipeline stopped')
+                if state == 'blocked':
+                    reason += '; stage did not start'
+                view.update(state=state, reason=reason, ended=time.time())
+            if run.get('state') != 'running':
+                controller._checkpoint_node_finished(
+                    run['id'], identity, view['state'],
+                    reason=view.get('reason', ''))
+        run["ended"] = time.time()
+        controller._finish_run_probe_coverage(
+            controller.jobs[job_id] for job_id in run["job_ids"]
+            if job_id in controller.jobs)
+        controller._checkpoint_finish_run(run)
+        controller.event("run_finished", run=run["id"], state=run["state"])

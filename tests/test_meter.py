@@ -1,0 +1,216 @@
+import asyncio
+import ssl
+import time
+import unittest
+
+import httpx
+
+from warden.core import Scope
+from warden.meter import Authority, RequestMeter, SharedGovernor
+
+
+class MeterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hits = []
+        self.events = []
+        self.meters = []
+        self.servers = []
+        self.authorities = []
+
+    async def asyncTearDown(self):
+        for meter in self.meters:
+            await meter.close()
+        for server in self.servers:
+            server.close()
+            await server.wait_closed()
+        for authority in self.authorities:
+            authority.temporary.cleanup()
+
+    async def origin(self, tls=None, status=200):
+        async def handle(reader, writer):
+            try:
+                header = await reader.readuntil(b"\r\n\r\n")
+                length = next((int(line.split(b":", 1)[1]) for line in header.split(b"\r\n")
+                               if line.lower().startswith(b"content-length:")), 0)
+                body = await reader.readexactly(length)
+                self.hits.append((time.monotonic(), header, body))
+                payload = b"metered-fixture"
+                writer.write(f"HTTP/1.1 {status} Result\r\n".encode() + b"Content-Length: " + str(len(payload)).encode() +
+                             b"\r\nConnection: close\r\n\r\n" + payload)
+                await writer.drain()
+            finally:
+                writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0, ssl=tls)
+        self.servers.append(server)
+        return server.sockets[0].getsockname()[1]
+
+    async def meter(self, governor, **kwargs):
+        meter = RequestMeter(governor, Scope(["127.0.0.1/32"]), 20,
+                             lambda kind, **data: self.events.append((kind, {**data, "at": time.monotonic()})),
+                             **kwargs)
+        self.meters.append(meter)
+        return meter, await meter.start()
+
+    async def test_actual_http_requests_share_one_bucket_across_jobs(self):
+        port = await self.origin()
+        governor = SharedGovernor(10, 10)
+        _first, first_url = await self.meter(governor)
+        _second, second_url = await self.meter(governor)
+        async with (httpx.AsyncClient(proxy=first_url, trust_env=False) as first,
+                    httpx.AsyncClient(proxy=second_url, trust_env=False) as second):
+            responses = await asyncio.gather(*(client.get(f"http://127.0.0.1:{port}/public")
+                                              for client in (first, second, first, second, first)))
+        self.assertTrue(all(response.text == "metered-fixture" for response in responses))
+        # Admission times are the scheduling guarantee. Socket setup can delay
+        # the first origin arrival and compress the observed arrival interval.
+        timestamps = sorted(data["at"] for kind, data in self.events if kind == "request_admitted")
+        self.assertEqual(governor.admitted, 5)
+        self.assertEqual(len(self.hits), 5)
+        self.assertGreaterEqual(timestamps[-1] - timestamps[0], 0.36)
+
+    async def test_host_bucket_is_shared_across_separate_jobs(self):
+        port = await self.origin()
+        governor = SharedGovernor(100, 5)
+        _one, first = await self.meter(governor)
+        _two, second = await self.meter(governor)
+        async with (httpx.AsyncClient(proxy=first, trust_env=False) as left,
+                    httpx.AsyncClient(proxy=second, trust_env=False) as right):
+            await asyncio.gather(left.get(f"http://127.0.0.1:{port}/public"),
+                                 right.get(f"http://127.0.0.1:{port}/public"),
+                                 left.get(f"http://127.0.0.1:{port}/other"))
+        timestamps = sorted(data["at"] for kind, data in self.events if kind == "request_admitted")
+        self.assertEqual(len(self.hits), 3)
+        self.assertGreaterEqual(timestamps[-1] - timestamps[0], 0.38)
+
+    async def test_untrusted_upstream_tls_is_not_silently_disabled(self):
+        authority = await asyncio.to_thread(Authority)
+        self.authorities.append(authority)
+        port = await self.origin(authority.context("127.0.0.1"))
+        meter, url = await self.meter(SharedGovernor(10, 10), seed_url=f"https://127.0.0.1:{port}")
+        trust = ssl.create_default_context(cafile=str(meter.authority.bundle))
+        async with httpx.AsyncClient(proxy=url, verify=trust, trust_env=False) as client:
+            response = await client.get(f"https://127.0.0.1:{port}/public")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.hits, [])
+
+    async def test_real_429_stops_more_requests_even_when_tool_hides_the_status(self):
+        port = await self.origin(status=429)
+        governor = SharedGovernor(20, 20)
+        meter, url = await self.meter(governor)
+        async with httpx.AsyncClient(proxy=url, trust_env=False) as client:
+            first = await client.get(f"http://127.0.0.1:{port}/public")
+            second = await client.get(f"http://127.0.0.1:{port}/public")
+        self.assertEqual((first.status_code, second.status_code), (429, 429))
+        self.assertEqual(len(self.hits), 1)
+        self.assertEqual(meter.requests, 1)
+        self.assertEqual(governor.admitted, 1)
+        self.assertTrue(any(kind == "response_rate_limited" for kind, _data in self.events))
+
+    async def test_https_is_decrypted_metered_and_upstream_tls_is_verified(self):
+        authority = await asyncio.to_thread(Authority)
+        self.authorities.append(authority)
+        port = await self.origin(authority.context("127.0.0.1"))
+        upstream = ssl.create_default_context(cafile=str(authority.bundle))
+        meter, url = await self.meter(SharedGovernor(10, 10), upstream_tls=upstream,
+                                     seed_url=f"https://127.0.0.1:{port}")
+        client_trust = ssl.create_default_context(cafile=str(meter.authority.bundle))
+        async with httpx.AsyncClient(proxy=url, verify=client_trust, trust_env=False) as client:
+            response = await client.get(f"https://127.0.0.1:{port}/public")
+        self.assertEqual(response.text, "metered-fixture")
+        self.assertEqual(meter.requests, 1)
+        self.assertEqual(len(self.hits), 1)
+
+    async def test_proxychains_plain_http_connect_is_metered_without_tls(self):
+        port = await self.origin()
+        meter, _url = await self.meter(SharedGovernor(10, 10), seed_url=f"http://127.0.0.1:{port}")
+        proxy_port = meter.server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        writer.write(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        await writer.drain()
+        self.assertIn(b"200 Connection Established", await reader.readuntil(b"\r\n\r\n"))
+        writer.write(f"GET /public HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        await writer.drain()
+        self.assertIn(b"metered-fixture", await reader.read())
+        writer.close()
+        await writer.wait_closed()
+        self.assertEqual(meter.requests, 1)
+
+    async def test_out_of_scope_destination_is_blocked_before_origin_request(self):
+        port = await self.origin()
+        meter, url = await self.meter(SharedGovernor(10, 10))
+        async with httpx.AsyncClient(proxy=url, trust_env=False) as client:
+            response = await client.get(f"http://localhost:{port}/public")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.hits, [])
+        self.assertEqual(meter.requests, 0)
+
+    async def test_ambiguous_framing_is_rejected_without_forwarding(self):
+        port = await self.origin()
+        meter, _url = await self.meter(SharedGovernor(10, 10))
+        proxy_port = meter.server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        writer.write(f"POST http://127.0.0.1:{port}/public HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                     "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".encode())
+        await writer.drain()
+        response = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        self.assertTrue(response.startswith(b"HTTP/1.1 400"))
+        self.assertEqual(self.hits, [])
+
+    async def test_chunked_request_is_bounded_and_forwarded_with_correct_length(self):
+        port = await self.origin()
+        meter, _url = await self.meter(SharedGovernor(10, 10))
+        proxy_port = meter.server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+        writer.write((f"POST http://127.0.0.1:{port}/public HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                      "Transfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n").encode())
+        await writer.drain()
+        self.assertIn(b"metered-fixture", await reader.read())
+        writer.close()
+        await writer.wait_closed()
+        self.assertEqual(self.hits[0][2], b"test")
+
+    async def test_meter_builds_a_separate_tls_safe_upstream_client(self):
+        meter, _url = await self.meter(
+            SharedGovernor(10, 10),
+            upstream_proxy="http://127.0.0.1:9",
+            secure_upstream_proxy="http://127.0.0.1:10")
+        self.assertIsNotNone(meter.secure_client)
+        self.assertIsNot(meter.secure_client, meter.client)
+
+    async def test_https_requests_use_the_tls_safe_upstream_client(self):
+        meter = RequestMeter(SharedGovernor(10, 10), Scope(["127.0.0.1/32"]), 5,
+                             lambda *args, **kwargs: None,
+                             upstream_proxy="http://127.0.0.1:9",
+                             secure_upstream_proxy="http://127.0.0.1:10")
+
+        class Cookies:
+            def clear(self):
+                pass
+
+        class Response:
+            async def aclose(self):
+                pass
+
+        class Client:
+            def __init__(self):
+                self.urls = []
+                self.cookies = Cookies()
+
+            async def send(self, request, stream=True):
+                self.urls.append(str(request.url))
+                return Response()
+
+            async def aclose(self):
+                pass
+
+        meter.client, meter.secure_client = Client(), Client()
+        plain, secure = meter.client, meter.secure_client
+        async with meter.stream("GET", "http://example.test/a", {}, b""):
+            pass
+        async with meter.stream("GET", "https://example.test/b", {}, b""):
+            pass
+        self.assertEqual(plain.urls, ["http://example.test/a"])
+        self.assertEqual(secure.urls, ["https://example.test/b"])
+        await meter.close()

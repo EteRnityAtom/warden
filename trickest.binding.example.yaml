@@ -1,0 +1,13 @@
+# Copy this file and replace the workflow-specific names after inspecting
+# `trickest help` and `trickest get --show-params` for your selected workflow.
+trickest:
+  workflow: recon-subdomains
+  space: engagement-space
+  target_input: enum-subdomains.domain
+  output_nodes:
+    - report
+  non_recursive: true
+  # Set true only after confirming this input node accepts a list of seed hosts.
+  accepts_list: false
+  machines: 1
+  fleet: Managed fleet

@@ -1,0 +1,102 @@
+"""Fetch through the shared meter, then give a read-only parser a local document."""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import secrets
+import ssl
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+
+class ScriptLinks(HTMLParser):
+    def __init__(self, base: str):
+        super().__init__(convert_charrefs=True)
+        self.base, self.links = base, []
+
+    def handle_starttag(self, tag, attrs):
+        attribute = "src" if tag == "script" else "data-script-src" if tag == "div" else None
+        if attribute is None:
+            return
+        for name, value in attrs:
+            if name == attribute and value:
+                url = urljoin(self.base, value)
+                if urlsplit(url).scheme in {"http", "https"} and len(url) <= 4096:
+                    self.links.append(url)
+                    if len(self.links) > 10000:
+                        raise ValueError("document exceeds 10000 script references")
+
+
+class LocalDocument:
+    def __init__(self, document: bytes):
+        self.document = document
+        self.path = "/" + secrets.token_urlsafe(32)
+        self.server = None
+        self.tasks = set()
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0, limit=8192)
+        return f"http://127.0.0.1:{self.server.sockets[0].getsockname()[1]}{self.path}"
+
+    async def handle(self, reader, writer):
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        try:
+            async with asyncio.timeout(5):
+                header = await reader.readuntil(b"\r\n\r\n")
+                requested = header.split(b"\r\n", 1)[0].decode("ascii")
+                status, body = (200, self.document) if requested == f"GET {self.path} HTTP/1.1" else (404, b"")
+                writer.write(f"HTTP/1.1 {status} Result\r\nContent-Type: text/html\r\n"
+                             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+                await writer.drain()
+        except (ValueError, OSError, TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            writer.close()
+            self.tasks.discard(task)
+
+    async def close(self):
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def subjs_document(meter, proxy: str, target: str, timeout: int = 15):
+    trust = ssl.create_default_context(cafile=str(meter.authority.bundle))
+    url = target
+    async with httpx.AsyncClient(proxy=proxy, verify=trust, trust_env=False, follow_redirects=False, timeout=timeout) as client:
+        for _hop in range(6):
+            # Every hop traverses the same mandatory scope-gated proxy. Never
+            # drain an unbounded redirect body or switch to a direct client.
+            async with client.stream('GET', url) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get('location')
+                    if not location:
+                        raise ValueError('SubJS redirect has no Location')
+                    url = urljoin(str(response.url), location)
+                    parts = urlsplit(url)
+                    if parts.scheme not in {'http', 'https'} or not parts.hostname or parts.username or parts.password:
+                        raise ValueError('SubJS redirect is not a plain HTTP(S) URL')
+                    continue
+                if response.status_code != 200:
+                    raise ValueError(f'SubJS document fetch returned HTTP {response.status_code}')
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > 1_048_576:
+                        raise ValueError('SubJS document exceeds 1 MB')
+                url = str(response.url)
+                break
+        else:
+            raise ValueError('SubJS redirect limit exceeded (5)')
+    parser = ScriptLinks(url)
+    parser.feed(bytes(body).decode("utf-8", "replace"))
+    document = "".join('<script src="' + html.escape(url, quote=True) + '"></script>' for url in parser.links)
+    return LocalDocument(document.encode())

@@ -1,0 +1,96 @@
+"""Unit tests for the bundled dmarc_recon.py / tracking_relations.py scripts.
+
+These live under src/warden/data/ as package data, not as part of the
+``warden`` import namespace, so each is loaded here via its file path.
+"""
+
+import importlib.util
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+DATA_DIR = Path(__file__).resolve().parent.parent / "src" / "warden" / "data"
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, DATA_DIR / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+dmarc_recon = _load("dmarc_recon")
+tracking_relations = _load("tracking_relations")
+
+
+class DmarcReconScriptTests(unittest.TestCase):
+    def test_extracts_rua_mailto_address(self):
+        txt = '"v=DMARC1; p=reject; rua=mailto:dmarc@example.com"'
+        self.assertEqual(dmarc_recon.extract_report_addresses(txt), ["dmarc@example.com"])
+
+    def test_extracts_both_rua_and_ruf_without_duplicates(self):
+        txt = "v=DMARC1; rua=mailto:a@x.com,mailto:a@x.com; ruf=mailto:b@x.com"
+        self.assertEqual(dmarc_recon.extract_report_addresses(txt), ["a@x.com", "b@x.com"])
+
+    def test_no_dmarc_record_yields_no_addresses(self):
+        self.assertEqual(dmarc_recon.extract_report_addresses(""), [])
+        self.assertEqual(dmarc_recon.extract_report_addresses("v=DMARC1; p=reject"), [])
+
+    def test_reverse_lookup_finds_siblings_sharing_an_address(self):
+        with tempfile.NamedTemporaryFile(suffix=".sqlite") as handle:
+            connection = sqlite3.connect(handle.name)
+            connection.execute("CREATE TABLE domains (domain TEXT, rua TEXT)")
+            connection.executemany("INSERT INTO domains VALUES (?, ?)", [
+                ("sibling-one.example", "dmarc@example.com"),
+                ("sibling-two.example", "dmarc@example.com"),
+                ("unrelated.example", "other@elsewhere.com"),
+            ])
+            connection.commit()
+            connection.close()
+            siblings = dmarc_recon.reverse_lookup(handle.name, "domains", ["dmarc@example.com"])
+        self.assertEqual(set(siblings), {"sibling-one.example", "sibling-two.example"})
+
+    def test_reverse_lookup_rejects_an_invalid_table_name(self):
+        with tempfile.NamedTemporaryFile(suffix=".sqlite") as handle:
+            siblings = dmarc_recon.reverse_lookup(handle.name, "domains; drop table x", ["a@x.com"])
+        self.assertEqual(siblings, [])
+
+    def test_reverse_lookup_on_missing_table_fails_closed(self):
+        with tempfile.NamedTemporaryFile(suffix=".sqlite") as handle:
+            connection = sqlite3.connect(handle.name)
+            connection.execute("CREATE TABLE unrelated (x TEXT)")
+            connection.commit()
+            connection.close()
+            siblings = dmarc_recon.reverse_lookup(handle.name, "domains", ["a@x.com"])
+        self.assertEqual(siblings, [])
+
+
+class TrackingRelationsScriptTests(unittest.TestCase):
+    def test_extracts_universal_analytics_id(self):
+        body = '<script>ga("create", "UA-12345678-1", "auto");</script>'
+        self.assertIn("google_analytics:UA-12345678-1", tracking_relations.extract_ids(body))
+
+    def test_extracts_ga4_measurement_id(self):
+        body = "gtag('config', 'G-ABC1234XYZ');"
+        self.assertIn("google_analytics4:G-ABC1234XYZ", tracking_relations.extract_ids(body))
+
+    def test_extracts_gtm_container_id(self):
+        body = "https://www.googletagmanager.com/gtm.js?id=GTM-ABCD12"
+        self.assertIn("google_tag_manager:GTM-ABCD12", tracking_relations.extract_ids(body))
+
+    def test_extracts_facebook_pixel_id(self):
+        body = "fbq('init', '1234567890123456');"
+        self.assertIn("facebook_pixel:1234567890123456", tracking_relations.extract_ids(body))
+
+    def test_plain_page_with_no_tracking_yields_nothing(self):
+        self.assertEqual(tracking_relations.extract_ids("<html><body>hello</body></html>"), [])
+
+    def test_duplicate_ids_are_not_repeated(self):
+        body = "UA-12345678-1 ... UA-12345678-1"
+        ids = tracking_relations.extract_ids(body)
+        self.assertEqual(ids.count("google_analytics:UA-12345678-1"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

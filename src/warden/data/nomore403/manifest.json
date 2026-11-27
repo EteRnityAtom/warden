@@ -1,0 +1,12 @@
+{
+  "source": "github.com/devploit/nomore403@v1.4.0",
+  "sha256": {
+    "midpaths": "3ae118781d950f9c0c736c694aefde83ee6607d51d470163466280f52d20fd1f",
+    "endpaths": "d0ad17cffd00aa2c328f3ba95e8b631c80f16e377e42a0f5b8938a6ba3b71f48",
+    "headers": "0b7f3a1b9b6d296578c038dc46f8f019a93b15efa2d12532c48e2b939db256de",
+    "httpmethods": "bf42fb196febbebdf6b3282d2b86c1251dbcdc0ad075f7b968155b1ac5e7727b",
+    "simpleheaders": "b1ab9cd679bb41d3555391c323dc9eead73f09c552fd20e59c0addaa40354b6a",
+    "ips": "73e989077616492fe47f4a0962561e7985e229708c934f436ee835e94ca138bd",
+    "useragents": "4a3c78364b22c7f8b7321a7c346fcbe5c359b45ce99eb57a170e2b8caa016771"
+  }
+}
