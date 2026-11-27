@@ -1,4 +1,4 @@
 {
-  "recon": "~/.warden/recon.sock",
-  "sqli": "~/.warden/sqli.sock"
+  "recon": "~/.local/share/warden-recon/warden/run/warden.sock",
+  "sqli": "~/.local/share/warden-sqli/warden/run/warden.sock"
 }

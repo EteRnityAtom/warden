@@ -453,21 +453,25 @@ selection, filters and cached output to prevent mixing workspaces. A submission
 batch finishes on its original socket before switching; delayed old replies are
 ignored. These daemon profiles are distinct from HTTP auth-header profiles.
 
-The supplied `tui-profiles.example.json` maps recon and sqli to
-`~/.warden/recon.sock` and `~/.warden/sqli.sock`. Names and paths are configurable;
-relative paths resolve beside the JSON file. Use `tui --profiles FILE`, the
-`WARDEN_TUI_PROFILES` environment variable, or the data-root `tui-profiles.json`.
-The current `--socket` is retained as a selectable entry if absent from the map.
+The supplied `tui-profiles.example.json` maps recon and sqli to the default
+socket of their own data roots:
+`~/.local/share/warden-recon/warden/run/warden.sock` and
+`~/.local/share/warden-sqli/warden/run/warden.sock`. Names and paths are
+configurable; relative paths resolve beside the JSON file. Use `tui --profiles
+FILE`, the `WARDEN_TUI_PROFILES` environment variable, or the data-root
+`tui-profiles.json`. The current `--socket` is retained as a selectable entry if
+absent from the map.
 
-Prepare your reviewed scope files and a private socket directory first. Start
-only the profiles you need, in separate Kali terminals. The global `--socket`
-option goes **before** `daemon` or `tui`:
+Prepare your reviewed scope files first. With `XDG_DATA_HOME` set per profile,
+each launcher creates its own private run directory and default socket, so no
+`--socket` is needed. Start only the profiles you need, in separate Kali
+terminals:
 
 ```bash
-install -d -m 700 "$HOME/.warden"
-XDG_DATA_HOME="$HOME/.local/share/warden-recon" bash warden.sh --socket "$HOME/.warden/recon.sock" daemon --scope "$HOME/.warden/recon.scope" --authorized
-XDG_DATA_HOME="$HOME/.local/share/warden-sqli" bash warden.sh --socket "$HOME/.warden/sqli.sock" daemon --scope "$HOME/.warden/sqli.scope" --authorized
-bash warden.sh --socket "$HOME/.warden/recon.sock" tui --profiles tui-profiles.example.json
+install -d -m 700 "$HOME/.local/share/warden-recon" "$HOME/.local/share/warden-sqli"
+XDG_DATA_HOME="$HOME/.local/share/warden-recon" bash warden.sh daemon --scope "$HOME/.local/share/warden-recon/recon.scope" --authorized
+XDG_DATA_HOME="$HOME/.local/share/warden-sqli" bash warden.sh daemon --scope "$HOME/.local/share/warden-sqli/sqli.scope" --authorized
+bash warden.sh tui --profiles tui-profiles.example.json
 ```
 
 Separate data roots also isolate persistent setup/smoke metadata and encrypted
