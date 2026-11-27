@@ -1,5 +1,9 @@
 name: Release
 
+# Publishes compiled wheels only: scripts/build_protected.py translates every
+# module to a C extension and drops the .py sources before packaging, so a
+# release asset carries no readable implementation. No sdist is ever uploaded -
+# it would put the full source back in the download.
 on:
   push:
     tags:
@@ -8,13 +12,21 @@ on:
 permissions:
   contents: write
 
-env:
-  PYTHONPATH: ${{ github.workspace }}/warden-audit/copy-20261108-174647/src
-
 jobs:
-  release:
+  # The daemon tests cannot run on an Ubuntu runner; they are not skipped, they
+  # run here on a Kali userland and gate the release like the host suite does.
+  kali-tests:
+    uses: ./.github/workflows/kali-daemon-tests.yml
+
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Extension modules carry the CPython ABI tag, so each interpreter needs
+        # its own build. 3.13 is what current Kali rolling ships.
+        python-version: ["3.13", "3.14"]
     defaults:
       run:
         working-directory: warden-audit/copy-20261108-174647
@@ -23,36 +35,63 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: warden-audit/copy-20261108-174647/pyproject.toml
 
-      - name: Install project and dev tools
-        run: pip install -e ".[dev]"
-
-      # One native-workflow test drives a real ffuf and self-skips without it,
-      # so install the packaged binary to keep the pre-release gate honest.
-      - name: Install ffuf
+      # ffuf keeps the native-workflow test real: without the binary it skips
+      # itself instead of exercising the adapter, which would make the gate lie.
+      - name: Install project, dev tools, compiler and ffuf
         run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" cython
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffuf
+          sudo apt-get install -y --no-install-recommends build-essential ffuf
 
       - name: Pyflakes
         run: python -m pyflakes src
 
-      - name: Pytest
-        run: python -m pytest -q -rs
+      # Publishing is gated on the suite. The daemon tests that need Kali WSL
+      # are deselected here by name (tests/kali_only.txt) and run in kali-tests
+      # instead - nothing is skipped, and publish waits for both.
+      - name: Test suite
+        run: python scripts/pytest_gate.py
 
-      - name: Build sdist and wheel
+      - name: Build and verify protected wheel
+        run: python scripts/build_protected.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.python-version }}
+          path: warden-audit/copy-20261108-174647/dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: [build, kali-tests]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: warden-audit/copy-20261108-174647
+    steps:
+      - uses: actions/checkout@v4
+
+      # download-artifact resolves path against the workspace root, not the
+      # job's working-directory, so it has to name the project's dist dir.
+      - uses: actions/download-artifact@v4
+        with:
+          path: warden-audit/copy-20261108-174647/dist
+          merge-multiple: true
+
+      - name: Confirm the release carries no source
         run: |
-          python -m pip install --upgrade build
-          python -m build
+          test -n "$(ls dist/*.whl)" || { echo "no wheels built"; exit 1; }
+          ! ls dist/*.tar.gz 2>/dev/null
 
-      - name: Attach build artifacts to the release
+      - name: Attach wheels to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: >
-          gh release create "$GITHUB_REF_NAME" dist/*
+          gh release create "$GITHUB_REF_NAME" dist/*.whl LICENSE
           --verify-tag
           --generate-notes
           --title "warden $GITHUB_REF_NAME"

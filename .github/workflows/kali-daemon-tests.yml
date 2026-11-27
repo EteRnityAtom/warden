@@ -1,0 +1,35 @@
+name: Kali daemon tests
+
+# The daemon refuses to start outside Kali WSL (environment.require_kali_wsl), so
+# the tests that drive a real daemon cannot pass on an Ubuntu runner. They are
+# not skipped there: scripts/pytest_gate.py deselects them from the host suite
+# and this job runs that exact list - tests/kali_only.txt - in Kali userland.
+#
+# The platform check wants /etc/os-release ID=kali plus WSL_INTEROP, so the
+# container supplies both and the real start-up gate runs unchanged.
+on:
+  workflow_call:
+
+jobs:
+  kali:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: warden-audit/copy-20261108-174647
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the Kali-only tests in a Kali container
+        run: |
+          docker run --rm \
+            -e WSL_INTEROP=/run/WSL/1_interop \
+            -v "$PWD:/app" \
+            -w /app \
+            kalilinux/kali-rolling \
+            bash -lc 'apt-get update -qq \
+              && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+                   python3 python3-venv python3-pip >/dev/null \
+              && python3 -m venv /v \
+              && /v/bin/pip install -q -e ".[dev]" \
+              && /v/bin/python scripts/pytest_gate.py --kali-only'
