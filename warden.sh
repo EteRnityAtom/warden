@@ -4,7 +4,7 @@ set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
 if [[ "$data_home" != /* ]]; then
-  echo 'XDG_DATA_HOME must be an absolute WSL path.' >&2
+  echo "XDG_DATA_HOME must be an absolute path: $data_home" >&2
   exit 1
 fi
 warden_home="$data_home/warden"

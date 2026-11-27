@@ -13,9 +13,18 @@ from .core import Rejected
 
 
 def data_root() -> Path:
+    """``<XDG_DATA_HOME>/warden``; a relative value is refused, not ignored.
+
+    ``warden.sh`` and ``install.sh`` already reject a relative value. Falling
+    back here made the same mistake select ``~/.local/share`` instead of
+    failing, so the data root depended on which entry point ran.
+    """
     configured = os.environ.get("XDG_DATA_HOME")
-    base = Path(configured).expanduser() if configured and Path(configured).is_absolute() else Path.home() / ".local" / "share"
-    return base / "warden"
+    if not configured:
+        return Path.home() / ".local" / "share" / "warden"
+    if not Path(configured).is_absolute():
+        raise Rejected(f"XDG_DATA_HOME must be an absolute path: {configured}")
+    return Path(configured).expanduser() / "warden"
 
 
 def ensure_data_root() -> Path:

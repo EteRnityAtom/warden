@@ -9,8 +9,6 @@ from .core import Rejected
 from .environment import data_root, kit_root
 
 PACKAGED = Path(__file__).with_name("data") / "wordlists"
-DEFAULT_ROOTS = (Path("/usr/share/seclists"), PACKAGED, kit_root() / "wordlists",
-                 data_root() / "trickest" / "wordlists")
 NAMED = {
     "common": Path("Discovery/Web-Content/common.txt"),
     "raft-small": Path("Discovery/Web-Content/raft-small-words.txt"),
@@ -22,6 +20,12 @@ PACKAGED_NAMED = {
     "quick-hits": PACKAGED / "quick-hits.txt",
     "haddix-quick-hits": PACKAGED / "quick-hits.txt",
 }
+
+
+def default_roots() -> tuple[Path, ...]:
+    """Resolve search roots per call: importing this module must read no data root."""
+    return (Path("/usr/share/seclists"), PACKAGED, kit_root() / "wordlists",
+            data_root() / "trickest" / "wordlists")
 
 
 def resolve_wordlist(selection: str) -> str:
@@ -48,7 +52,8 @@ def resolve_wordlist(selection: str) -> str:
 
 
 async def list_wordlists(search: str = "", limit: int = 100,
-                         roots: tuple[Path, ...] = DEFAULT_ROOTS) -> list[dict]:
+                         roots: tuple[Path, ...] | None = None) -> list[dict]:
+    roots = default_roots() if roots is None else roots
     if not isinstance(search, str) or len(search) > 100:
         raise Rejected("wordlist search must be a short string")
     if type(limit) is not int or not 1 <= limit <= 500:

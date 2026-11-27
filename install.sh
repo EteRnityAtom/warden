@@ -40,7 +40,7 @@ fi
 
 data_base="${XDG_DATA_HOME:-${HOME}/.local/share}"
 if [[ "$data_base" != /* ]]; then
-  echo 'XDG_DATA_HOME must be an absolute WSL path.' >&2
+  echo "XDG_DATA_HOME must be an absolute path: $data_base" >&2
   exit 1
 fi
 warden_venv="$data_base/warden/venv"

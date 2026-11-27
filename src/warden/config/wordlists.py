@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from ..wordlists import DEFAULT_ROOTS, NAMED, list_wordlists, resolve_wordlist
+from ..wordlists import NAMED, default_roots, list_wordlists, resolve_wordlist
 
-__all__ = ["DEFAULT_ROOTS", "NAMED", "list_wordlists", "resolve_wordlist"]
+__all__ = ["NAMED", "default_roots", "list_wordlists", "resolve_wordlist"]
