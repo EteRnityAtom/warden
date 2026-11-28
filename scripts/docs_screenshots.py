@@ -15,7 +15,10 @@ The session this reproduces:
     Marionette driver, which waits for the rendered view instead of the load
     event;
   * the TUI attached to the same daemon, exported with Textual's own
-    screenshot and converted to PNG.
+    screenshot and converted to PNG;
+  * the README's tour poster, one frame pulled from ``demo/warden-tour.mp4``
+    with ffmpeg, so the still is re-derived from the video instead of being
+    kept by hand and drifting away from it.
 
 Nothing outside 127.0.0.1 is contacted. Captures land in a staging directory
 beside the output and are moved into place only after every one of them
@@ -23,8 +26,8 @@ succeeded, so an interrupted run cannot leave a half-updated set.
 
     bash warden.sh --python scripts/docs_screenshots.py [--out DIR]
 
-Needs ``firefox`` (Kali ships firefox-esr) for the console pages and
-ImageMagick or rsvg-convert for the TUI export.
+Needs ``firefox`` (Kali ships firefox-esr) for the console pages, ImageMagick or
+rsvg-convert for the TUI export, and ``ffmpeg`` to extract the tour still.
 """
 
 from __future__ import annotations
@@ -58,6 +61,14 @@ CONSOLE_SIZE = (1600, 1000)
 RENDER_TIMEOUT = 30
 EXPECTED_JOBS = 11
 EXPECTED_RUNS = 2
+
+# The tour poster: the moment in the recording that shows the web console's
+# Jobs & output page for the run the tour's first segment started. The still is
+# cut from the committed video on every run, so it cannot show a frame the video
+# no longer has.
+TOUR_VIDEO = ROOT / "demo" / "warden-tour.mp4"
+TOUR_STILL = "warden-tour.png"
+TOUR_STILL_AT = 30.0
 
 # Console pages in the README's order, with the document title the console sets
 # once that view has been routed.
@@ -484,6 +495,44 @@ class Marionette:
                 self.process.kill()
 
 
+def ffmpeg() -> str:
+    found = shutil.which("ffmpeg")
+    if not found:
+        raise SystemExit("extracting the tour still needs ffmpeg on PATH")
+    return found
+
+
+def extract_tour_still(video: Path, png: Path, binary: str) -> None:
+    """Cut the poster frame out of the tour video into the staging directory."""
+    if not video.exists():
+        raise SystemExit(f"the tour video is missing: {video}")
+    result = subprocess.run(
+        [
+            binary,
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            str(TOUR_STILL_AT),
+            "-i",
+            str(video),
+            "-frames:v",
+            "1",
+            str(png),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0 or not png.exists():
+        raise SystemExit(
+            f"ffmpeg produced no still from {video}:\n{result.stderr[-2000:]}"
+        )
+    if png.stat().st_size < 10_000:
+        raise SystemExit(f"the tour still at {TOUR_STILL_AT}s looks empty")
+
+
 def converter() -> list[str]:
     for command in CONVERTERS:
         if shutil.which(command[0]):
@@ -579,6 +628,7 @@ def main() -> int:
             "firefox not found; install firefox-esr or pass --firefox PATH"
         )
     convert = converter()
+    ffmpeg_binary = ffmpeg()
     if port_open(MARIONETTE_PORT):
         raise SystemExit(
             f"port {MARIONETTE_PORT} is already in use; close the other Firefox first"
@@ -636,6 +686,11 @@ def main() -> int:
             tui = images.stage("tui.png")
             export_tui(Path(state["socket_path"]), tui, workdir / "tui.svg", convert)
             print(f"  tui.png ({tui.stat().st_size // 1024} KiB)")
+
+            print(f"cutting the tour still at {TOUR_STILL_AT}s")
+            tour = images.stage(TOUR_STILL)
+            extract_tour_still(TOUR_VIDEO, tour, ffmpeg_binary)
+            print(f"  warden-tour.png ({tour.stat().st_size // 1024} KiB)")
     finally:
         if driver:
             driver.close()

@@ -1198,9 +1198,12 @@ bash warden.sh --python scripts/verify_adapters.py
 
 The screenshot script serves a loopback fixture, starts a throwaway daemon, runs
 five tools plus a pipeline, and captures the console pages through Firefox
-Marionette and the TUI through Textual's own export. Captures stage beside
-`docs/images` and replace it only after every page succeeded. It needs `firefox`
-and ImageMagick (or `rsvg-convert`).
+Marionette and the TUI through Textual's own export. It also cuts the README's
+tour poster out of `demo/warden-tour.mp4` at 0:30, so the still in
+`docs/images/warden-tour.png` is re-derived from the video on every run rather
+than kept by hand. Captures stage beside `docs/images` and replace it only after
+every one succeeded. It needs `firefox`, ImageMagick (or `rsvg-convert`) and
+`ffmpeg`.
 
 ---
 

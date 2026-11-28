@@ -96,7 +96,9 @@ def test_a_raising_run_publishes_nothing(module, out):
 
 
 def test_every_image_the_script_captures_exists_in_the_repository(module):
-    expected = {name for _, name, _ in module.IMAGES} | {"tui.png"}
+    # The tour still is cut from demo/warden-tour.mp4, not captured through
+    # Firefox, so it is named by its own constant.
+    expected = {name for _, name, _ in module.IMAGES} | {"tui.png", module.TOUR_STILL}
 
     assert sorted(published(IMAGES)) == sorted(expected), (
         "docs/images holds files the script does not capture, or is missing some"
