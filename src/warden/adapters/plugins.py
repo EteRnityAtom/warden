@@ -46,7 +46,8 @@ ENV = "WARDEN_PLUGINS"
 # inactive until the operator edits it and renames the file.
 EXAMPLE = '''"""Example Warden tool spec - rename this file to enable it.
 
-A plugin is loaded from this directory at start-up. See docs/ADDING_TOOLS.md.
+A plugin is loaded from this directory at start-up. See the plugin section of
+docs/playbook.md.
 """
 from warden.adapters.base import ParsedLine
 from warden.adapters.spec import ToolSpec, http_url

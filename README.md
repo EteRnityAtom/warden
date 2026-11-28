@@ -5,10 +5,9 @@ a daemon that runs built-in and user-defined tools concurrently, a Textual TUI,
 a CLI and an optional loopback web console. It collects candidates for manual
 review and never turns tool output into a verified finding on its own.
 
-**[Read the playbook](docs/playbook.md)** — the single operator guide covering
-install, tools, pipelines, scope, evidence, the web API, the limits and what is
-not yet proven. This README is the reference for the current build; the dated
-notes under `docs/` record individual changes.
+**[Read the playbook](docs/playbook.md)** — the operator guide: a step-by-step
+first run, then tools, pipelines, scope, evidence, the web API, the limits and
+what is not yet proven. This README is the reference for the current build.
 
 **Warden runs only inside Kali Linux on WSL2.** The daemon checks the platform
 before it starts and refuses to run anywhere else: Ubuntu or Debian (native or
@@ -34,7 +33,7 @@ native flag allowlist. `daemon` needs no scope/authorization checkbox. Enable a
 scope filter explicitly with `--enforce-scope --scope FILE`; HTTP metering is
 optional. Use **Exact native arguments** for complete native argv. Press **F4**
 to add/edit/import your own tools, preview their parsers and configure installers.
-See [native execution and custom-tool setup](docs/custom-tools-20261115.md).
+See [custom tools and plugins](docs/playbook.md#6-custom-tools-and-plugins).
 Restart an old daemon/TUI to load these changes; save its existing session first.
 
 The top **Profile dropdown** selects a workspace directly. **Delete profile**
@@ -44,34 +43,33 @@ without stopping their daemon. `tui --restore-profiles` restores removed shortcu
 JSON/YAML workflows now support `pipeline-preview FILE`, `run-progress RUN_ID`
 and explicit downstream skip behavior. `pipeline-schedule FILE --interval N`
 keeps a validated pipeline running under the daemon; schedules are
-daemon-lifetime state, like watchers. See the
-[framework source review and profile/workflow guide](docs/framework-review-20261115.md).
+daemon-lifetime state, like watchers. See
+[pipelines, presets and schedules](docs/playbook.md#8-pipelines-presets-and-schedules).
 The Haddix wide/deep coverage map, bundled `@quick-hits` list, HTTPX preset and
 same-URL diff dimensions are documented in
 [Haddix methodology coverage](docs/haddix-methodology.md) and
-[profile workflow architecture](docs/workflow-archetypes.md).
+[triage and archetypes](docs/playbook.md#9-triage-and-archetypes).
 
 The browser now has workspace selection/create/delete, shared structured tool
 options, coverage/evidence views and explicit BBOT/Trickest/DAG/Burp controls.
 It is an operator console that can change state, not a read-only dashboard.
 Use `bash warden.sh web --port 8765`; open the token URL printed in the terminal.
-See [web controls and local REST API](docs/web-operator-api.md).
+See [the web console and REST API](docs/playbook.md#15-web-console-and-rest-api).
 
 Named pipeline presets are shared by the CLI, **F6 / Presets** in the TUI, and
 the web console. Preview/lint launches nothing; Run is explicit. See
-[preset commands](docs/pipeline-presets.md) and the
-[current review, fixes and verification limits](docs/review-followup-20261115.md).
+[pipelines, presets and schedules](docs/playbook.md#8-pipelines-presets-and-schedules).
 
 Processes now shows each job's **Job ID, PID and Workspace**. Highlight a process
 and press **K**, or use **Stop selected**, to stop that job while others continue.
 The Workspaces tab shows daemon PIDs and running/queued counts. Managed workspaces
 support configurable limits up to 256 parallel jobs each, with 64 workspace
 records; defaults remain three jobs. A real 30-workspace/105-jobs-each fixture
-test passed. See [process controls, capacity and verification limits](docs/process-capacity-20261115.md).
+test passed. See [workspaces and their limits](docs/playbook.md#4-workspaces).
 The daemon and TUI both need the updated source for PID tracking.
 
 The current completion work, new commands, configuration contracts and verification
-limits are documented in [the build completion guide](docs/build-completion-20261114.md).
+limits are documented in [the playbook](docs/playbook.md).
 The native-flag reports below are historical evidence; their recorded fingerprints
 must match the installed code before they count as current verification.
 
@@ -99,7 +97,7 @@ bash warden.sh run ffuf https://example.com/ -- -w /path/labels.txt -u https://F
 
 Reopen an existing TUI after updating this checkout so it loads the new fields.
 The native/runtime comparison and its remaining environment requirements are
-documented in [the fuzzing verification guide](docs/fuzzing-verification-20261114.md).
+documented in [tools and native flags](docs/playbook.md#5-tools).
 
 ## Native flags, lists and input
 
@@ -816,7 +814,7 @@ translation of arbitrary hosted workflows.
 
 HTTP/SOCKS routes and proxychains wrappers are supported where transport
 compatibility is reviewed. `--rotation` accepts an already-provisioned,
-reviewed FireProx/FlareProx binding; see `docs/ROTATION.md`. Warden does not
+reviewed FireProx/FlareProx binding; see `docs/playbook.md` (scope and traffic). Warden does not
 create cloud infrastructure or assert that an unreviewed stock worker meets
 the required no-redirect/TLS/header-preservation contract.
 
@@ -872,7 +870,7 @@ External smoke targets require `--targets targets.json --scope scope.txt
 --authorized`; the verifier never invents wildcard scope. Local positive
 fixtures prove that particular route/parser combination, not all versions,
 targets or deployment environments. See `BUILD_STATUS.md` for remaining
-acceptance gates and `docs/ADDING_TOOLS.md` for trusted plugins.
+acceptance gates and `docs/playbook.md` (custom tools) for the plugin contract.
 
 
 ## Verifying the adapter matrix
@@ -916,7 +914,7 @@ map** groups candidates by host with asset/service/endpoint/finding counts,
 per-host technology stacks and samples, and named pipeline presets are available
 from the same page. The Results module also has a per-URL technology table with
 CVE (NVD) and Exploit-DB search links. The full HTTP contract is documented in
-[the console API reference](docs/web-operator-api.md).
+[the web console and REST API](docs/playbook.md#15-web-console-and-rest-api).
 
 The console separates the tool deck, workflows, results and job logs into
 modules so a growing workspace does not present one long page. The **guided
@@ -959,7 +957,7 @@ and edit it, bind the saved preset to the current profile, then preview/run it
 or schedule it for continuous operation. Bucket-aware `url-triage` stages sort
 parameter URLs into SQLi, XSS, SSRF, open-redirect, SSTI, CMDi, CRLF, IDOR and
 generic handoffs before validation. See
-[the profile workflow architecture](docs/workflow-archetypes.md) for the phase
+[triage and archetypes](docs/playbook.md#9-triage-and-archetypes) for the phase
 map and the deliberately unimplemented playbooks.
 
 The `deep-crawler` adapter runs the user's reviewed Go crawler without copying
@@ -1000,7 +998,7 @@ and serves a closed action allowlist. HTTP values are not interpolated into
 shell commands. Workspace and preset operations use private local storage;
 snapshot/export/tool definitions are written only on explicit actions.
 CLI/TUI remain available and drive the same daemon. See
-[the complete current web/API contract](docs/web-operator-api.md).
+[the web console and REST API](docs/playbook.md#15-web-console-and-rest-api).
 
 Candidate testing (SQL injection, XSS, command injection, template injection and
 similar validation adapters such as `sqlmap`, `dalfox`, `commix` and `SSTImap`)
@@ -1042,19 +1040,9 @@ when the daemon stops; recreate them after a restart.
 
 ## Documentation
 
-[The playbook](docs/playbook.md) is the single operator guide: install, surfaces,
-workspaces, tools, pipelines, scope, evidence, the web API, the limits and what
-is not yet proven. The remaining files are reference material and dated change
-records, indexed in the playbook's last section.
-
 | Document | Content |
 | --- | --- |
-| [Playbook](docs/playbook.md) | Everything an operator needs, in one page |
+| [Playbook](docs/playbook.md) | The operator guide: first run, surfaces, workspaces, tools, pipelines, scope, evidence, the web API, limits and what is not proven |
 | [TBHM methodology](docs/tbhm-2026-deep-recon-enum-exploit.md) | Deep recon → enumeration → exploitation, and the explicit non-goals |
 | [Haddix coverage](docs/haddix-methodology.md) | Which methodology steps are implemented, adapted or absent |
-| [Workflow archetypes](docs/workflow-archetypes.md) | Archetype stage lists, triage buckets, profile bindings |
-| [Web operator API](docs/web-operator-api.md) | Complete route and action reference |
-| [Pipeline presets](docs/pipeline-presets.md) | Preset file semantics and stage-flag escaping |
-| [Custom tools](docs/custom-tools-20261115.md) and [plugin API](docs/ADDING_TOOLS.md) | Definition schema and `ToolSpec` contract |
-| [Process capacity](docs/process-capacity-20261115.md) | PID/stop controls and the capacity stress evidence |
-| [Rotation bindings](docs/ROTATION.md) | FireProx/FlareProx binding contract |
+| [SECURITY.md](SECURITY.md) | Threat model and how to report a problem |

@@ -4,10 +4,10 @@ Everything an operator needs, in one place: what Warden does, how to run it, wha
 each surface can change, where the gates are, and what the project does **not**
 claim to have proven.
 
-The dated notes under `docs/` are records of individual changes. This playbook
-carries their operational content; when a note and this page disagree, the
-running daemon is authoritative (`/api/status` reports the limits in force), and
-the note stays as history rather than being rewritten.
+This page was consolidated from the dated notes that used to live under `docs/`;
+those files are gone and their history stays in the git log. Where the sources
+disagreed — adapter and workspace counts, test totals — this page says so and
+defers to the running daemon: `/api/status` reports the limits in force.
 
 ---
 
@@ -82,6 +82,131 @@ bash warden.sh save /path/to/results.sqlite
 
 Starting the daemon, the TUI or the web console launches **no scans**. Nothing
 runs until you submit it.
+
+### First run, step by step
+
+Each step says what to run and what you should see. If a step does not look like
+the description, the next command is usually the diagnostic (`status`,
+`readiness`, `why`).
+
+**1 — Install into Kali WSL.**
+
+```bash
+git clone https://github.com/EteRnityAtom/warden.git
+cd warden
+bash install.sh
+bash warden.sh setup --check
+```
+
+`install.sh` creates the venv and installs this checkout, then runs `warden
+setup`. `setup --check` prints the roster with each tool's state: `ready`,
+`needs options`, or `not installed` with the exact blocker. A tool with no
+upstream source is listed as a permanent gap rather than silently dropped.
+Nothing is scanned.
+
+**2 — Write the scope you are authorized to test.**
+
+```bash
+mkdir -p ~/engagements/acme
+cat > ~/engagements/acme/scope.txt <<'EOF'
+example.com
+*.example.com
+192.0.2.0/24
+EOF
+```
+
+An apex and its wildcard are separate rules: `example.com` does not authorize
+`api.example.com`. For a local lab, put `127.0.0.1` in the file and use loopback
+URLs.
+
+**3 — Start the daemon** (terminal 1; it stays in the foreground).
+
+```bash
+bash warden.sh daemon --scope ~/engagements/acme/scope.txt --authorized --enforce-scope
+```
+
+You should see the session start and the socket path. `--authorized` is the
+required acknowledgement; `--enforce-scope` turns the filter on (omit it to run
+with the scope recorded but not enforced). The default socket is
+`~/.local/share/warden/run/warden.sock`.
+
+**4 — Check the session from terminal 2.**
+
+```bash
+cd ~/warden          # same checkout directory as terminal 1
+bash warden.sh status
+bash warden.sh readiness httpx
+```
+
+`status` reports the session id, running/queued counts, limits and socket.
+`readiness` answers `ready`, or names the blocker: not installed, missing
+wordlist or template, missing provider key, or a reviewed binding required.
+
+**5 — Preview before launching.**
+
+```bash
+bash warden.sh run httpx http://127.0.0.1:8000/ --preview
+```
+
+It prints the argv and whether the plan is valid, and creates no job. Preview
+validates arguments and scope; the daemon re-checks both at run time.
+
+**6 — Run it and watch it.**
+
+```bash
+bash warden.sh run httpx http://127.0.0.1:8000/ --rate 1
+bash warden.sh jobs
+```
+
+`run` returns a job ID; `jobs` shows it running, then its terminal state and
+candidate count. If it failed, `bash warden.sh why JOB_ID` explains the cause and
+`bash warden.sh fix JOB_ID` requests a repair. `bash warden.sh kill JOB_ID`
+stops that job and leaves the others alone.
+
+**7 — Read what it found.**
+
+```bash
+bash warden.sh candidates
+bash warden.sh candidate-get 0
+```
+
+Candidates are observations — assets, services, endpoints, parameters, finding
+candidates. A tool printing "verified" is still a candidate here; §13 has the
+single command that changes that.
+
+**8 — Chain tools into one run.**
+
+```bash
+bash warden.sh pipeline-preview examples/pipelines/local-web.yaml
+bash warden.sh run-pipeline examples/pipelines/local-web.yaml
+bash warden.sh run-progress RUN_ID
+```
+
+Preview checks nodes, options and files and prints example argv per layer
+without launching. `run-pipeline` launches only the listed stages;
+`run-progress` shows each stage's state, counts and job IDs, and
+`run-stop RUN_ID` cancels the run's own jobs.
+
+**9 — Prove one candidate, then save.**
+
+```bash
+bash warden.sh candidate-verify 0 --proof CASE-1234
+bash warden.sh save ~/engagements/acme/results.sqlite
+```
+
+`candidate-verify` is the only path from candidate to verified finding, and it
+needs your reference. `save` writes a private atomic SQLite snapshot; until then
+the session lives in the daemon's memory. `restore` loads it back later.
+
+**10 — Open the other surfaces when you want them.**
+
+```bash
+bash warden.sh tui                 # roster, processes, candidates, watches
+bash warden.sh web --port 8765     # open the token URL it prints
+```
+
+Both drive the same daemon and neither starts a scan by itself. Close the web
+console with Ctrl-C; stop the daemon last, after saving.
 
 ---
 
@@ -860,7 +985,7 @@ and ImageMagick (or `rsvg-convert`).
 
 ## 20. What is proven, and what is not
 
-Proven by the repository's own runs (recorded in `reports/` and the dated notes):
+Proven by the repository's own runs (recorded in `reports/` and the git history):
 
 - The full Python suite, ruff and whitespace checks.
 - Native input/form/argv sweeps over thousands of combinations; a subset of
@@ -880,8 +1005,8 @@ Proven by the repository's own runs (recorded in `reports/` and the dated notes)
 - That a candidate is a finding, that a removed asset is offline, or that a
   priority score is risk.
 
-Counts in the dated notes differ by run (1,257 / 1,272 / 1,429 tests). Treat them
-as historical observations and a fresh `pytest` as the current answer.
+Recorded totals differ by run (1,257 / 1,272 / 1,429 tests). Treat them as
+historical observations and a fresh `pytest` as the current answer.
 
 ---
 
@@ -913,22 +1038,16 @@ ingest FILE --format ... | db-prune | db-clear | scope-import FILE --output PATH
 
 ---
 
-## 22. Where the rest of `docs/` still applies
+## 22. Repository docs
 
-The playbook replaces these for day-to-day operation; they remain as dated
-records, each with evidence and caveats worth reading before quoting a number.
+Everything operational is in this file. What remains alongside it:
 
-| File | Still useful for |
+| File | Content |
 | --- | --- |
-| `tbhm-2026-deep-recon-enum-exploit.md` | The full recon→enum→exploit methodology and the explicit non-goals |
-| `haddix-methodology.md` | Which Haddix steps are implemented, adapted, or deliberately absent |
-| `workflow-archetypes.md` | Archetype stage lists, bucket playbooks, binding schema |
-| `parameter-and-url-triage.md` | Catalog provenance, all-pairs compatibility matrix |
-| `web-operator-api.md` | The complete route/action reference |
-| `pipeline-presets.md` | Preset file semantics and stage-flag escaping |
-| `custom-tools-20261115.md` / `ADDING_TOOLS.md` | Full definition schema and `ToolSpec` contract |
-| `process-capacity-20261115.md` | PID/stop controls and the capacity stress evidence |
-| `fuzzing-verification-20261114.md` | FFUF template/wordlist verification details |
-| `build-completion-20261114.md`, `framework-review-20261115.md`, `review-followup-20261115.md`, `local-gaps-20261116.md`, `warden-capability-report.md` | Historical change records, review dispositions and verification limits |
-| `ROTATION.md`, `ip-rotator-mubeng-plan.md` | Rotation binding contract and the mubeng design |
-| `web-ui-redesign-plan.md` | Console information architecture and delivery plan |
+| [`docs/playbook.md`](playbook.md) | This page |
+| [`docs/tbhm-2026-deep-recon-enum-exploit.md`](tbhm-2026-deep-recon-enum-exploit.md) | The full recon → enumeration → exploitation methodology, with its non-goals |
+| [`docs/haddix-methodology.md`](haddix-methodology.md) | Which Haddix steps are implemented, adapted, or deliberately absent |
+| [`SECURITY.md`](../SECURITY.md) | Threat model and how to report a problem |
+
+The dated change notes that used to sit under `docs/` were folded into this
+playbook; their history remains in the git log.

@@ -8,7 +8,7 @@ recurring pipeline schedules. The full suite passes **1,484 tests, 2 skips and
 SARIF 2.1.0 JSON schema. Schedules are daemon-lifetime state and are not
 written to SQLite snapshots. No multiuser/RBAC, cloud fleet, exploitation,
 screenshot gallery, MCP server or second inventory store was added. See
-`docs/local-gaps-20261116.md`.
+`docs/playbook.md`.
 
 ## Current review follow-up — 2026-11-15
 
@@ -16,7 +16,7 @@ The current suite passes **1,429 tests and 24 subtests**, no failures/skips, on 
 hash-identical Linux copy with unchanged sources throughout the run. Evidence:
 `reports/review-final-tests.xml`, `reports/review-final-source-proof.json`.
 The combined targeted review tests also passed; Ruff is clean. Current changes
-and limits are described in `docs/review-followup-20261115.md`.
+and limits are described in `docs/playbook.md`.
 
 Fixed the real-registry profile test leak, inaccurate web help, live custom-tool
 fingerprint cache refresh, callable-source detection, unbounded custom definition
@@ -57,7 +57,7 @@ A targeted public-source review of Osmedeus, BBOT, reconFTW, Sn1per, Reconmap,
 SpiderFoot, Nettacker and reNgine informed pipeline preview, JSON/YAML workflow
 files, observed stage progress/counts/timing and explicit downstream skip behavior.
 The review scope, pinned source links and what remains deferred are documented in
-`docs/framework-review-20261115.md`. No third-party framework code was executed or
+`docs/playbook.md`. No third-party framework code was executed or
 copied into Warden. No browser control server was needed or exposed.
 
 Dynamic evidence: `reports/pipeline-cli-smoke.json` records real HTTPx/Katana
@@ -92,7 +92,7 @@ URL/host/path/text input through argv/stdin/files, native controls/defaults,
 lines/JSONL/JSON/CSV/regex/raw output and real progress patterns. Running/queued
 jobs freeze their adapter so reloading/removing definitions cannot change their
 parser or native exit-code contract. Reports remain in memory and support explicit
-export and SQLite save. See `docs/custom-tools-20261115.md` and `examples/tools`.
+export and SQLite save. See `docs/playbook.md` and `examples/tools`.
 
 Native FFUF POST/admin-path execution passed on the owned loopback fixture.
 The user's original wordlist and `/admin/FUZZ` preview are accepted without
@@ -143,7 +143,7 @@ Metered HTTP jobs use actual shared token buckets without reserving idle RPS;
 native protocol rate reservations remain separate. Active jobs are prioritized
 above completed history. New workspace limits persist across restart. The idle
 Warden daemon was refreshed; the older daemon holding user session state was
-retained. See `docs/process-capacity-20261115.md` for operation and evidence.
+retained. See `docs/playbook.md` for operation and evidence.
 
 ## Latest verification of the completed core — 2026-11-14
 
@@ -182,7 +182,7 @@ refreshed with scope preserved. Existing TUI processes must be reopened.
 NoMore403 now receives packaged pinned payload data and parses its observed
 live table output. Its read-oriented `--technique` control is selectable; the
 path-case fixture passed both standalone and inside Warden. See
-`docs/fuzzing-verification-20261114.md` for exact contracts, reports and limits.
+`docs/playbook.md` for exact contracts, reports and limits.
 
 Real local proof also passed for selected HTTPx → Katana through the TUI, daemon,
 meter, run filters and export. Identical response bodies no longer suppress
@@ -212,7 +212,7 @@ ungoverned legacy shell pipelines are not exposed as target jobs. Optional WAL
 recovery, an attack-surface graph and BBOT 3.x are not implemented by the event
 journal or the typed pipeline engine.
 
-See `docs/build-completion-20261114.md` for operation, binding formats, limits
+See `docs/playbook.md` for operation, binding formats, limits
 and repeatable verification commands. Historical report totals below must not
 be treated as current certification.
 
@@ -973,7 +973,7 @@ capability-matrix and clean-install items also remain open.
 ## Third follow-up: build completion (2026-11-14)
 
 This round completed the two items deferred above and the surrounding contracts.
-The detailed user-facing guide is `docs/build-completion-20261114.md`.
+The detailed user-facing guide is `docs/playbook.md`.
 
 1. **Consistent, off-loop snapshots.** `persistence.capture()` copies jobs,
    candidates, runs, monitors, coverage and evidence on the loop, dropping
@@ -1118,7 +1118,7 @@ stopped afterwards.
 - `/api/surface` and the Surface map table group candidates by host into
   asset/service/endpoint/finding counts with samples. Derived candidates only;
   no DNS, traffic or verification change.
-- Extended the existing console API reference (`docs/web-operator-api.md`) with
+- Extended the existing console API reference (`docs/playbook.md`) with
   the tool-deck groups, the surface heuristic and the evidence pin cap.
 
 Still not implemented: gowitness screenshot gallery (no screenshot adapter and
@@ -1149,7 +1149,7 @@ no errors. Temporary daemon and console were stopped afterwards.
   subfinder/gau require one; HTTP stages add the scheme back.
 - Added a reviewed example: `examples/pipelines/recon-validation.yaml`
   (`subfinder -> gau/katana -> url-triage -> dalfox/sqlmap`) with explicit caps.
-- Documented the node and builder in `docs/web-operator-api.md`; the TUI/CLI can
+- Documented the node and builder in `docs/playbook.md`; the TUI/CLI can
   load the same saved preset files. Validation adapters remain bounded candidate
   generators and manual `candidate-verify` is unchanged; no dump/os-shell or
   automatic exploitation chain was added.
