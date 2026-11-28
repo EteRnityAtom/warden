@@ -100,6 +100,28 @@ Kali Linux on WSL2, Python 3.11 or newer (Kali rolling ships 3.13), and root or
 passwordless `sudo` for system packages during setup. Firefox is only needed to
 rebuild the screenshots.
 
+## Credits
+
+The methodology is **Jason Haddix**'s — *The Bug Hunter's Methodology*, the
+wide-then-deep recon → enumeration → exploitation flow Warden follows.
+[docs/haddix-methodology.md](docs/haddix-methodology.md) records which of its
+steps are implemented here, which are adapted, and which are absent.
+
+The shape of the tool follows earlier recon frameworks that solved parts of this
+problem first: [Osmedeus](https://github.com/j3ssie/Osmedeus) for declarative
+workflow orchestration, [Ars0n Framework
+v2](https://github.com/R-s0n/ars0n-framework-v2) for one guided pipeline from
+asset discovery to reporting, and
+[reNgine](https://github.com/yogeshojha/rengine) for a self-hosted scan UI over a
+shared database. They are inspirations for how Warden is organized, not
+dependencies it installs.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+---
+
+**Warden is still in development.** Adapters, commands, limits and the checklist
+change between releases; the [playbook](docs/playbook.md) states what is proven
+today and what is not.
