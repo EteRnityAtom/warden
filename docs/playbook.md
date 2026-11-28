@@ -909,10 +909,17 @@ unset WARDEN_WEB_TOKEN
 `{ok:true, action, result}` means the action ran; readiness is `result.valid`.
 A context change returns a new `session_token` that automation must adopt.
 
+The **surface map** is derived from candidates only: host rows with assets,
+services, endpoints, findings, parameters and technologies; domain and strict
+subdomain rollups (live-only — a child appears when a probe or crawl recorded a
+2xx–5xx status); up to 500 endpoint rows and 1000 technology rows with explicit
+truncation flags. It performs no DNS or traffic, and its priority score is a
+triage hint, not an ROI model.
+
 ### What the pages look like
 
 Captured from one loopback session by `scripts/docs_screenshots.py`, so they can
-be regenerated (section 19):
+be regenerated (section 19). The TUI capture is in the [README](../README.md).
 
 | Page | Preview |
 | --- | --- |
@@ -922,15 +929,6 @@ be regenerated (section 19):
 | Jobs & output | ![Jobs and output](images/web-jobs.png) |
 | Workflow library | ![Workflow library](images/web-workflows.png) |
 | Workflow runs | ![Workflow runs](images/web-runs.png) |
-
-The TUI capture is in the [README](../README.md).
-
-The **surface map** is derived from candidates only: host rows with assets,
-services, endpoints, findings, parameters and technologies; domain and strict
-subdomain rollups (live-only — a child appears when a probe or crawl recorded a
-2xx–5xx status); up to 500 endpoint rows and 1000 technology rows with explicit
-truncation flags. It performs no DNS or traffic, and its priority score is a
-triage hint, not an ROI model.
 
 ---
 
