@@ -528,6 +528,47 @@ native content filtering.
 Sensitive-looking URLs are held per request unless the run explicitly approves
 them (`--sensitive-approved`); holds never become candidates.
 
+### Set a target and run one tool
+
+Scope decides whether a target is allowed; a surface only decides where the
+target comes from. All three drive the same daemon, so a job started in one
+appears in the others.
+
+**CLI** — the target is an argument:
+
+```bash
+bash warden.sh run httpx https://example.com --preview   # argv and plan, launches nothing
+bash warden.sh run httpx https://example.com --rate 1    # launch, prints the job ID
+bash warden.sh jobs                                      # state, PID, timings
+bash warden.sh why JOB_ID                                # cause and remedy for a failure
+bash warden.sh kill JOB_ID                               # stops that job only
+```
+
+**TUI** — the target is held in the target prompt:
+
+1. `T`, type the target, `Enter`.
+2. `Space` opens a tool's options and selects it; `E` edits and saves them.
+3. `F3` validates the exact command without launching it.
+4. `R` launches the selected tools only; `X` clears the selection.
+5. In the jobs panel `K` stops the highlighted job; other jobs and their results
+   stay.
+
+**Web console** — `bash warden.sh web --port 8765`, then open the printed token
+URL:
+
+1. Pick the daemon in the sidebar **Workspace** selector; its **+** creates a
+   profile and switching launches no scans.
+2. **Tools & readiness** → **Run a tool**.
+3. Set **Tool** and **Target**, plus the per-tool form when the tool has one;
+   **Native flags** and **Advanced options JSON** are the escape hatches for
+   anything the form does not model.
+4. **Prepare (no launch)** builds and validates argv — readiness is
+   `result.valid`, not the HTTP status.
+5. **Run** launches it; **Jobs & output** shows state, PID and output, with
+   Stop per job. **Start monitor** repeats the job on an interval and diffs the
+   runs (section 12); **Smoke test** records adapter evidence, not engagement
+   results.
+
 ---
 
 ## 8. Pipelines, presets and schedules
@@ -571,6 +612,41 @@ bash warden.sh run-stop RUN_ID
   for HTTP/TLS adapters, and `url-triage` stays URL-only.
 - Each derived target passes the scope gate again. Cancelling a run stops only
   that run's jobs.
+
+### Create a workflow in each surface
+
+**CLI** — a workflow is a file you keep:
+
+```bash
+bash warden.sh pipeline-preview my-workflow.yaml          # dependencies, options, example argv
+bash warden.sh run-pipeline my-workflow.yaml              # launch, prints a run ID
+bash warden.sh run-progress RUN_ID
+bash warden.sh preset-save my-workflow my-workflow.yaml   # keep it in the library
+bash warden.sh preset-run my-workflow --target https://example.com/
+bash warden.sh pipeline-schedule my-workflow.yaml --interval 86400 --name nightly
+```
+
+**Web console** — **Workflows** → **New workflow** opens the builder:
+
+1. Run configuration: workflow name, target seed, mode (one-shot or continuous),
+   interval, max targets per stage, max jobs and timeout.
+2. **Add a stage**: stage ID, tool, From stage IDs, input kind, transform, output
+   kind, stage cap and options JSON. Local `url-triage` stages send no traffic.
+3. Repeat for each stage. The stage table shows the chain and invalid
+   dependencies are refused before save.
+4. **Save workflow** stores it and launches nothing.
+5. **Save + preview** validates dependencies and argv; **Save + run** launches.
+6. **Bind** attaches the saved workflow to a profile; **Schedule** makes it
+   recurring. Binding, previewing and opening the schedule table launch nothing.
+
+The same page carries reviewed archetypes, capability runs and quick runs
+(recipe or explicit pipeline file); loading any of them launches nothing.
+
+**TUI** — there is no stage editor. `F6` opens the preset library (choose a
+preset, optional target override, **Preview / lint**, **Run preset**; **Save
+file** and **Remove** manage it), and `U` builds and runs the parameter-URL
+recipe from the selected tools. Authoring or editing a multi-stage graph is the
+YAML file or the web builder.
 
 ### Presets
 
@@ -880,6 +956,8 @@ bash warden.sh web --port 8765
   discards stale responses, and any other tab must reload.
 - Actions are translated to the same daemon IPC the CLI uses. `status.commands`
   advertises the catalog, and tests compare it with the real dispatcher.
+- Page-by-page flows for launching one tool and for building a workflow are in
+  sections 7 and 8.
 
 Reads include status/limits/capabilities, workspaces, tools and tool schemas,
 jobs and bounded job output, candidates, surface map, OSINT, IP rotator, runs and
