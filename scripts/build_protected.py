@@ -417,6 +417,14 @@ def main() -> int:
         raise SystemExit(f"missing CPython headers at {headers}; install the -dev package for {sys.version.split()[0]}")
     if importlib.util.find_spec("Cython") is None:
         raise SystemExit("Cython is required: python3 -m pip install cython")
+    # The staged setup.py imports setuptools itself, and a virtualenv does not
+    # ship it: without this check a run installs nothing, fails in a fraction of
+    # a second inside the child process, and reads like a compile error.
+    if importlib.util.find_spec("setuptools") is None:
+        raise SystemExit(
+            "setuptools is required to build the staged extensions: "
+            "python3 -m pip install setuptools"
+        )
 
     project = _metadata()
     readme = _readme(project)
