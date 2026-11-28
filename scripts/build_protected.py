@@ -248,6 +248,19 @@ def _metadata_fields(project: dict, readme: tuple[str, str]) -> list[tuple[str, 
     fields += [("Classifier", item) for item in project.get("classifiers", [])]
     fields += [("Requires-Python", project["requires-python"])]
     fields += [("Requires-Dist", item) for item in project.get("dependencies", [])]
+    # Extras have to be written out or `pip install warden-recon[bbot]` only
+    # warns that the wheel does not provide it: Provides-Extra names the extra
+    # and the requirement is repeated behind an extra marker. `dev` is left out
+    # on purpose - it pulls pytest and pyflakes for a checkout, not for an
+    # installed console, and pip would warn about it from the wheel anyway.
+    for extra, requirements in project.get("optional-dependencies", {}).items():
+        if extra == "dev":
+            continue
+        fields += [("Provides-Extra", extra)]
+        fields += [
+            ("Requires-Dist", f'{requirement}; extra == "{extra}"')
+            for requirement in requirements
+        ]
     fields += [("Project-URL", f"{label}, {url}") for label, url in urls.items()]
     fields += [("Description-Content-Type", readme[0])]
     return [(field, value) for field, value in fields if value]
