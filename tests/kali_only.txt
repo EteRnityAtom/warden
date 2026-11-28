@@ -11,7 +11,9 @@
 # only failures of the suite (1813 passed, 3 skipped), and all of them pass in
 # kalilinux/kali-rolling. The daemon test in test_default_socket.py was added
 # afterwards; that module's path test starts nothing, so it stays in the host
-# gate. The daemon tests are not skipped anywhere.
+# gate. The daemon tests are not skipped anywhere. The installer test in
+# test_environment.py came later still: install.sh carries its own Kali gate and
+# stops there on an Ubuntu runner. It is the only entry here that starts nothing.
 #
 # One node id per line. scripts/pytest_gate.py fails if an entry no longer
 # collects, so a renamed or deleted test cannot silently leave the gate.
@@ -19,6 +21,10 @@ tests/test_custom_tool_workflows.py::test_fresh_cli_import_install_help_execute_
 tests/test_daemon_socket_lifecycle.py::test_normal_shutdown_still_removes_its_own_socket
 tests/test_daemon_socket_lifecycle.py::test_startup_reclaims_a_stale_socket_file_left_by_a_crashed_daemon
 tests/test_end_to_end.py::EndToEndTests::test_real_ipc_dag_tui_export_and_snapshot
+# install.sh exits at its own Kali platform gate before it reaches the data-root
+# check, so on an Ubuntu runner it reports the platform and never the relative
+# XDG_DATA_HOME this test drives it for. The installer only runs on Kali.
+tests/test_environment.py::test_installer_refuses_the_same_relative_value
 tests/test_engagement_workspaces.py::test_real_daemon_create_restart_persist_and_optional_scope
 tests/test_engagement_workspaces.py::test_real_workspace_unsaved_state_requires_choice_and_failed_save_retains_data
 tests/test_engagement_workspaces.py::test_ui_new_workspace_without_auth_gate_and_live_daemon_survives_detach
