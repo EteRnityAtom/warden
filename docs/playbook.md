@@ -921,14 +921,29 @@ triage hint, not an ROI model.
 Captured from one loopback session by `scripts/docs_screenshots.py`, so they can
 be regenerated (section 19). The TUI capture is in the [README](../README.md).
 
-| Page | Preview |
-| --- | --- |
-| Mission control | ![Mission control](images/web-console.png) |
-| Scope & readiness | ![Scope and readiness](images/web-scope.png) |
-| Tools & readiness | ![Tools and readiness](images/web-tools.png) |
-| Jobs & output | ![Jobs and output](images/web-jobs.png) |
-| Workflow library | ![Workflow library](images/web-workflows.png) |
-| Workflow runs | ![Workflow runs](images/web-runs.png) |
+**Mission control**
+
+![Mission control](images/web-console.png)
+
+**Scope & readiness**
+
+![Scope and readiness](images/web-scope.png)
+
+**Tools & readiness**
+
+![Tools and readiness](images/web-tools.png)
+
+**Jobs & output**
+
+![Jobs and output](images/web-jobs.png)
+
+**Workflow library**
+
+![Workflow library](images/web-workflows.png)
+
+**Workflow runs**
+
+![Workflow runs](images/web-runs.png)
 
 ---
 
