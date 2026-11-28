@@ -17,6 +17,7 @@ dist/
 
 # Generated screenshots and run output
 *.png
+!docs/images/*.png
 .output/
 reports/
 /staged-keepraw.diff

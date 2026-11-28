@@ -234,6 +234,46 @@ From PowerShell, enter Kali first:
 wsl -d kali-linux -u root
 ```
 
+## What it looks like
+
+The TUI is the main surface: workspace profiles, the tool roster with category and
+state, and a processes pane that keeps each job's PID after it exits. `F4` adds
+custom tools, `F6` opens presets, and the command bar takes `run TOOL TARGET`.
+
+![Warden TUI running on Kali WSL2](docs/images/tui.png)
+
+The web console shows the same daemon state in a browser (`bash warden.sh web
+--port 8765`) and can change it: launch, stop, create a workspace, edit data. It
+is not a read-only dashboard, and it binds to loopback behind the token in the URL
+it prints.
+
+![Warden web console at mission control](docs/images/web-console.png)
+
+Both screenshots come from a fresh daemon on this checkout with no tools
+installed, which is why readiness reports them as not ready.
+
+The CLI is where a request is inspected before anything runs. `--preview` resolves
+the tool, the scope and the native flags, prints the argv it would execute and a
+plan hash, and sends no traffic (output abridged):
+
+```console
+$ bash warden.sh run httpx https://example.com --preview -- -title -sc -timeout 5
+{
+  "ok": true,
+  "result": {
+    "valid": true,
+    "tool": "httpx",
+    "target": "https://example.com",
+    "options": {"timeout": 3600, "title": true, "status_code": true,
+                "native_timeout": 5, "rate": 33333, "stall_timeout": 600},
+    "argv": ["httpx", "-timeout", "5", "-title", "-sc", "-u",
+             "https://example.com", "-silent", "-duc", "-t", "5", "-td", "-json"],
+    "plan": "c8f7052814cc38138dabbef2b5e0f131fc1d75f20735cc30c14ce36d9040b996",
+    "readiness": {"ready": true, "execution": "unverified"}
+  }
+}
+```
+
 ## Install in Kali WSL
 
 Clone the repository into your Kali home directory and install it:
