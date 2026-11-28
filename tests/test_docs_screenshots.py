@@ -3,17 +3,19 @@
 ``scripts/docs_screenshots.py`` writes the README images, and a reader cannot
 tell a stale page from a fresh one: yesterday's mission control next to today's
 jobs page looks like a single consistent set. The captures therefore stage
-beside the output and are moved into place only after every page succeeded.
+beside the output, and the staging object itself publishes them when its block
+finishes cleanly and throws them away when it raises, so the guarantee does not
+depend on the order of statements in ``main``.
 
-These tests drive that staging object directly. Running the real script needs
-firefox, ImageMagick and three minutes of scans against a loopback fixture, so
-the parts checked here are the ones that decide what happens to ``docs/images``:
-nothing is replaced before ``commit``, and a discarded staging directory leaves
-the published set byte-for-byte as it was.
+These tests drive that object directly. Running the real script needs firefox,
+ImageMagick and three minutes of scans against a loopback fixture, so what is
+checked here is the part that decides what happens to ``docs/images``.
 """
 
 import sys
 from pathlib import Path
+
+import pytest
 
 PROJECT = Path(__file__).resolve().parents[1]
 IMAGES = PROJECT / "docs" / "images"
@@ -30,29 +32,51 @@ def screenshots_module():
 
 
 def published(directory):
-    """Name to bytes for every file the run may publish."""
+    """Name to bytes for everything currently in a published set."""
     return {path.name: path.read_bytes() for path in sorted(directory.iterdir())}
 
 
-def test_staged_captures_do_not_touch_the_output_until_commit(tmp_path):
+def test_staged_captures_do_not_touch_the_output_until_the_block_exits(tmp_path):
     module = screenshots_module()
     out = tmp_path / "images"
     out.mkdir()
     (out / "tui.png").write_bytes(b"previous tui")
     before = published(out)
 
-    images = module.StagedImages(out)
-    images.stage("tui.png").write_bytes(b"new tui")
+    with module.StagedImages(out) as images:
+        images.stage("tui.png").write_bytes(b"new tui")
 
-    assert published(out) == before, "a staged capture reached the output directory"
-    assert images.directory.parent == out.parent, (
-        "staging must share the output filesystem"
-    )
-    assert (images.directory / "tui.png").read_bytes() == b"new tui"
-    images.discard()
+        assert published(out) == before, "a staged capture reached the output directory"
+        assert images.directory.parent == out.parent, (
+            "staging must be on the output filesystem"
+        )
+        assert (images.directory / "tui.png").read_bytes() == b"new tui"
 
 
-def test_an_abandoned_run_leaves_the_previous_set_intact(tmp_path):
+def test_a_clean_block_publishes_every_capture_and_leaves_other_files_alone(tmp_path):
+    module = screenshots_module()
+    out = tmp_path / "images"
+    out.mkdir()
+    (out / "tui.png").write_bytes(b"previous tui")
+    (out / "web-runs.png").write_bytes(b"hands off")
+
+    with module.StagedImages(out) as images:
+        images.stage("web-console.png").write_bytes(b"fresh console")
+        images.stage("tui.png").write_bytes(b"fresh tui")
+
+    assert published(out) == {
+        "web-console.png": b"fresh console",
+        "tui.png": b"fresh tui",
+        "web-runs.png": b"hands off",
+    }
+    assert sorted(path.name for path in images.published) == [
+        "tui.png",
+        "web-console.png",
+    ]
+    assert not images.directory.exists(), "staging directory outlived a committed run"
+
+
+def test_a_raising_run_publishes_nothing(tmp_path):
     module = screenshots_module()
     out = tmp_path / "images"
     out.mkdir()
@@ -61,56 +85,20 @@ def test_an_abandoned_run_leaves_the_previous_set_intact(tmp_path):
     before = published(out)
 
     images = module.StagedImages(out)
-    images.stage("web-console.png").write_bytes(b"fresh console")
-    images.stage("web-jobs.png").write_bytes(b"fresh jobs")
-    staging = images.directory
-    images.discard()  # what the finally block does when a later page fails
+    with pytest.raises(RuntimeError, match="capture failed"), images:
+        images.stage("web-console.png").write_bytes(b"fresh console")
+        images.stage("web-jobs.png").write_bytes(b"fresh jobs")
+        raise RuntimeError("capture failed")
 
-    assert published(out) == before
-    assert not staging.exists(), "staging directory outlived the discarded run"
-
-
-def test_commit_publishes_every_capture_at_once(tmp_path):
-    module = screenshots_module()
-    out = tmp_path / "images"
-    out.mkdir()
-    (out / "web-console.png").write_bytes(b"previous console")
-    (out / "tui.png").write_bytes(b"previous tui")
-
-    images = module.StagedImages(out)
-    images.stage("web-console.png").write_bytes(b"fresh console")
-    images.stage("tui.png").write_bytes(b"fresh tui")
-    written = images.commit()
-    images.discard()
-
-    assert sorted(path.name for path in written) == ["tui.png", "web-console.png"]
-    assert published(out) == {
-        "web-console.png": b"fresh console",
-        "tui.png": b"fresh tui",
-    }
-    assert not images.directory.exists()
-
-
-def test_commit_moves_only_what_the_run_captured(tmp_path):
-    module = screenshots_module()
-    out = tmp_path / "images"
-    out.mkdir()
-    (out / "web-runs.png").write_bytes(b"previous runs")
-
-    images = module.StagedImages(out)
-    images.stage("web-runs.png").write_bytes(b"fresh runs")
-    images.commit()
-    images.discard()
-
-    assert published(out) == {"web-runs.png": b"fresh runs"}
+    assert published(out) == before, "a failed run published part of its set"
+    assert images.published == []
+    assert not images.directory.exists(), "staging directory outlived a failed run"
 
 
 def test_every_image_the_script_captures_exists_in_the_repository():
     module = screenshots_module()
     expected = {name for _, name, _ in module.IMAGES} | {"tui.png"}
 
-    missing = sorted(name for name in expected if not (IMAGES / name).is_file())
-    assert not missing, f"README images are missing from docs/images: {missing}"
     assert sorted(published(IMAGES)) == sorted(expected), (
         "docs/images holds files the script does not capture, or is missing some"
     )

@@ -45,6 +45,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Self
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -512,30 +513,35 @@ def export_tui(socket_path: Path, png: Path, svg: Path, command: list[str]) -> N
 
 
 class StagedImages:
-    """Captures land beside the output; nothing is replaced until ``commit``.
+    """Captures land beside the output; the block's exit decides what happens.
 
-    The staging directory sits in the output's parent so every move is a rename
-    on one filesystem. A run that stops early never calls ``commit``, and
-    ``discard`` drops the staged files, so the published set is either the whole
-    new one or the whole old one.
+    Used as a context manager, the staged files are published when the block
+    finishes without an exception and thrown away when it raises, so the published
+    set is either the whole new one or the whole old one and no caller has to
+    remember the order. The staging directory sits in the output's parent, so every
+    move is a rename on one filesystem.
     """
 
     def __init__(self, out: Path):
         self.out = out
+        self.published: list[Path] = []
         out.parent.mkdir(parents=True, exist_ok=True)
         self.directory = Path(tempfile.mkdtemp(prefix=".shots-", dir=out.parent))
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if exc_type is None:
+            self.out.mkdir(parents=True, exist_ok=True)
+            for staged in sorted(self.directory.iterdir()):
+                target = self.out / staged.name
+                os.replace(staged, target)
+                self.published.append(target)
+        self.discard()
+
     def stage(self, name: str) -> Path:
         return self.directory / name
-
-    def commit(self) -> list[Path]:
-        self.out.mkdir(parents=True, exist_ok=True)
-        written = []
-        for staged in sorted(self.directory.iterdir()):
-            target = self.out / staged.name
-            os.replace(staged, target)
-            written.append(target)
-        return written
 
     def discard(self) -> None:
         shutil.rmtree(self.directory, ignore_errors=True)
@@ -591,44 +597,46 @@ def main() -> int:
     procs: list[subprocess.Popen] = []
     driver: Marionette | None = None
     try:
-        env = daemon_env(data_root)
-        print(f"daemon on {data_root}")
-        procs.append(spawn(["daemon", "--no-auto-setup"], env, workdir / "daemon.log"))
-        state = wait_status(env, "the daemon did not answer", timeout=60)
-        print(f"  session {state['instance_id']} ready")
-
-        print("running the fixture session")
-        state = run_session(env, workdir)
-        print(
-            "  jobs {jobs}, candidates {candidates}, endpoints {endpoints}, "
-            "parameters {parameters}, runs {runs}".format(**state)
-        )
-        if state["jobs"] < EXPECTED_JOBS or state["runs"] < EXPECTED_RUNS:
-            raise SystemExit(
-                "the session did not reach the recorded shape "
-                f"(jobs {state['jobs']}, runs {state['runs']}); refusing to capture"
+        # Leaving this block publishes the captures; raising inside it throws
+        # them away, so a partial set cannot reach the output directory.
+        with images:
+            env = daemon_env(data_root)
+            print(f"daemon on {data_root}")
+            procs.append(
+                spawn(["daemon", "--no-auto-setup"], env, workdir / "daemon.log")
             )
+            state = wait_status(env, "the daemon did not answer", timeout=60)
+            print(f"  session {state['instance_id']} ready")
 
-        web = spawn(["web", "--port", str(WEB_PORT)], env, workdir / "web.log")
-        procs.append(web)
-        console = console_url(web, workdir / "web.log")
-        print(f"console {console.split('?')[0]}")
+            print("running the fixture session")
+            state = run_session(env, workdir)
+            print(
+                "  jobs {jobs}, candidates {candidates}, endpoints {endpoints}, "
+                "parameters {parameters}, runs {runs}".format(**state)
+            )
+            if state["jobs"] < EXPECTED_JOBS or state["runs"] < EXPECTED_RUNS:
+                raise SystemExit(
+                    "the session did not reach the recorded shape "
+                    f"(jobs {state['jobs']}, runs {state['runs']}); refusing to capture"
+                )
 
-        print("capturing console pages")
-        driver = Marionette(firefox, workdir / "firefox", workdir / "firefox.log")
-        driver.canvas(*CONSOLE_SIZE)
-        for route, name, title in IMAGES:
-            staged = images.stage(name)
-            driver.shoot(f"{console}#{route}", title, staged)
-            print(f"  {name} ({staged.stat().st_size // 1024} KiB)")
+            web = spawn(["web", "--port", str(WEB_PORT)], env, workdir / "web.log")
+            procs.append(web)
+            console = console_url(web, workdir / "web.log")
+            print(f"console {console.split('?')[0]}")
 
-        print("capturing the TUI")
-        tui = images.stage("tui.png")
-        export_tui(Path(state["socket_path"]), tui, workdir / "tui.svg", convert)
-        print(f"  tui.png ({tui.stat().st_size // 1024} KiB)")
+            print("capturing console pages")
+            driver = Marionette(firefox, workdir / "firefox", workdir / "firefox.log")
+            driver.canvas(*CONSOLE_SIZE)
+            for route, name, title in IMAGES:
+                staged = images.stage(name)
+                driver.shoot(f"{console}#{route}", title, staged)
+                print(f"  {name} ({staged.stat().st_size // 1024} KiB)")
 
-        # Every capture succeeded, so the previous set can be replaced.
-        print(f"wrote {len(images.commit())} images to {out}")
+            print("capturing the TUI")
+            tui = images.stage("tui.png")
+            export_tui(Path(state["socket_path"]), tui, workdir / "tui.svg", convert)
+            print(f"  tui.png ({tui.stat().st_size // 1024} KiB)")
     finally:
         if driver:
             driver.close()
@@ -642,8 +650,8 @@ def main() -> int:
         server.server_close()
         if not args.data_root:
             shutil.rmtree(workdir, ignore_errors=True)
-        images.discard()
 
+    print(f"wrote {len(images.published)} images to {out}")
     return 0
 
 
