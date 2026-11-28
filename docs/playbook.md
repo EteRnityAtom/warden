@@ -570,10 +570,15 @@ URL:
 5. **Run** launches it. **Jobs & output** lists each job's state, PID,
    candidates and requests: **Stop** ends a running job (it then reads
    `killed`), a failed job offers **Fix**, and **Output** opens the captured
-   report only when the daemon kept one — otherwise the cell shows `—`.
-   **Start monitor** repeats the job on an interval and diffs the runs
-   (section 12); **Smoke test** records adapter evidence, not engagement
-   results.
+   report only when the daemon kept one — otherwise the cell shows `—`. The
+   dialog pages a large report with **First page** / **Next page**, and the
+   report is the tool's own bytes: a custom tool's file can carry raw secrets
+   that `tool-output JOB_ID --export PATH` writes unchanged.
+   **Start monitor** repeats the job on the **Monitor interval (s)** value and
+   adds a row to **Schedules & monitors**, where **Stop** ends it and the row
+   stays `stopped` (section 12); **Smoke test** records adapter evidence — the
+   receipt names a job and its execution fingerprint (binary sha256, capability
+   hashes) — not engagement results.
 
 ---
 
@@ -643,9 +648,15 @@ bash warden.sh pipeline-schedule my-workflow.yaml --interval 86400 --name nightl
    first`), before any save.
 4. **Save workflow** stores it and launches nothing.
 5. **Save + preview** stores it and validates dependencies and per-stage argv
-   (`result.valid`, example argv); **Save + run** launches it.
-6. **Bind** attaches the saved workflow to a profile; **Schedule** makes it
-   recurring. Binding, previewing and opening the schedule table launch nothing.
+   (`result.valid`, example argv); **Save + run** launches it and opens **Runs**
+   on the new run.
+6. **Bind** saves the graph and attaches it to the selected profile — the note
+   reads `profile → preset · mode · every Ns`; **Load bound** restores it into
+   the builder, **Unbind** removes the link. **Schedule** saves the graph and
+   creates a recurring run at the **Continuous interval (s)** value, then opens
+   **Schedules & monitors**, where **Stop** ends it and the row stays
+   `stopped`. Binding, previewing and opening the schedule table launch
+   nothing.
 
 The same page carries reviewed archetypes, capability runs and quick runs
 (recipe or explicit pipeline file); loading any of them launches nothing.
