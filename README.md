@@ -247,10 +247,49 @@ The web console shows the same daemon state in a browser (`bash warden.sh web
 is not a read-only dashboard, and it binds to loopback behind the token in the URL
 it prints.
 
+The console views below are one session against a loopback fixture on this
+checkout: `katana`, `whatweb`, `httpx`, `arjun` and `nmap` ran against
+`127.0.0.1:8099`, then the `loopback-crawl-triage` pipeline crawled it and
+sorted the discovered URLs. The counts are small because the target is, and the
+28 tools this Kali image cannot launch still report their exact blocker.
+
+**Mission control** is the session summary: the counts, the pipeline's observed
+stage state (`katana` → `url-triage` → `arjun` → `url-triage`, all four stages
+ran and the run is `partial` because parameter discovery came back empty), the
+items waiting on a human, and the newest observations with their source tool.
+
 ![Warden web console at mission control](docs/images/web-console.png)
 
-Both screenshots come from a fresh daemon on this checkout with no tools
-installed, which is why readiness reports them as not ready.
+**Scope & readiness** carries the authorization context, the scope rules, the
+limits the daemon enforces and how many tools can actually launch (33 ready, 28
+blocked here, each blocker named with its reason).
+
+![Scope and readiness](docs/images/web-scope.png)
+
+**Tools & readiness** is the tool deck: every launchable adapter grouped by
+category, each card showing `ready`, `needs options`, `source only` or `not
+installed`. Selecting a card only loads its form; nothing launches from here.
+
+![Tools and readiness](docs/images/web-tools.png)
+
+**Jobs & output** lists every job with its PID, target, state, candidate and
+request counts, so a finished job keeps its identity after exit. `katana` shows
+11 candidates here; `arjun` ran clean and contributed none.
+
+![Jobs and output](docs/images/web-jobs.png)
+
+**Workflows** holds the four archetypes, the guided tool picker and the saved
+presets. Preview and lint are free; only Run submits an authorised pipeline.
+
+![Workflow library](docs/images/web-workflows.png)
+
+**Runs** is pipeline history: one row per run with its stage count and terminal
+state. The `succeeded` run was submitted as a bare `127.0.0.1:8099`, which the
+planner treats as HTTPS and which therefore only reached the crawler's root
+URL; the `partial` run was given an explicit `http://127.0.0.1:8099/` and walked
+the fixture's links.
+
+![Workflow runs](docs/images/web-runs.png)
 
 The CLI is where a request is inspected before anything runs. `--preview` resolves
 the tool, the scope and the native flags, prints the argv it would execute and a
