@@ -5,6 +5,11 @@ a daemon that runs built-in and user-defined tools concurrently, a Textual TUI,
 a CLI and an optional loopback web console. It collects candidates for manual
 review and never turns tool output into a verified finding on its own.
 
+**[Read the playbook](docs/playbook.md)** — the single operator guide covering
+install, tools, pipelines, scope, evidence, the web API, the limits and what is
+not yet proven. This README is the reference for the current build; the dated
+notes under `docs/` record individual changes.
+
 **Warden runs only inside Kali Linux on WSL2.** The daemon checks the platform
 before it starts and refuses to run anywhere else: Ubuntu or Debian (native or
 under WSL), Kali installed outside WSL, and a container that does not look like
@@ -1034,3 +1039,22 @@ bash warden.sh pipeline-unschedule SCHEDULE_ID
 Each tick re-validates scope, tools and options. A failed tick is recorded and
 does not stop later ticks. Schedules are not saved in SQLite snapshots and end
 when the daemon stops; recreate them after a restart.
+
+## Documentation
+
+[The playbook](docs/playbook.md) is the single operator guide: install, surfaces,
+workspaces, tools, pipelines, scope, evidence, the web API, the limits and what
+is not yet proven. The remaining files are reference material and dated change
+records, indexed in the playbook's last section.
+
+| Document | Content |
+| --- | --- |
+| [Playbook](docs/playbook.md) | Everything an operator needs, in one page |
+| [TBHM methodology](docs/tbhm-2026-deep-recon-enum-exploit.md) | Deep recon → enumeration → exploitation, and the explicit non-goals |
+| [Haddix coverage](docs/haddix-methodology.md) | Which methodology steps are implemented, adapted or absent |
+| [Workflow archetypes](docs/workflow-archetypes.md) | Archetype stage lists, triage buckets, profile bindings |
+| [Web operator API](docs/web-operator-api.md) | Complete route and action reference |
+| [Pipeline presets](docs/pipeline-presets.md) | Preset file semantics and stage-flag escaping |
+| [Custom tools](docs/custom-tools-20261115.md) and [plugin API](docs/ADDING_TOOLS.md) | Definition schema and `ToolSpec` contract |
+| [Process capacity](docs/process-capacity-20261115.md) | PID/stop controls and the capacity stress evidence |
+| [Rotation bindings](docs/ROTATION.md) | FireProx/FlareProx binding contract |
