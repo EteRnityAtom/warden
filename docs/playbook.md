@@ -272,6 +272,15 @@ Stopping one job leaves the others running and keeps their results. `K` acts on
 the Warden **job ID**, never an OS PID; the command equivalent is
 `kill JOB_ID`.
 
+### A recorded walkthrough
+
+[`demo/warden-tour.mp4`](../demo/warden-tour.mp4) is a 1:20 tour of one loopback
+engagement, recorded in this order: the web console sets a target, narrows the
+run to `httpx` and `katana` and starts it, then the CLI prints that same run and
+its job IDs, then the TUI lists those jobs and launches one more. All three
+surfaces talk to one daemon, so the IDs in the console are the IDs the CLI and
+TUI show.
+
 ---
 
 ## 4. Workspaces
@@ -666,6 +675,65 @@ preset, optional target override, **Preview / lint**, **Run preset**; **Save
 file** and **Remove** manage it), and `U` builds and runs the parameter-URL
 recipe from the selected tools. Authoring or editing a multi-stage graph is the
 YAML file or the web builder.
+
+### Use your own workflow
+
+A workflow you write is a file, and that file is the source of truth: the same
+`version: 1` document runs from the CLI, is what the web builder saves, and is
+what a preset stores. Stages name any tool in the roster, including a custom
+`tool-add` definition or plugin tool from section 6, so a workflow can chain
+your own parser or binary with the shipped ones.
+
+```bash
+vim my-workflow.yaml                                    # stages, tools, inputs, options
+bash warden.sh pipeline-preview my-workflow.yaml        # valid: true, layers, example argv; launches nothing
+bash warden.sh run-pipeline my-workflow.yaml            # prints the run ID
+bash warden.sh run-progress RUN_ID                      # what each stage actually did
+```
+
+Reuse it instead of rebuilding it: `preset-save NAME FILE` imports the file into
+the preset library, `preset-lint` / `preset-preview` check it before anything
+launches, and `preset-run NAME --target URL` overrides the saved target (a
+targetless preset cannot run without `--target`). A workflow saved in the web
+builder goes through that same `preset-save` action, so it appears in
+`preset-list`, opens with TUI `F6`, and runs with `preset-run`.
+
+From the web console, **Workflows** → quick run with an explicit pipeline file
+loads that file into the builder, where stages, caps and options are edited
+before **Save workflow** (stores), **Save + preview** (validates) or **Save +
+run** (launches and opens **Runs**). Nothing is retargeted behind your back:
+**Bind** and **Schedule** act on the selected profile only.
+
+Builder stages are the same nodes as the file — stage ID, tool, `from` stages,
+input kind, transform, output kind and options. A stage whose upstream is not
+added yet is refused as you add it, so a saved graph is runnable; `result.valid`
+from preview is the readiness signal, not a saved state.
+
+### Where the results appear
+
+A run, its stages and every job they launched live in the same store the
+single-tool path uses, so a workflow writes nowhere else:
+
+- **Runs** (web console) — one row per run with its recipe or workflow name,
+  target, state, stage counts and job IDs. **Open** shows the stages and their
+  jobs; **Stop** cancels that run and only its jobs.
+- **Jobs & output** — one row per job with state, PID, candidates and requests.
+  **Output** opens a captured report the tool wrote (paged, truncated at the
+  daemon caps); that report can carry secrets, so `tool-output JOB_ID --export
+  PATH` is how the original bytes leave the daemon.
+- **Endpoints & parameters**, **Parameters**, **Technologies**,
+  **Screenshots**, **Content discovery**, **Domains** / **Subdomains** and
+  **Assets & services** — the surface map built from candidates, not from the
+  run: a row appears only when a probe or crawl recorded an answer.
+- **Review queue** — candidates waiting for triage; a candidate is never a
+  finding (section 13).
+
+From the CLI, `run-progress RUN_ID` is the run view (stage states, counts, job
+IDs, candidates, elapsed, checkpoint state), `jobs` the per-job view, `why
+JOB_ID` the failure cause, and `export PATH FORMAT --run RUN_ID` (or `--job
+JOB_ID`) the persisted copy. The TUI shows the same jobs in its processes panel
+and the same candidates in its candidates panel, because all three surfaces
+read one daemon.
 
 ### Presets
 
