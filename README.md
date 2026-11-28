@@ -61,12 +61,12 @@ carries one wheel per interpreter — `cp313` for Python 3.13, `cp314` for 3.14 
 holding compiled extensions instead of the `.py` sources. They are built for
 Linux x86_64 only, so on ARM Kali (aarch64) no published wheel can be installed
 and the checkout above is the way in. Download the wheel matching `python3 -V`
-— the example below is the Python 3.13 one — and install it into the venv Warden
-expects:
+— the example below is the Python 3.13 one, and the `*` stands for that
+release's version — then install it into the venv Warden expects:
 
 ```bash
 python3 -m venv ~/.local/share/warden/venv
-~/.local/share/warden/venv/bin/pip install ~/Downloads/warden_recon-0.1.0-cp313-cp313-linux_x86_64.whl
+~/.local/share/warden/venv/bin/pip install ~/Downloads/warden_recon-*-cp313-cp313-linux_x86_64.whl
 ~/.local/share/warden/venv/bin/warden setup
 ```
 
