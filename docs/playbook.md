@@ -909,6 +909,22 @@ unset WARDEN_WEB_TOKEN
 `{ok:true, action, result}` means the action ran; readiness is `result.valid`.
 A context change returns a new `session_token` that automation must adopt.
 
+### What the pages look like
+
+Captured from one loopback session by `scripts/docs_screenshots.py`, so they can
+be regenerated (section 19):
+
+| Page | Preview |
+| --- | --- |
+| Mission control | ![Mission control](images/web-console.png) |
+| Scope & readiness | ![Scope and readiness](images/web-scope.png) |
+| Tools & readiness | ![Tools and readiness](images/web-tools.png) |
+| Jobs & output | ![Jobs and output](images/web-jobs.png) |
+| Workflow library | ![Workflow library](images/web-workflows.png) |
+| Workflow runs | ![Workflow runs](images/web-runs.png) |
+
+The TUI capture is in the [README](../README.md).
+
 The **surface map** is derived from candidates only: host rows with assets,
 services, endpoints, findings, parameters and technologies; domain and strict
 subdomain rollups (live-only — a child appears when a probe or crawl recorded a
