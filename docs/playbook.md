@@ -215,7 +215,7 @@ console with Ctrl-C; stop the daemon last, after saving.
 | Surface | Start | What it can do |
 | --- | --- | --- |
 | Daemon | `bash warden.sh daemon [--scope FILE --authorized]` | Owns everything; foreground process with a private socket |
-| CLI | `bash warden.sh <command>` | 80+ subcommands: launch, monitor, results, workflows, export, setup, review |
+| CLI | `bash warden.sh <command>` | 90 subcommands: launch, monitor, results, workflows, export, setup, review |
 | TUI | `bash warden.sh tui` | Tool roster and forms, processes, candidates, coverage, events, watches, workspaces |
 | Web console | `bash warden.sh web --port 8765` | Operator console for the same daemon — launch/stop, workspaces, presets, triage, coverage, evidence, save/export |
 
@@ -270,9 +270,8 @@ bash warden.sh tui --restore-profiles
 - Deleting asks for confirmation, rejects a stale confirmation, archives the
   files under `.deleted`, and for an external connection removes only the
   shortcut — that daemon keeps running.
-- The registry is bounded (the capacity update raised the record cap to 64; the
-  profile section of the README still quotes 16 managed daemons). Trust
-  `/api/workspaces` and `/api/status` on a running instance.
+- The registry holds at most 64 workspace records; `/api/workspaces` reports
+  the ones that exist, and `/api/status` reports the limits in force.
 - Managed workspaces share executables and the plugin folder; state, setup
   metadata and keyring namespaces stay separate.
 
@@ -282,7 +281,8 @@ Limits are per workspace, set at creation and applied on later starts:
 | --- | --- | --- |
 | Parallel jobs per workspace | 256 | 3 |
 | Parallel jobs per target host | 256 | 3 |
-| Retained jobs per session | 10,000 | 10,000 |
+| Jobs retained per session | unbounded | unbounded |
+| Retained runs / monitors / schedules | 1,000 / 100 / 100 | same |
 | HTTP rate cap per workspace/host | 100,000 configurable | 5 req/s |
 
 For a running session, `parallel 128 128` in the command bar changes the parallel
@@ -295,11 +295,12 @@ Auth-header profiles (`profile-add`) are a different thing from workspaces.
 
 ## 5. Tools
 
-The roster registers roughly 59 adapters — asset discovery, enumeration,
-candidate testing, cloud and other — of which 53 are target adapters plus two
-source scanners. Each has one declarative `ToolSpec`; a single `SpecAdapter`
-applies argument validation, the scope gate, rate reservation, stall detection,
-retries, parsing and evidence capture.
+The roster registers 57 target adapters, grouped as asset discovery, enumeration,
+candidate testing, cloud and other. Two source scanners (Gitleaks and TruffleHog)
+are separate `run-source` jobs rather than target adapters. Each adapter has one
+declarative `ToolSpec`; a single `SpecAdapter` applies argument validation, the
+scope gate, rate reservation, stall detection, retries, parsing and evidence
+capture.
 
 ### Readiness
 
@@ -340,9 +341,9 @@ shell evaluation; pipes and redirection need a wrapper executable.
 Native input accepts spaces, newlines and standalone comma separators between
 completed options (`-mc 200,-fs 0`), quoted values, and compact numeric switches
 (`-fs0`, `-timeout10`). Regexes, filenames and free text stay literal. Every
-target adapter shares this parser; there are ~253 native controls across 51
-adapters, plus Warden-managed runtime switches. **The tool's own parser remains
-the final judge of a value.**
+target adapter shares this parser, and each exposes its reviewed controls through
+the same form; F2 also lists the historical flag catalog, whose labels no longer
+gate execution. **The tool's own parser remains the final judge of a value.**
 
 ### FFUF position
 
@@ -489,7 +490,7 @@ bash warden.sh adapters        # verified vs unverified, with evidence
 | Preview | `run TOOL TARGET --preview` | Builds and validates argv, launches nothing (DNS may resolve) |
 | Smoke | `smoke TOOL TARGET --expected KIND` | Records adapter evidence, separate from engagement results |
 | Selected tools → parameters | `run-recipe url-params TARGET --tools subfinder amass katana` | Only the selected tools; discovery feeds Katana; no HTTPx added silently |
-| URL list | `run-urls kxss /path/urls.txt --rate 2` | One URL per line, ≤100 URLs/1 MB, every URL preflighted into a bounded DAG |
+| URL list | `run-urls kxss /path/urls.txt --rate 2` | One HTTP(S) URL per line, 1–100 URLs of ≤4096 characters, every URL preflighted into a bounded DAG |
 | Source scan | `run-source gitleaks /path/repo --source-root /path/authorized-parent` | Read-only snapshot under `/dev/shm`; 1000 files, 8 MB/file, 64 MB total; no raw secrets in candidates |
 | Attach | `attach TOOL PATH TARGET` | Tails an existing file through that tool's parser; executes nothing, never modifies the file |
 | Pipeline | `run-pipeline FILE` / `preset-run NAME` | See below |
@@ -807,7 +808,7 @@ cannot be silently replayed as text.
 
 ## 14. Coverage, persistence and reports
 
-- Coverage: 263 bundled rows (v32) with conservative `attempted` / `candidate` /
+- Coverage: 50 bundled v32 rows with conservative `attempted` / `candidate` /
   `blocked` states, plus explicit `coverage-mark`. Nothing asserts tested-clean.
 - `save PATH` writes a private atomic SQLite snapshot (schema v3) off the event
   loop; existing files need `--force`. There is no automatic migration and no
