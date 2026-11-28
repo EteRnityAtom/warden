@@ -25,12 +25,36 @@ jobs:
       - name: Compare the tag with pyproject.toml
         run: |
           python3 - <<'PY'
+          import ast
           import os
           import sys
           import tomllib
+          from pathlib import Path
 
           with open("pyproject.toml", "rb") as handle:
               version = tomllib.load(handle)["project"]["version"]
+
+          # __init__.py ships as source in the wheel, so a stale copy there would
+          # reach a download. Read it with ast rather than importing warden: this
+          # job installs nothing, and an import would pull the package's deps.
+          module = ast.parse(Path("src/warden/__init__.py").read_text(encoding="utf-8"))
+          declared = [
+              node.value.value
+              for node in module.body
+              if isinstance(node, ast.Assign)
+              and isinstance(node.value, ast.Constant)
+              for target in node.targets
+              if isinstance(target, ast.Name) and target.id == "__version__"
+          ]
+          if declared != [version]:
+              print(
+                  "src/warden/__init__.py says __version__ = "
+                  f"{declared or 'nothing'}, pyproject.toml says {version}; "
+                  "make them agree, nothing has been published",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+
           tag = os.environ["GITHUB_REF_NAME"]
           if tag != f"v{version}":
               print(
@@ -39,7 +63,7 @@ jobs:
                   file=sys.stderr,
               )
               raise SystemExit(1)
-          print(f"tag {tag} matches the pyproject version {version}")
+          print(f"tag {tag}, pyproject {version} and __version__ agree")
           PY
 
   # The daemon tests cannot run on an Ubuntu runner; they are not skipped, they
