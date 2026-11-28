@@ -3045,7 +3045,7 @@ function renderJobs() {
     else if (job.state === 'failed') button(tr, 'Fix', () => perform(null, 'fix', { job: job.id }));
     else cell(tr, '');
   }, 'No jobs yet.');
-  setText('jobs-note', state.jobs.length + ' recent job(s). Output is bounded and redacted; reports are shown only when captured, and raw NDJSON only when the launch asked to keep it.');
+  setText('jobs-note', state.jobs.length + ' recent job(s). Output is truncated at the daemon caps; a captured report is the tool’s own bytes and can contain secrets. Raw NDJSON is shown only when the launch asked to keep it.');
 }
 function renderSchedules() {
   fill('wf-schedules-rows', state.schedules, (row, schedule) => {
