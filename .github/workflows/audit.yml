@@ -1,0 +1,53 @@
+name: Dependency audit
+
+# Warden pins ranges, not versions - cryptography>=43,<51, httpx[socks]>=0.28,<1,
+# mcp>=1.20,<2 - so the set a runner installs today is not the set it installed
+# last month, and the test suite never asks whether any of it is vulnerable. This
+# job asks on a schedule instead of on a commit, because the answer changes when
+# an advisory is published, not when the tree changes.
+on:
+  schedule:
+    # Monday, before the week starts. A failed run is the notification: this
+    # repository has no mailing list to send one to.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # Installed the way an operator installs it, so the ranges resolve to
+      # whichever versions are current instead of to a frozen list that would
+      # audit last month's tree.
+      - name: Install the project
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      # Frozen before pip-audit is installed: the audit tool's own dependencies
+      # are not part of what Warden ships, and auditing them would fail this job
+      # over something a downloader never receives. --exclude-editable drops
+      # warden-recon itself, which is not on an index and cannot be audited -
+      # without it, --strict refuses the whole run with "distribution marked as
+      # editable" instead of auditing anything.
+      - name: Freeze the resolved dependencies
+        run: python -m pip freeze --exclude-editable > "$RUNNER_TEMP/requirements.txt"
+
+      # --strict keeps an unreadable requirement a failure rather than a smaller,
+      # quieter audit. Any reported vulnerability exits non-zero.
+      - name: Audit the resolved dependencies
+        run: |
+          python -m pip install pip-audit
+          python -m pip_audit --strict --progress-spinner off --desc -r "$RUNNER_TEMP/requirements.txt"
