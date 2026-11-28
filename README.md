@@ -13,6 +13,10 @@ Status: alpha, developed against Kali rolling on Python 3.13 and 3.14.
 
 ![Warden TUI running on Kali WSL2](docs/images/tui.png)
 
+▶ [Watch the tour](demo/warden-tour.mp4) (1:20): the web console sets a target
+and starts a run, then the CLI and the TUI read that same run and its job IDs
+from one daemon.
+
 ## What it does
 
 - **Parallel tool orchestration.** 57 target adapters plus Gitleaks/TruffleHog
