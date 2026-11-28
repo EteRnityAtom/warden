@@ -33,13 +33,13 @@ class AdapterTests(unittest.TestCase):
         # The metered path answers 502 with a 49-byte page for names that do not
         # resolve; that must not become an endpoint for a host that never existed.
         self.assertIsNone(ADAPTERS["httpx"].parse_line(
-            '{"url":"https://1.nasa.gov","status_code":502,"content_length":49,'
+            '{"url":"https://1.example.org","status_code":502,"content_length":49,'
             '"words":7,"lines":1,"failed":false}'))
 
     def test_httpx_5xx_from_a_resolved_host_is_kept(self):
         parsed = ADAPTERS["httpx"].parse_line(
-            '{"url":"https://edge.nasa.gov","status_code":502,"a":["192.0.66.1"]}')
-        self.assertEqual(parsed.value, "https://edge.nasa.gov")
+            '{"url":"https://edge.example.org","status_code":502,"a":["192.0.66.1"]}')
+        self.assertEqual(parsed.value, "https://edge.example.org")
         parsed = ADAPTERS["httpx"].parse_line(
-            '{"url":"https://app.nasa.gov","status_code":503,"webserver":"nginx"}')
-        self.assertEqual(parsed.value, "https://app.nasa.gov")
+            '{"url":"https://app.example.org","status_code":503,"webserver":"nginx"}')
+        self.assertEqual(parsed.value, "https://app.example.org")

@@ -563,9 +563,10 @@ async def execute(controller, run, spec, *, resume=None):
                                     exclude_static=options.get('exclude_static', False))
             ordered = triage_summary['urls']
         else:
-            # Alphabetical order put oig.nasa.gov ahead of www.nasa.gov. Prefer
-            # the operator's seed, its apex and www host, then shallow hosts and
-            # short URLs, so a bounded stage spends its budget on the main site.
+            # Alphabetical order put a deep subdomain ahead of the seed and its
+            # www host. Prefer the operator's seed, its apex and www host, then
+            # shallow hosts and short URLs, so a bounded stage spends its budget
+            # on the main site.
             ordered = sorted(transformed, key=lambda value: target_priority(value, spec['target']))
         limits = [value for value in (spec['max_targets'], node.get('max_targets')) if value]
         limit = min(limits) if limits else None

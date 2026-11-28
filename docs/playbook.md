@@ -52,6 +52,31 @@ under `~/.local/share/warden`. `XDG_DATA_HOME` keeps installs apart;
 `WARDEN_PYTHON` selects an existing interpreter. An already-running daemon does
 not reload edited Python — save its state, then restart it.
 
+### Updating, health and a clean start
+
+```bash
+git pull                       # in the checkout
+bash install.sh                # rebuilds the venv and reruns setup
+bash warden.sh health          # environment check
+bash warden.sh doctor          # optional Windows-kit report (--kit-root PATH)
+```
+
+After an update, save the session, restart the daemon and reopen the TUI; both
+keep the code they started with. All state lives under
+`${XDG_DATA_HOME:-$HOME/.local/share}/warden` — venv, managed tools, candidate
+database, workspaces, presets and sockets. Point `XDG_DATA_HOME` somewhere else
+for a separate install, and move the directory aside when you want to start from
+nothing. Removing a workspace from the selector archives its files under
+`.deleted` instead of erasing them.
+
+| Symptom | First thing to run |
+| --- | --- |
+| `status` cannot reach the daemon | start `daemon` in the foreground and read the socket path it prints |
+| A tool is missing or blocked | `readiness TOOL` names the exact blocker |
+| A job failed | `why JOB_ID`, then `fix JOB_ID` |
+| The web console rejects the token | reopen the URL it printed; switching workspaces rotates the token, so reload other tabs |
+| Old behaviour after an update | save, restart the daemon, reopen the TUI |
+
 ---
 
 ## 2. Quick start
@@ -808,8 +833,9 @@ cannot be silently replayed as text.
 
 ## 14. Coverage, persistence and reports
 
-- Coverage: 50 bundled v32 rows with conservative `attempted` / `candidate` /
-  `blocked` states, plus explicit `coverage-mark`. Nothing asserts tested-clean.
+- Coverage: 263 bundled checklist rows (labels `C-01` … `M-100`) with
+  conservative `attempted` / `candidate` / `blocked` states, plus explicit
+  `coverage-mark`. Nothing asserts tested-clean.
 - `save PATH` writes a private atomic SQLite snapshot (schema v3) off the event
   loop; existing files need `--force`. There is no automatic migration and no
   periodic checkpoint — state is in memory until you save.
@@ -986,7 +1012,7 @@ and ImageMagick (or `rsvg-convert`).
 
 ## 20. What is proven, and what is not
 
-Proven by the repository's own runs (recorded in `reports/` and the git history):
+Proven by the repository's own runs (recorded in the git history):
 
 - The full Python suite, ruff and whitespace checks.
 - Native input/form/argv sweeps over thousands of combinations; a subset of

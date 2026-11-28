@@ -19,9 +19,10 @@ BASE = ("--no-deps", "--json", "-y")
 # Modules that need no API key, so setup does not drop them, but consume an
 # unbounded shared quota or address space.  ``shodan_idb`` returned HTTP 429
 # from internetdb.shodan.io on a wide passive seed and built a multi-hour
-# backlog.  ``ipneighbor`` walks every neighbour of every discovered host: on
-# nasa.gov it emitted 5,786 IP_ADDRESS records and zero DNS names, all outside a
-# host-scoped engagement, while holding the run past its wall clock.  A launcher
+# backlog.  ``ipneighbor`` walks every neighbour of every discovered host: on a
+# wide seed it emitted thousands of IP_ADDRESS records and zero DNS names, all
+# outside a host-scoped engagement, while holding the run past its wall clock.
+# A launcher
 # skips both by default; the operator can still ask for them explicitly.
 KEYLESS_THROTTLED = ("ipneighbor", "shodan_idb")
 

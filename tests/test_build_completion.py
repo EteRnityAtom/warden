@@ -15,12 +15,12 @@ from warden.planning import prepare
 
 
 def test_bounded_stages_prioritize_the_seed_host_over_alphabetical_subdomains():
-    values = ["https://oig.nasa.gov/", "https://science.nasa.gov/",
-              "https://www.nasa.gov/", "https://nasa.gov/"]
-    ordered = sorted(values, key=lambda value: target_priority(value, "https://www.nasa.gov/"))
-    assert ordered[0] == "https://www.nasa.gov/"
-    assert ordered[1] == "https://nasa.gov/"
-    assert set(ordered[2:]) == {"https://oig.nasa.gov/", "https://science.nasa.gov/"}
+    values = ["https://oig.example.org/", "https://science.example.org/",
+              "https://www.example.org/", "https://example.org/"]
+    ordered = sorted(values, key=lambda value: target_priority(value, "https://www.example.org/"))
+    assert ordered[0] == "https://www.example.org/"
+    assert ordered[1] == "https://example.org/"
+    assert set(ordered[2:]) == {"https://oig.example.org/", "https://science.example.org/"}
 
 
 def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrides():

@@ -991,8 +991,9 @@ class CandidateSelection(Sequence):
             params.append(self._job)
         if self._scripts:
             # Match a JavaScript path suffix, including a query or fragment.
-            # A broad ``%.js%`` would drag in hosts such as jsc.nasa.gov; the
-            # suffix shape lets SQLite skip the JSON decode for those rows.
+            # A broad ``%.js%`` would drag in hosts whose names merely contain
+            # that sequence; the suffix shape lets SQLite skip the JSON decode
+            # for those rows.
             suffixes = []
             for extension in ("js", "mjs", "cjs"):
                 suffixes.append(f"lower(c.norm) LIKE '%.{extension}'")

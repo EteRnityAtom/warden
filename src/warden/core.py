@@ -716,9 +716,9 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             ipaddress.ip_address(host)
         except ValueError:
             # gau runs one worker per provider lane. One worker serialized four
-            # providers and exceeded the whole job budget on www.nasa.gov; a
-            # small pool completes the same set of providers in well under a
-            # minute. The per-request timeout stays bounded too.
+            # providers and exceeded a wide run's job budget; a small pool
+            # completes the same set of providers in well under a minute. The
+            # per-request timeout stays bounded too.
             return ["gau", "--json", "--threads", str(threads),
                     "--timeout", "20", host]
         raise Rejected("gau requires a DNS domain")

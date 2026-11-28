@@ -49,6 +49,10 @@ creates a venv under `~/.local/share/warden`, installs this checkout and runs
 was attempted and failed makes the installer exit non-zero. Run every command
 through `bash warden.sh <command>`.
 
+To update, pull and reinstall, then restart the daemon and TUI — an already
+running daemon keeps the code it started with. `bash warden.sh health` checks the
+environment; the playbook covers data locations and a clean start.
+
 ## Quick start
 
 ```bash
