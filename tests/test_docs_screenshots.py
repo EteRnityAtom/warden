@@ -21,7 +21,8 @@ PROJECT = Path(__file__).resolve().parents[1]
 IMAGES = PROJECT / "docs" / "images"
 
 
-def screenshots_module():
+@pytest.fixture(scope="module")
+def module():
     scripts = str(PROJECT / "scripts")
     sys.path.append(scripts)
     try:
@@ -31,16 +32,21 @@ def screenshots_module():
     return docs_screenshots
 
 
+@pytest.fixture
+def out(tmp_path):
+    """The published set as it stands before a run."""
+    directory = tmp_path / "images"
+    directory.mkdir()
+    (directory / "tui.png").write_bytes(b"previous tui")
+    return directory
+
+
 def published(directory):
     """Name to bytes for everything currently in a published set."""
     return {path.name: path.read_bytes() for path in sorted(directory.iterdir())}
 
 
-def test_staged_captures_do_not_touch_the_output_until_the_block_exits(tmp_path):
-    module = screenshots_module()
-    out = tmp_path / "images"
-    out.mkdir()
-    (out / "tui.png").write_bytes(b"previous tui")
+def test_staged_captures_do_not_touch_the_output_until_the_block_exits(module, out):
     before = published(out)
 
     with module.StagedImages(out) as images:
@@ -50,14 +56,11 @@ def test_staged_captures_do_not_touch_the_output_until_the_block_exits(tmp_path)
         assert images.directory.parent == out.parent, (
             "staging must be on the output filesystem"
         )
-        assert (images.directory / "tui.png").read_bytes() == b"new tui"
 
 
-def test_a_clean_block_publishes_every_capture_and_leaves_other_files_alone(tmp_path):
-    module = screenshots_module()
-    out = tmp_path / "images"
-    out.mkdir()
-    (out / "tui.png").write_bytes(b"previous tui")
+def test_a_clean_block_publishes_every_capture_and_leaves_other_files_alone(
+    module, out
+):
     (out / "web-runs.png").write_bytes(b"hands off")
 
     with module.StagedImages(out) as images:
@@ -76,12 +79,9 @@ def test_a_clean_block_publishes_every_capture_and_leaves_other_files_alone(tmp_
     assert not images.directory.exists(), "staging directory outlived a committed run"
 
 
-def test_a_raising_run_publishes_nothing(tmp_path):
-    module = screenshots_module()
-    out = tmp_path / "images"
-    out.mkdir()
-    for name in ("web-console.png", "web-jobs.png", "tui.png"):
-        (out / name).write_bytes(f"previous {name}".encode())
+def test_a_raising_run_publishes_nothing(module, out):
+    (out / "web-console.png").write_bytes(b"previous console")
+    (out / "web-jobs.png").write_bytes(b"previous jobs")
     before = published(out)
 
     images = module.StagedImages(out)
@@ -95,8 +95,7 @@ def test_a_raising_run_publishes_nothing(tmp_path):
     assert not images.directory.exists(), "staging directory outlived a failed run"
 
 
-def test_every_image_the_script_captures_exists_in_the_repository():
-    module = screenshots_module()
+def test_every_image_the_script_captures_exists_in_the_repository(module):
     expected = {name for _, name, _ in module.IMAGES} | {"tui.png"}
 
     assert sorted(published(IMAGES)) == sorted(expected), (

@@ -526,25 +526,25 @@ class StagedImages:
         self.out = out
         self.published: list[Path] = []
         out.parent.mkdir(parents=True, exist_ok=True)
-        self.directory = Path(tempfile.mkdtemp(prefix=".shots-", dir=out.parent))
+        self._staging = tempfile.TemporaryDirectory(prefix=".shots-", dir=out.parent)
+        self.directory = Path(self._staging.name)
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        if exc_type is None:
-            self.out.mkdir(parents=True, exist_ok=True)
-            for staged in sorted(self.directory.iterdir()):
-                target = self.out / staged.name
-                os.replace(staged, target)
-                self.published.append(target)
-        self.discard()
+        try:
+            if exc_type is None:
+                self.out.mkdir(parents=True, exist_ok=True)
+                for staged in sorted(self.directory.iterdir()):
+                    target = self.out / staged.name
+                    os.replace(staged, target)
+                    self.published.append(target)
+        finally:
+            self._staging.cleanup()
 
     def stage(self, name: str) -> Path:
         return self.directory / name
-
-    def discard(self) -> None:
-        shutil.rmtree(self.directory, ignore_errors=True)
 
 
 def port_open(port: int) -> bool:
@@ -590,7 +590,6 @@ def main() -> int:
     data_root = Path(args.data_root) if args.data_root else workdir / "data"
     data_root.mkdir(parents=True, exist_ok=True)
     fixture_root = workdir / "fixture"
-    fixture_root.mkdir(parents=True, exist_ok=True)
     build_fixture(fixture_root)
 
     server = start_fixture(fixture_root)
