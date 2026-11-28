@@ -56,9 +56,27 @@ creates a venv under `~/.local/share/warden`, installs this checkout and runs
 was attempted and failed makes the installer exit non-zero. Run every command
 through `bash warden.sh <command>`.
 
-To update, pull and reinstall, then restart the daemon and TUI — an already
-running daemon keeps the code it started with. `bash warden.sh health` checks the
-environment; the playbook covers data locations and a clean start.
+**Or install a prebuilt wheel.** Every [release](https://github.com/EteRnityAtom/warden/releases)
+carries one wheel per interpreter — `cp313` for Python 3.13, `cp314` for 3.14 —
+holding compiled extensions instead of the `.py` sources. Download the wheel
+matching `python3 -V` — the example below is the Python 3.13 one — and install
+it into the venv Warden expects:
+
+```bash
+python3 -m venv ~/.local/share/warden/venv
+~/.local/share/warden/venv/bin/pip install ~/Downloads/warden_recon-0.1.0-cp313-cp313-linux_x86_64.whl
+~/.local/share/warden/venv/bin/warden setup
+```
+
+A wheel comes without `install.sh` or `warden.sh` — those belong to a checkout —
+so run `~/.local/share/warden/venv/bin/warden <command>` directly. pip refuses a
+wheel built for another interpreter, which is what the `cp313`/`cp314` tag is
+for.
+
+To update, pull and reinstall (or install the new release's wheel over the old
+one), then restart the daemon and TUI — an already running daemon keeps the code
+it started with. `bash warden.sh health` checks the environment; the playbook
+covers data locations and a clean start.
 
 ## Quick start
 
