@@ -17,8 +17,9 @@ The session this reproduces:
   * the TUI attached to the same daemon, exported with Textual's own
     screenshot and converted to PNG.
 
-Nothing outside 127.0.0.1 is contacted. Only the files named in ``IMAGES`` are
-written, and only after the capture that produced them succeeded.
+Nothing outside 127.0.0.1 is contacted. Captures land in a staging directory
+beside the output and are moved into place only after every one of them
+succeeded, so an interrupted run cannot leave a half-updated set.
 
     bash warden.sh --python scripts/docs_screenshots.py [--out DIR]
 
@@ -31,6 +32,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import functools
 import http.server
 import json
 import os
@@ -53,9 +55,11 @@ MARIONETTE_PORT = 2828
 TUI_SIZE = (158, 52)
 CONSOLE_SIZE = (1600, 1000)
 RENDER_TIMEOUT = 30
+EXPECTED_JOBS = 11
+EXPECTED_RUNS = 2
 
-# Console pages in the order the README shows them, with the document title the
-# console sets once that view has been routed.
+# Console pages in the README's order, with the document title the console sets
+# once that view has been routed.
 IMAGES = (
     ("mission", "web-console.png", "Mission control"),
     ("scope", "web-scope.png", "Scope & readiness"),
@@ -157,14 +161,29 @@ nodes:
       unique: param
 """
 
+# What the console has to show before a shot is taken: the routed view, the
+# live link rather than the reconnect banner, and a filled table or deck.
+STATE_JS = """
+const text = document.body ? document.body.innerText : '';
+return {
+  ready: document.readyState,
+  title: document.title,
+  connected: !text.includes('reconnecting') && !text.includes('No daemon selected'),
+  rows: document.querySelectorAll('table tbody tr').length,
+  cards: document.querySelectorAll('.card, .tool-card').length,
+  nav: document.querySelectorAll('.nav-item').length
+}
+"""
+
+CONVERTERS = (
+    ("magick", "{svg}", "{png}"),
+    ("convert", "-density", "96", "{svg}", "{png}"),
+    ("rsvg-convert", "-o", "{png}", "{svg}"),
+)
+
 
 class FixtureHandler(http.server.SimpleHTTPRequestHandler):
     """The fixture site: static pages, plus a redirect for the login form."""
-
-    directory: str = ""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=self.directory, **kwargs)
 
     def log_message(self, *args):
         pass
@@ -201,8 +220,10 @@ def build_fixture(root: Path) -> None:
 
 
 def start_fixture(root: Path) -> FixtureServer:
-    handler = type("BoundFixtureHandler", (FixtureHandler,), {"directory": str(root)})
-    server = FixtureServer(("127.0.0.1", FIXTURE_PORT), handler)
+    server = FixtureServer(
+        ("127.0.0.1", FIXTURE_PORT),
+        functools.partial(FixtureHandler, directory=str(root)),
+    )
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
@@ -213,8 +234,18 @@ def daemon_env(data_root: Path) -> dict[str, str]:
     env["PYTHONPATH"] = str(ROOT / "src") + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
     )
-    env["WARDEN_PYTHON"] = sys.executable
     return env
+
+
+def spawn(args: list[str], env: dict[str, str], log: Path) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-m", "warden.cli", *args],
+        cwd=ROOT,
+        env=env,
+        stdout=log.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+    )
 
 
 def warden(
@@ -231,18 +262,6 @@ def warden(
     )
 
 
-def start_daemon(env: dict[str, str], log: Path) -> subprocess.Popen:
-    handle = log.open("w", encoding="utf-8")
-    return subprocess.Popen(
-        [sys.executable, "-m", "warden.cli", "daemon", "--no-auto-setup"],
-        cwd=ROOT,
-        env=env,
-        stdout=handle,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-    )
-
-
 def read_status(env: dict[str, str]) -> dict | None:
     result = warden(["status"], env, timeout=30)
     if result.returncode != 0:
@@ -253,14 +272,14 @@ def read_status(env: dict[str, str]) -> dict | None:
         return None
 
 
-def wait_ready(env: dict[str, str], timeout: int = 60) -> dict:
+def wait_status(env: dict[str, str], what: str, timeout: int, done=None) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
         state = read_status(env)
-        if state:
+        if state and (done is None or done(state)):
             return state
         time.sleep(1)
-    raise SystemExit(f"daemon did not answer within {timeout}s")
+    raise SystemExit(f"{what} within {timeout}s")
 
 
 def run_session(env: dict[str, str], workdir: Path) -> dict:
@@ -284,76 +303,49 @@ def run_session(env: dict[str, str], workdir: Path) -> dict:
     ):
         spec = workdir / f"pipeline-{label}.yaml"
         spec.write_text(PIPELINE.format(target=target), encoding="utf-8")
-        preview = warden(["pipeline-preview", str(spec)], env)
-        if preview.returncode != 0:
+        result = warden(["pipeline-preview", str(spec)], env)
+        if result.returncode == 0:
+            result = warden(["run-pipeline", str(spec)], env, timeout=300)
+        print(f"  pipeline ({label}): exit {result.returncode}")
+        if result.returncode != 0:
             raise SystemExit(
-                f"pipeline preview failed:\n{preview.stdout[-2000:]}{preview.stderr[-2000:]}"
-            )
-        run = warden(["run-pipeline", str(spec)], env, timeout=300)
-        print(f"  pipeline ({label}): exit {run.returncode}")
-        if run.returncode != 0:
-            raise SystemExit(
-                f"pipeline failed: {target}\n{run.stdout[-2000:]}{run.stderr[-2000:]}"
+                f"pipeline failed: {target}\n{result.stdout[-2000:]}{result.stderr[-2000:]}"
             )
 
     # The pipelines run their stages inside the daemon; wait until the session
     # is idle so every capture shows the same finished work.
-    deadline = time.time() + 240
-    state = wait_ready(env)
-    while time.time() < deadline:
-        state = wait_ready(env)
-        if (
-            not state["running_jobs"]
-            and not state["queued_jobs"]
-            and state["runs"] >= 2
-        ):
-            break
-        time.sleep(3)
-    time.sleep(5)
-    return wait_ready(env)
-
-
-def start_web(env: dict[str, str], log: Path) -> tuple[subprocess.Popen, str]:
-    handle = log.open("w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "warden.cli", "web", "--port", str(WEB_PORT)],
-        cwd=ROOT,
-        env=env,
-        stdout=handle,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
+    state = wait_status(
+        env,
+        "the pipeline session did not finish",
+        timeout=240,
+        done=lambda s: (
+            not s["running_jobs"]
+            and not s["queued_jobs"]
+            and s["runs"] >= EXPECTED_RUNS
+        ),
     )
+    time.sleep(2)
+    return state
+
+
+def console_url(proc: subprocess.Popen, log: Path) -> str:
     deadline = time.time() + 30
     while time.time() < deadline:
-        text = log.read_text(encoding="utf-8", errors="replace")
-        for line in text.splitlines():
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             if "token=" in line:
-                return proc, line.split()[0]
+                return line.split()[0]
         if proc.poll() is not None:
-            raise SystemExit(f"web console exited early:\n{text[-2000:]}")
+            raise SystemExit(f"web console exited early:\n{log.read_text()[-2000:]}")
         time.sleep(0.5)
-    raise SystemExit(
-        f"web console did not print a token URL within 30s:\n{log.read_text()[-2000:]}"
-    )
+    raise SystemExit(f"web console printed no token URL:\n{log.read_text()[-2000:]}")
 
 
 class Marionette:
     """The small part of Firefox's Marionette protocol this script needs."""
 
-    process: subprocess.Popen | None = None
-
-    def __init__(self, firefox: str, profile: Path):
-        self._next_id = 0
-        self._sock = socket.create_connection(("127.0.0.1", MARIONETTE_PORT), timeout=5)
-        self._sock.settimeout(60)
-        self._read_handshake()
-        self.request("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {}}})
-
-    @classmethod
-    def launch(cls, firefox: str, profile: Path, log: Path) -> Marionette:
+    def __init__(self, firefox: str, profile: Path, log: Path):
         profile.mkdir(parents=True, exist_ok=True)
-        handle = log.open("w", encoding="utf-8")
-        process = subprocess.Popen(
+        self.process = subprocess.Popen(
             [
                 firefox,
                 "--headless",
@@ -363,43 +355,42 @@ class Marionette:
                 str(profile),
                 "about:blank",
             ],
-            stdout=handle,
+            stdout=log.open("w", encoding="utf-8"),
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
         )
+        self._next_id = 0
+        self._sock = self._connect(log)
+        self._sock.settimeout(60)
+        self._skip_handshake()
+        self.request("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {}}})
+
+    def _connect(self, log: Path) -> socket.socket:
         deadline = time.time() + 60
         while time.time() < deadline:
-            if process.poll() is not None:
-                raise SystemExit(
-                    f"firefox exited with {process.returncode}; log:\n"
-                    + log.read_text(encoding="utf-8", errors="replace")[-2000:]
-                )
+            if self.process.poll() is not None:
+                break
             try:
-                driver = cls(firefox, profile)
-                driver.process = process
-                return driver
+                return socket.create_connection(
+                    ("127.0.0.1", MARIONETTE_PORT), timeout=5
+                )
             except OSError:
                 time.sleep(0.5)
-        process.terminate()
+        self.process.terminate()
         raise SystemExit(
-            "firefox did not open its Marionette port; log:\n"
-            + log.read_text(encoding="utf-8", errors="replace")[-2000:]
+            f"firefox did not open its Marionette port:\n"
+            f"{log.read_text(encoding='utf-8', errors='replace')[-2000:]}"
         )
 
-    def _read_handshake(self) -> dict:
+    def _skip_handshake(self) -> None:
         raw = b""
         while not raw.endswith(b"}"):
             raw += self._sock.recv(1)
-        _size, _, payload = raw.partition(b":")
-        return json.loads(payload or b"{}")
 
     def _read_frame(self) -> list:
         length = b""
-        while True:
-            byte = self._sock.recv(1)
-            length += byte
-            if byte == b":":
-                break
+        while not length.endswith(b":"):
+            length += self._sock.recv(1)
         size = int(length[:-1])
         data = b""
         while len(data) < size:
@@ -411,19 +402,20 @@ class Marionette:
         payload = json.dumps([0, self._next_id, name, params or {}]).encode()
         self._sock.sendall(str(len(payload)).encode() + b":" + payload)
         message = self._read_frame()
-        error = message[2]
-        if error:
-            raise SystemExit(f"marionette {name}: {error.get('message') or error}")
+        if message[2]:
+            raise SystemExit(f"marionette {name}: {message[2].get('message')}")
         return message[3]
 
-    def size(self, width: int, height: int) -> None:
+    def script(self, source: str):
+        return self.request("WebDriver:ExecuteScript", {"script": source, "args": []})[
+            "value"
+        ]
+
+    def canvas(self, width: int, height: int) -> None:
         self.request("WebDriver:SetWindowRect", {"width": width, "height": height})
-        inner = self.request(
-            "WebDriver:ExecuteScript",
-            {"script": "return [window.innerWidth, window.innerHeight]", "args": []},
-        )["value"]
-        # Headless Firefox still reserves a little chrome; ask for the
-        # difference back so the PNG matches the requested canvas.
+        inner = self.script("return [window.innerWidth, window.innerHeight]")
+        # Headless Firefox reserves a little chrome; ask for the difference back
+        # so the PNG matches the requested canvas.
         self.request(
             "WebDriver:SetWindowRect",
             {
@@ -432,58 +424,38 @@ class Marionette:
             },
         )
 
-    def script(self, source: str):
-        return self.request("WebDriver:ExecuteScript", {"script": source, "args": []})[
-            "value"
-        ]
-
-    def shoot(self, url: str, title: str, out: Path) -> None:
-        for _ in range(2):
-            self.request("WebDriver:Navigate", {"url": url})
-            deadline = time.time() + RENDER_TIMEOUT
-            while time.time() < deadline:
-                state = self.script(
-                    "const text = document.body ? document.body.innerText : '';"
-                    "return {ready: document.readyState, title: document.title,"
-                    " text: text.slice(0, 4000),"
-                    " rows: document.querySelectorAll('table tbody tr').length,"
-                    " cards: document.querySelectorAll('.card, .tool-card').length,"
-                    " nav: document.querySelectorAll('.nav-item').length}"
-                )
-                # The console paints its shell first and fills it from the daemon;
-                # wait for that first state load, not just for the load event.
-                connected = not (
-                    "reconnecting" in state["text"]
-                    or "No daemon selected" in state["text"]
-                )
-                if (
-                    state["ready"] == "complete"
-                    and title in (state["title"] or "")
-                    and state["nav"] > 0
-                    and connected
-                    and (state["rows"] >= 2 or state["cards"] >= 4)
-                ):
-                    break
-                time.sleep(0.5)
-            else:
-                continue  # one reload usually clears a stale workspace status
-            break
-        else:
-            raise SystemExit(
-                f"{title}: the console view did not render within {RENDER_TIMEOUT}s"
-            )
-        # Readiness and parameter rollups arrive after the first state fetch,
-        # so wait until the text stops changing rather than for a fixed delay.
-        previous = None
-        stable = 0
-        deadline = time.time() + 20
+    def _rendered(self, url: str, title: str) -> bool:
+        self.request("WebDriver:Navigate", {"url": url})
+        deadline = time.time() + RENDER_TIMEOUT
         while time.time() < deadline:
+            state = self.script(STATE_JS)
+            if (
+                state["ready"] == "complete"
+                and title in (state["title"] or "")
+                and state["nav"] > 0
+                and state["connected"]
+                and (state["rows"] >= 2 or state["cards"] >= 4)
+            ):
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _settled(self) -> None:
+        """Wait for the follow-up fetches (readiness, rollups) to stop changing text."""
+        previous, stable = None, 0
+        deadline = time.time() + 20
+        while time.time() < deadline and stable < 2:
             text = self.script("return document.body.innerText")
             stable = stable + 1 if text == previous else 0
             previous = text
-            if stable >= 2:
-                break
             time.sleep(0.7)
+
+    def shoot(self, url: str, title: str, out: Path) -> None:
+        # A second navigation usually clears a workspace status the daemon had
+        # not refreshed yet.
+        if not (self._rendered(url, title) or self._rendered(url, title)):
+            raise SystemExit(f"{title}: the console view did not render")
+        self._settled()
         # Firefox paints its default light scrollbars over the dark console
         # where the webkit rules do not apply; they are not content.
         self.script(
@@ -495,20 +467,15 @@ class Marionette:
         shot = self.request("WebDriver:TakeScreenshot", {"full": False, "hash": False})
         out.write_bytes(base64.b64decode(shot["value"]))
         if out.stat().st_size < 10_000:
-            raise SystemExit(
-                f"{title}: screenshot looks empty ({out.stat().st_size} bytes)"
-            )
+            raise SystemExit(f"{title}: screenshot looks empty")
 
     def close(self) -> None:
         try:
             self.request("WebDriver:DeleteSession")
         except (OSError, SystemExit):
             pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-        if self.process and self.process.poll() is None:
+        self._sock.close()
+        if self.process.poll() is None:
             self.process.terminate()
             try:
                 self.process.wait(timeout=10)
@@ -516,22 +483,14 @@ class Marionette:
                 self.process.kill()
 
 
-def svg_to_png(svg: Path, png: Path) -> None:
-    for command in (
-        ["magick", str(svg), str(png)],
-        ["convert", "-density", "96", str(svg), str(png)],
-        ["rsvg-convert", "-o", str(png), str(svg)],
-    ):
+def converter() -> list[str]:
+    for command in CONVERTERS:
         if shutil.which(command[0]):
-            result = subprocess.run(
-                command, check=False, capture_output=True, text=True, timeout=120
-            )
-            if result.returncode == 0 and png.exists():
-                return
+            return list(command)
     raise SystemExit("converting the TUI export needs ImageMagick or rsvg-convert")
 
 
-def export_tui(socket_path: Path, png: Path, svg: Path) -> None:
+def export_tui(socket_path: Path, png: Path, svg: Path, command: list[str]) -> None:
     from warden.tui import WardenApp
 
     async def render() -> None:
@@ -542,7 +501,22 @@ def export_tui(socket_path: Path, png: Path, svg: Path) -> None:
             svg.write_text(app.export_screenshot(), encoding="utf-8")
 
     asyncio.run(render())
-    svg_to_png(svg, png)
+    subprocess.run(
+        [part.format(svg=svg, png=png) for part in command],
+        check=False,
+        capture_output=True,
+        timeout=120,
+    )
+    if not png.exists():
+        raise SystemExit(f"{command[0]} produced no PNG from the TUI export")
+
+
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
 
 
 def main() -> int:
@@ -568,19 +542,15 @@ def main() -> int:
         raise SystemExit(
             "firefox not found; install firefox-esr or pass --firefox PATH"
         )
-    for tool in ("magick", "convert", "rsvg-convert"):
-        if shutil.which(tool):
-            break
-    else:
-        raise SystemExit("converting the TUI export needs ImageMagick or rsvg-convert")
-    if _port_open(MARIONETTE_PORT):
+    convert = converter()
+    if port_open(MARIONETTE_PORT):
         raise SystemExit(
             f"port {MARIONETTE_PORT} is already in use; close the other Firefox first"
         )
 
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".shots-", dir=out.parent))
     workdir = Path(tempfile.mkdtemp(prefix="warden-docs-"))
     data_root = Path(args.data_root) if args.data_root else workdir / "data"
     data_root.mkdir(parents=True, exist_ok=True)
@@ -591,12 +561,12 @@ def main() -> int:
     server = start_fixture(fixture_root)
     procs: list[subprocess.Popen] = []
     driver: Marionette | None = None
-    written: list[Path] = []
+    captured: list[tuple[Path, Path]] = []
     try:
         env = daemon_env(data_root)
         print(f"daemon on {data_root}")
-        procs.append(start_daemon(env, workdir / "daemon.log"))
-        state = wait_ready(env)
+        procs.append(spawn(["daemon", "--no-auto-setup"], env, workdir / "daemon.log"))
+        state = wait_status(env, "the daemon did not answer", timeout=60)
         print(f"  session {state['instance_id']} ready")
 
         print("running the fixture session")
@@ -605,32 +575,37 @@ def main() -> int:
             "  jobs {jobs}, candidates {candidates}, endpoints {endpoints}, "
             "parameters {parameters}, runs {runs}".format(**state)
         )
-        if state["jobs"] < 11 or state["runs"] < 2:
+        if state["jobs"] < EXPECTED_JOBS or state["runs"] < EXPECTED_RUNS:
             raise SystemExit(
                 "the session did not reach the recorded shape "
                 f"(jobs {state['jobs']}, runs {state['runs']}); refusing to capture"
             )
 
-        web_proc, console_url = start_web(env, workdir / "web.log")
-        procs.append(web_proc)
-        print(f"console {console_url.split('?')[0]}")
+        web = spawn(["web", "--port", str(WEB_PORT)], env, workdir / "web.log")
+        procs.append(web)
+        console = console_url(web, workdir / "web.log")
+        print(f"console {console.split('?')[0]}")
 
         print("capturing console pages")
-        driver = Marionette.launch(
-            firefox, workdir / "firefox", workdir / "firefox.log"
-        )
-        driver.size(*CONSOLE_SIZE)
+        driver = Marionette(firefox, workdir / "firefox", workdir / "firefox.log")
+        driver.canvas(*CONSOLE_SIZE)
         for route, name, title in IMAGES:
-            path = out / name
-            driver.shoot(f"{console_url}#{route}", title, path)
-            written.append(path)
-            print(f"  {name} ({path.stat().st_size // 1024} KiB)")
+            staged = staging / name
+            driver.shoot(f"{console}#{route}", title, staged)
+            captured.append((staged, out / name))
+            print(f"  {name} ({staged.stat().st_size // 1024} KiB)")
 
         print("capturing the TUI")
-        tui_png = out / "tui.png"
-        export_tui(Path(state["socket_path"]), tui_png, workdir / "tui.svg")
-        written.append(tui_png)
-        print(f"  tui.png ({tui_png.stat().st_size // 1024} KiB)")
+        tui = staging / "tui.png"
+        export_tui(Path(state["socket_path"]), tui, workdir / "tui.svg", convert)
+        captured.append((tui, out / "tui.png"))
+        print(f"  tui.png ({tui.stat().st_size // 1024} KiB)")
+
+        # Every capture succeeded, so the previous set can be replaced.
+        out.mkdir(parents=True, exist_ok=True)
+        for staged, target in captured:
+            os.replace(staged, target)
+        print(f"wrote {len(captured)} images to {out}")
     finally:
         if driver:
             driver.close()
@@ -644,17 +619,9 @@ def main() -> int:
         server.server_close()
         if not args.data_root:
             shutil.rmtree(workdir, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
 
-    print(f"wrote {len(written)} images to {out}")
     return 0
-
-
-def _port_open(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-            return True
-    except OSError:
-        return False
 
 
 if __name__ == "__main__":

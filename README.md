@@ -297,8 +297,8 @@ given an explicit `http://127.0.0.1:8099/` and walked the fixture's links.
 Rebuild these images from the same session with
 `bash warden.sh --python scripts/docs_screenshots.py`: it serves the fixture,
 starts a throwaway daemon, runs the jobs above and rewrites `docs/images/`. It
-needs `firefox` and ImageMagick (or `rsvg-convert`), and it refuses to capture a
-session that did not reach the expected shape.
+needs `firefox` and ImageMagick (or `rsvg-convert`), and it only replaces the
+images after every capture succeeded, so a failed run leaves the old set.
 
 The CLI is where a request is inspected before anything runs. `--preview` resolves
 the tool, the scope and the native flags, prints the argv it would execute and a
