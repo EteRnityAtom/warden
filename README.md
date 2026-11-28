@@ -239,6 +239,8 @@ wsl -d kali-linux -u root
 The TUI is the main surface: workspace profiles, the tool roster with category and
 state, and a processes pane that keeps each job's PID after it exits. `F4` adds
 custom tools, `F6` opens presets, and the command bar takes `run TOOL TARGET`.
+The capture is the same session as the console views below, with eleven finished
+jobs holding their PIDs and `katana` credited with 11 candidates.
 
 ![Warden TUI running on Kali WSL2](docs/images/tui.png)
 
@@ -247,11 +249,11 @@ The web console shows the same daemon state in a browser (`bash warden.sh web
 is not a read-only dashboard, and it binds to loopback behind the token in the URL
 it prints.
 
-The console views below are one session against a loopback fixture on this
-checkout: `katana`, `whatweb`, `httpx`, `arjun` and `nmap` ran against
-`127.0.0.1:8099`, then the `loopback-crawl-triage` pipeline crawled it and
-sorted the discovered URLs. The counts are small because the target is, and the
-28 tools this Kali image cannot launch still report their exact blocker.
+That session ran against a loopback fixture on this checkout: `katana`,
+`whatweb`, `httpx`, `arjun` and `nmap` were pointed at `127.0.0.1:8099`, then
+the `loopback-crawl-triage` pipeline crawled it and sorted the URLs it found.
+The counts are small because the target is, and the 28 tools that are not ready
+here still report their exact blocker.
 
 **Mission control** is the session summary: the counts, the pipeline's observed
 stage state (`katana` → `url-triage` → `arjun` → `url-triage`, all four stages
@@ -272,9 +274,10 @@ installed`. Selecting a card only loads its form; nothing launches from here.
 
 ![Tools and readiness](docs/images/web-tools.png)
 
-**Jobs & output** lists every job with its PID, target, state, candidate and
-request counts, so a finished job keeps its identity after exit. `katana` shows
-11 candidates here; `arjun` ran clean and contributed none.
+**Jobs & output** lists every job with its PID, target, state and candidates, so
+a finished job keeps its identity after exit. The request column stays empty for
+these adapters because the shared HTTP meter does not count native traffic.
+`katana` shows 11 candidates here; `arjun` finished and contributed none.
 
 ![Jobs and output](docs/images/web-jobs.png)
 
@@ -285,9 +288,8 @@ presets. Preview and lint are free; only Run submits an authorised pipeline.
 
 **Runs** is pipeline history: one row per run with its stage count and terminal
 state. The `succeeded` run was submitted as a bare `127.0.0.1:8099`, which the
-planner treats as HTTPS and which therefore only reached the crawler's root
-URL; the `partial` run was given an explicit `http://127.0.0.1:8099/` and walked
-the fixture's links.
+planner plans as HTTPS, and it recorded a single URL; the `partial` run was
+given an explicit `http://127.0.0.1:8099/` and walked the fixture's links.
 
 ![Workflow runs](docs/images/web-runs.png)
 
