@@ -13,12 +13,43 @@ permissions:
   contents: write
 
 jobs:
+  # The wheel's name and metadata carry [project] version from pyproject.toml, so
+  # a tag that disagrees would publish mislabelled files - v0.2.0 attaching
+  # 0.1.0 wheels. This runs first and nothing builds unless the two agree.
+  tag-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare the tag with pyproject.toml
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          with open("pyproject.toml", "rb") as handle:
+              version = tomllib.load(handle)["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{version}":
+              print(
+                  f"tag {tag} does not match the pyproject version {version}; "
+                  "bump the version before tagging, nothing has been published",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          print(f"tag {tag} matches the pyproject version {version}")
+          PY
+
   # The daemon tests cannot run on an Ubuntu runner; they are not skipped, they
   # run here on a Kali userland and gate the release like the host suite does.
   kali-tests:
+    needs: [tag-version]
     uses: ./.github/workflows/kali-daemon-tests.yml
 
   build:
+    needs: [tag-version]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
