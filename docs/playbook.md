@@ -556,17 +556,23 @@ bash warden.sh kill JOB_ID                               # stops that job only
 **Web console** — `bash warden.sh web --port 8765`, then open the printed token
 URL:
 
-1. Pick the daemon in the sidebar **Workspace** selector; its **+** creates a
-   profile and switching launches no scans.
+1. Pick the daemon in the **Workspace** selector in the top bar, beside the
+   profile card in the sidebar; the **+** next to it opens **New engagement
+   workspace**, which creates a separate daemon and launches nothing.
 2. **Tools & readiness** → **Run a tool**.
-3. Set **Tool** and **Target**, plus the per-tool form when the tool has one;
+3. Set **Tool** and **Target**, then **Timeout (s)**, **Monitor interval (s)**
+   and **Expected kind**, plus the per-tool form when the tool has one;
    **Native flags** and **Advanced options JSON** are the escape hatches for
    anything the form does not model.
 4. **Prepare (no launch)** builds and validates argv — readiness is
-   `result.valid`, not the HTTP status.
-5. **Run** launches it; **Jobs & output** shows state, PID and output, with
-   Stop per job. **Start monitor** repeats the job on an interval and diffs the
-   runs (section 12); **Smoke test** records adapter evidence, not engagement
+   `result.valid`, not the HTTP status; the receipt also carries the argv, plan
+   hash and readiness reasons.
+5. **Run** launches it. **Jobs & output** lists each job's state, PID,
+   candidates and requests: **Stop** ends a running job (it then reads
+   `killed`), a failed job offers **Fix**, and **Output** opens the captured
+   report only when the daemon kept one — otherwise the cell shows `—`.
+   **Start monitor** repeats the job on an interval and diffs the runs
+   (section 12); **Smoke test** records adapter evidence, not engagement
    results.
 
 ---
@@ -632,10 +638,12 @@ bash warden.sh pipeline-schedule my-workflow.yaml --interval 86400 --name nightl
    interval, max targets per stage, max jobs and timeout.
 2. **Add a stage**: stage ID, tool, From stage IDs, input kind, transform, output
    kind, stage cap and options JSON. Local `url-triage` stages send no traffic.
-3. Repeat for each stage. The stage table shows the chain and invalid
-   dependencies are refused before save.
+3. Repeat for each stage. The stage table shows the chain, and an unknown
+   upstream is refused as you add the stage (`From stage … must be added
+   first`), before any save.
 4. **Save workflow** stores it and launches nothing.
-5. **Save + preview** validates dependencies and argv; **Save + run** launches.
+5. **Save + preview** stores it and validates dependencies and per-stage argv
+   (`result.valid`, example argv); **Save + run** launches it.
 6. **Bind** attaches the saved workflow to a profile; **Schedule** makes it
    recurring. Binding, previewing and opening the schedule table launch nothing.
 
