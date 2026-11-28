@@ -58,9 +58,11 @@ through `bash warden.sh <command>`.
 
 **Or install a prebuilt wheel.** Every [release](https://github.com/EteRnityAtom/warden/releases)
 carries one wheel per interpreter — `cp313` for Python 3.13, `cp314` for 3.14 —
-holding compiled extensions instead of the `.py` sources. Download the wheel
-matching `python3 -V` — the example below is the Python 3.13 one — and install
-it into the venv Warden expects:
+holding compiled extensions instead of the `.py` sources. They are built for
+Linux x86_64 only, so on ARM Kali (aarch64) no published wheel can be installed
+and the checkout above is the way in. Download the wheel matching `python3 -V`
+— the example below is the Python 3.13 one — and install it into the venv Warden
+expects:
 
 ```bash
 python3 -m venv ~/.local/share/warden/venv
@@ -70,8 +72,8 @@ python3 -m venv ~/.local/share/warden/venv
 
 A wheel comes without `install.sh` or `warden.sh` — those belong to a checkout —
 so run `~/.local/share/warden/venv/bin/warden <command>` directly. pip refuses a
-wheel built for another interpreter, which is what the `cp313`/`cp314` tag is
-for.
+wheel built for another interpreter or platform, which is what the
+`cp313`/`cp314` and `linux_x86_64` tags are for.
 
 To update, pull and reinstall (or install the new release's wheel over the old
 one), then restart the daemon and TUI — an already running daemon keeps the code
