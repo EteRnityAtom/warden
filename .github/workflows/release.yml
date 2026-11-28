@@ -63,8 +63,41 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  # The build job checks the wheel it just produced. This job is the other half
+  # of the gate: it checks the artifact after it has traveled between runners -
+  # bytes downloaded from the build, installed on an interpreter that compiled
+  # nothing and can reach no checkout - so a wheel that lost its compilation,
+  # still carries source, or cannot start fails the release here instead of
+  # being attached.
+  verify-wheels:
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The wheel is ABI-tagged, so each one is checked on its own interpreter.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.python-version }}
+          path: dist
+
+      - name: Verify the downloaded wheel
+        run: |
+          test -n "$(ls dist/*.whl)" || { echo "no wheel in the artifact"; exit 1; }
+          ! ls dist/*.tar.gz 2>/dev/null || { echo "an sdist was uploaded"; exit 1; }
+          python scripts/build_protected.py --verify-wheel dist/*.whl
+
   publish:
-    needs: [build, kali-tests]
+    needs: [build, kali-tests, verify-wheels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

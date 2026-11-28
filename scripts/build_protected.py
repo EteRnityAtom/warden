@@ -15,6 +15,12 @@ the CPython ABI tag, so one wheel is produced per Python minor version. Run it
 once with ``python3.13`` and once with ``python3.14`` to cover both, and build
 on the oldest glibc you intend to support.
 
+``--verify-wheel`` skips the build and runs only the checks - source-free
+contents, then a clean-venv install and start - against wheels that already
+exist. release.yml uses it on the artifacts it downloads, so the bytes that
+reach a release are inspected on the publishing runner instead of being trusted
+from the build job.
+
 ``warden/__main__.py`` stays as source on purpose. It is a three-line shim, and
 the daemon re-spawns itself with ``python -m warden`` (see ``workspaces.py``);
 an extension module can be imported but not executed as ``__main__``.
@@ -166,6 +172,49 @@ def _prune() -> None:
 def _tag() -> str:
     interpreter = f"cp{sys.version_info.major}{sys.version_info.minor}"
     return f"{interpreter}-{interpreter}-linux_{platform.machine().replace('-', '_')}"
+
+
+def _check_tag(wheel: Path) -> None:
+    """Refuse to check a wheel that was compiled for another interpreter.
+
+    A wheel's filename carries the interpreter tag before the ABI and platform
+    tags. The import check below is only meaningful on the interpreter the
+    extension modules were built for, so a mismatch is reported here instead of
+    surfacing as an unrelated pip error later.
+    """
+    parts = wheel.stem.split("-")
+    tag = parts[-3] if len(parts) >= 5 else ""
+    expected = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    if tag != expected:
+        raise SystemExit(f"tagged {tag or 'unknown'}, this check runs on {expected}")
+
+
+def _check_built(wheels: list[str]) -> int:
+    """Gate wheels this machine did not build.
+
+    This is the publish path: release.yml downloads the artifact from the build
+    job and runs these checks again on the runner that attaches it, against
+    bytes that traveled between machines.
+    """
+    for item in wheels:
+        wheel = Path(item)
+        if wheel.suffix != ".whl":
+            # An sdist or a stale directory here would otherwise reach zipfile
+            # and fail with a traceback instead of a sentence a release log can
+            # be read from.
+            raise SystemExit(f"{wheel} is not a wheel")
+        if not wheel.is_file():
+            raise SystemExit(f"no such wheel: {wheel}")
+        print(f"checking {wheel.name}", flush=True)
+        try:
+            _check_tag(wheel)
+            _inspect(wheel)
+            _verify(wheel)
+        except SystemExit as failure:
+            # The checks below predate this mode and report one wheel at a time.
+            # A release can carry several, so the artifact is named here once.
+            raise SystemExit(f"{wheel.name}: {failure}") from None
+    return 0
 
 
 def _record_line(archive: str, payload: bytes) -> str:
@@ -356,7 +405,12 @@ def main() -> int:
     parser.add_argument("--no-verify", action="store_true", help="skip installing the wheel and starting it")
     parser.add_argument("--keep-staging", action="store_true", help="leave build/protected in place")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--verify-wheel", nargs="+", metavar="WHEEL",
+                        help="check wheels that were already built instead of building one")
     arguments = parser.parse_args()
+
+    if arguments.verify_wheel:
+        return _check_built(arguments.verify_wheel)
 
     headers = Path(sysconfig.get_paths()["include"]) / "Python.h"
     if not headers.is_file():
