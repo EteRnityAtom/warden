@@ -13,9 +13,12 @@ Status: alpha, developed against Kali rolling on Python 3.13 and 3.14.
 
 ![Warden TUI running on Kali WSL2](docs/images/tui.png)
 
-▶ [Watch the tour](demo/warden-tour.mp4) (1:20): the web console sets a target
-and starts a run, then the CLI and the TUI read that same run and its job IDs
-from one daemon.
+[![The tour: Jobs & output in the web console, after the tour's own run](docs/images/warden-tour.png)](demo/warden-tour.mp4)
+
+▶ **[The tour](demo/warden-tour.mp4)** (1:20, 1.45 MB) — the web console sets a
+target and starts a run, then the CLI and the TUI read that same run and its job
+IDs from one daemon. GitHub serves the MP4 as a download rather than a player:
+save it and open it in a local player. The still above is one frame of it.
 
 ## What it does
 
