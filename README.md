@@ -9,7 +9,8 @@ candidates for a human to review — nothing becomes a finding on its own.
 **Warden runs only inside Kali Linux on WSL2.** The daemon checks the platform at
 startup and refuses to run anywhere else.
 
-Status: alpha, developed against Kali rolling on Python 3.13 and 3.14.
+Status: alpha, developed against Kali rolling and released as wheels for Python
+3.11 through 3.14.
 
 ![Warden TUI running on Kali WSL2](docs/images/tui.png)
 
@@ -57,8 +58,8 @@ was attempted and failed makes the installer exit non-zero. Run every command
 through `bash warden.sh <command>`.
 
 **Or install a prebuilt wheel.** Every [release](https://github.com/EteRnityAtom/warden/releases)
-carries one wheel per interpreter — `cp313` for Python 3.13, `cp314` for 3.14 —
-holding compiled extensions instead of the `.py` sources. They are built for
+carries one wheel per interpreter, `cp311` through `cp314` for Python 3.11, 3.12,
+3.13 and 3.14, each holding compiled extensions instead of the `.py` sources. They are built for
 Linux x86_64 only, so on ARM Kali (aarch64) no published wheel can be installed
 and the checkout above is the way in. Download the wheel matching `python3 -V`
 — the example below is the Python 3.13 one, and the `*` stands for that
@@ -73,7 +74,7 @@ python3 -m venv ~/.local/share/warden/venv
 A wheel comes without `install.sh` or `warden.sh` — those belong to a checkout —
 so run `~/.local/share/warden/venv/bin/warden <command>` directly. pip refuses a
 wheel built for another interpreter or platform, which is what the
-`cp313`/`cp314` and `linux_x86_64` tags are for.
+`cp311` to `cp314` and `linux_x86_64` tags are for.
 
 To update, pull and reinstall (or install the new release's wheel over the old
 one), then restart the daemon and TUI — an already running daemon keeps the code

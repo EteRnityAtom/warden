@@ -80,8 +80,10 @@ jobs:
       fail-fast: false
       matrix:
         # Extension modules carry the CPython ABI tag, so each interpreter needs
-        # its own build. 3.13 is what current Kali rolling ships.
-        python-version: ["3.13", "3.14"]
+        # its own build. The range is requires-python's floor and up, not just
+        # what Kali ships (3.13): a floor nobody builds a wheel for is a promise
+        # only people compiling from source can use.
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -133,7 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.13", "3.14"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
 
