@@ -511,6 +511,36 @@ def export_tui(socket_path: Path, png: Path, svg: Path, command: list[str]) -> N
         raise SystemExit(f"{command[0]} produced no PNG from the TUI export")
 
 
+class StagedImages:
+    """Captures land beside the output; nothing is replaced until ``commit``.
+
+    The staging directory sits in the output's parent so every move is a rename
+    on one filesystem. A run that stops early never calls ``commit``, and
+    ``discard`` drops the staged files, so the published set is either the whole
+    new one or the whole old one.
+    """
+
+    def __init__(self, out: Path):
+        self.out = out
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self.directory = Path(tempfile.mkdtemp(prefix=".shots-", dir=out.parent))
+
+    def stage(self, name: str) -> Path:
+        return self.directory / name
+
+    def commit(self) -> list[Path]:
+        self.out.mkdir(parents=True, exist_ok=True)
+        written = []
+        for staged in sorted(self.directory.iterdir()):
+            target = self.out / staged.name
+            os.replace(staged, target)
+            written.append(target)
+        return written
+
+    def discard(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
 def port_open(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
@@ -549,8 +579,7 @@ def main() -> int:
         )
 
     out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".shots-", dir=out.parent))
+    images = StagedImages(out)
     workdir = Path(tempfile.mkdtemp(prefix="warden-docs-"))
     data_root = Path(args.data_root) if args.data_root else workdir / "data"
     data_root.mkdir(parents=True, exist_ok=True)
@@ -561,7 +590,6 @@ def main() -> int:
     server = start_fixture(fixture_root)
     procs: list[subprocess.Popen] = []
     driver: Marionette | None = None
-    captured: list[tuple[Path, Path]] = []
     try:
         env = daemon_env(data_root)
         print(f"daemon on {data_root}")
@@ -590,22 +618,17 @@ def main() -> int:
         driver = Marionette(firefox, workdir / "firefox", workdir / "firefox.log")
         driver.canvas(*CONSOLE_SIZE)
         for route, name, title in IMAGES:
-            staged = staging / name
+            staged = images.stage(name)
             driver.shoot(f"{console}#{route}", title, staged)
-            captured.append((staged, out / name))
             print(f"  {name} ({staged.stat().st_size // 1024} KiB)")
 
         print("capturing the TUI")
-        tui = staging / "tui.png"
+        tui = images.stage("tui.png")
         export_tui(Path(state["socket_path"]), tui, workdir / "tui.svg", convert)
-        captured.append((tui, out / "tui.png"))
         print(f"  tui.png ({tui.stat().st_size // 1024} KiB)")
 
         # Every capture succeeded, so the previous set can be replaced.
-        out.mkdir(parents=True, exist_ok=True)
-        for staged, target in captured:
-            os.replace(staged, target)
-        print(f"wrote {len(captured)} images to {out}")
+        print(f"wrote {len(images.commit())} images to {out}")
     finally:
         if driver:
             driver.close()
@@ -619,7 +642,7 @@ def main() -> int:
         server.server_close()
         if not args.data_root:
             shutil.rmtree(workdir, ignore_errors=True)
-        shutil.rmtree(staging, ignore_errors=True)
+        images.discard()
 
     return 0
 
