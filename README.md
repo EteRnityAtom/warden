@@ -263,14 +263,15 @@ items waiting on a human, and the newest observations with their source tool.
 ![Warden web console at mission control](docs/images/web-console.png)
 
 **Scope & readiness** carries the authorization context, the scope rules, the
-limits the daemon enforces and how many tools can actually launch (33 ready, 28
-blocked here, each blocker named with its reason).
+limits the daemon enforces and the readiness summary, with every blocker named
+and its reason given.
 
 ![Scope and readiness](docs/images/web-scope.png)
 
 **Tools & readiness** is the tool deck: every launchable adapter grouped by
-category, each card showing `ready`, `needs options`, `source only` or `not
-installed`. Selecting a card only loads its form; nothing launches from here.
+category, each card showing `ready`, `needs options` or `not installed` beside
+the readiness table that explains the blocker. Selecting a card only loads its
+form; nothing launches from here.
 
 ![Tools and readiness](docs/images/web-tools.png)
 
@@ -292,6 +293,12 @@ planner plans as HTTPS, and it recorded a single URL; the `partial` run was
 given an explicit `http://127.0.0.1:8099/` and walked the fixture's links.
 
 ![Workflow runs](docs/images/web-runs.png)
+
+Rebuild these images from the same session with
+`bash warden.sh --python scripts/docs_screenshots.py`: it serves the fixture,
+starts a throwaway daemon, runs the jobs above and rewrites `docs/images/`. It
+needs `firefox` and ImageMagick (or `rsvg-convert`), and it refuses to capture a
+session that did not reach the expected shape.
 
 The CLI is where a request is inspected before anything runs. `--preview` resolves
 the tool, the scope and the native flags, prints the argv it would execute and a
