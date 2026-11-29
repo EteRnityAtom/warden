@@ -83,6 +83,13 @@ async def preview(controller, specification):
             'limits': {key: spec[key] for key in ('max_targets', 'max_jobs', 'timeout')}}
 
 
+def _drop_summary(jobs) -> tuple[int, dict[str, int]]:
+    """Dropped-record total and bucket counts for a stage or a whole run."""
+    from .core import drop_buckets
+
+    return sum(job.dropped for job in jobs), drop_buckets(jobs)
+
+
 def progress(controller, identity):
     run = controller.runs.get(identity)
     if run is None:
@@ -104,6 +111,8 @@ def progress(controller, identity):
             'dependencies': node.get('dependencies', []), 'job_states': counts, 'jobs': sorted(ids),
             'input_count': node.get('input_count'), 'output_count': node.get('output_count'),
             'elapsed_seconds': round(max(0, (end or now) - start), 2) if start else None, 'reason': node.get('reason', '')}
+        dropped, dropped_reasons = _drop_summary(jobs)
+        row.update(dropped=dropped, dropped_reasons=dropped_reasons)
         for field in ('bucket', 'bucket_counts', 'bucket_filtered', 'extension',
                       'exclude_static', 'extension_counts', 'extension_families',
                       'static_count', 'parameterized', 'endpoint_count',
@@ -114,10 +123,12 @@ def progress(controller, identity):
     terminal = sum(row['state'] in TERMINAL for row in rows)
     jobs = [controller.jobs[job] for job in job_ids if job in controller.jobs]
     candidates = controller._filtered_candidates(run=identity)
+    dropped, dropped_reasons = _drop_summary(jobs)
     return {'id': identity, 'state': run['state'], 'name': run.get('recipe', run.get('kind', 'DAG')),
             'stages': rows, 'stage_states': dict(Counter(row['state'] for row in rows)),
             'stages_completed': terminal, 'stages_total': len(rows),
             'stage_completion_percent': round(terminal * 100 / len(rows), 1) if rows else None,
             'job_states': dict(Counter(job.state for job in jobs)), 'jobs_total': len(jobs), 'candidates': len(candidates),
+            'dropped': dropped, 'dropped_reasons': dropped_reasons,
             'elapsed_seconds': round(max(0, (run.get('ended') or now) - run['started']), 2) if run.get('started') else None,
             'note': 'Stage completion is orchestration progress, not requests/packets scanned. Completed includes failed and skipped stages.'}

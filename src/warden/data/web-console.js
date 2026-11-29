@@ -2814,6 +2814,12 @@ function stageCard(stage) {
   const counts = stage.job_states || {};
   const meta = node('div', 'sc-meta');
   add(meta, node('span', '', (stage.input_count ?? 0) + ' in'), node('span', '', (stage.output_count ?? 0) + ' out'), node('span', '', elapsed(stage.elapsed_seconds)));
+  if (stage.dropped) {
+    const reasons = Object.entries(stage.dropped_reasons || {}).map(([kind, count]) => String(kind).replace(/_/g, ' ') + ' ' + count).join(' · ');
+    const dropped = node('span', '', stage.dropped + ' dropped');
+    dropped.title = reasons ? 'Dropped records: ' + reasons : 'Records dropped before they became candidates.';
+    meta.appendChild(dropped);
+  }
   add(card, meta);
   const bar = node('div', 'sc-bar');
   const fillBar = document.createElement('i');
@@ -2868,6 +2874,12 @@ function renderRunSummary(run, progress) {
   add(flex, ring, grid);
   root.appendChild(flex);
   root.appendChild(node('p', 'muted tiny section', progress.note || 'Stage completion is orchestration progress, not requests or packets scanned.'));
+  const drops = Object.entries(progress.dropped_reasons || {});
+  if (progress.dropped) {
+    root.appendChild(node('p', 'muted tiny section', 'Dropped records: ' + (drops.length
+      ? drops.map(([kind, count]) => String(kind).replace(/_/g, ' ') + ' ' + count).join(' · ')
+      : String(progress.dropped))));
+  }
   const states = node('div', 'kv section');
   for (const [state, count] of Object.entries(progress.job_states || {})) {
     const row = node('div');

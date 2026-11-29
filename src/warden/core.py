@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -440,6 +440,37 @@ def _body_waf(record) -> str:
     value = next((record.get(key) for key in ("waf", "waf_name", "cdn_name")
                   if isinstance(record.get(key), str) and record[key].strip()), "")
     return value.strip()[:120] if value else ""
+
+
+# A drop reason is free text ("no candidate field", "out of scope", ...); the run
+# report groups them so an operator can tell whether a total came from scope
+# exclusion or from lines that were never records (IP addresses, netblocks).
+DROP_BUCKET_MARKERS = (
+    ("out_of_scope", ("out of scope",)),
+    ("not_a_host_record", ("no candidate field", "invalid imported resource",
+                           "invalid service record", "invalid service port",
+                           "rejected candidate", "candidate value exceeds",
+                           "tool record exceeds", "candidate record exceeds")),
+    ("capacity", ("candidate buffer full", "exceeds 1000 ports")),
+)
+
+
+def drop_bucket(reason: str) -> str:
+    """The report bucket a free-form drop reason belongs to."""
+    lowered = str(reason).lower()
+    for bucket, markers in DROP_BUCKET_MARKERS:
+        if any(marker in lowered for marker in markers):
+            return bucket
+    return "other"
+
+
+def drop_buckets(jobs) -> dict[str, int]:
+    """Bucket counts for why a set of jobs dropped records."""
+    buckets: Counter = Counter()
+    for job in jobs:
+        for reason, count in job.drop_reasons.items():
+            buckets[drop_bucket(reason)] += count
+    return dict(buckets.most_common())
 
 
 def _usage_error(job) -> bool:
@@ -894,6 +925,9 @@ class Job:
     remediation: str = ""
     attempts: int = 0
     dropped: int = 0
+    # Why each record was dropped, so a run report can explain a large total
+    # (scope exclusions and non-record graph lines look identical when summed).
+    drop_reasons: dict[str, int] = field(default_factory=dict, repr=False)
     rss_bytes: int = 0
     cpu_seconds: float = 0.0
     osint_fed: bool = False
@@ -3062,6 +3096,7 @@ class Controller:
     def _drop(self, job: Job, reason: str, value: str):
         self.dropped += 1
         job.dropped += 1
+        job.drop_reasons[reason] = job.drop_reasons.get(reason, 0) + 1
         if reason == "candidate buffer full" and not job.reason:
             # A clean exit that retained nothing because the workspace was full
             # must not look like a healthy empty result in jobs/why output.
@@ -3434,20 +3469,35 @@ class Controller:
             raise Rejected('params_only must be a boolean')
         if job is not None and (not isinstance(job, str) or job not in self.jobs):
             raise Rejected('unknown candidate job')
-        jobs_in_run = None
-        if run is not None:
-            if not isinstance(run, str) or run not in self.runs:
-                raise Rejected('unknown candidate run')
-            record = self.runs[run]
-            jobs_in_run = set(record.get('job_ids', []))
-            for identity, node in record['nodes'].items():
-                if identity in self.jobs:
-                    jobs_in_run.add(identity)
-                if node.get('job'):
-                    jobs_in_run.add(node['job'])
-                jobs_in_run.update(node.get('jobs', []))
+        jobs_in_run = None if run is None else self._run_job_ids(run)
         return CandidateSelection(self.candidates, kind=kind, params_only=params_only,
                                   job=job, run_jobs=jobs_in_run, scripts=scripts)
+
+    def _run_job_ids(self, run: str) -> set[str]:
+        """Every job id a run owns: its job list, its nodes and their jobs."""
+        if not isinstance(run, str) or run not in self.runs:
+            raise Rejected('unknown candidate run')
+        record = self.runs[run]
+        ids = set(record.get('job_ids', []))
+        for identity, node in record['nodes'].items():
+            if identity in self.jobs:
+                ids.add(identity)
+            if node.get('job'):
+                ids.add(node['job'])
+            ids.update(node.get('jobs', []))
+        return ids
+
+    def _dropped_for_run(self, run: str | None) -> tuple[int, dict[str, int]]:
+        """Dropped-record total and bucket counts for one run, or the session.
+
+        ``candidates_view`` used to report the session total even when filtered to
+        one run, which made a single stage's exclusions look like the whole run's.
+        """
+        if run is None:
+            return self.dropped, drop_buckets(self.jobs.values())
+        ids = self._run_job_ids(run)
+        jobs = [job for job_id, job in self.jobs.items() if job_id in ids]
+        return sum(job.dropped for job in jobs), drop_buckets(jobs)
 
     def candidates_view(self, offset: int = 0, limit: int = 100,
                         kind: str | None = None, params_only: bool = False,
@@ -3474,8 +3524,10 @@ class Controller:
                 break
             rows.append(row)
             size += amount
+        dropped, dropped_reasons = self._dropped_for_run(run)
         return {"total": len(pool), "overall_total": len(self.candidates), "offset": offset, "limit": limit,
-                "rows": rows, "dropped": self.dropped, "next_offset": offset + len(rows),
+                "rows": rows, "dropped": dropped, "dropped_reasons": dropped_reasons,
+                "next_offset": offset + len(rows),
                 "has_more": offset + len(rows) < len(pool),
                 "filters": {"kind": kind, "params_only": params_only, "job": job,
                             "scripts": scripts,

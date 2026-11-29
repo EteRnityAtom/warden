@@ -1,13 +1,14 @@
 import asyncio
 import json
 import sys
+import time
 from unittest.mock import patch
 
 import pytest
 
 from warden.adapters import registry
 from warden.config.inputs import read_document
-from warden.core import Controller, Scope
+from warden.core import Controller, Job, Scope
 from warden.custom_tools import CustomAdapter, validate
 from warden.pipeline_inspect import preview, progress
 from warden.planning import schema_id
@@ -74,6 +75,39 @@ def test_observed_progress_and_explicit_upstream_failure_behavior(tmp_path, beha
                 assert report['stages'][1]['dependencies'] == ['discover']
             finally:
                 await controller.close()
+    asyncio.run(scenario())
+
+
+def test_progress_and_candidate_listing_explain_why_records_were_dropped():
+    async def scenario():
+        controller = Controller(Scope([], enforce=False), True)
+        run_id = 'run-fixture'
+        job = Job('job-fixture', 'amass', 'nasa.gov', ['amass'])
+        job.state = 'succeeded'
+        controller.jobs[job.id] = job
+        controller._drop(job, 'out of scope', 'www.nasa.gov')
+        controller._drop(job, 'out of scope', 'arc.nasa.gov')
+        controller._drop(job, 'no candidate field',
+                         '8.6.112.0/24 (Netblock) --> contains --> 8.6.112.0 (IPAddress)')
+        now = time.time()
+        controller.runs[run_id] = {
+            'id': run_id, 'kind': 'pipeline', 'recipe': 'amass-lab', 'target': 'nasa.gov',
+            'state': 'succeeded', 'started': now, 'ended': now, 'job_ids': [job.id],
+            'nodes': {'amass': {'tool': 'amass', 'state': 'succeeded', 'jobs': [job.id],
+                                'started': now, 'ended': now, 'reason': ''}},
+            'summary': {}}
+        try:
+            report = progress(controller, run_id)
+            stage = report['stages'][0]
+            assert stage['dropped'] == 3
+            assert stage['dropped_reasons'] == {'out_of_scope': 2, 'not_a_host_record': 1}
+            assert report['dropped'] == 3
+            assert report['dropped_reasons'] == {'out_of_scope': 2, 'not_a_host_record': 1}
+            listing = controller.candidates_view(run=run_id)
+            assert listing['dropped'] == 3
+            assert listing['dropped_reasons'] == {'out_of_scope': 2, 'not_a_host_record': 1}
+        finally:
+            await controller.close()
     asyncio.run(scenario())
 
 
