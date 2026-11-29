@@ -103,7 +103,8 @@ def test_progress_and_candidate_listing_explain_why_records_were_dropped():
         try:
             report = progress(controller, run_id)
             stage = report['stages'][0]
-            split = {'external_reference': 3, 'out_of_scope': 2, 'not_a_host_record': 1}
+            split = {'external_reference': 2, 'out_of_scope': 2, 'reverse_dns': 1,
+                     'not_a_host_record': 1}
             assert stage['dropped'] == 6
             assert stage['dropped_reasons'] == split
             assert report['dropped'] == 6

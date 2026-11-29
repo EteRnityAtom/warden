@@ -464,6 +464,11 @@ def drop_bucket(reason: str) -> str:
     return "other"
 
 
+# A reverse-DNS PTR name reports the address a record belongs to, not a host:
+# amass prints "131.9.166.129.in-addr.arpa (FQDN) --> ptr_record --> host", so
+# the arpa side is an address lookup artifact rather than a host anywhere.
+REVERSE_DNS_SUFFIXES = (".in-addr.arpa", ".ip6.arpa")
+
 # Names kept per job to split out-of-scope drops; beyond this the remainder is
 # still counted, just not attributed to a reference or a host.
 DROP_NAME_LIMIT = 20_000
@@ -472,10 +477,11 @@ DROP_NAME_LIMIT = 20_000
 def drop_buckets(jobs) -> dict[str, int]:
     """Bucket counts for why a set of jobs dropped records.
 
-    Out-of-scope drops are split by name: a name that only appeared as a record
-    target (a CNAME/MX/NS name such as CloudFront, Akamai or Outlook) or as a
-    reverse-DNS PTR artifact (``*.in-addr.arpa``) is third-party infrastructure
-    the scan followed, not a host to add to scope.
+    Out-of-scope drops are split by name: a reverse-DNS PTR artifact
+    (``*.in-addr.arpa``, ``*.ip6.arpa``) is an address lookup, and a name that
+    only appeared as a record target (a CNAME/MX/NS name such as CloudFront,
+    Akamai or Outlook) is third-party infrastructure the scan followed. Neither
+    is a host to add to scope.
     """
     buckets: Counter = Counter()
     for job in jobs:
@@ -483,9 +489,12 @@ def drop_buckets(jobs) -> dict[str, int]:
             if reason != "out of scope":
                 buckets[drop_bucket(reason)] += count
         for name, count in job.out_of_scope_names.items():
-            infrastructure = (name in job.scope_references
-                              or name.endswith((".in-addr.arpa", ".ip6.arpa")))
-            buckets["external_reference" if infrastructure else "out_of_scope"] += count
+            if name.endswith(REVERSE_DNS_SUFFIXES):
+                buckets["reverse_dns"] += count
+            elif name in job.scope_references:
+                buckets["external_reference"] += count
+            else:
+                buckets["out_of_scope"] += count
         unattributed = job.drop_reasons.get("out of scope", 0) - sum(job.out_of_scope_names.values())
         if unattributed > 0:
             buckets["out_of_scope"] += unattributed
