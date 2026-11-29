@@ -789,6 +789,16 @@ def _install_graphw00f() -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def _python_module(python: str, *arguments: str) -> bool:
+    """True when this interpreter already provides the module apt would add."""
+    try:
+        return subprocess.run([python, *arguments], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=20,
+                              check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
     """Ensure the build chain the chosen methods need. Failure is not fatal."""
     needed: list[str] = []
@@ -819,11 +829,19 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
         if not Path('/usr/include/openssl/ssl.h').exists():
             needed.append('libssl-dev')
     if any(plan["method"] in {"secretfinder", "linkfinder", "ctfr", "graphw00f"} for plan in plans.values()):
-        needed.extend(("python3-venv", "python3-pip"))
+        python = shutil.which("python3")
+        if python is None:
+            needed.append("python3")
+        else:
+            # python3-venv ships the venv/ensurepip modules and python3-pip the
+            # pip module. Asking apt for either on a box that already has them
+            # only produced a spurious sudo failure in the setup report.
+            if not _python_module(python, "-c", "import venv, ensurepip"):
+                needed.append("python3-venv")
+            if not _python_module(python, "-m", "pip", "--version"):
+                needed.append("python3-pip")
         if shutil.which("git") is None:
             needed.append("git")
-        if shutil.which("python3") is None:
-            needed.append("python3")
     if not engine._wordlists_ready():
         needed.append("seclists")
     if not needed:
