@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "warden-recon"
-version = "0.2.1"
+version = "0.2.2"
 description = "Scope-gated Kali WSL recon orchestration console"
 readme = "README.md"
 license = "MIT"
