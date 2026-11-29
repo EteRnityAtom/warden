@@ -464,12 +464,31 @@ def drop_bucket(reason: str) -> str:
     return "other"
 
 
+# Names kept per job to split out-of-scope drops; beyond this the remainder is
+# still counted, just not attributed to a reference or a host.
+DROP_NAME_LIMIT = 20_000
+
+
 def drop_buckets(jobs) -> dict[str, int]:
-    """Bucket counts for why a set of jobs dropped records."""
+    """Bucket counts for why a set of jobs dropped records.
+
+    Out-of-scope drops are split by name: a name that only appeared as a record
+    target (a CNAME/MX/NS name such as CloudFront, Akamai or Outlook) or as a
+    reverse-DNS PTR artifact (``*.in-addr.arpa``) is third-party infrastructure
+    the scan followed, not a host to add to scope.
+    """
     buckets: Counter = Counter()
     for job in jobs:
         for reason, count in job.drop_reasons.items():
-            buckets[drop_bucket(reason)] += count
+            if reason != "out of scope":
+                buckets[drop_bucket(reason)] += count
+        for name, count in job.out_of_scope_names.items():
+            infrastructure = (name in job.scope_references
+                              or name.endswith((".in-addr.arpa", ".ip6.arpa")))
+            buckets["external_reference" if infrastructure else "out_of_scope"] += count
+        unattributed = job.drop_reasons.get("out of scope", 0) - sum(job.out_of_scope_names.values())
+        if unattributed > 0:
+            buckets["out_of_scope"] += unattributed
     return dict(buckets.most_common())
 
 
@@ -928,6 +947,10 @@ class Job:
     # Why each record was dropped, so a run report can explain a large total
     # (scope exclusions and non-record graph lines look identical when summed).
     drop_reasons: dict[str, int] = field(default_factory=dict, repr=False)
+    # Out-of-scope drops by name, and every name this job saw as a record
+    # target, so a report can separate external infrastructure from real hosts.
+    out_of_scope_names: dict[str, int] = field(default_factory=dict, repr=False)
+    scope_references: set[str] = field(default_factory=set, repr=False)
     rss_bytes: int = 0
     cpu_seconds: float = 0.0
     osint_fed: bool = False
@@ -3097,6 +3120,9 @@ class Controller:
         self.dropped += 1
         job.dropped += 1
         job.drop_reasons[reason] = job.drop_reasons.get(reason, 0) + 1
+        if reason == "out of scope" and (value in job.out_of_scope_names
+                                         or len(job.out_of_scope_names) < DROP_NAME_LIMIT):
+            job.out_of_scope_names[value] = job.out_of_scope_names.get(value, 0) + 1
         if reason == "candidate buffer full" and not job.reason:
             # A clean exit that retained nothing because the workspace was full
             # must not look like a healthy empty result in jobs/why output.
@@ -3305,6 +3331,11 @@ class Controller:
         except (ValueError, Rejected):
             self._drop(job, "invalid candidate shape", value)
             return
+        extract_reference = getattr(getattr(adapter, 'spec', None), 'references', None)
+        if extract_reference is not None and len(job.scope_references) < DROP_NAME_LIMIT:
+            reference = extract_reference(line)
+            if reference:
+                job.scope_references.add(reference)
         try:
             local_custom = (hasattr(adapter, 'definition') and adapter.definition['output']['kind'] == 'finding_candidate'
                             and not value.startswith(('http://', 'https://')))

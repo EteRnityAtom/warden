@@ -145,7 +145,23 @@ def nmap_command(target: str, options: dict, cap: int) -> list[str]:
 # amass v4 writes "host (FQDN) --> record --> value" when it is not
 # silenced; only the leading host is a discovery, and a_record's right-hand side
 # is an IP that must not become a host candidate.
-AMASS_RECORD = re.compile(r"^(?P<host>[A-Za-z0-9_.-]+) \([A-Za-z]+\) --> ")
+AMASS_RECORD = re.compile(r"^(?P<host>[A-Za-z0-9_.-]+) \(([A-Za-z]+)\) --> ")
+AMASS_EDGE = re.compile(r"--> (?P<target>[A-Za-z0-9_.-]+) \((?:FQDN|IPAddress|Netblock)\)\s*$")
+
+
+def amass_reference(line: str) -> str:
+    """The record target of one amass graph line; '' for anything else.
+
+    An external name that appears only as a CNAME/MX/NS target is third-party
+    infrastructure the scan was pointed at, not a host outside the scope.
+    """
+    from warden.core import valid_dns_name
+
+    match = AMASS_EDGE.search(line.strip())
+    if match is None:
+        return ""
+    target = match["target"].rstrip(".").lower()
+    return target if valid_dns_name(target) else ""
 
 
 def amass_line(line: str) -> ParsedLine | None:
@@ -177,6 +193,7 @@ SPECS = (
                               "-norecursive", "-timeout", "5"],
              amass_line,
              options=frozenset(),
+             references=amass_reference,
              notes="passive by the tool's own default; -active/-brute never passed, "
                    "-norecursive pinned, collection bounded to 5 minutes"),
     ToolSpec("puredns", "puredns",

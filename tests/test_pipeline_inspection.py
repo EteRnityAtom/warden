@@ -89,6 +89,10 @@ def test_progress_and_candidate_listing_explain_why_records_were_dropped():
         controller._drop(job, 'out of scope', 'arc.nasa.gov')
         controller._drop(job, 'no candidate field',
                          '8.6.112.0/24 (Netblock) --> contains --> 8.6.112.0 (IPAddress)')
+        job.scope_references = {'d1wlucd3hrtoa2.cloudfront.net'}
+        controller._drop(job, 'out of scope', 'd1wlucd3hrtoa2.cloudfront.net')
+        controller._drop(job, 'out of scope', 'd1wlucd3hrtoa2.cloudfront.net')
+        controller._drop(job, 'out of scope', '131.9.166.129.in-addr.arpa')
         now = time.time()
         controller.runs[run_id] = {
             'id': run_id, 'kind': 'pipeline', 'recipe': 'amass-lab', 'target': 'nasa.gov',
@@ -99,16 +103,26 @@ def test_progress_and_candidate_listing_explain_why_records_were_dropped():
         try:
             report = progress(controller, run_id)
             stage = report['stages'][0]
-            assert stage['dropped'] == 3
-            assert stage['dropped_reasons'] == {'out_of_scope': 2, 'not_a_host_record': 1}
-            assert report['dropped'] == 3
-            assert report['dropped_reasons'] == {'out_of_scope': 2, 'not_a_host_record': 1}
+            split = {'external_reference': 3, 'out_of_scope': 2, 'not_a_host_record': 1}
+            assert stage['dropped'] == 6
+            assert stage['dropped_reasons'] == split
+            assert report['dropped'] == 6
+            assert report['dropped_reasons'] == split
             listing = controller.candidates_view(run=run_id)
-            assert listing['dropped'] == 3
-            assert listing['dropped_reasons'] == {'out_of_scope': 2, 'not_a_host_record': 1}
+            assert listing['dropped'] == 6
+            assert listing['dropped_reasons'] == split
         finally:
             await controller.close()
     asyncio.run(scenario())
+
+
+def test_amass_reference_separates_external_targets_from_hosts():
+    from warden.adapters.recon import amass_reference
+
+    assert amass_reference('api.urs.eosdis.nasa.gov (FQDN) --> cname_record --> '
+                           'd1wlucd3hrtoa2.cloudfront.net (FQDN)') == 'd1wlucd3hrtoa2.cloudfront.net'
+    assert amass_reference('ksc.nasa.gov (FQDN) --> a_record --> 131.182.80.206 (IPAddress)') == ''
+    assert amass_reference('plain.host.nasa.gov') == ''
 
 
 def test_cancel_updates_waiting_and_running_stage_states_and_reaps_children(tmp_path):

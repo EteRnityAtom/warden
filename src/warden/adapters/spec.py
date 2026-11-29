@@ -228,6 +228,10 @@ class ToolSpec:
     # The pinned build refuses to start without the shared HTTP meter (it is
     # patched to require the proxy), so readiness must say so up front.
     requires_meter: bool = False
+    # Optional: the record target of a graph-style output line (amass prints
+    # "host (FQDN) --> rel --> target (FQDN)"). Used to tell an out-of-scope
+    # drop that is only an external reference from an out-of-scope host.
+    references: Callable[[str], str] | None = None
     stdin: bool = False
     http: bool = False
     # "requests" tools share the controller's aggregate RPS reservation;
