@@ -195,6 +195,12 @@ SPECS = (
         options=frozenset({'fingerprints', 'scheme'}),
         http=True,
         proxy_env=True,
+        # The pinned build is patched to refuse to start without HTTP_PROXY, and
+        # that variable is only set on a metered route.
+        requires_meter=True,
+        # The staged fingerprints land in the job workspace and the pinned build
+        # loads them from $HOME, including under native execution.
+        private_home=True,
         notes="host-keyed HTTP takeover leads via a pinned proxy-required build; local fingerprints, no online updates",
     ),
     # cero connects to the host's TLS port(s) and prints the certificate SAN

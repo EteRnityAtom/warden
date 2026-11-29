@@ -1,0 +1,99 @@
+"""Defects reported from the ASUS run: install sources and run-time inputs."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+from warden import install
+from warden.core import Controller, Scope
+from warden.planning import readiness
+from warden.source_jobs import Snapshot, command
+
+
+def test_gitleaks_argv_drops_the_flag_current_gitleaks_rejects(tmp_path):
+    snapshot = Snapshot(temporary=None, root=tmp_path / "input", source_id="source",
+                        source_path="src", manifest_sha256="0" * 64, files=0, bytes=0)
+    snapshot.root.mkdir()
+    argv = command("gitleaks", snapshot, tmp_path / "report.json", 600)
+    assert "--timeout" not in argv
+    assert argv[-2:] == ["--exit-code", "0"]
+
+
+def test_amass_is_pinned_to_the_v4_module_not_kali_package():
+    plan = install._source_plan("amass", "amass", {})
+    assert plan == {"method": "go", "binary": "amass",
+                    "source": install.GO_MODULES["amass"]}
+    assert "/v4/" in plan["source"]
+
+
+def test_probe_rejects_amass_v5_and_accepts_v4(tmp_path):
+    binary = tmp_path / "amass"
+    binary.write_text("#!/bin/sh\necho v5.1.1\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("amass", "amass")["state"] == "incompatible"
+    binary.write_text("#!/bin/sh\necho v4.2.0\n")
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("amass", "amass")["state"] == "ready"
+
+
+def test_testssl_installs_from_its_apt_package_name():
+    with patch.object(install, "_apt_available",
+                      side_effect=lambda package, cache: package == "testssl.sh"):
+        plan = install._source_plan("testssl", "testssl", {})
+    assert plan["method"] == "apt" and plan["source"] == "testssl.sh"
+
+
+def test_graphw00f_is_declared_from_upstream_not_the_placeholder_package():
+    plan = install._source_plan("graphw00f", "graphw00f", {})
+    assert plan["method"] == "graphw00f"
+    assert plan["source"] == install.GRAPHW00F_SOURCE
+
+
+def test_probe_rejects_the_placeholder_graphw00f(tmp_path):
+    binary = tmp_path / "graphw00f"
+    binary.write_text("#!/bin/sh\necho 'DEFENSIVE-HOLD: this is NOT the real tool'\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("graphw00f", "graphw00f")["state"] == "incompatible"
+
+
+def test_manual_sources_explain_the_step_and_mark_design_refusals():
+    assert "deep-crawler" in install.MANUAL_SOURCES
+    assert "smuggler" in install.MANUAL_SOURCES
+    assert install.BY_DESIGN["smuggler"]
+
+
+def _controller():
+    return Controller(Scope([], enforce=False), True)
+
+
+def test_readiness_reports_inputs_warden_supplies_instead_of_blocking():
+    with patch("warden.planning.shutil.which",
+               side_effect=lambda name: "/fixture/" + name), \
+         patch("warden.inputs.default_input",
+               side_effect=lambda tool, key: "/warden/common.txt" if key == "wordlist"
+               else "/warden/resolvers.txt"):
+        row = readiness(_controller(), "puredns")
+    assert row["ready"] is True
+    assert row["required_options"] == []
+    assert row["runtime_inputs"] == {"wordlist": "/warden/common.txt",
+                                     "resolvers": "/warden/resolvers.txt"}
+
+
+def test_readiness_keeps_a_format_specific_input_blocking():
+    with patch("warden.planning.shutil.which",
+               side_effect=lambda name: "/fixture/" + name), \
+         patch("warden.inputs.default_input", return_value=None):
+        row = readiness(_controller(), "kiterunner")
+    assert row["ready"] is False
+    assert row["required_options"] == ["wordlist"]
+    assert any(reason.startswith("runtime input required: wordlist")
+               for reason in row["reasons"])
+
+
+def test_private_home_is_declared_on_the_tool_that_stages_its_files():
+    from warden.adapters.registry import get
+
+    assert get("subzy").spec.private_home is True
+    assert get("amass").spec.private_home is False

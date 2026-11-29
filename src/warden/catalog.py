@@ -20,7 +20,7 @@ GROUPS = {
 def inventory(*, native_mode=False) -> list[dict]:
     from .adapters.registry import SPEC_BY_NAME, compatibility, custom_report
     from .environment import data_root
-    from .install import shipped_tools
+    from .install import BY_DESIGN, shipped_tools
     from .source_jobs import TOOLS as source_tools
 
     binaries = shipped_tools()
@@ -37,6 +37,7 @@ def inventory(*, native_mode=False) -> list[dict]:
                          'launchable': name in TOOLS | source_tools | {'bbot', 'trickest-cli'}
                                        and (native_mode or not getattr(SPEC_BY_NAME.get(name), 'blocked_reason', '')),
                          'blocked_reason': '' if native_mode else getattr(SPEC_BY_NAME.get(name), 'blocked_reason', ''),
+                         'by_design': name in BY_DESIGN,
                          "present": shutil.which(executable) is not None,
                          "mvp_required": name in MVP_REQUIRED,
                          "runtime_required": name in RUNTIME_REQUIRED,
@@ -54,6 +55,7 @@ def inventory(*, native_mode=False) -> list[dict]:
         blocked = '' if native_mode else getattr(SPEC_BY_NAME.get(name), 'blocked_reason', '')
         rows.append({'name': name, 'category': 'adapter', 'support_mode': 'target-job',
                      'launchable': not blocked, 'blocked_reason': blocked,
+                     'by_design': name in BY_DESIGN,
                      'present': shutil.which(executable) is not None, 'mvp_required': name in MVP_REQUIRED,
                      'runtime_required': True, 'adapter': 'implemented', 'job_kind': 'target',
                      'smoke': evidence.get(name, 'unverified')})

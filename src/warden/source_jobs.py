@@ -119,9 +119,12 @@ def command(tool: str, snapshot: Snapshot, report: Path, timeout: int) -> list[s
         config.write_text("[extend]\nuseDefault = true\n")
         ignore = snapshot.root.parent / "empty.ignore"
         ignore.write_text("")
+        # Current gitleaks rejects --timeout ("unknown flag: --timeout") and the
+        # controller already enforces this job's wall clock, so no per-scan
+        # timeout is passed. ``timeout`` stays in the signature for the caller.
         return [tool, "dir", str(snapshot.root), "--config", str(config), "--gitleaks-ignore-path", str(ignore),
                 "--ignore-gitleaks-allow", "--redact=100", "--no-banner", "--no-color",
-                "--report-format", "json", "--report-path", str(report), "--timeout", str(timeout), "--exit-code", "0"]
+                "--report-format", "json", "--report-path", str(report), "--exit-code", "0"]
     if tool == "trufflehog":
         return [tool, "filesystem", str(snapshot.root), "--json", "--no-update", "--no-verification",
                 "--concurrency=1", "--force-skip-archives", "--max-symlink-depth=0"]

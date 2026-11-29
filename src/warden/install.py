@@ -39,6 +39,11 @@ GO_MODULES: dict[str, str] = {
     **{spec.name: spec.source for spec in engine.EXTENDED_REQUIRED if spec.method == "go"},
     "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@v0.1.0",
     "asnmap": "github.com/projectdiscovery/asnmap/cmd/asnmap@v1.2.0",
+    # Kali packages amass 5.1.1, whose passive enum loads no datasource and
+    # returns no names however its configuration is written. Only v4 collects
+    # anything against real domains, so the pinned v4 build is the declared
+    # source and _probe() refuses a v5 launcher instead of shipping it.
+    "amass": "github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0",
     "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.5",
     "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@v0.0.3",
     "shuffledns": "github.com/projectdiscovery/shuffledns/cmd/shuffledns@v1.2.1",
@@ -60,6 +65,9 @@ GO_MODULES: dict[str, str] = {
 # Kali renames a few binaries to avoid collisions with similarly named tools.
 APT_PACKAGES: dict[str, tuple[str, ...]] = {
     "httpx": ("httpx-toolkit", "httpx"),
+    # Kali packages TestSSL under its upstream name while the adapter runs
+    # `testssl`, so the apt probe has to look for the real package.
+    "testssl": ("testssl.sh",),
 }
 
 PIPX_PACKAGES: dict[str, str] = {
@@ -77,11 +85,27 @@ RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186f
 # not an alias: the job would die with "command not found".
 
 # No trustworthy unattended source: installing these needs a manual decision
-# (a repo clone, a licence, a credential). Reported, never silently guessed.
-MANUAL_SOURCES: dict[str, str] = {}
+# (a repo clone, a licence, a credential). Reported with the step to take,
+# never silently guessed.
+MANUAL_SOURCES: dict[str, str] = {
+    "deep-crawler": "clone the author's crawler to ~/deep-crawler-go (or set "
+                    "WARDEN_DEEP_CRAWLER to that tree); Warden does not redistribute it",
+    "smuggler": "pipx install smuggler; Warden keeps it unlaunchable until malformed "
+                "HTTP can be metered and scope-gated",
+}
+# Implemented but deliberately unlaunchable. Doctor separates "cannot" from
+# "not installed" so an operator does not hunt for a package that must not exist.
+BY_DESIGN: dict[str, str] = {
+    "smuggler": "malformed HTTP cannot be scope-gated; the adapter refuses to launch",
+    "cloud_enum": "provider probes cannot be scope-gated; the adapter refuses to launch",
+}
 SECRETFINDER_SOURCE = "https://github.com/m4ll0k/SecretFinder.git"
 LINKFINDER_SOURCE = "https://github.com/GerbenJavado/LinkFinder.git"
 CTFR_SOURCE = "https://github.com/UnaPibaGeek/ctfr.git"
+# PyPI's project of this name is a defensive-hold placeholder that only prints
+# "this is NOT the real tool"; upstream ships no pyproject/setup, so the
+# reviewed source is cloned and run from a private venv.
+GRAPHW00F_SOURCE = "https://github.com/dolevf/graphw00f.git"
 
 DISABLE_ENV = "WARDEN_AUTO_INSTALL"
 OFFLINE_ENV = "WARDEN_OFFLINE"
@@ -152,6 +176,12 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "kxss-metered", "binary": "warden-kxss", "source": GO_MODULES["kxss"]}
     if name == "subzy":
         return {"method": "subzy-metered", "binary": "warden-subzy", "source": GO_MODULES['subzy']}
+    if name == "amass":
+        # Never Kali's apt package: its v5 collects nothing, so the declared
+        # module (not the packaged binary) is the only usable source.
+        return {"method": "go", "binary": binary, "source": GO_MODULES["amass"]}
+    if name == "graphw00f":
+        return {"method": "graphw00f", "binary": binary, "source": GRAPHW00F_SOURCE}
     if name == 'masscan':
         from .config.masscan import SOURCE_COMMIT, SOURCE_URL
 
@@ -201,6 +231,24 @@ def _probe(name: str, binary: str) -> dict:
     if reviewed is not None:
         return engine._probe(reviewed)
     try:
+        if name == "amass":
+            result = subprocess.run([path, "-version"], capture_output=True, text=True,
+                                    timeout=10, check=False)
+            text = result.stdout + result.stderr
+            good = "v4." in text
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    'detail': '' if good else 'amass v4 is required; Kali\'s v5 loads no datasource and returns no names'}
+        if name == "graphw00f":
+            with Path(path).open("rb") as stream:
+                prefix = stream.read(8192)
+            if b"DEFENSIVE-HOLD" in prefix or b"this is NOT the real tool" in prefix:
+                return {"state": "incompatible", "path": path,
+                        "detail": "PyPI's graphw00f is a placeholder, not the tool; run setup to install dolevf/graphw00f"}
+            result = subprocess.run([path, "-l"], capture_output=True, text=True,
+                                    timeout=10, check=False)
+            good = result.returncode == 0 and "graphql" in (result.stdout + result.stderr).lower()
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    "detail": "" if good else "graphw00f did not list its detection technologies"}
         if name == 'subzy':
             from .config.inputs import read_text
             from .config.subzy import (
@@ -685,6 +733,62 @@ os.execv(''' + repr(native) + ", [" + repr(native) + ", *arguments])\n"
         Path(temporary).unlink(missing_ok=True)
 
 
+def _install_graphw00f() -> None:
+    """Clone the real graphw00f and run it from a private venv.
+
+    The PyPI name of the same title is a placeholder, and upstream ships no
+    packaging metadata, so a checkout plus a launcher is the only install that
+    actually produces the tool.
+    """
+    from .core import Rejected
+
+    root = engine._private_root() / "third-party"
+    root.mkdir(mode=0o700, exist_ok=True)
+    source = root / "graphw00f"
+    if source.is_symlink():
+        raise Rejected("graphw00f checkout must not be a symlink")
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix="warden-graphw00f-", dir=root) as temporary:
+            staged = Path(temporary) / "graphw00f"
+            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
+                             "--", GRAPHW00F_SOURCE, str(staged)])
+            if not (staged / "main.py").is_file():
+                raise Rejected("graphw00f checkout lacks main.py")
+            staged.rename(source)
+    if not source.is_dir() or not (source / ".git").is_dir():
+        raise Rejected("graphw00f destination is not a Git checkout")
+    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if remote.returncode != 0 or remote.stdout.strip() != GRAPHW00F_SOURCE:
+        raise Rejected("graphw00f checkout origin differs from the declared source")
+    python = source / "venv" / "bin" / "python"
+    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           timeout=10, check=False).returncode != 0:
+        (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
+    if not python.is_file():
+        try:
+            engine._command(["python3", "-m", "venv", str(source / "venv")])
+        except Rejected:
+            engine._apt(["python3-venv"])
+            engine._command(["python3", "-m", "venv", str(source / "venv")])
+    requirements = source / "requirements.txt"
+    packages = ["-r", str(requirements)] if requirements.is_file() else ["requests"]
+    engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check", *packages])
+    engine._command([str(python), str(source / "main.py"), "-l"], timeout=60)
+    launcher = managed_bin() / "graphw00f"
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".graphw00f-", dir=launcher.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("#!/bin/sh\nexec " + shlex.quote(str(python)) + " " +
+                         shlex.quote(str(source / "main.py")) + ' "$@"\n')
+        os.chmod(temporary, 0o700)
+        os.replace(temporary, launcher)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
     """Ensure the build chain the chosen methods need. Failure is not fatal."""
     needed: list[str] = []
@@ -714,7 +818,7 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
                 needed.append(package)
         if not Path('/usr/include/openssl/ssl.h').exists():
             needed.append('libssl-dev')
-    if any(plan["method"] in {"secretfinder", "linkfinder", "ctfr"} for plan in plans.values()):
+    if any(plan["method"] in {"secretfinder", "linkfinder", "ctfr", "graphw00f"} for plan in plans.values()):
         needed.extend(("python3-venv", "python3-pip"))
         if shutil.which("git") is None:
             needed.append("git")
@@ -922,6 +1026,8 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                     _install_linkfinder()
                 elif plan["method"] == "ctfr":
                     _install_ctfr()
+                elif plan["method"] == "graphw00f":
+                    _install_graphw00f()
                 elif plan["method"] == "dmarc-recon":
                     _install_dmarc_recon()
                 elif plan["method"] == "tracking-relations":
@@ -934,7 +1040,8 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                 else:
                     report["tools"][name] = {"state": "unavailable", "method": plan["method"],
                                              "binary": plan["binary"],
-                                             "detail": plan.get("detail", "no installation source")}
+                                             "detail": plan.get("detail", "no installation source"),
+                                             "by_design": name in BY_DESIGN}
                     report["unavailable"].append(name)
                     continue
                 found = _binary_path(plan["binary"])

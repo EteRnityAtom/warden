@@ -119,6 +119,19 @@ def readiness(controller, tool: str, options: dict | None = None):
     required = [key for key, meta in tool_schema(tool).items()
                 if meta.required and (effective.get(key) is None or effective.get(key) == ""
                                      or meta.kind == "bool" and effective.get(key) is not True)] if adapter and not options.get('exact_args') else []
+    # A required input Warden can supply itself is not a gap: report the file it
+    # will use, and keep only genuinely operator-supplied inputs as blockers.
+    from .inputs import default_input
+
+    runtime_inputs = {}
+    unsatisfied = []
+    for key in required:
+        default = default_input(tool, key)
+        if default:
+            runtime_inputs[key] = default
+        else:
+            unsatisfied.append(key)
+    required = unsatisfied
     reasons = ([blocked] if blocked else [])
     if not controller.authorized:
         reasons.append('authorization gate is closed')
@@ -133,7 +146,12 @@ def readiness(controller, tool: str, options: dict | None = None):
     if missing_dependencies:
         reasons.append("missing dependencies: " + ", ".join(missing_dependencies))
     if required:
-        reasons.append("required options: " + ", ".join(required))
+        reasons.append("runtime input required: " + ", ".join(required))
+    if getattr(spec, 'requires_meter', False) and not controller._metered(tool, effective):
+        # The pinned build is patched to require the shared HTTP proxy, which
+        # only exists on a metered route. Say so here instead of launching a job
+        # that can only fail with "Warden HTTP proxy is required".
+        reasons.append("requires the shared HTTP meter; start the daemon with --meter-http")
     if adapter is None and tool not in source_tools and integration is None:
         reasons.append("no launch adapter is implemented")
     traffic = contract(tool) if adapter else {'mode': 'source' if tool in source_tools else 'integration'}
@@ -147,7 +165,8 @@ def readiness(controller, tool: str, options: dict | None = None):
     return {"tool": tool, "binary": binary, "path": executable, "installed": bool(executable),
             "ready": not reasons, "blocked_reason": blocked, "reasons": reasons,
             "missing_keys": missing_keys, "missing_dependencies": missing_dependencies,
-            "required_options": required, "execution": "unverified",
+            "required_options": required, "runtime_inputs": runtime_inputs,
+            "execution": "unverified",
             'launch_command': integration[1] if integration else 'run-source' if tool in source_tools else 'run',
             'requires_reviewed_binding': canonical == 'trickest',
             "traffic": traffic}

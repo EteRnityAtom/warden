@@ -1653,6 +1653,13 @@ class Controller:
         from .execution import expand_native as expand
 
         options = expand(tool, options)
+        if not options.get('exact_args'):
+            # Inputs Warden itself can supply (a DNS wordlist, a resolver list)
+            # are resolved here, so submission and readiness agree on what will
+            # actually be launched.
+            from .inputs import supply_defaults
+
+            options = supply_defaults(tool, options)
         from .adapters.registry import get as adapter_for
 
         custom = adapter_for(tool)
@@ -2324,7 +2331,11 @@ class Controller:
         if job.tool_workspace is None:
             job.tool_workspace = tempfile.TemporaryDirectory(prefix="warden-tool-", dir="/dev/shm")
         workdir = job.tool_workspace.name
-        if not self.native_mode:
+        # A tool that reads staged files from its own $HOME declares that, so it
+        # gets a private home under native execution too. Everything else keeps
+        # the operator's home there, and exact-args runs always do.
+        private_home = bool(getattr(getattr(job.adapter, 'spec', None), 'private_home', False))
+        if not self.native_mode or (private_home and not job.options.get('exact_args')):
             env.update(HOME=workdir, XDG_DATA_HOME=workdir, XDG_CACHE_HOME=workdir,
                        XDG_CONFIG_HOME=workdir, TMPDIR=workdir)
         custom = job.adapter if hasattr(job.adapter, 'definition') else None
