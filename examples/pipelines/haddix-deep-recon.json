@@ -1,0 +1,601 @@
+{
+  "version": 1,
+  "name": "haddix-deep-recon",
+  "nodes": [
+    {
+      "id": "subdomains",
+      "tool": "subfinder",
+      "input": "target",
+      "output": "asset",
+      "options": {}
+    },
+    {
+      "id": "amass",
+      "tool": "amass",
+      "input": "target",
+      "output": "asset",
+      "options": {
+        "stall_timeout": 1800
+      }
+    },
+    {
+      "id": "assetfinder",
+      "tool": "assetfinder",
+      "input": "target",
+      "output": "asset",
+      "options": {}
+    },
+    {
+      "id": "permutations",
+      "tool": "alterx",
+      "input": {
+        "from": [
+          "subdomains",
+          "amass",
+          "assetfinder"
+        ],
+        "kind": "asset",
+        "transform": "host"
+      },
+      "output": "asset",
+      "options": {}
+    },
+    {
+      "id": "dns",
+      "tool": "dnsx",
+      "input": {
+        "from": [
+          "subdomains",
+          "amass",
+          "assetfinder",
+          "permutations"
+        ],
+        "kind": "asset"
+      },
+      "output": "asset",
+      "options": {}
+    },
+    {
+      "id": "ports",
+      "tool": "naabu",
+      "input": {
+        "from": [
+          "dns"
+        ],
+        "kind": "asset"
+      },
+      "output": "service",
+      "options": {
+        "ports": "80,443,8000-8100"
+      }
+    },
+    {
+      "id": "probe",
+      "tool": "httpx",
+      "input": {
+        "from": [
+          "dns"
+        ],
+        "kind": "asset"
+      },
+      "output": "endpoint",
+      "options": {
+        "haddix_preset": true,
+        "body_hash": true
+      }
+    },
+    {
+      "id": "tls",
+      "tool": "tlsx",
+      "input": {
+        "from": [
+          "probe"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "asset",
+      "options": {}
+    },
+    {
+      "id": "passive",
+      "tool": "gau",
+      "input": {
+        "from": [
+          "subdomains",
+          "amass",
+          "assetfinder",
+          "permutations"
+        ],
+        "kind": "asset",
+        "transform": "host"
+      },
+      "output": "endpoint",
+      "options": {
+        "providers": "wayback,commoncrawl,otx,urlscan"
+      }
+    },
+    {
+      "id": "wayback",
+      "tool": "waybackurls",
+      "input": {
+        "from": [
+          "subdomains",
+          "amass",
+          "assetfinder",
+          "permutations"
+        ],
+        "kind": "asset",
+        "transform": "host"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "urlfinder",
+      "tool": "urlfinder",
+      "input": {
+        "from": [
+          "subdomains",
+          "amass",
+          "assetfinder"
+        ],
+        "kind": "asset",
+        "transform": "host"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "crawl",
+      "tool": "katana",
+      "input": {
+        "from": [
+          "probe"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {
+        "depth": 3,
+        "js_crawl": true,
+        "disable_unique_filter": true
+      }
+    },
+    {
+      "id": "scripts",
+      "tool": "subjs",
+      "input": {
+        "from": [
+          "probe",
+          "crawl"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "jslinks",
+      "tool": "linkfinder",
+      "input": {
+        "from": [
+          "scripts"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "secrets",
+      "tool": "secretfinder",
+      "input": {
+        "from": [
+          "scripts"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "finding_candidate",
+      "options": {}
+    },
+    {
+      "id": "tech",
+      "tool": "whatweb",
+      "input": {
+        "from": [
+          "passive",
+          "crawl",
+          "scripts",
+          "jslinks"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "waf",
+      "tool": "wafw00f",
+      "input": {
+        "from": [
+          "probe"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "graphql",
+      "tool": "graphw00f",
+      "input": {
+        "from": [
+          "probe"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "dirs",
+      "tool": "dirsearch",
+      "input": {
+        "from": [
+          "probe"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {
+        "wordlist": "@quick-hits",
+        "threads": 2
+      }
+    },
+    {
+      "id": "endpoints",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "passive",
+          "wayback",
+          "urlfinder",
+          "crawl",
+          "tech",
+          "waf",
+          "graphql",
+          "scripts",
+          "jslinks",
+          "dirs"
+        ],
+        "kind": "endpoint"
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "endpoint"
+      }
+    },
+    {
+      "id": "params",
+      "tool": "arjun",
+      "input": {
+        "from": [
+          "endpoints"
+        ],
+        "kind": "endpoint",
+        "transform": "url"
+      },
+      "output": "endpoint",
+      "options": {}
+    },
+    {
+      "id": "triage",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "passive",
+          "wayback",
+          "urlfinder",
+          "crawl",
+          "tech",
+          "waf",
+          "graphql",
+          "scripts",
+          "jslinks",
+          "dirs",
+          "params"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true
+      }
+    },
+    {
+      "id": "bucket-sqli",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "sqli"
+      }
+    },
+    {
+      "id": "sqli",
+      "tool": "sqlmap",
+      "input": {
+        "from": [
+          "bucket-sqli"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "finding_candidate",
+      "options": {}
+    },
+    {
+      "id": "bucket-xss",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "xss"
+      }
+    },
+    {
+      "id": "xss",
+      "tool": "dalfox",
+      "input": {
+        "from": [
+          "bucket-xss"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "finding_candidate",
+      "options": {}
+    },
+    {
+      "id": "bucket-ssti",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "ssti"
+      }
+    },
+    {
+      "id": "ssti",
+      "tool": "sstimap",
+      "input": {
+        "from": [
+          "bucket-ssti"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "finding_candidate",
+      "options": {}
+    },
+    {
+      "id": "bucket-cmdi",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "cmdi"
+      }
+    },
+    {
+      "id": "cmdi",
+      "tool": "commix",
+      "input": {
+        "from": [
+          "bucket-cmdi"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "finding_candidate",
+      "options": {}
+    },
+    {
+      "id": "bucket-crlf",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "crlf"
+      }
+    },
+    {
+      "id": "crlf",
+      "tool": "crlfuzz",
+      "input": {
+        "from": [
+          "bucket-crlf"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "finding_candidate",
+      "options": {}
+    },
+    {
+      "id": "bucket-traversal",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "traversal"
+      }
+    },
+    {
+      "id": "bucket-xxe",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "xxe"
+      }
+    },
+    {
+      "id": "bucket-nosql",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "nosql"
+      }
+    },
+    {
+      "id": "bucket-idor",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "idor"
+      }
+    },
+    {
+      "id": "bucket-ssrf",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "ssrf"
+      }
+    },
+    {
+      "id": "bucket-redirect",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "redirect"
+      }
+    },
+    {
+      "id": "bucket-generic",
+      "tool": "url-triage",
+      "input": {
+        "from": [
+          "triage"
+        ],
+        "kind": "endpoint",
+        "params_only": true
+      },
+      "output": "endpoint",
+      "options": {
+        "unique": "param",
+        "params_only": true,
+        "bucket": "generic"
+      }
+    }
+  ],
+  "max_targets": 0,
+  "max_jobs": 0,
+  "timeout": 0,
+  "target": "nasa.gov",
+  "params_only": false
+}
