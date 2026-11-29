@@ -255,9 +255,12 @@ def valid_dns_name(name: str) -> bool:
 def host_of(value: str) -> str:
     if not isinstance(value, str):
         raise Rejected("target must be text")
+    # Strip first: tool output and piped files arrive with a trailing CR or
+    # space, which is padding, not a malformed target. Embedded whitespace and
+    # control characters still reject.
+    value = value.strip()
     if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
         raise Rejected("empty or malformed target")
-    value = value.strip()
     if not value or len(value) > 4096:
         raise Rejected("empty or malformed target")
     try:
@@ -437,6 +440,17 @@ def _body_waf(record) -> str:
     value = next((record.get(key) for key in ("waf", "waf_name", "cdn_name")
                   if isinstance(record.get(key), str) and record[key].strip()), "")
     return value.strip()[:120] if value else ""
+
+
+def _usage_error(job) -> bool:
+    """True when a tolerated nonzero exit is really a CLI usage error."""
+    from .adapters.registry import get as adapter_for
+
+    adapter = getattr(job, 'adapter', None) or adapter_for(job.tool)
+    pattern = getattr(getattr(adapter, 'spec', None), 'usage_error_re', None)
+    if pattern is None:
+        return False
+    return any(line and pattern.search(str(line)) for line in (job.stderr or ()))
 
 
 def _tolerated_exits(tool: str) -> frozenset[int]:
@@ -2116,7 +2130,9 @@ class Controller:
                         "succeeded", job.reason, "", "")
                     break
                 tolerated = job.adapter.spec.nonzero_ok if hasattr(job.adapter, 'definition') else _tolerated_exits(job.tool)
-                if (job.returncode == 0 or job.returncode in tolerated
+                # A tolerated code still fails when the tool is rejecting its
+                # own argv (dalfox exits 2 for both outcomes).
+                if (job.returncode == 0 or job.returncode in tolerated and not _usage_error(job)
                         or job.returncode == 1 and job.clean_negative and not job.stderr and not job.rate_limit_hits):
                     if job.returncode != 0:
                         self.event("tolerated_exit", job=job.id, tool=job.tool,
@@ -2895,7 +2911,14 @@ class Controller:
     def _normalized_candidate_value(value: str) -> str:
         if "://" in value:
             parts = urlsplit(value.strip())
-            canonical_host = host_of(value)
+            try:
+                canonical_host = host_of(value)
+            except Rejected:
+                # A URL-shaped line that does not parse (a space inside a
+                # captured query, punctuation scraped from a page) is still an
+                # observation worth keeping; normalise its text instead of
+                # failing the whole job.
+                return value.strip().lower()
             authority = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
             if parts.port is not None:
                 authority += f":{parts.port}"
@@ -3080,6 +3103,19 @@ class Controller:
         return f"{job.id}/{destination.name}"
 
     def _candidate(self, job: Job, line: str, extracted_override=None):
+        """Ingest one output line, dropping it when it cannot be parsed.
+
+        Tools print banners, warnings and truncated records beside their
+        results, so an unparseable line is a dropped observation rather than a
+        failed job: raising here used to replace a whole job's candidates with
+        ``runner error``.
+        """
+        try:
+            self._ingest_candidate(job, line, extracted_override)
+        except Rejected as exc:
+            self._drop(job, f"rejected candidate: {exc}", line)
+
+    def _ingest_candidate(self, job: Job, line: str, extracted_override=None):
         line = ANSI_ESCAPE.sub("", line)
         if len(line) > 100_000:
             self._drop(job, "candidate record exceeds 100 KB", line)

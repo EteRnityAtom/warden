@@ -146,14 +146,25 @@ def _service_line(host: str, port: str) -> ParsedLine | None:
     return ParsedLine(service(host, number), event_type="OPEN_TCP_PORT")
 
 SPECS = (
+    # The dalfox shipped by Kali is the Rust rewrite: it takes the target as
+    # `--url` and rejects the positional form, it has no --no-spinner flag, and
+    # it exits 2 when a scan completes with no findings. -S/--silence keeps
+    # stdout to findings.
     ToolSpec("dalfox", "dalfox",
-             lambda t, o, r: ["dalfox", "url", parameterized_url(t, "dalfox"),
-                              "--silence", "--no-spinner"],
+             lambda t, o, r: ["dalfox", "url", "--url", parameterized_url(t, "dalfox"),
+                              "--silence"],
              dalfox_line,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
-             notes="XSS probes; a [POC][V] line carries the vulnerable URL"),
+             nonzero_ok=frozenset({2}),
+             # Exit 2 means "finished, nothing found" only when it is not clap
+             # rejecting the argv.
+             usage_error_re=re.compile(
+                 r"(^|\s)error:|required arguments were not provided|unexpected argument"
+                 r"|Usage: dalfox"),
+             notes="XSS probes; a [POC][V] line carries the vulnerable URL; "
+                   "exit 2 means the scan finished without a finding"),
     ToolSpec("sqlmap", "sqlmap",
              lambda t, o, r: ["sqlmap", "-u", parameterized_url(t, "sqlmap"), "--batch",
                               "--level", "1", "--risk", "1", "--smart", "--flush-session"],

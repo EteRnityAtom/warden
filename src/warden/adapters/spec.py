@@ -221,6 +221,13 @@ class ToolSpec:
     # Exit codes the tool documents as "scan finished, findings present". Only
     # codes proven by execution belong here; anything else stays a failure.
     nonzero_ok: frozenset[int] = frozenset()
+    # A tolerated code is still a failure when the tool is complaining about its
+    # own argv: dalfox exits 2 both for "scan finished, nothing found" and for a
+    # rejected flag, so the usage text decides which one this is.
+    usage_error_re: re.Pattern | None = None
+    # The pinned build refuses to start without the shared HTTP meter (it is
+    # patched to require the proxy), so readiness must say so up front.
+    requires_meter: bool = False
     stdin: bool = False
     http: bool = False
     # "requests" tools share the controller's aggregate RPS reservation;
@@ -242,6 +249,10 @@ class ToolSpec:
     # its stdin once so the process can exit; it never feeds targets.
     prompt_reply: str | None = None
     blocked_reason: str = ""
+    # Tools that read their own configuration from $HOME (and so can only see
+    # the files Warden stages in the job workspace) declare it here. Native
+    # execution otherwise keeps the operator's home in place.
+    private_home: bool = False
     option_meta: dict[str, OptionMeta] = field(default_factory=dict)
 
     @property

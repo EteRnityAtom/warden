@@ -142,18 +142,43 @@ def nmap_command(target: str, options: dict, cap: int) -> list[str]:
     return command
 
 
+# amass v4 writes "host (FQDN) --> record --> value" when it is not
+# silenced; only the leading host is a discovery, and a_record's right-hand side
+# is an IP that must not become a host candidate.
+AMASS_RECORD = re.compile(r"^(?P<host>[A-Za-z0-9_.-]+) \([A-Za-z]+\) --> ")
+
+
+def amass_line(line: str) -> ParsedLine | None:
+    from warden.core import valid_dns_name
+
+    text = line.strip()
+    if not text:
+        return None
+    match = AMASS_RECORD.match(text)
+    value = (match["host"] if match else text).rstrip(".").lower()
+    if not value or "*" in value or any(character.isspace() for character in value):
+        return None
+    return ParsedLine(value) if valid_dns_name(value) else None
+
+
 SPECS = (
     # amass passive is the executable's default: its own help says -passive is
     # "Deprecated since passive is the default setting", while -active (zone
     # transfers, certificate grabs) and -brute are opt-in. We never pass either,
     # and -norecursive pins recursion off in case a future default changes.
+    # amass v4 prints its findings as "HOST (FQDN) --> a_record --> IP" and its
+    # -silent flag suppresses that stream entirely (a run then records names in
+    # the database but prints nothing), so -silent is not passed and the parser
+    # reads both this graph format and plain host lines. -timeout bounds the
+    # per-domain collection in minutes: amass defaults to no limit, which
+    # outlives the stall check on a domain with many sources.
     ToolSpec("amass", "amass",
              lambda t, o, r: ["amass", "enum", "-d", bare_host(t, "amass"),
-                              "-norecursive", "-silent"],
-             plain_line,
+                              "-norecursive", "-timeout", "5"],
+             amass_line,
              options=frozenset(),
              notes="passive by the tool's own default; -active/-brute never passed, "
-                   "-norecursive pinned"),
+                   "-norecursive pinned, collection bounded to 5 minutes"),
     ToolSpec("puredns", "puredns",
              puredns_command,
              plain_line,
@@ -205,8 +230,10 @@ SPECS = (
              proxy_flag="-p",
              http=True,
              notes="crawler; crawls only the submitted in-scope URL"),
+    # The maintained hakrawler has no -i/-dr: TLS verification is -insecure and
+    # source display is -s, so -u (unique URLs only) replaces them.
     ToolSpec("hakrawler", "hakrawler",
-             lambda t, o, r: ["hakrawler", "-d", "1", "-t", "1", "-i", "-dr"], url_line,
+             lambda t, o, r: ["hakrawler", "-d", "1", "-t", "1", "-u"], url_line,
              options=frozenset(), stdin=True, http=True, proxy_flag="-proxy",
              notes="depth pinned to 1 so the crawl cannot wander off-scope"),
     # masscan understands socket addresses only: a hostname is resolved once here
