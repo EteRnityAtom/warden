@@ -185,6 +185,9 @@ class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_masscan_dns_runs_off_loop_and_output_is_bound_to_resolution(self):
         controller = Controller(Scope(["example.com"]), True)
+        # A candidate feeds the OSINT crawler, which starts worker tasks and an
+        # HTTP client on this loop; leaving them running outlived the test.
+        self.addAsyncCleanup(controller.close)
         threads = []
 
         def resolve(*args, **kwargs):

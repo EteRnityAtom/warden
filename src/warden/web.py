@@ -152,7 +152,11 @@ class Dashboard:
             await asyncio.gather(*tasks, return_exceptions=True)
         if self.loop.is_running():
             try:
-                self.call(cancel_pending(), 15)
+                # Not call(): its wait_for wrapper is itself a pending task, so
+                # cancel_pending() cancels it, the concurrent future resolves
+                # cancelled and stop() raises on CPython 3.11. Submit the
+                # canceller directly and bound the wait on this side.
+                asyncio.run_coroutine_threadsafe(cancel_pending(), self.loop).result(20)
             finally:
                 children = [child for child in self.sessions.manager._children.values() if child.returncode is None]
                 if children:

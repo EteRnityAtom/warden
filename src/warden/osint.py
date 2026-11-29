@@ -423,7 +423,13 @@ class OsintCrawler:
                     return
                 if not self.queue:
                     try:
-                        await asyncio.wait_for(self.wake.wait(), 30)
+                        # asyncio.timeout, not wait_for: on CPython 3.11 a worker
+                        # cancelled while wait_for() is waiting leaves its inner
+                        # Event.wait() task pending forever, so the loop teardown
+                        # in asyncio.run()/unittest never returns. The timeout
+                        # manager cancels the current task directly.
+                        async with asyncio.timeout(30):
+                            await self.wake.wait()
                     except TimeoutError:
                         pass
                     self.wake.clear()
