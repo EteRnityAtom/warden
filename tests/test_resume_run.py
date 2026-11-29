@@ -105,6 +105,28 @@ def _node_states(loaded):
     return {node["node_id"]: node["state"] for node in loaded["nodes"]}
 
 
+def test_job_budget_is_reported_as_a_limit_not_a_stage_error(tmp_path):
+    async def scenario():
+        scope = Scope(["example.com"])
+        controller = Controller(scope, True, native_mode=True)
+        try:
+            with patch.dict(registry.ADAPTERS, _adapters(tmp_path)):
+                schema_id.cache_clear()
+                run = await controller.run_pipeline({**_spec(), "max_jobs": 1})
+                await controller.runs[run["id"]]["task"]
+                state = controller.runs[run["id"]]
+                assert state["state"] == "partial"
+                assert state["summary"]["capped"] == 1
+                assert "job budget reached" in state["reason"]
+                assert "stage error" not in state["reason"]
+                assert state["nodes"]["probe"]["state"] == "partial"
+                assert "job budget reached" in state["nodes"]["probe"]["reason"]
+        finally:
+            await controller.close()
+
+    asyncio.run(scenario())
+
+
 def test_resume_run_preserves_success_and_reruns_failed_and_blocked(tmp_path):
     async def scenario():
         scope = Scope(["example.com"])

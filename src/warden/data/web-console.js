@@ -2947,7 +2947,8 @@ function renderResumePlan(run, plan) {
   for (const [label, value] of [
     ['Resumable', plan.resumable ? 'yes' : 'no'],
     ['Restarts', plan.launch_count ?? 0],
-    ['Blocked', plan.blocked_count ?? 0]
+    ['Blocked', plan.blocked_count ?? 0],
+    ['Max jobs', plan.max_jobs === 0 || plan.max_jobs == null ? 'unlimited' : plan.max_jobs]
   ]) {
     const box = node('div');
     add(box, node('span', '', label), node('b', '', value));
@@ -2969,9 +2970,22 @@ function renderResumePlan(run, plan) {
       + (missing ? '; ' + missing + ' stage(s) without history' : '') + '.'));
   }
   if (plan.resumable && plan.kind === 'pipeline') {
+    const overBudget = Boolean(plan.max_jobs) && plan.launch_count > plan.max_jobs;
+    root.appendChild(node('p', overBudget ? 'warn tiny section' : 'muted tiny section',
+      overBudget
+        ? 'This plan restarts ' + plan.launch_count + ' input(s) but the job budget allows ' + plan.max_jobs + '; set Max jobs to 0 (unlimited) or the resumed run stops at the same cap.'
+        : 'The job budget applies to the resumed run; 0 means unlimited.'));
+    const budgetField = node('label', 'field section', 'Max jobs for this resume (0 = unlimited)');
+    const budgetInput = document.createElement('input');
+    budgetInput.type = 'number';
+    budgetInput.id = 'resume-max-jobs';
+    budgetInput.min = '0';
+    budgetInput.value = String(plan.max_jobs ?? 0);
+    budgetField.appendChild(budgetInput);
+    root.appendChild(budgetField);
     root.appendChild(action('Resume with fresh budget', () => perform(result => {
       if (result && result.id) go('runs/' + result.id);
-    }, 'resume-run', { run: plan.run_id || run?.id, fresh_budget: true }), { className: 'primary sm section' }));
+    }, 'resume-run', { run: plan.run_id || run?.id, fresh_budget: true, max_jobs: Number(budgetInput.value) || 0 }), { className: 'primary sm section' }));
   }
   if (plan.scope_changed) root.appendChild(node('p', 'bad tiny', 'Scope fingerprint changed since this run was checkpointed.'));
   if (plan.deadline_expired) root.appendChild(node('p', 'warn tiny', 'Original deadline expired; the resume action starts a fresh budget.'));

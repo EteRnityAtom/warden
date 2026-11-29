@@ -126,10 +126,13 @@ def test_resume_plan_read_route_is_read_only_and_forwards_the_run():
     assert handler._api('/api/resume-plan', {'run': ['fixture-run']}) == {}
     assert handler.dashboard.calls == [
         {'cmd': 'resume-plan', 'run': 'fixture-run', 'fresh_budget': False,
-         'retry_failed': False, 'timeout': None}]
+         'retry_failed': False, 'timeout': None, 'max_jobs': None}]
     assert handler._api('/api/resume-plan',
                         {'run': ['fixture-run'], 'timeout': ['300']}) == {}
     assert handler.dashboard.calls[-1]['timeout'] == 300
+    assert handler._api('/api/resume-plan',
+                        {'run': ['fixture-run'], 'max_jobs': ['0']}) == {}
+    assert handler.dashboard.calls[-1]['max_jobs'] == 0
     with pytest.raises(ValueError, match='timeout'):
         handler._api('/api/resume-plan', {'run': ['fixture-run'], 'timeout': ['0']})
     with pytest.raises(ValueError, match='run is required'):
@@ -141,10 +144,14 @@ def test_resume_run_action_forwards_an_explicit_budget():
     payload = _payload('resume-run')
     payload['fresh_budget'] = True
     payload['timeout'] = 300
+    payload['max_jobs'] = 0
     handler._action('resume-run', payload)
     assert handler.dashboard.calls[-1] == {
         'cmd': 'resume-run', 'run': 'fixture-run', 'fresh_budget': True,
-        'timeout': 300}
+        'timeout': 300, 'max_jobs': 0}
+    payload['max_jobs'] = -1
+    with pytest.raises(ValueError, match='max_jobs'):
+        handler._action('resume-run', payload)
 
 
 @pytest.mark.parametrize('path', sorted(web.GET_COMMANDS))

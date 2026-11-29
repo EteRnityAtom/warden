@@ -803,11 +803,13 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                     controller.resume_plan,
                     request["run"], fresh_budget=request.get("fresh_budget", False),
                     retry_failed=request.get("retry_failed", False),
-                    timeout=request.get("timeout"))
+                    timeout=request.get("timeout"),
+                    max_jobs=request.get("max_jobs"))
             elif cmd == "resume-run":
                 result = await controller.resume_run(
                     request["run"], fresh_budget=request.get("fresh_budget", False),
-                    timeout=request.get("timeout"))
+                    timeout=request.get("timeout"),
+                    max_jobs=request.get("max_jobs"))
             elif cmd == "checkpoint-runs":
                 result = controller.checkpoint_runs(limit=request.get("limit", 100))
             elif cmd == "checkpoint-run-delete":

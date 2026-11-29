@@ -119,6 +119,40 @@ def test_resume_drops_retired_job_and_deadline_caps(tmp_path):
         store.close()
 
 
+def test_resume_accepts_a_new_job_budget(tmp_path):
+    store = CheckpointStore(tmp_path / "checkpoints.sqlite", owner_id="planner",
+                            pid=20, clock=lambda: 1000.0)
+    store.open()
+    store.claim_owner()
+    scope = Scope("example.com")
+    store.create_run(
+        run_id="capped", kind="pipeline", target="example.com",
+        spec={"target": "example.com", "max_jobs": 1000, "timeout": 60,
+              "nodes": [{"id": "recon", "tool": "subfinder", "input": "target"}]},
+        scope_sha256=scope_fingerprint(scope),
+        nodes=[{"node_id": "recon", "tool": "subfinder", "target": "example.com",
+                "resume_mode": "restart", "state": "interrupted", "options": {}}])
+    store.add_inputs("capped", "recon", ["a.example.com"])
+    store.mark_run_state("capped", "interrupted")
+    try:
+        stored = build_resume_plan(store, "capped", scope=scope, fresh_budget=True)
+        assert stored["max_jobs"] == 1000
+        assert stored["max_jobs_source"] == "spec"
+        plan = build_resume_plan(store, "capped", scope=scope, fresh_budget=True,
+                                 max_jobs=0)
+        assert plan["max_jobs"] == 0
+        assert plan["max_jobs_source"] == "override"
+        execution = build_resume_execution(store, "capped", scope=scope,
+                                           fresh_budget=True, max_jobs=4000)
+        assert execution["spec"]["max_jobs"] == 4000
+        assert execution["max_jobs"] == 4000
+        with pytest.raises(CheckpointError, match="max_jobs"):
+            build_resume_plan(store, "capped", scope=scope, fresh_budget=True,
+                              max_jobs=-1)
+    finally:
+        store.close()
+
+
 def test_plan_estimates_restart_cost_from_successful_history(tmp_path):
     store, scope = _estimate_store(tmp_path)
     try:

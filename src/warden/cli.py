@@ -424,12 +424,16 @@ def parser():
                       help='plan retries for failed, blocked and killed stages')
     plan.add_argument('--timeout', type=int,
                       help='project the plan with this fresh budget in seconds')
+    plan.add_argument('--max-jobs', type=int,
+                      help='project the plan with this job budget (0 = no limit)')
     resume_run = sub.add_parser('resume-run', help='resume an unfinished pipeline run with a fresh budget')
     resume_run.add_argument('run')
     resume_run.add_argument('--fresh-budget', action='store_true',
                             help='allow resume after the original deadline expired')
     resume_run.add_argument('--timeout', type=int,
                             help='fresh budget in seconds; defaults to the original pipeline timeout')
+    resume_run.add_argument('--max-jobs', type=int,
+                            help='job budget for the resumed run (0 = no limit); defaults to the original cap')
     sub.add_parser('preset-list', help='list saved local pipeline presets')
     for name in ('preset-show', 'preset-save', 'preset-remove', 'preset-preview', 'preset-lint', 'preset-run'):
         entry = sub.add_parser(name, help='manage or explicitly preview/run a named pipeline preset')
@@ -913,10 +917,11 @@ def main():
         data["run"] = args.run
     elif args.cmd == "resume-plan":
         data.update(run=args.run, fresh_budget=args.fresh_budget,
-                    retry_failed=args.retry_failed, timeout=args.timeout)
+                    retry_failed=args.retry_failed, timeout=args.timeout,
+                    max_jobs=args.max_jobs)
     elif args.cmd == "resume-run":
         data.update(run=args.run, fresh_budget=args.fresh_budget,
-                    timeout=args.timeout)
+                    timeout=args.timeout, max_jobs=args.max_jobs)
     elif args.cmd == "wordlists":
         data.update(search=args.search, limit=args.limit)
     elif args.cmd == "notify-enable":

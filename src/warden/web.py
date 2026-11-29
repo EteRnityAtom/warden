@@ -649,7 +649,8 @@ class Handler(BaseHTTPRequestHandler):
             reply = self._fetch({'cmd': 'resume-plan', 'run': run,
                                  'fresh_budget': _bool(query, 'fresh_budget'),
                                  'retry_failed': _bool(query, 'retry_failed'),
-                                 'timeout': _int(query, 'timeout', None, 1, 86400)})
+                                 'timeout': _int(query, 'timeout', None, 1, 86400),
+                                 'max_jobs': _int(query, 'max_jobs', None, 0, 10**9)})
         elif path == '/api/checkpoint-runs':
             reply = self._fetch({'cmd': 'checkpoint-runs',
                                  'limit': _int(query, 'limit', 100, 1, 1000)})
@@ -849,7 +850,8 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "resume-run":
             body = {"cmd": "resume-run", "run": _text_field(payload, "run", limit=64),
                     "fresh_budget": _bool_field(payload, "fresh_budget"),
-                    "timeout": _int_field(payload, "timeout", None, 1, 86400)}
+                    "timeout": _int_field(payload, "timeout", None, 1, 86400),
+                    "max_jobs": _int_field(payload, "max_jobs", None, 0, 10**9)}
             timeout = 120
         elif action == "save":
             body = {"cmd": "save", "path": _text_field(payload, "path", limit=4096),

@@ -139,7 +139,9 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Auto-resume off · explicit confirmation required' in script
     assert 'Fresh budget ' in script and 'fits_budget' in script
     assert 'critical_path_seconds' in script and 'estimate_samples' in script
-    assert "'resume-run', { run: plan.run_id || run?.id, fresh_budget: true }" in script
+    assert "'resume-run', { run: plan.run_id || run?.id, fresh_budget: true, max_jobs: Number(budgetInput.value) || 0 }" in script
+    assert 'Max jobs for this resume (0 = unlimited)' in script
+    assert 'stops at the same cap' in script
     assert 'Checkpoint-only run' in script and 'Checkpointing was not enabled for this run' in script
     assert "selectedLive ? get('/api/run-progress" in script
     assert "liveRun\n      ? get('/api/run-progress" in script

@@ -32,6 +32,15 @@ DEFAULT_MAX_JOBS = 1000
 # job object and checkpoint write alive at once and starved the daemon loop, so
 # launches follow the configured parallel limit instead.
 
+
+class BudgetReached(Exception):
+    """A stage input was not launched because the run's job budget is spent.
+
+    A spent budget is a limit the operator set, not a tool failure: it is
+    counted once on the run and never reported as a stage error.
+    """
+
+
 def stage_width(controller) -> int:
     """Concurrent launches allowed for one stage.
 
@@ -439,7 +448,8 @@ async def start(controller, specification, *, resume=None, resume_of=None):
     run = {"id": identity, "kind": "pipeline", "recipe": spec.get("name", "pipeline"),
            "target": spec["target"], "state": "running", "started": started, "ended": None,
            "params_only": spec["params_only"], "job_ids": [], "max_hosts": spec["max_targets"],
-           "summary": {"submitted": 0, "truncated": 0, "held": 0, "params_only": spec['params_only']},
+           "summary": {"submitted": 0, "truncated": 0, "held": 0, "capped": 0,
+                       "params_only": spec['params_only']},
            "nodes": views}
     if resume_of:
         run["resume_of"] = resume_of
@@ -617,7 +627,7 @@ async def execute(controller, run, spec, *, resume=None):
 
         async def launch(value):
             if spec["max_jobs"] and run["summary"]["submitted"] >= spec["max_jobs"]:
-                raise Rejected("pipeline job budget reached")
+                raise BudgetReached(f"job budget of {spec['max_jobs']} reached")
             run["summary"]["submitted"] += 1
             checkpoint_kwargs = ({}
                 if getattr(controller, 'checkpoints', None) is None else {
@@ -643,10 +653,18 @@ async def execute(controller, run, spec, *, resume=None):
 
         results = await bounded_gather(launch, ordered, stage_width(controller),
                                        return_exceptions=True)
-        errors = [str(result) for result in results if isinstance(result, BaseException)]
+        capped = [result for result in results if isinstance(result, BudgetReached)]
+        errors = [str(result) for result in results
+                  if isinstance(result, BaseException) and not isinstance(result, BudgetReached)]
+        if capped:
+            # A spent budget is one run-level limit, not one failure per input.
+            run["summary"]["capped"] = run["summary"].get("capped", 0) + len(capped)
         if errors:
             stage_failures.extend(errors)
             view.update(state="partial" if view["jobs"] else "failed", reason="; ".join(errors)[:1000])
+        elif capped:
+            view.update(state="partial",
+                        reason=f"job budget reached: {len(capped)} input(s) not launched")
         elif ordered:
             view["state"] = "succeeded"
         job_ids = set(view["jobs"])
@@ -690,7 +708,9 @@ async def execute(controller, run, spec, *, resume=None):
             for node in spec["nodes"]:
                 tasks[node["id"]] = asyncio.create_task(stage(node))
             await asyncio.gather(*tasks.values())
-        run["state"] = "partial" if stage_failures or run["summary"]["truncated"] or run['summary']['held'] else "succeeded"
+        run["state"] = ("partial" if stage_failures or run["summary"]["truncated"]
+                         or run['summary']['held'] or run["summary"].get("capped")
+                         else "succeeded")
         if run["state"] == "partial":
             reasons = []
             if stage_failures:
@@ -704,6 +724,10 @@ async def execute(controller, run, spec, *, resume=None):
                     reasons.append("stage target caps: " + detail)
                 else:
                     reasons.append(f"target limit truncated {run['summary']['truncated']} input(s)")
+            if run["summary"].get("capped"):
+                reasons.append(
+                    f"job budget reached: max_jobs={spec['max_jobs']}, "
+                    f"{run['summary']['capped']} input(s) not launched")
             if run["summary"]["held"]:
                 reasons.append(f"{run['summary']['held']} request(s) held by policy")
             run["reason"] = "; ".join(reasons)[:1000]
