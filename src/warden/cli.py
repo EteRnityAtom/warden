@@ -628,7 +628,8 @@ def main():
             raise SystemExit(f"daemon failed to start: {exc}") from exc
         return
     if args.cmd == "results-sessions":
-        from .environment import data_root
+        # data_root comes from the module-level import: a local one here would
+        # shadow it for the rest of main() (Cython rejects, Python unbinds).
         from .sessions import list_sessions, read_candidates
         from .workspaces import WorkspaceManager
 
