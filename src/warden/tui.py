@@ -480,6 +480,9 @@ class WardenApp(App):
         yield Footer()
 
     async def on_mount(self):
+        # A registry left claiming a daemon a reboot killed is corrected before
+        # the workspace table is drawn, not displayed as if it were running.
+        await self.workspace_manager.reconcile()
         roster = self.query_one("#roster", DataTable)
         for key, title in (("tool", "Tool"), ("category", "Category"), ("state", "State"), ("count", "Last-candidates")):
             roster.add_column(title, key=key)

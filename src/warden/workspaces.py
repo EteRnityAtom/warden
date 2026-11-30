@@ -26,6 +26,8 @@ from .daemon import request
 from .environment import data_root, managed_bin
 
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z')
+# Written into a record whose daemon disappeared without stopping.
+INTERRUPTED = 'interrupted by host restart'
 
 
 class WorkspaceManager:
@@ -308,6 +310,12 @@ class WorkspaceManager:
         if record is None:
             raise Rejected('unknown managed workspace')
         if self._owned(record) is None:
+            # A record that claims a live daemon whose PID is gone has to be
+            # corrected on disk, not only in this reply: registry.json is what
+            # the console, the CLI and the TUI show as the truth.
+            if record.get('state') in ('running', 'starting'):
+                record.update(state='stopped', pid=None, error=INTERRUPTED)
+                await asyncio.to_thread(self._store, record)
             return {'state': 'failed' if record['state'] == 'failed' else 'stopped', 'record': record, 'status': None}
         try:
             async with asyncio.timeout(1):
@@ -318,6 +326,45 @@ class WorkspaceManager:
         except (OSError, ConnectionError, TimeoutError):
             pass
         return {'state': record.get('state', 'unavailable'), 'record': record, 'status': None}
+
+    async def reconcile(self) -> list[str]:
+        """Rewrite records whose daemon is gone instead of reporting them live.
+
+        A host restart leaves registry.json claiming ``running`` with a PID that
+        no longer exists. The old status view computed that only on the fly, so
+        after every reboot and crash the registry kept lying. Correct it once,
+        on disk, and report which workspaces were interrupted.
+        """
+        records = await asyncio.to_thread(self.records)
+        corrected = []
+        for name, record in records.items():
+            if record.get('state') not in ('running', 'starting') or self._owned(record) is not None:
+                continue
+            record.update(state='stopped', pid=None, error=INTERRUPTED)
+            await asyncio.to_thread(self._store, record)
+            corrected.append(name)
+        return corrected
+
+    async def restore(self, startup_timeout: float = 600) -> list[dict]:
+        """Start the workspaces a host restart interrupted.
+
+        Used at boot by scripts/warden-workspaces.service and by the operator
+        through ``warden workspaces restore``. start() re-reads and re-hashes the
+        scope file, so a scope edited while Warden was down is a refusal rather
+        than a silently widened engagement.
+        """
+        await self.reconcile()
+        records = await asyncio.to_thread(self.records)
+        results = []
+        for name, record in records.items():
+            if record.get('error') != INTERRUPTED:
+                continue
+            try:
+                restarted = await self.start(name, startup_timeout)
+                results.append({'name': name, 'state': 'running', 'pid': restarted.get('pid')})
+            except Rejected as exc:
+                results.append({'name': name, 'state': 'failed', 'error': str(exc)[:300]})
+        return results
 
     async def stop(self, name, *, discard: bool = False, save_path: str | None = None, expected_identity=None):
         details = await self.status(name)

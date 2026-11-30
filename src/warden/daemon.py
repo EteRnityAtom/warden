@@ -88,6 +88,33 @@ def _read_resume_marker(candidate_path: Path) -> dict | None:
     return data if data["archive"].strip() else None
 
 
+CANDIDATE_ROTATION_SUFFIXES = ("", "-wal", "-shm")
+
+
+def _rotate_candidates(candidate_path: Path) -> Path | None:
+    """Rename the last session's candidate log aside instead of deleting it.
+
+    The log and its WAL companions move together, so the rotated file still
+    opens with the commits that were only in the WAL. The previous rotation is
+    replaced, which bounds the cost at one extra copy of the largest log.
+    """
+    previous = candidate_path.with_name(candidate_path.name + ".previous")
+    for suffix in CANDIDATE_ROTATION_SUFFIXES:
+        try:
+            Path(str(previous) + suffix).unlink()
+        except FileNotFoundError:
+            pass
+    kept = False
+    for suffix in CANDIDATE_ROTATION_SUFFIXES:
+        source = Path(str(candidate_path) + suffix)
+        try:
+            os.replace(source, Path(str(previous) + suffix))
+        except FileNotFoundError:
+            continue
+        kept = kept or suffix == ""
+    return previous if kept else None
+
+
 def _write_resume_marker(candidate_path: Path, archive_path: str) -> None:
     path = _resume_marker(candidate_path)
     tmp = path.with_name(path.name + ".tmp")
@@ -177,7 +204,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 *, native_mode=False, enforce_scope=True, meter_http=False,
                 results_db: Path | None = None, checkpoints: Path | None = None,
                 max_output_lines: int | None = None, resume_import: bool = True,
-                auto_prune_dead: bool = False):
+                reset_candidates: bool = False, auto_prune_dead: bool = False):
     os.umask(0o077)
     problem = socket_path_problem(socket)
     if problem:
@@ -211,12 +238,17 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           or (Path(socket).parent / "candidates.sqlite")).expanduser()
     candidate_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A daemon start is a new live session unless a session import asked for
-    # its candidate log to survive restarts.
+    # its candidate log to survive restarts. A new session rotates the last
+    # log aside rather than deleting it: restarting Warden must not destroy the
+    # candidates the previous run collected. Only --reset-candidates deletes.
     resume = _read_resume_marker(candidate_path) if resume_import else None
     resume_state = {"active": resume is not None}
     if resume is None:
-        for suffix in ("", "-wal", "-shm"):
-            Path(str(candidate_path) + suffix).unlink(missing_ok=True)
+        if reset_candidates:
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(candidate_path) + suffix).unlink(missing_ok=True)
+        else:
+            _rotate_candidates(candidate_path)
         _resume_marker(candidate_path).unlink(missing_ok=True)
     candidate_store = CandidateStore(candidate_path)
     controller = Controller(scope, authorized, parallel, rate, host_parallel, max_candidates,

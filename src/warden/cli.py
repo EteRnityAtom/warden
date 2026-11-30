@@ -125,6 +125,8 @@ def parser():
     d.add_argument('--no-checkpoints', action='store_true', help='disable durable resume checkpointing')
     d.add_argument('--fresh', action='store_true',
                    help='start an empty live session instead of resuming the last imported one')
+    d.add_argument('--reset-candidates', action='store_true',
+                   help='delete the previous session candidate log instead of rotating it aside')
     r = sub.add_parser("run")
     r.add_argument("tool", choices=sorted(TOOLS))
     r.add_argument("target")
@@ -317,6 +319,9 @@ def parser():
     scope_import.add_argument("--output", type=Path, required=True)
     sub.add_parser("health")
     sub.add_parser("recipes")
+    workspaces = sub.add_parser("workspaces", help="list, reconcile or restore managed workspace daemons")
+    workspaces.add_argument("action", nargs="?", default="list", choices=("list", "reconcile", "restore"))
+    workspaces.add_argument("--startup-timeout", type=float, default=600)
     smoke = sub.add_parser("smoke")
     smoke.add_argument("tool")
     smoke.add_argument("target")
@@ -612,9 +617,30 @@ def main():
                               native_mode=True, enforce_scope=args.enforce_scope, meter_http=args.meter_http,
                               results_db=results_db, checkpoints=checkpoints,
                               max_output_lines=args.max_output_lines, resume_import=not args.fresh,
-                              auto_prune_dead=True))
+                              reset_candidates=args.reset_candidates, auto_prune_dead=True))
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
+        return
+    if args.cmd == "workspaces":
+        from .workspaces import WorkspaceManager
+
+        manager = WorkspaceManager()
+
+        async def scenario():
+            if args.action == "restore":
+                return {"restored": await manager.restore(args.startup_timeout)}
+            if args.action == "reconcile":
+                return {"reconciled": await manager.reconcile()}
+            await manager.reconcile()
+            rows = []
+            for name in manager.records():
+                details = await manager.status(name)
+                record = details["record"]
+                rows.append({"name": name, "state": details["state"], "pid": record.get("pid"),
+                             "error": record.get("error", "")})
+            return {"workspaces": rows}
+
+        print(json.dumps(asyncio.run(scenario()), indent=2))
         return
     if args.cmd == "doctor":
         from .doctor import doctor

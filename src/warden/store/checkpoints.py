@@ -300,6 +300,10 @@ class CheckpointStore:
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA journal_mode=WAL")
+            # A daemon killed hard leaves its WAL behind (the interrupted host
+            # left a 30 MB one). Fold it into the main file at open so the next
+            # process starts from a settled database instead of growing it.
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA busy_timeout=5000")

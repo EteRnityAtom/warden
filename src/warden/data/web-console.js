@@ -658,7 +658,9 @@ async function loadWorkspaces() {
     for (const profile of state.workspaces) {
       const option = document.createElement('option');
       option.value = profile.name;
-      option.textContent = profile.name + ' · ' + (profile.state || 'unknown');
+      const retained = profile.retained || {};
+      const keepsData = Boolean(retained.candidate_bytes || retained.results_archives);
+      option.textContent = profile.name + ' · ' + (profile.state || 'unknown') + (keepsData ? ' · data retained' : '');
       select.appendChild(option);
     }
     if (!select.options.length) {

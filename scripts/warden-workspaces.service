@@ -1,0 +1,34 @@
+# Restore Warden's managed workspace daemons after a host restart.
+#
+# Workspace daemons are children of the console, not services, so a reboot
+# leaves registry.json claiming "running" with a PID that is gone. This unit
+# reconciles that registry and starts the workspaces it marks as interrupted
+# (warden workspaces restore).
+#
+# Replace "warden-operator" below with the account that owns the Warden data
+# root. Running as root is wrong here: the registry, sockets and logs must stay
+# owned by that operator, and restore refuses a registry it does not own.
+#
+# WSL2 needs systemd enabled first:
+#   printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf   # then: wsl --shutdown
+#
+# Install:
+#   sudo cp scripts/warden-workspaces.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now warden-workspaces.service
+
+[Unit]
+Description=Restore Warden managed workspaces
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=warden-operator
+Environment=XDG_DATA_HOME=/home/warden-operator/.local/share
+ExecStart=/home/warden-operator/.local/share/warden/venv/bin/warden workspaces restore
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target

@@ -9,6 +9,29 @@ from .tui_profiles import hide_profile, load_profiles
 from .workspaces import WorkspaceManager
 
 
+def retained_data(record) -> dict:
+    """Evidence a stopped workspace still holds, so its row is not rendered empty.
+
+    Every table in the console is fetched over the daemon socket. With no
+    socket there is nothing to fetch, and a workspace with a 38 MB candidate
+    log on disk looked wiped; this reports what the files actually hold.
+    """
+    def size(path: Path) -> int:
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    run = Path(record['socket']).parent
+    candidates = [Path(str(run / 'candidates.sqlite') + suffix)
+                  for suffix in ('', '-wal', '-shm', '.previous', '.previous-wal', '.previous-shm')]
+    results = Path(record['data']) / 'warden' / 'results'
+    archives = sorted(results.glob('warden-*.sqlite')) if results.is_dir() else []
+    return {'candidate_bytes': sum(size(path) for path in candidates),
+            'results_archives': len(archives),
+            'results_bytes': sum(size(path) for path in archives)}
+
+
 class WebSessions:
     def __init__(self, current, *, manager=None, profiles=None):
         self.manager = manager if manager is not None else WorkspaceManager()
@@ -24,6 +47,9 @@ class WebSessions:
         return next((key for key, record in self.manager.records().items() if Path(record['socket']) == socket), None)
 
     async def view(self, current):
+        # Correct a registry left claiming a daemon a reboot killed before any
+        # row is built from it.
+        await self.manager.reconcile()
         records = await asyncio.to_thread(self.manager.records)
         for name, record in records.items():
             socket = Path(record['socket'])
@@ -49,6 +75,8 @@ class WebSessions:
                 except (OSError, ValueError, ConnectionError, TimeoutError):
                     if managed:
                         result['state'] = 'stopped' if self.manager._owned(records[managed]) is None else 'unavailable'
+                        if result['state'] == 'stopped':
+                            result['retained'] = retained_data(records[managed])
             return result
 
         return await asyncio.gather(*(row(name, socket) for name, socket in list(self.profiles.items())))
