@@ -7,6 +7,7 @@ only declared runtime dependencies and verifies their CLI contracts afterward.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import shutil
@@ -68,6 +69,49 @@ HELP_FLAGS = {**FLAGS, "notify": {"-pc", "-rl", "-silent"},
               "bbot": {"-t", "-f", "-rf", "--no-deps", "--json", "-y",
                        "--strict-scope", "-c"}}
 
+# The scan modules BBOT 2.7.1 loads for the reviewed passive launch
+# (``-f subdomain-enum -rf passive``). Pinned with the launcher because the
+# launcher's own checks lie about a half-built venv: ``--help`` and
+# ``--version`` pass while a module's import fails (an interrupted pipx
+# install left ``crt_db`` without ``asyncpg``), which then kills the scan at
+# startup. Importing this exact set in BBOT's own interpreter is fast, offline
+# and fails where the launch failed. Re-derive it if the pinned version moves.
+BBOT_PASSIVE_MODULES = (
+    "anubisdb", "asn", "azure_realm", "azure_tenant", "bevigil", "bufferoverrun",
+    "builtwith", "c99", "censys", "certspotter", "chaos", "crt", "crt_db",
+    "digitorus", "dnsbimi", "dnscaa", "dnsdumpster", "dnstlsrpt", "fullhunt",
+    "github_codesearch", "github_org", "hackertarget", "hunterio", "ipneighbor",
+    "leakix", "myssl", "otx", "passivetotal", "postman", "postman_download",
+    "rapiddns", "securitytrails", "shodan_dns", "shodan_idb", "sitedossier",
+    "social", "subdomaincenter", "subdomainradar", "trickest", "urlscan",
+    "virustotal", "wayback", "zoomeye",
+)
+
+# Run with BBOT's interpreter: ``</path/venv/python> -c BBOT_IMPORT_CHECK <module>...``
+# Modules live in nested packages (``bbot/modules/report/asn.py``), so the file
+# is located first and imported by its real dotted path.
+BBOT_IMPORT_CHECK = """
+import importlib, json, pathlib, sys, bbot
+root = pathlib.Path(bbot.__file__).parent / "modules"
+index = {}
+for path in root.rglob("*.py"):
+    if path.name.startswith("_"):
+        continue
+    relative = path.relative_to(root).with_suffix("")
+    index.setdefault(relative.name, []).append("bbot.modules." + ".".join(relative.parts))
+failed = []
+for name in sys.argv[1:]:
+    targets = index.get(name)
+    if not targets:
+        failed.append([name, "LookupError", "no module file under bbot/modules"])
+        continue
+    try:
+        importlib.import_module(targets[0])
+    except Exception as exc:
+        failed.append([name, type(exc).__name__, str(exc)[:160]])
+print(json.dumps(failed))
+"""
+
 
 def _wordlists_ready() -> bool:
     return Path("/usr/share/seclists/Discovery/Web-Content/common.txt").is_file()
@@ -128,6 +172,59 @@ def _go_compatible() -> bool:
                 (int(match[1]), int(match[2])) >= (1, 21))
 
 
+def _bbot_interpreter(binary: str) -> str | None:
+    """The interpreter BBOT's console script actually runs, from its shebang."""
+    try:
+        with open(binary, "rb") as stream:
+            first = stream.readline(512).decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    if not first.startswith("#!"):
+        return None
+    parts = first[2:].split()
+    interpreter = parts[0] if parts else ""
+    return interpreter if interpreter and os.access(interpreter, os.X_OK) else None
+
+
+def _bbot_modules_ready(binary: str) -> tuple[bool | None, str]:
+    """Import the reviewed passive modules in BBOT's interpreter.
+
+    ``None`` means the launcher exposed no interpreter to check against, so the
+    probe keeps its older, weaker answer instead of inventing a failure.
+    """
+    interpreter = _bbot_interpreter(binary)
+    if interpreter is None:
+        return None, ""
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        result = subprocess.run([interpreter, "-c", BBOT_IMPORT_CHECK, *BBOT_PASSIVE_MODULES],
+                                capture_output=True, text=True, timeout=120, check=False,
+                                env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "the reviewed passive modules could not be imported in BBOT's interpreter"
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    try:
+        failed = json.loads(lines[-1]) if lines else []
+    except ValueError:
+        failed = None
+    if not isinstance(failed, list) or (result.returncode != 0 and not failed):
+        tail = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        detail = f": {tail[-1][:160]}" if tail else ""
+        return False, "BBOT's interpreter did not report on the reviewed passive modules" + detail
+    if failed:
+        name, kind, message = (list(failed[0]) + ["", "", ""])[:3]
+        more = f" (and {len(failed) - 1} more)" if len(failed) > 1 else ""
+        # The pipx venv has no pip (uv builds it), so BBOT's own --install-all-deps
+        # cannot repair itself; only BBOT's interpreter is a usable installer.
+        missing = re.match(r"No module named '([^'.]+)", str(message))
+        hint = (f"; install '{missing.group(1)}' into that venv with "
+                f"'uv pip install --python {interpreter} {missing.group(1)}'"
+                if kind == "ModuleNotFoundError" and missing else "")
+        return False, (f"{name} cannot be imported: {kind}: {message}{more}{hint}")
+    return True, ""
+
+
 def _probe(spec: InstallSpec) -> dict:
     binary = shutil.which(spec.built_name or spec.name)
     if not binary:
@@ -144,6 +241,11 @@ def _probe(spec: InstallSpec) -> dict:
                                   version.stdout + version.stderr) is not None)
             except (OSError, subprocess.TimeoutExpired):
                 good = False
+        if spec.name == "bbot" and good:
+            intact, detail = _bbot_modules_ready(binary)
+            if intact is False:
+                return {"state": "incompatible", "path": binary, "help": checked,
+                        "detail": detail}
         return {"state": "ready" if good else "incompatible", "path": binary,
                 "help": checked}
     try:
