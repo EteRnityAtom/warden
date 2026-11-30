@@ -59,30 +59,30 @@ class BootstrapTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(result["tools"]["subfinder"]["state"], "failed")
 
-    def test_local_go_rebuild_refuses_a_tree_without_the_fix_marker(self):
+    def test_deep_crawler_builds_from_its_published_pinned_repository(self):
         spec = next(item for item in EXTENDED_REQUIRED if item.name == "deep-crawler")
+        # A downloaded Warden must be able to install the crawler, so setup may
+        # not depend on a checkout on this machine.
+        self.assertEqual(spec.method, "go")
+        self.assertEqual(spec.source,
+                         "github.com/EteRnityAtom/deep_crawler@v0.1.0")
+        self.assertEqual(spec.built_name, "deep_crawler")
+
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            tree = root / "deep-crawler-go"
-            tree.mkdir()
-            (tree / "go.mod").write_text("module deepcrawler\n", encoding="utf-8")
-            bin_dir = root / "bin"
+            bin_dir = Path(directory) / "bin"
             bin_dir.mkdir()
 
             def fake_go(argv, **kwargs):
-                (bin_dir / (spec.built_name or spec.name)).write_text("", encoding="utf-8")
-                fake_go.seen = kwargs
+                (bin_dir / "deep_crawler").write_text("", encoding="utf-8")
+                fake_go.seen = (argv, kwargs)
 
-            with (patch.dict("os.environ", {"WARDEN_DEEP_CRAWLER": str(tree)}),
-                  patch("warden.bootstrap.managed_bin", return_value=bin_dir),
-                  patch("warden.bootstrap._command", side_effect=fake_go) as command):
-                with self.assertRaises(Rejected):
-                    _install_one(spec)
-                command.assert_not_called()
-                (tree / "WARDEN_FIXES").write_text("reviewed\n", encoding="utf-8")
+            with (patch("warden.bootstrap.managed_bin", return_value=bin_dir),
+                  patch("warden.bootstrap._command", side_effect=fake_go)):
                 _install_one(spec)
-            command.assert_called_once()
-            self.assertEqual(fake_go.seen.get("cwd"), tree)
+
+        argv, kwargs = fake_go.seen
+        self.assertEqual(argv, ["go", "install", spec.source])
+        self.assertEqual(kwargs["env"]["GOBIN"], str(bin_dir))
 
     def test_probe_requires_expected_help_flags(self):
         spec = MVP_REQUIRED[0]

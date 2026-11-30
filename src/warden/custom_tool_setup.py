@@ -201,7 +201,7 @@ def handle_cli(args):
                           'installed': args.name in report['installed'],
                           'install_enabled': report['install_enabled'],
                           'notes': report['notes']}, indent=2))
-        if row.get('state') != 'ready':
+        if row.get('state') not in {'ready', 'installed'}:
             raise SystemExit(1)
         return
     if command == 'tool-add':

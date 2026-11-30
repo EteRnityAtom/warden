@@ -57,6 +57,12 @@ creates a venv under `~/.local/share/warden`, installs this checkout and runs
 was attempted and failed makes the installer exit non-zero. Run every command
 through `bash warden.sh <command>`.
 
+Every tool `warden setup` builds comes from a pinned public source, so a fresh
+install needs nothing from a local checkout. That includes Warden's own
+[deep_crawler](https://github.com/EteRnityAtom/deep_crawler) repository, which
+setup compiles as `deep_crawler` for the `deep-crawler` adapter. To repair a
+single tool without rerunning the whole setup, use `warden tool-install <tool>`.
+
 **Or install a prebuilt wheel.** Every [release](https://github.com/EteRnityAtom/warden/releases)
 carries one wheel per interpreter, `cp311` through `cp314` for Python 3.11, 3.12,
 3.13 and 3.14, each holding compiled extensions instead of the `.py` sources. They are built for

@@ -42,6 +42,25 @@ def test_builtin_tool_install_reaches_the_declared_source(monkeypatch, capsys):
     assert report["installed"] is True
 
 
+def test_a_fresh_install_succeeds(monkeypatch, capsys):
+    def fake_ensure_tools(names, install_enabled=True, progress=None):
+        return {
+            "tools": {"amass": {"state": "installed", "method": "go", "path": "/managed/amass"}},
+            "installed": ["amass"],
+            "install_enabled": True,
+            "notes": [],
+        }
+
+    adapter = registry.get("amass")
+    monkeypatch.setattr(install, "ensure_tools", fake_ensure_tools)
+    monkeypatch.setattr(registry, "get", lambda name: adapter)
+
+    custom_tool_setup.handle_cli(_args("amass"))  # must not exit nonzero
+
+    report = json.loads(capsys.readouterr().out)
+    assert report["state"] == "installed"
+
+
 def test_uninstalled_builtin_exits_nonzero(monkeypatch, capsys):
     def fake_ensure_tools(names, install_enabled=True, progress=None):
         return {

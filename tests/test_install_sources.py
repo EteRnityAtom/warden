@@ -88,9 +88,17 @@ def test_probe_rejects_the_placeholder_graphw00f(tmp_path):
 
 
 def test_manual_sources_explain_the_step_and_mark_design_refusals():
-    assert "deep-crawler" in install.MANUAL_SOURCES
     assert "smuggler" in install.MANUAL_SOURCES
     assert install.BY_DESIGN["smuggler"]
+
+
+def test_deep_crawler_comes_from_its_published_pinned_repository():
+    # It used to be a manual step, which made a downloaded Warden unable to
+    # install the crawler at all.
+    assert "deep-crawler" not in install.MANUAL_SOURCES
+    plan = install._source_plan("deep-crawler", "deep_crawler", {})
+    assert plan["method"] == "go"
+    assert plan["source"] == "github.com/EteRnityAtom/deep_crawler@v0.1.0"
 
 
 def _controller():

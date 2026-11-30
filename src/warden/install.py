@@ -55,6 +55,9 @@ GO_MODULES: dict[str, str] = {
     "kr": "github.com/assetnote/kiterunner/cmd/kiterunner@v1.0.2",
     "trickest": "github.com/trickest/trickest-cli@v1.9.4",
     "subzy": "github.com/PentestPad/subzy@v1.2.1",
+    # Published from the reviewed tree, so a Warden install can build the crawler
+    # without a local checkout. Pinned; raise only with a review of the new tag.
+    "deep-crawler": "github.com/EteRnityAtom/deep_crawler@v0.1.0",
     "puredns": "github.com/d3mondev/puredns/v2@v2.1.1",
     # Resolved and installed 2026-11-11 (go version -m of the built binary). cero
     # scrapes TLS-certificate SANs; kxss is a pipeline reflected-parameter checker.
@@ -88,8 +91,6 @@ RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186f
 # (a repo clone, a licence, a credential). Reported with the step to take,
 # never silently guessed.
 MANUAL_SOURCES: dict[str, str] = {
-    "deep-crawler": "clone the author's crawler to ~/deep-crawler-go (or set "
-                    "WARDEN_DEEP_CRAWLER to that tree); Warden does not redistribute it",
     "smuggler": "pipx install smuggler; Warden keeps it unlaunchable until malformed "
                 "HTTP can be metered and scope-gated",
 }
@@ -358,7 +359,12 @@ def _pipx_install(module: str) -> None:
     env = os.environ.copy()
     env["PIPX_HOME"] = str(engine.data_root() / "pipx")
     env["PIPX_BIN_DIR"] = str(managed_bin())
+    # uv refuses to create a venv where an interrupted install left one, so a
+    # forced install clears it instead of failing with "already exists".
+    env["UV_VENV_CLEAR"] = "1"
     engine._command(["pipx", "install", "--force", module], env=env, timeout=1800)
+    if module.startswith("bbot=="):
+        engine.ensure_bbot_dependencies()
 
 
 def _cargo_install(name: str, source: str) -> None:

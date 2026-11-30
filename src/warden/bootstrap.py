@@ -59,10 +59,11 @@ EXTENDED_REQUIRED = MVP_REQUIRED + (
     # Kali packages the reviewed 1.4 release under the lowercase binary name the
     # adapter resolves first.
     InstallSpec("sstimap", "apt", "sstimap"),
-    # This is the user's reviewed local Go crawler, not a public module. Setup
-    # builds it from the documented source tree when present and reports an
-    # actionable failure otherwise.
-    InstallSpec("deep-crawler", "local-go", "~/deep-crawler-go", "deep_crawler"),
+    # Published from the reviewed tree so a Warden download can build it without
+    # a local checkout. The tag is pinned for the same reason as every other
+    # module here; raise it only together with a review of the new tag.
+    InstallSpec("deep-crawler", "go", "github.com/EteRnityAtom/deep_crawler@v0.1.0",
+                "deep_crawler"),
 )
 
 HELP_FLAGS = {**FLAGS, "notify": {"-pc", "-rl", "-silent"},
@@ -225,6 +226,50 @@ def _bbot_modules_ready(binary: str) -> tuple[bool | None, str]:
     return True, ""
 
 
+def _uv_binary() -> str | None:
+    """uv installs into a pipx venv that has no pip of its own."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    for candidate in (Path.home() / ".local" / "bin" / "uv", Path("/usr/local/bin/uv"),
+                      Path("/usr/bin/uv")):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def ensure_bbot_dependencies(progress=None) -> None:
+    """Install the module dependencies a pipx-installed BBOT cannot fetch itself.
+
+    BBOT keeps its scan modules' pip requirements outside the wheel metadata
+    (``crt_db`` needs ``asyncpg``), installs them lazily at scan time, and the
+    uv-built pipx venv has no ``pip`` for its own ``--install-all-deps``. Warden
+    launches with ``--no-deps``, so setup has to place them up front; otherwise a
+    fresh or interrupted install sits there looking ready and dies on launch.
+    """
+    binary = shutil.which("bbot") or str(managed_bin() / "bbot")
+    for _ in range(5):
+        intact, detail = _bbot_modules_ready(binary)
+        if intact is not False:
+            return
+        missing = re.search(r"No module named '([^'.]+)", detail)
+        interpreter = _bbot_interpreter(binary)
+        if missing is None or interpreter is None:
+            raise Rejected(detail)
+        uv = _uv_binary()
+        if uv is None:
+            raise Rejected(detail + "; uv is missing, so the module dependency cannot be installed")
+        package = missing.group(1)
+        if progress:
+            progress(f"Installing BBOT module dependency: {package}")
+        env = os.environ.copy()
+        env["UV_VENV_CLEAR"] = "0"
+        _command([uv, "pip", "install", "--python", interpreter, package], env=env, timeout=900)
+    intact, detail = _bbot_modules_ready(binary)
+    if intact is False:
+        raise Rejected(detail)
+
+
 def _probe(spec: InstallSpec) -> dict:
     binary = shutil.which(spec.built_name or spec.name)
     if not binary:
@@ -307,30 +352,12 @@ def _install_one(spec: InstallSpec) -> None:
         env = os.environ.copy()
         env["PIPX_HOME"] = str(data_root() / "pipx")
         env["PIPX_BIN_DIR"] = str(managed_bin())
+        # A venv left behind by an interrupted install makes uv refuse to create
+        # another one, so --force has to clear it instead of failing.
+        env["UV_VENV_CLEAR"] = "1"
         _command(["pipx", "install", "--force", spec.source], env=env)
-    elif spec.method == "local-go":
-        configured = os.environ.get("WARDEN_DEEP_CRAWLER", "").strip()
-        # Prefer the operator-writable per-user tree over the root-owned
-        # original, so a setup rebuild keeps any local fixes instead of
-        # silently replacing them with the pristine source.
-        candidates = ([Path(configured).expanduser()] if configured else []) + [
-            Path.home() / "deep-crawler-go", Path(spec.source).expanduser()]
-        source = next((path for path in candidates if (path / "go.mod").is_file()), None)
-        if source is None:
-            raise Rejected("deep-crawler source not found; clone deep-crawler-go to "
-                           "~/deep-crawler-go, or set "
-                           "WARDEN_DEEP_CRAWLER")
-        if not (source / "WARDEN_FIXES").is_file():
-            raise Rejected(f"deep-crawler source at {source} is the pristine vendor tree; "
-                           "it would silently revert the reviewed fixes. Build from "
-                           "~/deep-crawler-go or set WARDEN_DEEP_CRAWLER to that tree.")
-        env = os.environ.copy()
-        env["GOBIN"] = str(managed_bin())
-        env["GOTOOLCHAIN"] = "auto"
-        destination = managed_bin() / (spec.built_name or spec.name)
-        _command(["go", "build", "-trimpath", "-buildvcs=false", "-o",
-                  str(destination), "."], env=env, cwd=source)
-        destination.chmod(0o700)
+        if spec.name == "bbot":
+            ensure_bbot_dependencies()
     else:
         raise Rejected(f"unknown setup method for {spec.name}")
 
@@ -350,7 +377,7 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Rejected("another Warden setup is already running") from exc
-        go_needed = any(spec.method in {"go", "local-go"} and _probe(spec)["state"] != "ready"
+        go_needed = any(spec.method == "go" and _probe(spec)["state"] != "ready"
                         for spec in specs)
         pipx_needed = any(spec.method == "pipx" and _probe(spec)["state"] != "ready"
                           for spec in specs)

@@ -1,4 +1,4 @@
-"""Adapter for the local Go deep crawler at ``~/deep-crawler-go``.
+"""Adapter for the Go deep crawler published at github.com/EteRnityAtom/deep_crawler.
 
 The crawler writes its findings to timestamped files instead of URL lines on
 stdout.  A small bridge (``warden.deep_crawler_bridge``) owns that artifact
