@@ -94,6 +94,31 @@ def nuclei_templates_dir() -> Path:
     return data_root() / "templates" / "nuclei"
 
 
+# The pinned checkout holds ~14.5k templates. At the default request meter that
+# is ~5.5 hours of traffic, longer than any job timeout, so a run without an
+# explicit selection uses this curated, high-signal subset (about 1.25k HTTP
+# templates, ~30 minutes at 1 req/s). CVE, technology and OSINT sets are opened
+# deliberately with --templates or --severity/--tags instead of by default.
+NUCLEI_DEFAULT_TEMPLATE_DIRS = (
+    "http/takeovers",
+    "http/exposures",
+    "http/default-logins",
+    "http/iot",
+    "http/miscellaneous",
+)
+
+
+def nuclei_default_templates(root: Path | None = None) -> str:
+    """Comma-separated curated selection inside a provisioned checkout.
+
+    Empty when none of the curated directories exist, so the caller can fall
+    back to the whole checkout or report the actionable setup error.
+    """
+    base = nuclei_templates_dir() if root is None else Path(root)
+    return ",".join(str(base / name) for name in NUCLEI_DEFAULT_TEMPLATE_DIRS
+                    if (base / name).is_dir())
+
+
 def installed_binary(name: str) -> str | None:
     """Locate a managed tool even when setup has not exported its bin dir yet."""
     found = shutil.which(name)

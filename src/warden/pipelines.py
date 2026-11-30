@@ -106,6 +106,29 @@ def bounded_job_options(options: dict, deadline_at: float | None) -> dict:
     return capped
 
 
+def crawlable_urls(probes) -> set[str]:
+    """Probe URLs that answered 2xx/3xx and are worth crawling.
+
+    A wildcard DNS record or a CDN error page can answer a name that has no
+    real site. httpx reports that as a live 403/404, and the crawl stage used
+    to spend a slot on it for no endpoints. A 4xx/5xx root is still scanned by
+    other stages (Nuclei findings often live there); it is just not crawled.
+    """
+    accepted = set()
+    for job in probes:
+        statuses = getattr(job, "observed_status", None)
+        if not isinstance(statuses, dict):
+            statuses = {}
+        for url in getattr(job, "observed", ()):
+            code = statuses.get(url)
+            # An unknown status is not evidence of a dead host: a custom
+            # adapter or a hash-only probe emits URLs without one, and those
+            # are crawled exactly as before. Only a known 4xx/5xx is skipped.
+            if code is None or (isinstance(code, int) and 200 <= code < 400):
+                accepted.add(url)
+    return accepted
+
+
 def target_priority(value: str, seed: str):
     """Rank discovered inputs for bounded stages without network lookups.
 

@@ -530,6 +530,20 @@ def positive_int(value, name: str, ceiling: int) -> int:
     return value
 
 
+def rate_int(value, ceiling: int, name: str = "rate") -> int:
+    """A request rate inside the daemon's declared ceiling.
+
+    The ceiling is a startup setting (``--rate-cap``), so an over-cap value can
+    never be admitted by the scheduler. Say how to raise it instead of only
+    repeating the range the operator already exceeded.
+    """
+    if type(value) is not int or not 1 <= value <= ceiling:
+        raise Rejected(
+            f"{name} must be an integer from 1 to {ceiling}; this daemon's "
+            f"declared ceiling is {ceiling} (start it with --rate-cap N to allow more)")
+    return value
+
+
 def limit_int(value, name: str, ceiling: int) -> int:
     """Non-negative integer; 0 means no limit."""
     if type(value) is not int or not 0 <= value <= ceiling:
@@ -753,7 +767,7 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     fixed_slot = tool in {"assetfinder", "gau", "waybackurls", "whatweb"}
     default_threads = 4 if tool == "gau" else (1 if fixed_slot else 5)
     threads = positive_int(opts.get("threads", default_threads), "threads", 100)
-    rate = positive_int(opts.get("rate", 1 if fixed_slot else min(5, rate_cap)), "rate", rate_cap)
+    rate = rate_int(opts.get("rate", 1 if fixed_slot else min(5, rate_cap)), rate_cap)
     proxy = validated_proxy(opts.get("proxy")) if "proxy" in TOOL_OPTIONS[tool] else None
     host = host_of(target)
     if "://" in target:
@@ -885,13 +899,19 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         templates = opts.get("templates")
         if templates is None or templates == "":
             # Setup provisions a pinned local set; an explicit path still wins
-            # and is never replaced by the default.
-            from .environment import nuclei_templates_dir
+            # and is never replaced by the default. A whole-checkout default
+            # (14.5k templates) cannot finish inside a job timeout, so the
+            # default is the curated subset; the full tree is still available
+            # by passing it explicitly.
+            from .environment import nuclei_default_templates, nuclei_templates_dir
 
             provisioned = nuclei_templates_dir()
-            if (provisioned / "http").is_dir():
+            templates = nuclei_default_templates(provisioned)
+            if not templates and (provisioned / "http").is_dir():
                 templates = str(provisioned)
-        if not isinstance(templates, str) or not Path(templates).exists():
+        selections = templates.split(",") if isinstance(templates, str) else []
+        if not selections or any(not item.strip() or not Path(item).exists()
+                                 for item in selections):
             raise Rejected("nuclei requires an existing, reviewed local template file or "
                            "directory; run 'warden setup' to install the pinned set or "
                            "pass --templates PATH")
@@ -941,6 +961,9 @@ class Job:
     tool_workspace: object | None = field(default=None, repr=False)
     local_document: object | None = field(default=None, repr=False)
     staged_templates: str | None = field(default=None, repr=False)
+    # HTTP status per observed URL, so a crawl stage only spends a slot on a
+    # host that actually served a page instead of a 403 wildcard/error page.
+    observed_status: dict[str, int] = field(default_factory=dict, repr=False)
     rate: int = 1
     state: str = "queued"
     started: float | None = None
@@ -1832,6 +1855,14 @@ class Controller:
         if upstream_ca is not None and (not self._uses_meter(tool) or not isinstance(upstream_ca, str)
                 or not Path(upstream_ca).is_file() or Path(upstream_ca).stat().st_size > 1_000_000):
             raise Rejected("upstream_ca must be a CA bundle up to 1 MB for a metered HTTP adapter")
+        if tool == "nuclei" and not options.get("templates"):
+            # Resolve the curated default once, so the plan, the command and the
+            # metered template bundle all describe the same selection.
+            from .environment import nuclei_default_templates, nuclei_templates_dir
+
+            selection = nuclei_default_templates(nuclei_templates_dir())
+            if selection:
+                options["templates"] = selection
         if options.get("screenshot") and self._metered(tool, options):
             # The headless browser's page subrequests do not go through the
             # loopback meter. Do not silently turn an opted-in capture into an
@@ -1873,7 +1904,7 @@ class Controller:
             # can only ever admit rates within the cap, so an oversized reservation
             # would queue forever rather than fail. The stored rate and the command
             # rate must therefore be this one effective value.
-            options["rate"] = positive_int(options["rate"], "rate", cap)
+            options["rate"] = rate_int(options["rate"], cap)
         if not supplied_rate and not fixed_rate and self._rate_controlled(tool):
             learned = self.adaptive.get((tool, host_of(target)))
             if learned:
@@ -2528,9 +2559,16 @@ class Controller:
             command = custom.command(job.target, runtime)
         if job.tool == "nuclei" and not self.native_mode:
             from .config.templates import stage_http_templates
+            from .environment import nuclei_default_templates
 
+            selection = job.options["templates"]
+            # The curated default spans directories that also hold a few
+            # flow/DNS templates; skip them instead of refusing the run. An
+            # explicit selection is still validated strictly.
+            broad_default = bool(selection) and selection == nuclei_default_templates()
             if job.template_bundle is None:
-                staging = asyncio.create_task(asyncio.to_thread(stage_http_templates, job.options["templates"]))
+                staging = asyncio.create_task(asyncio.to_thread(
+                    stage_http_templates, selection, skip_non_http=broad_default))
                 try:
                     job.template_bundle, job.staged_templates = await asyncio.shield(staging)
                 except asyncio.CancelledError:
@@ -3428,6 +3466,13 @@ class Controller:
         key = (job.tool, job.profile, normalized, identity, secret_fingerprint)
         if len(job.observed) < 20_000:
             job.observed.add(normalized)
+        if isinstance(parsed, dict) and len(job.observed_status) < 20_000:
+            try:
+                code = int(parsed.get("status_code") or parsed.get("status") or 0)
+            except (TypeError, ValueError):
+                code = 0
+            if 100 <= code <= 599:
+                job.observed_status[normalized] = code
         existing = self.candidate_index.get(key)
         if existing is not None:
             if technologies:
@@ -5233,12 +5278,24 @@ class Controller:
                                    and self.scope.allows(url)}
                 run["summary"]["hosts"] = len({host_of(url) for url in discovered_urls})
             urls = sorted(discovered_urls)
+            final_tool = run["summary"]["final_tool"]
+            if final_tool == "katana" and probes:
+                # A wildcard DNS or CDN error page answers a name that has no
+                # real site, and crawling it yields nothing while holding a
+                # stage slot. Only crawl URLs whose probe served 2xx/3xx.
+                from .pipelines import crawlable_urls
+
+                crawlable = crawlable_urls(probes)
+                skipped = [url for url in urls if url not in crawlable]
+                if skipped:
+                    self.event("recipe_skipped_unresponsive", run=run["id"],
+                               stage=final_tool, total=len(skipped), sample=skipped[:5])
+                    urls = [url for url in urls if url in crawlable]
             if run["max_hosts"] and len(urls) > run["max_hosts"]:
                 self.event("recipe_truncated", run=run["id"], stage="urls",
                            total=len(urls), limit=run["max_hosts"])
                 urls = urls[:run["max_hosts"]]
             run["summary"]["live"] = len(urls)
-            final_tool = run["summary"]["final_tool"]
             final_inputs = await self._checkpoint_inputs_async(
                 run["id"], "final", urls, kind="endpoint")
             from .pipelines import bounded_gather, stage_width

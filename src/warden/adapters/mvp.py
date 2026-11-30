@@ -12,18 +12,22 @@ FFUF_PROGRESS = re.compile(r"Progress:\s*\[(\d{1,12})/(\d{1,12})\]")
 
 
 def unresolved_error(record: dict) -> bool:
-    """True for a 5xx that carries no host evidence.
+    """True when httpx reported no HTTP response for a name.
 
     When the metered HTTP path cannot resolve or reach an upstream it answers
     with its own tiny 5xx page.  httpx reports that as the host's status, which
     used to become an endpoint candidate for names that have no DNS record at
-    all.  A real response always carries an address, a server banner, a title
-    or detected technology.
+    all. httpx also emits a record with an ``error`` for a DNS/connect failure;
+    that record must not become an endpoint either, or a recipe queues a crawl
+    against a name that cannot be resolved. A record without a status is still
+    kept: hash and body monitors emit one for a URL they did fetch.
     """
     if record.get("a") or record.get("aaaa"):
         return False
     if record.get("webserver") or record.get("title") or record.get("tech"):
         return False
+    if record.get("error"):
+        return True
     try:
         status = int(record.get("status_code") or record.get("status") or 0)
     except (TypeError, ValueError):

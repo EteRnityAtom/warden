@@ -531,13 +531,25 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.set_parallel(request["value"],
                                                        request.get("host_parallel"))
             elif cmd == "jobs" and request.get("archived"):
-                from .sessions import archived_jobs
+                from .sessions import archived_jobs, resolve as resolve_session
 
                 if type(request.get("archived")) is not bool:
                     raise Rejected("archived must be a boolean")
                 archive = controller.results_db_status.get("path")
                 if not archive:
                     raise Rejected("results archive is disabled for this session")
+                # A restart rotates this session's archive aside, so the new
+                # live archive starts empty. --file names an earlier archive
+                # from results-sessions instead of silently mixing sessions.
+                selected = request.get("file")
+                if selected is not None:
+                    if not isinstance(selected, str) or not selected.strip():
+                        raise Rejected("session file must be a name or path")
+                    try:
+                        archive = str(await asyncio.to_thread(
+                            resolve_session, Path(archive).parent, selected))
+                    except ValueError as exc:
+                        raise Rejected(str(exc)) from exc
                 result = await asyncio.to_thread(
                     archived_jobs, Path(archive), limit=request.get("limit", 200),
                     offset=request.get("offset", 0), state=request.get("state"))

@@ -179,6 +179,18 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(15)
 
+    def handle_one_request(self):
+        """Treat a client abort as a closed connection, not a server error.
+
+        A browser tab that navigates away or reloads mid-response resets the
+        socket. The stdlib handler only catches socket.timeout, so socketserver
+        printed a full ConnectionResetError traceback for every aborted poll.
+        """
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     def _fetch(self, payload, timeout=90):
         fetch = self.dashboard.fetch
         return fetch(payload, timeout=timeout, socket=getattr(self, 'bound_socket', self.dashboard.socket))

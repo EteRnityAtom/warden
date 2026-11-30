@@ -48,6 +48,48 @@ def scope_enforcement(scope, enforce_scope: bool, authorized: bool = False) -> b
     return bool(enforce_scope or (authorized and scope is not None))
 
 
+def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
+               report_interval: float = 15.0, stream=None) -> dict:
+    """Follow a submitted recipe run, reporting progress until it ends.
+
+    ``run-recipe`` returns as soon as the run is scheduled, so printing that
+    submit snapshot alone leaves a detached log showing "running / hosts 0"
+    for the whole run. Progress goes to stderr (the JSON stays clean) and is
+    flushed: with stdout redirected, a pipe-buffered progress line never
+    updated during a 31-minute run. The line is reprinted whenever the stage
+    counters move or every ``report_interval`` seconds, so a long probe stage
+    does not look stalled.
+    """
+    stream = stream or sys.stderr
+    run_id = result["result"]["id"]
+    deadline = time.monotonic() + max(60, int(timeout) + 60)
+    seen = None
+    last_report = 0.0
+    while result["result"].get("state") == "running" and time.monotonic() < deadline:
+        time.sleep(poll)
+        try:
+            snapshot = asyncio.run(request(socket, {"cmd": "run-get", "run": run_id}))
+        except (ConnectionError, OSError) as exc:
+            result["result"]["wait_error"] = f"daemon unavailable while following the run: {exc}"
+            break
+        if not snapshot.get("ok"):
+            result["result"]["wait_error"] = snapshot.get("error", "run-get failed")
+            break
+        result = snapshot
+        state = result["result"].get("state")
+        summary = result["result"].get("summary") or {}
+        stamp = (state, summary.get("hosts", 0), summary.get("live", 0),
+                 summary.get("final_jobs", 0))
+        now = time.monotonic()
+        if stamp != seen or now - last_report >= report_interval:
+            print(f"warden: run {run_id} {state}; hosts={summary.get('hosts', 0)} "
+                  f"live={summary.get('live', 0)} "
+                  f"final_jobs={summary.get('final_jobs', 0)}",
+                  file=stream, flush=True)
+            seen, last_report = stamp, now
+    return result
+
+
 def client_path(value: str, base: Path | None = None) -> str:
     path = Path(value).expanduser()
     return str((base / path if base is not None and not path.is_absolute() else path).absolute())
@@ -235,6 +277,9 @@ def parser():
     jobs.add_argument('--archived', action='store_true',
                       help='read job history from this session\'s results archive '
                            '(live jobs are in-memory and do not survive a restart)')
+    jobs.add_argument('--file',
+                      help='with --archived: an earlier archive name or path from '
+                           'results-sessions (a restart rotates the live archive aside)')
     sub.add_parser("status")
     sub.add_parser("readiness").add_argument("tool", nargs="?")
     e = sub.add_parser("events")
@@ -484,7 +529,9 @@ def parser():
     recipe.add_argument("--max-hosts", type=int, default=0)
     recipe.add_argument("--spec", type=Path)
     recipe.add_argument('--tools', nargs='+', help='explicit url-params tools; no other tools are added')
-    recipe.add_argument("--rate", type=int, help="request rate for every recipe stage")
+    recipe.add_argument("--rate", type=int,
+                        help="request rate for every recipe stage (1..this daemon's rate cap; "
+                             "start the daemon with --rate-cap N to allow more)")
     recipe.add_argument("--timeout", type=int, default=3600)
     recipe.add_argument('--no-wait', action='store_true',
                         help='print the submit snapshot and return instead of following the run')
@@ -817,7 +864,10 @@ def main():
             socket = next(iter(profiles.values()))
         WardenApp(socket, profiles).run()
         return
-    data = {"cmd": args.cmd}
+    # The parser spells this one with a hyphen before the noun; the IPC command
+    # has always been session-import. Sending the parser name made the daemon
+    # answer "unknown command" for the documented escape hatch.
+    data = {"cmd": "session-import" if args.cmd == "import-session" else args.cmd}
     if args.cmd == "run":
         options = {"timeout": args.timeout}
         if args.stall_timeout is not None:
@@ -924,6 +974,8 @@ def main():
     elif args.cmd == "jobs":
         data.update(limit=args.limit, offset=args.offset, state=args.state,
                     active_first=args.active_first, archived=args.archived)
+        if args.file:
+            data['file'] = args.file
     elif args.cmd == "candidates":
         data.update(offset=args.offset, limit=args.limit, kind=args.kind,
                     params_only=args.params_only, job=args.job)
@@ -1064,30 +1116,7 @@ def main():
     if (args.cmd == "run-recipe" and result.get("ok") and not args.no_wait
             and isinstance(result.get("result"), dict)
             and isinstance(result["result"].get("id"), str)):
-        # run-recipe returns as soon as the run is scheduled. Printing that
-        # submit snapshot alone makes a detached CLI log look stuck at
-        # "running / hosts 0" after the run has finished, so follow it here and
-        # print the final view (progress goes to stderr, the JSON stays clean).
-        run_id = result["result"]["id"]
-        deadline = time.monotonic() + max(60, int(args.timeout) + 60)
-        seen = None
-        while result["result"].get("state") == "running" and time.monotonic() < deadline:
-            time.sleep(1)
-            try:
-                snapshot = asyncio.run(request(args.socket, {"cmd": "run-get", "run": run_id}))
-            except (ConnectionError, OSError) as exc:
-                result["result"]["wait_error"] = f"daemon unavailable while following the run: {exc}"
-                break
-            if not snapshot.get("ok"):
-                result["result"]["wait_error"] = snapshot.get("error", "run-get failed")
-                break
-            result = snapshot
-            state = result["result"].get("state")
-            if state != seen:
-                summary = result["result"].get("summary") or {}
-                print(f"warden: run {run_id} {state}; hosts={summary.get('hosts', 0)} "
-                      f"live={summary.get('live', 0)}", file=sys.stderr)
-                seen = state
+        result = follow_run(args.socket, result, args.timeout)
     print(json.dumps(result, indent=2))
     if not result.get("ok"):
         raise SystemExit(1)

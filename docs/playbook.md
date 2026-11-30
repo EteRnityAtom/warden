@@ -958,6 +958,17 @@ bash warden.sh finding-groups [--state STATE]
 Triage states are `triaged`, `retest`, `accepted`, `rejected`, `duplicate` (the
 last three require a note). Triage groups sightings; it never changes `verified`.
 
+**Nuclei's default selection** is a curated subset of the pinned checkout
+(`http/takeovers`, `http/exposures`, `http/default-logins`, `http/iot`,
+`http/miscellaneous` — about 1.25k templates). The whole checkout is ~14.5k
+templates, which cannot finish inside a job timeout at the default meter, so a
+run without `--templates` uses the subset. Pass a reviewed path to scan more:
+
+```bash
+bash warden.sh run nuclei https://example.com --templates "$HOME/.local/share/warden/templates/nuclei/http/cves" \
+  --templates-approved
+```
+
 **Evidence** is opt-in per run:
 
 ```bash
@@ -994,6 +1005,19 @@ bash warden.sh candidate-burp INDEX --approved
 
 Redacted authentication must be restored manually; truncated or binary requests
 cannot be silently replayed as text.
+
+**Restart history.** A restart rotates the previous results archive aside and
+starts a new one, so `jobs --archived` counts this session only. The rotated
+archive stays on disk; name it to read its jobs or reopen its candidates:
+
+```bash
+bash warden.sh results-sessions                          # names every archive
+bash warden.sh jobs --archived --file archive/warden-20260101-000000-aaaaaa.sqlite
+bash warden.sh import-session /path/to/archive.sqlite    # reopen it in this daemon
+```
+
+`import-session` replaces the live candidate log with the archive's in-scope
+rows and merges its OSINT; it refuses while jobs exist.
 
 ---
 
@@ -1242,10 +1266,13 @@ historical observations and a fresh `pytest` as the current answer.
 ```text
 daemon [--scope FILE --authorized] [--no-auto-setup] [--enforce-scope]
        [--meter-http] [--parallel N --host-parallel N --rate-cap N]
-tui | web --port 8765 | status | jobs [--archived] | candidates | why ID | fix ID | kill ID
+tui | web --port 8765 | status | jobs [--archived [--file NAME]] | candidates | why ID | fix ID | kill ID
+results-sessions [--file NAME] | import-session PATH
 
 run TOOL TARGET [--preview] [-- options]      run-recipe url-params TARGET --tools ...
 run-recipe NAME TARGET [--rate N] [--no-wait]   # follows the run and prints its final view
+# --rate is bounded by the daemon's declared --rate-cap; restart it with a higher
+# --rate-cap N to allow more
 run-pipeline FILE | run-progress RUN | run-stop RUN
 run-urls TOOL FILE | run-source TOOL PATH --source-root DIR | attach TOOL PATH TARGET
 smoke TOOL TARGET --expected KIND | readiness TOOL | adapters | plugins

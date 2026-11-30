@@ -6,6 +6,7 @@ labelling, archived job history, nuclei's default templates, ended-job age,
 retained workspace data and delete confirmation stability.
 """
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -16,8 +17,11 @@ from unittest.mock import patch
 
 import pytest
 
-from warden import bootstrap, cli
+from warden import bootstrap, cli, environment
+from warden.adapters.mvp import MvpAdapter, unresolved_error
+from warden.config.templates import stage_http_templates
 from warden.core import Job, Rejected, command_for
+from warden.daemon import request, serve
 from warden.install import _probe as probe_tool
 from warden.sessions import archived_jobs, list_sessions
 from warden.store.model import SCHEMA
@@ -140,6 +144,185 @@ def test_nuclei_uses_the_provisioned_template_directory(tmp_path):
     with patch("warden.environment.nuclei_templates_dir", return_value=templates):
         command = command_for("nuclei", "https://lab.invalid", {}, 5)
     assert command[command.index("-t") + 1] == str(templates)
+
+
+def test_nuclei_defaults_to_the_curated_subset(tmp_path):
+    templates = tmp_path / "nuclei"
+    for name in environment.NUCLEI_DEFAULT_TEMPLATE_DIRS:
+        (templates / name).mkdir(parents=True)
+    # The whole checkout exists but is never the default: it is ~14.5k
+    # templates, far longer than a job timeout at the default meter.
+    (templates / "http" / "cves").mkdir(parents=True)
+    with patch("warden.environment.nuclei_templates_dir", return_value=templates):
+        command = command_for("nuclei", "https://lab.invalid", {}, 5)
+    selection = command[command.index("-t") + 1]
+    chosen = selection.split(",")
+    assert len(chosen) == len(environment.NUCLEI_DEFAULT_TEMPLATE_DIRS)
+    assert all(Path(item).is_dir() for item in chosen)
+    assert "cves" not in selection
+
+
+def test_template_bundle_accepts_a_curated_selection(tmp_path):
+    first = tmp_path / "takeovers"
+    second = tmp_path / "exposures"
+    payload = ("id: local\ninfo: {name: local, severity: info}\nhttp:\n  - method: GET\n"
+               "    path: [\"{{BaseURL}}/public\"]\n")
+    for directory in (first, second):
+        directory.mkdir()
+        (directory / "local.yaml").write_text(payload)
+    temporary, staged = stage_http_templates(f"{first},{second}")
+    destination = Path(staged)
+    try:
+        assert (destination / "takeovers" / "local.yaml").is_file()
+        assert (destination / "exposures" / "local.yaml").is_file()
+    finally:
+        temporary.cleanup()
+
+
+def test_over_cap_rate_says_how_to_raise_the_ceiling():
+    with pytest.raises(Rejected, match="--rate-cap"):
+        command_for("httpx", "https://lab.invalid", {"rate": 10}, 5)
+
+
+def test_httpx_dns_failure_never_becomes_a_crawled_endpoint():
+    failure = {"url": "https://onboarding-dev2.internal.coderabbit.ai",
+               "error": "dial tcp: lookup onboarding-dev2.internal.coderabbit.ai: no such host"}
+    assert unresolved_error(failure) is True
+    assert MvpAdapter("httpx").parse_line(json.dumps(failure)) is None
+    # The meter's own tiny 5xx page for an unreachable upstream is not a host.
+    assert unresolved_error({"url": "https://lab.invalid", "status_code": 502}) is True
+    live = {"url": "https://lab.invalid", "status_code": 200, "webserver": "nginx"}
+    assert MvpAdapter("httpx").parse_line(json.dumps(live)) is not None
+
+
+def test_crawl_stage_skips_a_wildcard_error_host():
+    from types import SimpleNamespace
+
+    from warden.pipelines import crawlable_urls
+
+    probe = SimpleNamespace(
+        observed={"https://good.lab.invalid", "https://wild.lab.invalid",
+                  "https://unknown.lab.invalid"},
+        observed_status={"https://good.lab.invalid": 200,
+                         "https://wild.lab.invalid": 403})
+    # A known 4xx (wildcard/CDN error page) is skipped; a URL with no reported
+    # status keeps the pre-existing crawl behaviour.
+    assert crawlable_urls([probe]) == {"https://good.lab.invalid",
+                                       "https://unknown.lab.invalid"}
+
+
+def test_import_session_cli_sends_the_implemented_command(monkeypatch, tmp_path):
+    captured = {}
+
+    async def fake_request(socket, data):
+        captured.update(data)
+        return {"ok": True, "result": {}}
+
+    monkeypatch.setattr(cli, "request", fake_request)
+    monkeypatch.setattr(sys, "argv", ["warden", "import-session",
+                                       str(tmp_path / "session.sqlite")])
+    cli.main()
+    assert captured["cmd"] == "session-import"
+    assert captured["path"].endswith("session.sqlite")
+
+
+def test_web_handler_ignores_a_client_abort(monkeypatch):
+    from warden import web
+
+    def abort(self):
+        raise ConnectionResetError(10054, "An existing connection was forcibly closed")
+
+    monkeypatch.setattr("http.server.BaseHTTPRequestHandler.handle_one_request", abort)
+    handler = object.__new__(web.Handler)
+    handler.close_connection = False
+    web.Handler.handle_one_request(handler)
+    assert handler.close_connection is True
+
+
+def test_follow_run_reports_changing_progress(monkeypatch, tmp_path):
+    snapshots = iter([
+        {"ok": True, "result": {"id": "r1", "state": "running",
+                                 "summary": {"hosts": 2, "live": 1, "final_jobs": 0}}},
+        {"ok": True, "result": {"id": "r1", "state": "running",
+                                 "summary": {"hosts": 2, "live": 2, "final_jobs": 1}}},
+        {"ok": True, "result": {"id": "r1", "state": "completed",
+                                 "summary": {"hosts": 2, "live": 2, "final_jobs": 2}}},
+    ])
+
+    async def fake_request(socket, data):
+        return next(snapshots)
+
+    monkeypatch.setattr(cli, "request", fake_request)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    import io
+
+    stream = io.StringIO()
+    submitted = {"ok": True, "result": {"id": "r1", "state": "running", "summary": {}}}
+    result = cli.follow_run(tmp_path / "s.sock", submitted, 60, poll=0,
+                            report_interval=10 ** 9, stream=stream)
+    lines = stream.getvalue().splitlines()
+    assert result["result"]["state"] == "completed"
+    assert len(lines) == 3
+    assert "final_jobs=2" in lines[-1] and "live=1" in lines[0]
+
+
+def test_follow_run_repeats_progress_on_a_long_stage(monkeypatch, tmp_path):
+    same = {"ok": True, "result": {"id": "r1", "state": "running",
+                                     "summary": {"hosts": 2, "live": 0, "final_jobs": 0}}}
+    snapshots = iter([same, same, same])
+
+    async def fake_request(socket, data):
+        return next(snapshots, {"ok": True, "result": {"id": "r1", "state": "completed",
+                                                          "summary": {}}})
+
+    clock = iter([0.0, 1.0, 100.0, 200.0, 300.0])
+    monkeypatch.setattr(cli, "request", fake_request)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(clock, 1e6))
+    import io
+
+    stream = io.StringIO()
+    submitted = {"ok": True, "result": {"id": "r1", "state": "running", "summary": {}}}
+    # A large timeout keeps the loop deadline well ahead of the injected clock.
+    cli.follow_run(tmp_path / "s.sock", submitted, 10 ** 6, poll=0,
+                   report_interval=30, stream=stream)
+    assert len(stream.getvalue().splitlines()) >= 2
+
+
+def test_archived_jobs_can_read_a_rotated_archive(tmp_path, monkeypatch):
+    async def scenario():
+        scope = tmp_path / "scope.txt"
+        scope.write_text("lab.invalid\n")
+        root = tmp_path / "results"
+        (root / "archive").mkdir(parents=True)
+        older = root / "archive" / "warden-20260101-000000-aaaaaa.sqlite"
+        _archive(older, jobs=3)
+        live = root / "warden-20260102-000000-bbbbbb.sqlite"
+        _archive(live, jobs=1)
+        socket = tmp_path / "run" / "warden.sock"
+        monkeypatch.setenv("WARDEN_CANDIDATE_DB", str(tmp_path / "run" / "candidates.sqlite"))
+        service = asyncio.create_task(serve(socket, scope, True, 1, 1, results_db=live))
+        try:
+            for _ in range(300):
+                if socket.exists():
+                    break
+                await asyncio.sleep(0.01)
+            current = await request(socket, {"cmd": "jobs", "archived": True})
+            assert current["ok"], current
+            assert current["result"]["total"] == 1
+            earlier = await request(socket, {"cmd": "jobs", "archived": True,
+                                             "file": "archive/" + older.name})
+            assert earlier["ok"], earlier
+            assert earlier["result"]["total"] == 3
+            assert earlier["result"]["jobs"][0]["archived"] is True
+            escape = await request(socket, {"cmd": "jobs", "archived": True,
+                                            "file": "../scope.txt"})
+            assert not escape["ok"]
+        finally:
+            service.cancel()
+            await asyncio.gather(service, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_nuclei_without_templates_says_how_to_provision_them(tmp_path):
