@@ -7,7 +7,10 @@ an authorised lab target the adapter is reported ``unverified``.
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from urllib.parse import urlsplit
 
 from .base import ParsedLine
@@ -177,6 +180,46 @@ def amass_line(line: str) -> ParsedLine | None:
     return ParsedLine(value) if valid_dns_name(value) else None
 
 
+# Installed amass version, cached by binary path and its (mtime, size). A tool
+# upgrade therefore re-probes on the next launch without a daemon restart.
+_AMASS_VERSION: dict[str, tuple[tuple[float, int], str]] = {}
+
+
+def amass_preflight() -> str | None:
+    """Refuse amass 5.x, whose CLI streams no findings to a batch job.
+
+    amass v5's ``enum`` wrapper hands collection to a separate ``amass engine``
+    process. The CLI then prints nothing the parser can read and exits only with
+    the engine, so a Warden job looked like a silent stall and was killed at the
+    no-output limit with zero candidates. v4 prints the graph lines the parser
+    reads (``host (FQDN) --> a_record --> IP``), so only v4 is usable here.
+    """
+    binary = shutil.which("amass")
+    if binary is None:
+        return None  # readiness reports a missing tool on its own
+    try:
+        info = os.stat(binary)
+        stamp = (info.st_mtime, info.st_size)
+        cached = _AMASS_VERSION.get(binary)
+        if cached is None or cached[0] != stamp:
+            done = subprocess.run([binary, "-version"], capture_output=True,
+                                  text=True, timeout=10)
+            cached = (stamp, (done.stdout + done.stderr).strip())
+            _AMASS_VERSION[binary] = cached
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = cached[1]
+    match = re.search(r"v?(\d+)\.", text)
+    if match is None or int(match.group(1)) < 5:
+        return None
+    first_line = text.splitlines()[0][:40] if text else "5.x"
+    return (f"amass {first_line} streams no findings: v5 hands collection to a separate "
+            "'amass engine' process, so the job would show silence until its stall limit. "
+            "Install 4.x with 'warden tool-install amass' (or: go install "
+            "github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0), or use subfinder/bbot "
+            "for passive subdomains.")
+
+
 SPECS = (
     # amass passive is the executable's default: its own help says -passive is
     # "Deprecated since passive is the default setting", while -active (zone
@@ -194,8 +237,10 @@ SPECS = (
              amass_line,
              options=frozenset(),
              references=amass_reference,
+             preflight=amass_preflight,
              notes="passive by the tool's own default; -active/-brute never passed, "
-                   "-norecursive pinned, collection bounded to 5 minutes"),
+                   "-norecursive pinned, collection bounded to 5 minutes; amass 5.x is "
+                   "refused because its engine-based CLI streams no findings"),
     ToolSpec("puredns", "puredns",
              puredns_command,
              plain_line,

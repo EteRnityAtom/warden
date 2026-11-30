@@ -258,6 +258,10 @@ class ToolSpec:
     # execution otherwise keeps the operator's home in place.
     private_home: bool = False
     option_meta: dict[str, OptionMeta] = field(default_factory=dict)
+    # Refuse a launch before it starts when the installed build cannot do the
+    # job at all: returns the operator-facing reason, or None to proceed. Run
+    # in a worker thread by the controller, so it may inspect the binary.
+    preflight: Callable[[], str | None] | None = None
 
     @property
     def category(self) -> str:

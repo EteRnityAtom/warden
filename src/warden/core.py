@@ -1949,6 +1949,15 @@ class Controller:
         return 1 if spec is not None and spec.rate_unit == "packets" else options["rate"]
 
     async def _prepare_target(self, tool: str, target: str, options: dict):
+        from .adapters.registry import get as adapter_for
+
+        spec = getattr(adapter_for(tool), "spec", None)
+        if spec is not None and spec.preflight is not None:
+            # A build that cannot produce parseable output is refused here, as
+            # one clear message, instead of running until its stall check.
+            problem = await asyncio.to_thread(spec.preflight)
+            if problem:
+                raise Rejected(problem)
         resolved_ips: frozenset[str] = frozenset()
         command_target = None
         if tool in SERVICE_TOOLS and not (self.native_mode and isinstance(options, dict) and options.get('exact_args')):
