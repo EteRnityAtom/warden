@@ -186,13 +186,33 @@ def handle_cli(args):
         print(json.dumps(asyncio.run(request(args.socket, {'cmd': 'tool-reload'})), indent=2))
         return
     adapter = registry.get(getattr(args, 'name', ''))
+    from .install import ensure_tools, shipped_tools
+
+    builtin = (adapter is None and getattr(args, 'name', '') in shipped_tools()) or (
+        adapter is not None and not hasattr(adapter, 'definition'))
+    if command == 'tool-install' and builtin:
+        # Built-in tools carry no custom definition; they are repaired from the
+        # declared source in install.py, which is what the amass gate points at.
+
+        report = ensure_tools([args.name])
+        row = report['tools'].get(args.name, {})
+        print(json.dumps({'tool': args.name, 'state': row.get('state'), 'method': row.get('method'),
+                          'path': row.get('path'), 'detail': row.get('detail', ''),
+                          'installed': args.name in report['installed'],
+                          'install_enabled': report['install_enabled'],
+                          'notes': report['notes']}, indent=2))
+        if row.get('state') != 'ready':
+            raise SystemExit(1)
+        return
     if command == 'tool-add':
         data = read_definition(args.config) if args.config else wizard()
         path = save(data, overwrite=args.replace)
         registry.reload_custom()
         print('Saved custom tool: ' + str(path))
-    elif adapter is None or not hasattr(adapter, 'definition'):
-        raise ValueError('unknown custom tool; use tool-list')
+    elif adapter is None:
+        raise ValueError('unknown tool; use tool-list')
+    elif not hasattr(adapter, 'definition'):
+        raise ValueError('not a custom tool; use tool-list or install it with setup')
     elif command == 'tool-edit':
         data = read_definition(args.config) if args.config else wizard(adapter.definition)
         if data['name'] != args.name:
