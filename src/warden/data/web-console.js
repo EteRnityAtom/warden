@@ -1795,6 +1795,51 @@ function renderSubdomains() {
 async function loadDatabase() {
   state.db = await get('/api/db');
   renderDatabase();
+  await loadResultSessions().catch(() => {});
+}
+async function loadResultSessions() {
+  const data = await get('/api/results-sessions');
+  state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  const select = $('sessions-select');
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  for (const session of state.sessions) {
+    const counts = session.counts || {};
+    const option = document.createElement('option');
+    option.value = session.path;
+    option.textContent = session.name + ' · ' + (counts.candidates ?? '?') + ' candidates · '
+      + (sizeLabel(session.bytes) || '0 B') + (session.current ? ' · live' : '');
+    select.appendChild(option);
+  }
+  if (!state.sessions.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = data.error || 'No archives yet';
+    select.appendChild(option);
+  } else if (previous) {
+    select.value = previous;
+  }
+  setText('sessions-note', (data.root || '') + ' — ' + state.sessions.length + ' archive(s)');
+  await loadSessionDetail().catch(() => {});
+}
+async function loadSessionDetail() {
+  const file = $('sessions-select')?.value;
+  const body = $('sessions-rows');
+  if (!body) return;
+  if (!file) {
+    clear('sessions-rows');
+    setText('sessions-detail', 'Choose an archive to read its candidates.');
+    return;
+  }
+  const data = await get('/api/results-session?limit=50&file=' + encodeURIComponent(file));
+  fill('sessions-rows', data.rows || [], (row, item) => {
+    cell(row, text(item.tool) || '—', 'mono');
+    cell(row, text(item.kind) || '—', 'muted mono');
+    cell(row, item.value);
+  }, 'This archive holds no candidates.');
+  setText('sessions-detail', data.total + ' candidate(s) in ' + data.path + ' (showing '
+    + (data.rows || []).length + ')');
 }
 function renderDatabase() {
   const data = state.db;
@@ -1842,6 +1887,7 @@ function kvRow(parent, label, value) {
   add(row, node('span', '', label), node('b', '', value));
   parent.appendChild(row);
 }
+
 function renderOsint() {
   const data = state.osint;
   const all = Array.isArray(data?.records) ? data.records : [];
@@ -3964,6 +4010,7 @@ function bindStaticEvents() {
   bind('new-cancel', () => closeDialog('workspace-new-dialog'));
   bind('new-create', createWorkspace);
   bind('ws-start', () => perform(reloadWorkspaceClients, 'workspace-start', { name: state.selectedWorkspace || $('ws-select').value }));
+  bind('sessions-select', () => loadSessionDetail().catch(() => {}));
   bind('ws-delete', inspectDelete);
   bind('delete-close', () => { closeDialog('workspace-delete-dialog'); pendingDelete = null; });
   bind('delete-cancel', () => { closeDialog('workspace-delete-dialog'); pendingDelete = null; });

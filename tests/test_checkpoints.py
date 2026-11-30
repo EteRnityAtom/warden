@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 
 import pytest
 
@@ -15,9 +16,9 @@ def _sha(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _store(tmp_path, clock, owner="owner-a"):
+def _store(tmp_path, clock, owner="owner-a", pid=10):
     store = CheckpointStore(tmp_path / "checkpoints.sqlite", owner_id=owner,
-                            pid=10, clock=lambda: clock[0])
+                            pid=pid, clock=lambda: clock[0])
     store.open()
     store.claim_owner()
     return store
@@ -152,9 +153,12 @@ def test_credential_bearing_request_options_never_reach_sqlite(tmp_path):
 
 def test_owner_lease_rejects_a_second_daemon_and_heartbeat_requires_ownership(tmp_path):
     clock = [1000.0]
-    first = _store(tmp_path, clock, owner="owner-a")
+    # A live PID is what makes the other lease a running daemon; a lease whose
+    # owner process is gone is stolen, which is how a hard-killed workspace is
+    # restored (see test_workspace_recovery).
+    first = _store(tmp_path, clock, owner="owner-a", pid=os.getpid())
     second = CheckpointStore(tmp_path / "checkpoints.sqlite", owner_id="owner-b",
-                             pid=11, clock=lambda: clock[0])
+                             pid=os.getpid(), clock=lambda: clock[0])
     second.open()
     try:
         with pytest.raises(CheckpointError, match="another daemon"):

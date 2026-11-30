@@ -354,11 +354,31 @@ class CheckpointStore:
     def _now(self) -> float:
         return float(self.clock())
 
+    @staticmethod
+    def _owner_alive(pid) -> bool:
+        """True when the recorded lease owner process still exists.
+
+        A daemon killed with SIGKILL never clears its lease, so a live lease
+        whose PID is gone is a stale claim left by a crashed host, not another
+        daemon still working: refusing it is what stopped a hard-killed
+        workspace from being restored at all.
+        """
+        try:
+            os.kill(int(pid), 0)
+        except (TypeError, ValueError):
+            return False
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
     def claim_owner(self) -> dict:
         now = self._now()
         with self._transaction() as db:
             row = db.execute("SELECT * FROM resume_owner LIMIT 1").fetchone()
-            if row is not None and row["owner_id"] != self.owner_id and row["lease_until"] > now:
+            if (row is not None and row["owner_id"] != self.owner_id
+                    and row["lease_until"] > now and self._owner_alive(row["pid"])):
                 raise CheckpointError(
                     f"checkpoint store is owned by another daemon until {row['lease_until']:.0f}")
             db.execute("DELETE FROM resume_owner")

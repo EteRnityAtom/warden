@@ -1,8 +1,11 @@
 """A daemon restart must keep the session's data, and the registry must not lie."""
 
 import asyncio
+import os
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from warden.daemon import _rotate_candidates
 from warden.workspaces import INTERRUPTED, WorkspaceManager
@@ -25,6 +28,35 @@ def test_candidate_log_is_rotated_instead_of_deleted():
         assert rotated.read_bytes() == b'newer-session'
         # Nothing to rotate is not an error, and no empty log is manufactured.
         assert _rotate_candidates(Path(directory) / 'absent.sqlite') is None
+
+
+def test_a_hard_killed_daemons_checkpoint_lease_is_taken_over():
+    import time
+
+    from warden.store.checkpoints import CheckpointError, CheckpointStore
+
+    with tempfile.TemporaryDirectory(prefix='lease-') as directory:
+        path = Path(directory) / 'checkpoints.sqlite'
+        crashed = CheckpointStore(path, owner_id='crashed', pid=999_999)
+        crashed.open().claim_owner()
+        # Simulate SIGKILL: no heartbeat, no close, lease still in the future.
+        crashed._db.execute("UPDATE resume_owner SET lease_until=?", (time.time() + 60,))
+        crashed._db.commit()
+        restarted = CheckpointStore(path, owner_id='restarted')
+        restarted.open()
+        try:
+            # A dead PID makes the claim stale even though the lease is live.
+            assert restarted.claim_owner()['owner_id'] == 'restarted'
+            # A live PID still owns its lease and must be refused.
+            restarted._db.execute("DELETE FROM resume_owner")
+            restarted._db.execute("INSERT INTO resume_owner VALUES(?,?,?,?,?)",
+                                  ('other', os.getpid(), time.time(), time.time(), time.time() + 60))
+            restarted._db.commit()
+            with pytest.raises(CheckpointError):
+                restarted.claim_owner()
+        finally:
+            restarted.close()
+            crashed._db.close()
 
 
 def test_reconcile_stops_a_record_whose_daemon_is_gone():

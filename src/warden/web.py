@@ -638,6 +638,19 @@ class Handler(BaseHTTPRequestHandler):
             return {'name': name, 'text': yaml.safe_dump(definition, sort_keys=False)}
         elif path == '/api/tool-schema':
             reply = self._fetch({'cmd': 'tool-schema', 'tool': _text(query, 'tool')})
+        elif path == '/api/results-sessions':
+            # Read from disk, not the daemon: a stopped workspace still has the
+            # archives it collected, and that is exactly when they matter.
+            from .sessions import list_sessions
+
+            return list_sessions(results_root(self.dashboard, _text(query, 'workspace')))
+        elif path == '/api/results-session':
+            from .sessions import read_candidates
+
+            return read_candidates(results_root(self.dashboard, _text(query, 'workspace')),
+                                   _text(query, 'file'),
+                                   _int(query, 'offset', 0, 0, 10 ** 9),
+                                   _int(query, 'limit', 100, 1, 500))
         elif path == '/api/coverage':
             reply = self._fetch({'cmd': 'coverage', 'target': _text(query, 'target') or None})
         elif path == '/api/evidence':
@@ -1495,9 +1508,33 @@ GET_COMMANDS = {path: frozenset({command}) for path, command in {
 GET_COMMANDS['/api/surface'] = frozenset({'surface', 'status', 'osint'})
 GET_COMMANDS['/api/tools'] = frozenset({'tool-list', 'readiness'})
 LOCAL_GET_ROUTES = frozenset({'/api/audit', '/api/workspaces', '/api/presets', '/api/preset',
+                              '/api/results-sessions', '/api/results-session',
                               '/api/tool-defaults', '/api/workflow-archetypes',
                               '/api/param-catalog', '/api/param-attacks', '/api/tool-compatibility',
                               '/api/workflow-bindings', '/api/workflow-binding'})
+
+
+def results_root(dashboard, workspace):
+    """Results directory of the workspace the console is showing.
+
+    A managed workspace keeps its archives under its own data root; anything
+    else falls back to this process's data root.
+    """
+    from pathlib import Path
+
+    from .environment import results_dir
+
+    name = workspace or next((key for key, path in dashboard.sessions.profiles.items()
+                              if path == dashboard.bound_socket), None)
+    try:
+        managed = dashboard.sessions.managed_name(name) if name else None
+    except ValueError:
+        managed = None
+    if managed:
+        record = dashboard.sessions.manager.records().get(managed)
+        if record:
+            return Path(record['data']) / 'warden' / 'results'
+    return results_dir()
 
 
 def serve(socket: Path, port: int = 8765, host: str = "127.0.0.1", *,

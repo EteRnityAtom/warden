@@ -115,6 +115,11 @@ def _rotate_candidates(candidate_path: Path) -> Path | None:
     return previous if kept else None
 
 
+def _clean_marker(candidate_path: Path) -> Path:
+    """Present only when the previous daemon reached an orderly shutdown."""
+    return Path(str(candidate_path) + ".clean.json")
+
+
 def _write_resume_marker(candidate_path: Path, archive_path: str) -> None:
     path = _resume_marker(candidate_path)
     tmp = path.with_name(path.name + ".tmp")
@@ -238,17 +243,20 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           or (Path(socket).parent / "candidates.sqlite")).expanduser()
     candidate_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # A daemon start is a new live session unless a session import asked for
-    # its candidate log to survive restarts. A new session rotates the last
-    # log aside rather than deleting it: restarting Warden must not destroy the
-    # candidates the previous run collected. Only --reset-candidates deletes.
+    # its candidate log to survive restarts. After an orderly stop the last log
+    # is rotated aside (never deleted); only --reset-candidates deletes it.
+    # After a hard kill the log is adopted, so a workspace brought back by
+    # `warden workspaces restore` still holds the candidates it collected.
+    clean_shutdown = _clean_marker(candidate_path).is_file()
     resume = _read_resume_marker(candidate_path) if resume_import else None
     resume_state = {"active": resume is not None}
     if resume is None:
         if reset_candidates:
             for suffix in ("", "-wal", "-shm"):
                 Path(str(candidate_path) + suffix).unlink(missing_ok=True)
-        else:
+        elif clean_shutdown:
             _rotate_candidates(candidate_path)
+        _clean_marker(candidate_path).unlink(missing_ok=True)
         _resume_marker(candidate_path).unlink(missing_ok=True)
     candidate_store = CandidateStore(candidate_path)
     controller = Controller(scope, authorized, parallel, rate, host_parallel, max_candidates,
@@ -320,6 +328,15 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
 
         checkpoint_task = asyncio.create_task(checkpoint_heartbeat())
     if results_db is not None:
+        if clean_shutdown:
+            # A clean start begins a new session, so the archive it replaces is
+            # moved under results/archive/ instead of being overwritten.
+            try:
+                from .environment import archive_previous_results
+
+                archive_previous_results(Path(results_db))
+            except OSError as exc:
+                controller.event("results_db_archive_error", error=str(exc)[:300])
         try:
             controller.start_results_archive(results_db)
         except Exception as exc:  # noqa: BLE001 - archive failure is reported, not fatal
@@ -930,6 +947,12 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             checkpoint_task.cancel()
             await asyncio.gather(checkpoint_task, return_exceptions=True)
         await controller.close()
+        try:
+            # Tells the next start that this stop was orderly, so it may rotate
+            # the candidate log into a new session; without it the log is kept.
+            _clean_marker(candidate_path).touch()
+        except OSError:
+            pass
         # Point the next restart at the final archive, so OSINT records and
         # per-host HTTP statuses captured after the import are not lost.
         if (resume_state["active"] and controller.results_db_path is not None

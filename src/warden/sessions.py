@@ -1,0 +1,114 @@
+"""Read-only discovery of result archives on disk.
+
+The console used to show a single archive path: once ``current.sqlite`` was
+replaced by the next launch, every earlier session was still on disk but
+nothing could name it. These helpers list the archives under a workspace's
+results directory and read one back without ever opening it for writing.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+
+COUNTED = (("jobs", "jobs"), ("candidates", "candidates"),
+           ("assets", "assets"), ("endpoints", "endpoints"),
+           ("runs", "runs"))
+MAX_SESSIONS = 200
+MAX_ROWS = 500
+
+
+def _size(path: Path) -> int:
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            total += Path(str(path) + suffix).stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    database = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+    database.row_factory = sqlite3.Row
+    return database
+
+
+def describe(path: Path) -> dict:
+    """One archive: identity, counts and the scope it was run under."""
+    try:
+        info = path.stat()
+    except OSError as exc:
+        return {"name": path.name, "path": str(path), "bytes": 0, "modified": None,
+                "current": path.name == "current.sqlite", "counts": {}, "scope": [],
+                "error": str(exc)[:200]}
+    row = {"name": path.name, "path": str(path), "bytes": _size(path),
+           "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(info.st_mtime)),
+           "current": path.name == "current.sqlite", "counts": {}, "scope": [], "error": ""}
+    try:
+        database = _connect(path)
+    except sqlite3.Error as exc:
+        row["error"] = str(exc)[:200]
+        return row
+    try:
+        for label, table in COUNTED:
+            try:
+                row["counts"][label] = database.execute(
+                    f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            except sqlite3.Error:
+                row["counts"][label] = None
+        try:
+            row["scope"] = [record[0] for record in
+                            database.execute("SELECT rule FROM targets ORDER BY rule LIMIT 50")]
+        except sqlite3.Error:
+            row["scope"] = []
+        try:
+            row["interrupted_runs"] = database.execute(
+                "SELECT COUNT(*) FROM runs WHERE state='running'").fetchone()[0]
+        except sqlite3.Error:
+            row["interrupted_runs"] = 0
+    finally:
+        database.close()
+    return row
+
+
+def list_sessions(root: Path) -> dict:
+    """Every archive under ``root``, newest first; read-only on purpose."""
+    root = Path(root)
+    if not root.is_dir():
+        return {"root": str(root), "sessions": [], "error": "results directory does not exist yet"}
+    files = sorted((path for path in root.rglob("*.sqlite") if path.is_file()),
+                   key=lambda path: path.stat().st_mtime, reverse=True)
+    return {"root": str(root), "sessions": [describe(path) for path in files[:MAX_SESSIONS]],
+            "error": ""}
+
+
+def resolve(root: Path, name: str) -> Path:
+    """A session file inside ``root``; anything escaping it is refused."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("session file is required")
+    root = Path(root).resolve()
+    requested = Path(name)
+    candidate = (requested if requested.is_absolute() else root / requested).resolve()
+    if candidate != root and root not in candidate.parents:
+        raise ValueError("session file is outside the results directory")
+    if candidate.suffix != ".sqlite" or not candidate.is_file():
+        raise ValueError("unknown session file")
+    return candidate
+
+
+def read_candidates(root: Path, name: str, offset: int = 0, limit: int = 100) -> dict:
+    """Candidate rows of one archive, with the count the whole file holds."""
+    path = resolve(root, name)
+    offset = max(0, min(int(offset), 10 ** 9))
+    limit = max(1, min(int(limit), MAX_ROWS))
+    database = _connect(path)
+    try:
+        total = database.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
+        rows = [dict(row) for row in database.execute(
+            "SELECT job, tool, profile, kind, value FROM candidates ORDER BY rowid LIMIT ? OFFSET ?",
+            (limit, offset))]
+    finally:
+        database.close()
+    return {"path": str(path), "total": total, "offset": offset, "limit": limit, "rows": rows}

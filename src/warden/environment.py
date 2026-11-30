@@ -39,10 +39,45 @@ def ensure_data_root() -> Path:
     return root
 
 
+def results_dir() -> Path:
+    """Directory holding this data root's SQLite session archives."""
+    return ensure_data_root() / "results"
+
+
 def results_db_path() -> Path:
-    """Per-session SQLite archive; timestamp and entropy keep sessions separate."""
+    """Session archive path.
+
+    A managed workspace keeps one stable file (``current.sqlite``) so the
+    console can list and reopen its sessions by name; a clean start archives
+    the previous one. A standalone daemon keeps a timestamped file per launch,
+    because several of them may share one data root.
+    """
+    if os.environ.get("WARDEN_MANAGED_WORKSPACE_ID"):
+        return results_dir() / "current.sqlite"
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-    return ensure_data_root() / "results" / f"warden-{stamp}-{uuid.uuid4().hex[:6]}.sqlite"
+    return results_dir() / f"warden-{stamp}-{uuid.uuid4().hex[:6]}.sqlite"
+
+
+def archive_previous_results(path: Path) -> Path | None:
+    """Move a stable session archive into ``results/archive/`` before a new one.
+
+    Overwriting ``current.sqlite`` is what made earlier sessions unreachable:
+    after the next launch nothing could name the file that had just been
+    replaced. Rotation keeps every session under a name the console can list.
+    """
+    path = Path(path)
+    if path.name != "current.sqlite" or not path.is_file():
+        return None
+    archive = path.parent / "archive"
+    archive.mkdir(parents=True, mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(path.stat().st_mtime))
+    target = archive / f"warden-{stamp}-{uuid.uuid4().hex[:6]}.sqlite"
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.replace(f"{path}{suffix}", f"{target}{suffix}")
+        except FileNotFoundError:
+            pass
+    return target
 
 
 def resume_db_path() -> Path:

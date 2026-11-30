@@ -319,6 +319,12 @@ def parser():
     scope_import.add_argument("--output", type=Path, required=True)
     sub.add_parser("health")
     sub.add_parser("recipes")
+    sessions = sub.add_parser("results-sessions",
+                              help="list result archives, or one archive's candidates")
+    sessions.add_argument("--workspace", help="managed workspace name (default: this data root)")
+    sessions.add_argument("--file", help="archive name or path under the results directory")
+    sessions.add_argument("--offset", type=int, default=0)
+    sessions.add_argument("--limit", type=int, default=100)
     workspaces = sub.add_parser("workspaces", help="list, reconcile or restore managed workspace daemons")
     workspaces.add_argument("action", nargs="?", default="list", choices=("list", "reconcile", "restore"))
     workspaces.add_argument("--startup-timeout", type=float, default=600)
@@ -620,6 +626,23 @@ def main():
                               reset_candidates=args.reset_candidates, auto_prune_dead=True))
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
+        return
+    if args.cmd == "results-sessions":
+        from .environment import data_root
+        from .sessions import list_sessions, read_candidates
+        from .workspaces import WorkspaceManager
+
+        if args.workspace:
+            record = WorkspaceManager().records().get(args.workspace)
+            if record is None:
+                raise SystemExit(f"unknown managed workspace: {args.workspace}")
+            root = Path(record["data"]) / "warden" / "results"
+        else:
+            root = data_root() / "results"
+        if args.file:
+            print(json.dumps(read_candidates(root, args.file, args.offset, args.limit), indent=2))
+        else:
+            print(json.dumps(list_sessions(root), indent=2))
         return
     if args.cmd == "workspaces":
         from .workspaces import WorkspaceManager
