@@ -147,13 +147,15 @@ URLs.
 **3 — Start the daemon** (terminal 1; it stays in the foreground).
 
 ```bash
-bash warden.sh daemon --scope ~/engagements/acme/scope.txt --authorized --enforce-scope
+bash warden.sh daemon --scope ~/engagements/acme/scope.txt --authorized
 ```
 
 You should see the session start and the socket path. `--authorized` is the
-required acknowledgement; `--enforce-scope` turns the filter on (omit it to run
-with the scope recorded but not enforced). The default socket is
-`~/.local/share/warden/run/warden.sock`.
+required acknowledgement, and a scope you authorize is enforced: the daemon
+reports `scope_enforced: true`. `--enforce-scope` remains an explicit synonym.
+Starting with `--scope` but without `--authorized` prints a warning that the
+file is loaded but not applied, and `--authorized` without `--scope` is refused.
+The default socket is `~/.local/share/warden/run/warden.sock`.
 
 **4 — Check the session from terminal 2.**
 
@@ -861,7 +863,8 @@ nothing.
 
 - Targets are gated **before launch** and parsed candidates are checked **again
   on ingestion**. An apex rule never implies its subdomains.
-- Scope filtering is optional (`--enforce-scope --scope FILE`); the daemon still
+- Scope filtering is enabled whenever a scope file is authorized (`--scope FILE
+  --authorized`; `--enforce-scope` is an explicit synonym). The daemon still
   needs the explicit `--authorized` acknowledgement at startup. The filter
   controls submitted inputs and ingested results — it cannot intercept an
   arbitrary native tool's recursive traffic.
@@ -1239,9 +1242,10 @@ historical observations and a fresh `pytest` as the current answer.
 ```text
 daemon [--scope FILE --authorized] [--no-auto-setup] [--enforce-scope]
        [--meter-http] [--parallel N --host-parallel N --rate-cap N]
-tui | web --port 8765 | status | jobs | candidates | why ID | fix ID | kill ID
+tui | web --port 8765 | status | jobs [--archived] | candidates | why ID | fix ID | kill ID
 
 run TOOL TARGET [--preview] [-- options]      run-recipe url-params TARGET --tools ...
+run-recipe NAME TARGET [--rate N] [--no-wait]   # follows the run and prints its final view
 run-pipeline FILE | run-progress RUN | run-stop RUN
 run-urls TOOL FILE | run-source TOOL PATH --source-root DIR | attach TOOL PATH TARGET
 smoke TOOL TARGET --expected KIND | readiness TOOL | adapters | plugins

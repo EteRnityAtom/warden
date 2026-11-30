@@ -80,8 +80,53 @@ def list_sessions(root: Path) -> dict:
         return {"root": str(root), "sessions": [], "error": "results directory does not exist yet"}
     files = sorted((path for path in root.rglob("*.sqlite") if path.is_file()),
                    key=lambda path: path.stat().st_mtime, reverse=True)
-    return {"root": str(root), "sessions": [describe(path) for path in files[:MAX_SESSIONS]],
-            "error": ""}
+    sessions = [describe(path) for path in files[:MAX_SESSIONS]]
+    if sessions and not any(row.get("current") for row in sessions):
+        # A standalone daemon writes a timestamped file per launch, so no file
+        # is literally named current.sqlite. The newest archive at the root is
+        # still this data root's live session; without this marker it was
+        # indistinguishable from an archived one.
+        live = next((row for row in sessions
+                     if Path(row["path"]).parent == root), None)
+        if live is not None:
+            live["current"] = True
+            live["current_reason"] = "newest archive in this data root"
+    return {"root": str(root), "sessions": sessions, "error": ""}
+
+
+def archived_jobs(path: Path, *, limit: int = 200, offset: int = 0,
+                  state: str | None = None) -> dict:
+    """Read job history out of one results archive, newest start first.
+
+    Live jobs only exist in the daemon's memory, so after a restart the archive
+    held every finished job while ``warden jobs`` reported none. This is the
+    read-only view of that history.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return {"path": str(path), "jobs": [], "total": 0,
+                "error": "results archive does not exist"}
+    limit = max(1, min(int(limit), MAX_ROWS))
+    offset = max(0, min(int(offset), 10 ** 9))
+    where, params = "", []
+    if state:
+        where, params = " WHERE state = ?", [state]
+    try:
+        database = _connect(path)
+    except sqlite3.Error as exc:
+        return {"path": str(path), "jobs": [], "total": 0, "error": str(exc)[:200]}
+    try:
+        total = database.execute(f"SELECT COUNT(*) FROM jobs{where}", params).fetchone()[0]
+        rows = database.execute(
+            "SELECT id,tool,target,profile,state,started,ended,returncode,lines,candidates,"
+            "dropped,attempts,reason FROM jobs" + where +
+            " ORDER BY started DESC, rowid DESC LIMIT ? OFFSET ?", (*params, limit, offset))
+        jobs = [{**dict(row), "archived": True} for row in rows]
+    except sqlite3.Error as exc:
+        return {"path": str(path), "jobs": [], "total": 0, "error": str(exc)[:200]}
+    finally:
+        database.close()
+    return {"path": str(path), "total": total, "jobs": jobs, "error": ""}
 
 
 def resolve(root: Path, name: str) -> Path:

@@ -883,8 +883,18 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if tool == "nuclei":
         command = ["nuclei", "-u", target, "-jsonl", "-omit-raw", "-ni", "-dr", "-duc", "-rl", str(rate), "-c", str(threads), "-silent"]
         templates = opts.get("templates")
+        if templates is None or templates == "":
+            # Setup provisions a pinned local set; an explicit path still wins
+            # and is never replaced by the default.
+            from .environment import nuclei_templates_dir
+
+            provisioned = nuclei_templates_dir()
+            if (provisioned / "http").is_dir():
+                templates = str(provisioned)
         if not isinstance(templates, str) or not Path(templates).exists():
-            raise Rejected("nuclei requires an existing, reviewed local template file or directory")
+            raise Rejected("nuclei requires an existing, reviewed local template file or "
+                           "directory; run 'warden setup' to install the pinned set or "
+                           "pass --templates PATH")
         command.extend(["-t", templates])
         if 'severity' in opts:
             severities = opts['severity'].split(',')
@@ -995,7 +1005,10 @@ class Job:
         result['child_pids'] = list(self.child_pids) if live else []
         elapsed = max(0.0, (self.ended or now) - self.started) if self.started else 0.0
         result["elapsed_seconds"] = round(elapsed, 1)
-        result["last_event_age_seconds"] = round(max(0.0, now - self.last_output), 1) if self.last_output else None
+        # A finished job has no "last event": letting this keep growing made an
+        # ended job look 451 seconds stalled in the console.
+        result["last_event_age_seconds"] = (round(max(0.0, now - self.last_output), 1)
+                                            if self.last_output and not self.ended else None)
         result["discoveries_per_minute"] = round(self.candidates * 60 / elapsed, 2) if elapsed else 0.0
         result["progress_percent"] = (round(self.progress_current * 100 / self.progress_total, 1)
                                       if self.progress_total else None)

@@ -19,7 +19,8 @@ from pathlib import Path
 
 from .core import Rejected
 from .doctor import FLAGS, check_tool
-from .environment import configure_path, data_root, managed_bin, require_kali_wsl
+from .environment import (configure_path, data_root, managed_bin, nuclei_templates_dir,
+                          require_kali_wsl)
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,35 @@ for name in sys.argv[1:]:
         failed.append([name, type(exc).__name__, str(exc)[:160]])
 print(json.dumps(failed))
 """
+
+# BBOT modules import a distribution under a different name often enough that
+# installing the import name is how a repair used to fail: ``uv pip install dns``
+# reports "no versions of dns", and ``bs4``/``jwt``/``Crypto`` resolve to
+# unrelated shims. Map the import name to the distribution that provides it.
+BBOT_MODULE_PACKAGES = {
+    "asyncpg": "asyncpg",
+    "dns": "dnspython",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "socks": "PySocks",
+    "jwt": "PyJWT",
+    "Crypto": "pycryptodome",
+    "dateutil": "python-dateutil",
+    "OpenSSL": "pyopenssl",
+    "xmltodict": "xmltodict",
+    "tldextract": "tldextract",
+    "unidecode": "Unidecode",
+    "aiodns": "aiodns",
+    "IPy": "IPy",
+    "charset_normalizer": "charset-normalizer",
+}
+
+# Module requirements BBOT keeps outside its wheel metadata. ``crt_db`` imports
+# asyncpg only at scan time, so an interrupted install leaves it behind while
+# both ``--help`` and the passive-module import check still pass. Installed
+# explicitly after every BBOT (re)install instead of waiting for the first
+# failed scan.
+BBOT_REQUIRED_MODULES = ("asyncpg",)
 
 
 def _wordlists_ready() -> bool:
@@ -216,11 +246,14 @@ def _bbot_modules_ready(binary: str) -> tuple[bool | None, str]:
     if failed:
         name, kind, message = (list(failed[0]) + ["", "", ""])[:3]
         more = f" (and {len(failed) - 1} more)" if len(failed) > 1 else ""
-        # The pipx venv has no pip (uv builds it), so BBOT's own --install-all-deps
-        # cannot repair itself; only BBOT's interpreter is a usable installer.
+        # The pipx venv may have no pip (uv builds it), so BBOT's own
+        # --install-all-deps cannot repair itself; only BBOT's interpreter is a
+        # usable installer. Name the distribution, not the import name.
         missing = re.match(r"No module named '([^'.]+)", str(message))
-        hint = (f"; install '{missing.group(1)}' into that venv with "
-                f"'uv pip install --python {interpreter} {missing.group(1)}'"
+        package = BBOT_MODULE_PACKAGES.get(missing.group(1), missing.group(1)) if missing else ""
+        hint = (f"; install '{package}' into that venv with "
+                f"'uv pip install --python {interpreter} {package}' or "
+                f"'{interpreter} -m pip install {package}'"
                 if kind == "ModuleNotFoundError" and missing else "")
         return False, (f"{name} cannot be imported: {kind}: {message}{more}{hint}")
     return True, ""
@@ -238,6 +271,52 @@ def _uv_binary() -> str | None:
     return None
 
 
+def _bbot_module_importable(interpreter: str, module: str) -> bool:
+    """True when BBOT's own interpreter can already import this module."""
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    try:
+        return subprocess.run([interpreter, "-c", f"import {module}"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60, check=False, env=env).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _bbot_has_pip(interpreter: str) -> bool:
+    try:
+        return subprocess.run([interpreter, "-m", "pip", "--version"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=30, check=False).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _bbot_install_module(interpreter: str, package: str, progress=None) -> None:
+    """Install one distribution into BBOT's venv, with or without uv.
+
+    A pipx-created venv built by uv has no ``pip`` of its own, and a plain pipx
+    install has pip but may have no uv. Prefer the interpreter's own pip, then
+    uv, so the repair works on both kinds of install instead of demanding a
+    tool the setup never installed.
+    """
+    if progress:
+        progress(f"Installing BBOT module dependency: {package}")
+    if _bbot_has_pip(interpreter):
+        _command([interpreter, "-m", "pip", "install", "--disable-pip-version-check", package],
+                 timeout=900)
+        return
+    uv = _uv_binary()
+    if uv is not None:
+        env = os.environ.copy()
+        env["UV_VENV_CLEAR"] = "0"
+        _command([uv, "pip", "install", "--python", interpreter, package], env=env, timeout=900)
+        return
+    raise Rejected(f"cannot install '{package}' into BBOT's venv: it has no pip and uv is not "
+                   f"installed; install uv (https://docs.astral.sh/uv/) or run "
+                   f"'{interpreter} -m ensurepip'")
+
+
 def ensure_bbot_dependencies(progress=None) -> None:
     """Install the module dependencies a pipx-installed BBOT cannot fetch itself.
 
@@ -248,23 +327,20 @@ def ensure_bbot_dependencies(progress=None) -> None:
     fresh or interrupted install sits there looking ready and dies on launch.
     """
     binary = shutil.which("bbot") or str(managed_bin() / "bbot")
+    interpreter = _bbot_interpreter(binary)
+    if interpreter is not None:
+        for module in BBOT_REQUIRED_MODULES:
+            if not _bbot_module_importable(interpreter, module):
+                _bbot_install_module(interpreter, BBOT_MODULE_PACKAGES.get(module, module), progress)
     for _ in range(5):
         intact, detail = _bbot_modules_ready(binary)
         if intact is not False:
             return
         missing = re.search(r"No module named '([^'.]+)", detail)
-        interpreter = _bbot_interpreter(binary)
         if missing is None or interpreter is None:
             raise Rejected(detail)
-        uv = _uv_binary()
-        if uv is None:
-            raise Rejected(detail + "; uv is missing, so the module dependency cannot be installed")
-        package = missing.group(1)
-        if progress:
-            progress(f"Installing BBOT module dependency: {package}")
-        env = os.environ.copy()
-        env["UV_VENV_CLEAR"] = "0"
-        _command([uv, "pip", "install", "--python", interpreter, package], env=env, timeout=900)
+        package = BBOT_MODULE_PACKAGES.get(missing.group(1), missing.group(1))
+        _bbot_install_module(interpreter, package, progress)
     intact, detail = _bbot_modules_ready(binary)
     if intact is False:
         raise Rejected(detail)
@@ -312,10 +388,15 @@ def _specs(profile: str) -> tuple[InstallSpec, ...]:
 
 def inspect_required(profile: str = "mvp") -> dict:
     configure_path()
+    templates = nuclei_templates_dir()
     return {"platform": require_kali_wsl(), "profile": profile,
             "tools": {spec.name: _probe(spec) for spec in _specs(profile)},
             "resources": {"seclists": {"state": "ready" if _wordlists_ready() else "missing",
-                                     "path": "/usr/share/seclists"}}}
+                                     "path": "/usr/share/seclists"},
+                          # Nuclei is not launch-ready without a local template set;
+                          # report it beside the tools instead of hiding it.
+                          "nuclei-templates": {"state": "ready" if (templates / "http").is_dir()
+                                              else "missing", "path": str(templates)}}}
 
 
 def _link_managed(name: str, source: Path) -> None:
@@ -424,5 +505,16 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
             except Rejected as exc:
                 result["tools"][spec.name] = {"state": "failed", "action": "attempted",
                                               "reason": str(exc)}
+                result["ok"] = False
+        if result["tools"].get("nuclei", {}).get("state") == "ready":
+            # Nuclei refuses to run without a local template directory, so the
+            # profile install is not complete until the pinned set exists.
+            from .install import provision_nuclei_templates
+
+            try:
+                path = provision_nuclei_templates(progress)
+                result["resources"]["nuclei-templates"] = {"state": "ready", "path": str(path)}
+            except Rejected as exc:
+                result["resources"]["nuclei-templates"] = {"state": "missing", "reason": str(exc)}
                 result["ok"] = False
     return result

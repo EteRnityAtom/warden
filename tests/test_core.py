@@ -1268,8 +1268,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nuclei_recipe_requires_reviewed_template_before_launch(self):
         ctrl = Controller(Scope(["example.com", "*.example.com"]), True)
-        with self.assertRaises(Rejected):
-            await ctrl.run_recipe("subdomain-nuclei", "example.com", {})
+        # Setup provisions a pinned default. When that is absent the recipe must
+        # still refuse before launching anything rather than running bare.
+        with patch("warden.environment.nuclei_templates_dir",
+                   return_value=Path("/nonexistent-warden-nuclei-templates")):
+            with self.assertRaises(Rejected):
+                await ctrl.run_recipe("subdomain-nuclei", "example.com", {})
         self.assertEqual(ctrl.runs, {})
         self.assertEqual(ctrl.jobs, {})
 

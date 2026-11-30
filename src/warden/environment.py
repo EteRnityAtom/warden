@@ -89,6 +89,11 @@ def managed_bin() -> Path:
     return data_root() / "bin"
 
 
+def nuclei_templates_dir() -> Path:
+    """Pinned template checkout provisioned by setup, not by a scan."""
+    return data_root() / "templates" / "nuclei"
+
+
 def installed_binary(name: str) -> str | None:
     """Locate a managed tool even when setup has not exported its bin dir yet."""
     found = shutil.which(name)

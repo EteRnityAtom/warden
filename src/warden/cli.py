@@ -6,6 +6,7 @@ import asyncio
 import getpass
 import json
 import sys
+import time
 from pathlib import Path
 
 from .config.inputs import read_json
@@ -25,6 +26,26 @@ def default_socket() -> Path:
     and the CLI resolve this one path.
     """
     return data_root() / "run" / "warden.sock"
+
+
+def scope_enforcement(scope, enforce_scope: bool, authorized: bool = False) -> bool:
+    """Whether the daemon filters with the supplied scope file.
+
+    Affirming authorization for a scope file is a request to apply it; a
+    daemon that reports ``authorized: true`` with ``scope_enforced: false``
+    looks gated and is not. ``--authorized`` with no scope affirms nothing, so
+    that combination is refused instead of starting an ungated daemon.
+
+    A scope file without ``--authorized`` stays opt-in (a managed workspace
+    always passes its file; an empty one means "no scope", and the manager
+    adds ``--enforce-scope`` only when the operator asked for it). Callers warn
+    when such a file actually contains rules.
+    """
+    if authorized and scope is None:
+        raise ValueError("--authorized requires --scope FILE")
+    if enforce_scope and scope is None:
+        raise ValueError("--enforce-scope requires --scope FILE")
+    return bool(enforce_scope or (authorized and scope is not None))
 
 
 def client_path(value: str, base: Path | None = None) -> str:
@@ -211,6 +232,9 @@ def parser():
     jobs.add_argument('--offset', type=int, default=0)
     jobs.add_argument('--state', choices=('active', 'running', 'queued', 'succeeded', 'failed', 'killed', 'quarantined'))
     jobs.add_argument('--active-first', action='store_true')
+    jobs.add_argument('--archived', action='store_true',
+                      help='read job history from this session\'s results archive '
+                           '(live jobs are in-memory and do not survive a restart)')
     sub.add_parser("status")
     sub.add_parser("readiness").add_argument("tool", nargs="?")
     e = sub.add_parser("events")
@@ -460,7 +484,10 @@ def parser():
     recipe.add_argument("--max-hosts", type=int, default=0)
     recipe.add_argument("--spec", type=Path)
     recipe.add_argument('--tools', nargs='+', help='explicit url-params tools; no other tools are added')
-    recipe.add_argument('--timeout', type=int, default=3600)
+    recipe.add_argument("--rate", type=int, help="request rate for every recipe stage")
+    recipe.add_argument("--timeout", type=int, default=3600)
+    recipe.add_argument('--no-wait', action='store_true',
+                        help='print the submit snapshot and return instead of following the run')
     results = sub.add_parser('run-results')
     results.add_argument('run')
     results.add_argument('--offset', type=int, default=0)
@@ -569,11 +596,14 @@ def main():
             from .install import ensure_tools, inspect_tools, summary
 
             if args.check:
+                # --check is a query: stdout carries exactly one JSON document
+                # and the exit status says whether the inspection ran, not
+                # whether every tool is present. A permanent gap (a tool with
+                # no source) must not make a scriptable check look like a
+                # failure; the report's ready/unready lists carry that answer.
                 inventory = inspect_tools()
                 print(json.dumps(inventory, indent=2))
-                print(f"{len(inventory['ready'])}/{inventory['total']} tools launch-ready",
-                      file=sys.stderr)
-                raise SystemExit(1 if inventory["unready"] else 0)
+                return
             auto = ensure_tools(progress=lambda message: print(message, file=sys.stderr))
             print(json.dumps(auto, indent=2))
             print(summary(auto), file=sys.stderr)
@@ -587,9 +617,7 @@ def main():
         except Rejected as exc:
             raise SystemExit(f"setup failed: {exc}") from exc
         print(json.dumps(result, indent=2))
-        if (args.check and (any(row["state"] != "ready" for row in result["tools"].values()) or
-                            any(row["state"] != "ready" for row in result["resources"].values()))) or (
-                not args.check and not result["ok"]):
+        if not args.check and not result["ok"]:
             raise SystemExit(1)
         return
     if args.cmd == "daemon":
@@ -599,6 +627,31 @@ def main():
             require_kali_wsl()
         except Rejected as exc:
             raise SystemExit(f"daemon setup failed: {exc}") from exc
+        # A scope file that is loaded but not enforced produces a daemon that
+        # looks gated and is not. Authorizing a scope therefore enforces it, and
+        # --authorized without a scope affirms nothing, so both are handled here
+        # rather than left to the operator. A managed workspace passes --scope
+        # for an empty file and stays opt-in unless it also passes
+        # --enforce-scope.
+        try:
+            enforce_scope = scope_enforcement(args.scope, args.enforce_scope, args.authorized)
+        except ValueError as exc:
+            raise SystemExit(f"daemon failed to start: {exc}") from exc
+        if args.scope is not None and enforce_scope:
+            print(f"warden: enforcing scope from {args.scope}", file=sys.stderr)
+        elif args.scope is not None:
+            # A scope file with rules that is loaded but not applied is exactly
+            # the confusing state the field report described.
+            from .config.inputs import read_text
+
+            try:
+                rules = [line for line in read_text(args.scope).splitlines()
+                         if line.strip() and not line.strip().startswith("#")]
+            except (OSError, ValueError):
+                rules = []
+            if rules:
+                print(f"warden: warning: {args.scope} is loaded but NOT enforced; "
+                      "add --authorized or --enforce-scope", file=sys.stderr)
         environment: dict = {"degraded": False, "tools": {}, "install_enabled": False, "notes": []}
         if args.no_auto_setup:
             environment["notes"].append("auto setup disabled; tools were not checked or installed")
@@ -620,7 +673,7 @@ def main():
             asyncio.run(run_service(args.socket, args.scope, True, args.parallel,
                               args.rate_cap, args.host_parallel, args.max_candidates, args.checklist_index,
                               args.kit_root, args.host_rate_cap, environment, args.journal,
-                              native_mode=True, enforce_scope=args.enforce_scope, meter_http=args.meter_http,
+                              native_mode=True, enforce_scope=enforce_scope, meter_http=args.meter_http,
                               results_db=results_db, checkpoints=checkpoints,
                               max_output_lines=args.max_output_lines, resume_import=not args.fresh,
                               reset_candidates=args.reset_candidates, auto_prune_dead=True))
@@ -714,7 +767,10 @@ def main():
                 from .core import Controller
                 from .daemon import load_scope_file
 
-                controller = Controller(load_scope_file(args.scope, enforce=args.enforce_scope), True, native_mode=True)
+                controller = Controller(load_scope_file(
+                    args.scope, enforce=scope_enforcement(args.scope, args.enforce_scope,
+                                                          args.authorized)),
+                    True, native_mode=True)
                 result = controller.ingest(args.path, args.format, resource_scope)
                 if args.output:
                     result["export"] = controller.export(args.output, "ndjson")
@@ -866,7 +922,8 @@ def main():
         if args.after is not None:
             data["after"] = args.after
     elif args.cmd == "jobs":
-        data.update(limit=args.limit, offset=args.offset, state=args.state, active_first=args.active_first)
+        data.update(limit=args.limit, offset=args.offset, state=args.state,
+                    active_first=args.active_first, archived=args.archived)
     elif args.cmd == "candidates":
         data.update(offset=args.offset, limit=args.limit, kind=args.kind,
                     params_only=args.params_only, job=args.job)
@@ -963,6 +1020,19 @@ def main():
                 resolve_stage_files(data["options"], args.spec.absolute().parent)
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"invalid recipe options file: {exc}") from exc
+        if args.rate is not None:
+            # A recipe is a sequence of tool stages, so --rate applies to every
+            # stage that can take one instead of being rejected by the parser.
+            from .config.recipes import RECIPES
+
+            options = data.setdefault("options", {})
+            if args.name in RECIPES:
+                targets = RECIPES[args.name].stages
+            else:
+                targets = tuple(args.tools or ())
+            for stage in targets:
+                if isinstance(options.get(stage), dict) or stage not in options:
+                    options.setdefault(stage, {}).setdefault("rate", args.rate)
     elif args.cmd in {"run-stop", "run-get", 'run-progress'}:
         data["run"] = args.run
     elif args.cmd == "resume-plan":
@@ -991,6 +1061,33 @@ def main():
         result = asyncio.run(request(args.socket, data))
     except (ConnectionError, OSError) as exc:
         raise SystemExit(f"daemon unavailable: {exc}") from exc
+    if (args.cmd == "run-recipe" and result.get("ok") and not args.no_wait
+            and isinstance(result.get("result"), dict)
+            and isinstance(result["result"].get("id"), str)):
+        # run-recipe returns as soon as the run is scheduled. Printing that
+        # submit snapshot alone makes a detached CLI log look stuck at
+        # "running / hosts 0" after the run has finished, so follow it here and
+        # print the final view (progress goes to stderr, the JSON stays clean).
+        run_id = result["result"]["id"]
+        deadline = time.monotonic() + max(60, int(args.timeout) + 60)
+        seen = None
+        while result["result"].get("state") == "running" and time.monotonic() < deadline:
+            time.sleep(1)
+            try:
+                snapshot = asyncio.run(request(args.socket, {"cmd": "run-get", "run": run_id}))
+            except (ConnectionError, OSError) as exc:
+                result["result"]["wait_error"] = f"daemon unavailable while following the run: {exc}"
+                break
+            if not snapshot.get("ok"):
+                result["result"]["wait_error"] = snapshot.get("error", "run-get failed")
+                break
+            result = snapshot
+            state = result["result"].get("state")
+            if state != seen:
+                summary = result["result"].get("summary") or {}
+                print(f"warden: run {run_id} {state}; hosts={summary.get('hosts', 0)} "
+                      f"live={summary.get('live', 0)}", file=sys.stderr)
+                seen = state
     print(json.dumps(result, indent=2))
     if not result.get("ok"):
         raise SystemExit(1)

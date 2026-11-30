@@ -2,11 +2,33 @@
 
 import asyncio
 import hashlib
+import json
+import sqlite3
 from pathlib import Path
 
 from .daemon import request
 from .tui_profiles import hide_profile, load_profiles
 from .workspaces import WorkspaceManager
+
+
+def _archive_counts(path: Path) -> dict:
+    """Count rows without opening the archive for writing; never raises."""
+    counts = {'candidates': 0, 'jobs': 0}
+    if not path.is_file():
+        return counts
+    try:
+        database = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return counts
+    try:
+        for key, table in (('candidates', 'candidates'), ('jobs', 'jobs')):
+            try:
+                counts[key] = database.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            except sqlite3.Error:
+                pass
+    finally:
+        database.close()
+    return counts
 
 
 def retained_data(record) -> dict:
@@ -26,10 +48,28 @@ def retained_data(record) -> dict:
     candidates = [Path(str(run / 'candidates.sqlite') + suffix)
                   for suffix in ('', '-wal', '-shm', '.previous', '.previous-wal', '.previous-shm')]
     results = Path(record['data']) / 'warden' / 'results'
-    archives = sorted(results.glob('warden-*.sqlite')) if results.is_dir() else []
+    archives = sorted(results.glob('*.sqlite'), key=lambda path: path.stat().st_mtime,
+                      reverse=True) if results.is_dir() else []
+    counts = _archive_counts(run / 'candidates.sqlite')
+    if archives:
+        latest = _archive_counts(archives[0])
+        counts = {key: max(counts[key], latest[key]) for key in counts}
     return {'candidate_bytes': sum(size(path) for path in candidates),
             'results_archives': len(archives),
-            'results_bytes': sum(size(path) for path in archives)}
+            'results_bytes': sum(size(path) for path in archives),
+            'candidates': counts['candidates'], 'jobs': counts['jobs']}
+
+
+def workspace_revision(record) -> str:
+    """Confirmation token that changes on restart, not on process-state churn.
+
+    Hashing the whole registry record made a workspace that stopped itself (or
+    whose PID correction was written by status) look changed between inspection
+    and deletion. The identity is what a restart replaces, so it is what the
+    operator's confirmation is bound to.
+    """
+    stable = {key: record.get(key) for key in ('name', 'identity', 'directory')}
+    return hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest()
 
 
 class WebSessions:
@@ -97,9 +137,15 @@ class WebSessions:
             if self.manager._owned(record) is not None and details['status'] is None:
                 raise ValueError('workspace status unavailable; no process was stopped')
             info = details['status'] or {}
-            return {'name': name, 'managed': True, 'revision': self.manager.revision(record),
-                    'unsaved': bool(info.get('workspace_unsaved') or any(info.get(key, 0) for key in ('jobs', 'candidates', 'runs', 'monitors'))),
-                    'jobs': info.get('jobs', 0), 'candidates': info.get('candidates', 0),
+            retained = {} if info else retained_data(record)
+            jobs = info.get('jobs', retained.get('jobs', 0))
+            candidates = info.get('candidates', retained.get('candidates', 0))
+            return {'name': name, 'managed': True, 'revision': workspace_revision(record),
+                    'identity': record.get('identity'),
+                    'unsaved': bool(info.get('workspace_unsaved') or jobs or candidates
+                                    or info.get('runs', 0) or info.get('monitors', 0)),
+                    'jobs': jobs, 'candidates': candidates,
+                    'retained': retained,
                     'effect': 'Stop the owned session, remove registration and retain files in a private archive.'}
         # The shortcut does not own the daemon, but the confirmation should
         # still reflect the live workspace rather than implying it is empty.
@@ -124,7 +170,11 @@ class WebSessions:
         managed = self.managed_name(name)
         result = {'removed_shortcut': name, 'daemon_retained': True}
         if managed:
-            result = await self.manager.delete(managed, expected_revision=revision, discard=discard, save_path=save_path)
+            # The confirmation token above ignores process-state churn; the
+            # registry check inside delete still wants the record's own hash.
+            record = self.manager.records().get(managed) or {}
+            result = await self.manager.delete(managed, expected_revision=self.manager.revision(record),
+                                               discard=discard, save_path=save_path)
         elif discard or save_path:
             raise ValueError('external connections do not accept save/discard lifecycle operations')
         try:

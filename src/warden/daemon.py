@@ -530,6 +530,17 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             elif cmd == "parallel":
                 result = await controller.set_parallel(request["value"],
                                                        request.get("host_parallel"))
+            elif cmd == "jobs" and request.get("archived"):
+                from .sessions import archived_jobs
+
+                if type(request.get("archived")) is not bool:
+                    raise Rejected("archived must be a boolean")
+                archive = controller.results_db_status.get("path")
+                if not archive:
+                    raise Rejected("results archive is disabled for this session")
+                result = await asyncio.to_thread(
+                    archived_jobs, Path(archive), limit=request.get("limit", 200),
+                    offset=request.get("offset", 0), state=request.get("state"))
             elif cmd == "jobs":
                 limit = int(request.get("limit", 200))
                 if not 1 <= limit <= 500:

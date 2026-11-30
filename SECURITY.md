@@ -32,9 +32,9 @@ Problems in Warden itself:
 - The daemon's local surface: the loopback bind, the `Host` and
   `Origin`/`Sec-Fetch-Site` checks, and the per-process bearer token that the
   web console URL carries.
-- Scope enforcement: a request that leaves the configured scope while
-  `--enforce-scope` is set, or a scope file that can be bypassed rather than
-  rejected.
+- Scope enforcement: a request that leaves the configured scope while it is
+  enforced (`--scope FILE` with `--authorized`, or `--enforce-scope`), or a
+  scope file that can be bypassed rather than rejected.
 - Native argument handling: values that escape a tool's intended argument
   boundary, write outside the run's workspace, or reach a command line that the
   operator did not compose.

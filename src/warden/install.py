@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 from . import bootstrap as engine
-from .environment import configure_path, managed_bin
+from .environment import configure_path, managed_bin, nuclei_templates_dir
 
 # Upstream sources for tools Kali does not package (or packages too old to keep
 # the reviewed CLI contract). Verified by execution, not by reputation: a tool
@@ -76,9 +76,18 @@ APT_PACKAGES: dict[str, tuple[str, ...]] = {
 PIPX_PACKAGES: dict[str, str] = {
     "bbot": "bbot==2.7.1",
     "cloud_enum": "git+https://github.com/initstring/cloud_enum.git@21af4f9b0899bebb8f0b6dd4c0839eec33d2bb19",
-    "ghauri": "ghauri",
+    # PyPI's ghauri project is gone (404); upstream's tagged release is the
+    # reviewed source. Pin the tag so setup cannot pull a different commit.
+    "ghauri": "git+https://github.com/r0oth3x49/ghauri.git@1.4.3",
     "waymore": "waymore",
 }
+
+# Nuclei ships no templates and refuses to run without an explicitly reviewed
+# local set. Setup provisions this pinned checkout so a fresh install can run
+# the subdomain-nuclei recipe; @latest or a branch would make an unchanged
+# Warden run different checks over time.
+NUCLEI_TEMPLATES_SOURCE = "https://github.com/projectdiscovery/nuclei-templates.git"
+NUCLEI_TEMPLATES_TAG = "v10.5.3"
 
 # x8 is the Rust parameter-discovery tool, not a same-named PyPI project.
 RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186facb00decb94d61c'}
@@ -282,6 +291,16 @@ def _probe(name: str, binary: str) -> dict:
             good = result.returncode in {0, 1} and BUILD_VERSION in result.stdout + result.stderr
             return {"state": "ready" if good else "incompatible", "path": path,
                     'detail': '' if good else 'reviewed nonblocking-capture Masscan build is required; run setup'}
+        if name == "kxss":
+            # kxss takes URLs on stdin and defines no flags, so `--help` exits
+            # non-zero on a perfectly working build. Probe the interface the
+            # adapter actually uses: an empty batch must exit cleanly.
+            result = subprocess.run([path], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=10, check=False)
+            return {"state": "ready" if result.returncode == 0 else "incompatible",
+                    "path": path,
+                    "detail": "" if result.returncode == 0 else "kxss did not accept an empty URL batch"}
         result = subprocess.run([path, "--help"], capture_output=True,
                                 text=True, timeout=10, check=False)
         text = (result.stdout + result.stderr).lower()
@@ -884,11 +903,38 @@ def inspect_tools(names: list[str] | None = None) -> dict:
             launch = {"state": "incompatible", "detail": "TestSSL capability-probe wrapper is missing"}
         rows[name] = {**plan, "present": present, "launch": launch,
                       "ready": launch["state"] == "ready"}
+    templates = nuclei_templates_dir()
     return {"tools": rows, "total": len(rows),
             "present": sorted(name for name, row in rows.items() if row["present"]),
             "ready": sorted(name for name, row in rows.items() if row["ready"]),
             "unready": sorted(name for name, row in rows.items() if not row["ready"]),
-            "missing": sorted(name for name, row in rows.items() if not row["present"])}
+            "missing": sorted(name for name, row in rows.items() if not row["present"]),
+            # Nuclei cannot run without these, so a setup check that hid them
+            # reported a tool as launch-ready that always failed its first job.
+            "nuclei_templates": {"path": str(templates),
+                                 "state": "ready" if (templates / "http").is_dir() else "missing"}}
+
+
+def provision_nuclei_templates(progress=None) -> Path:
+    """Fetch the pinned template set once, into Warden's private data root."""
+    destination = nuclei_templates_dir()
+    if (destination / "http").is_dir():
+        return destination
+    if destination.exists():
+        raise engine.Rejected(f"nuclei template directory is incomplete: {destination}")
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if progress:
+        progress(f"Installing nuclei templates ({NUCLEI_TEMPLATES_TAG})")
+    with tempfile.TemporaryDirectory(prefix="warden-nuclei-templates-",
+                                     dir=engine._private_root()) as temporary:
+        staged = Path(temporary) / "templates"
+        engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
+                         "--branch", NUCLEI_TEMPLATES_TAG, "--",
+                         NUCLEI_TEMPLATES_SOURCE, str(staged)], timeout=1800)
+        if not (staged / "http").is_dir():
+            raise engine.Rejected("nuclei template checkout lacks the http template directory")
+        staged.rename(destination)
+    return destination
 
 
 def ensure_tools(names: list[str] | None = None, install: bool = True,
@@ -1105,6 +1151,11 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                 report["tools"][name] = {"state": "failed", "method": plan["method"],
                                          "binary": plan["binary"], "detail": str(exc)}
                 report["failed"].append(name)
+        if enabled and _binary_path(mapping.get("nuclei", "nuclei")):
+            try:
+                report["nuclei_templates"] = str(provision_nuclei_templates(progress))
+            except Exception as exc:  # noqa: BLE001 - templates are data, not a launch failure
+                report["notes"].append(f"nuclei templates unavailable: {exc}")
     except Exception as exc:  # noqa: BLE001 - the caller must always get a report
         report["notes"].append(f"environment check aborted: {exc}")
         report["degraded"] = True

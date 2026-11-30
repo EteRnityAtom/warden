@@ -57,6 +57,11 @@ creates a venv under `~/.local/share/warden`, installs this checkout and runs
 was attempted and failed makes the installer exit non-zero. Run every command
 through `bash warden.sh <command>`.
 
+`setup --check` prints exactly one JSON document on stdout and exits 0 once the
+roster was read. Its `ready`, `unready` and `missing` lists (and the
+`nuclei_templates` entry) are the signal for a script; a permanent gap does not
+make the check itself fail.
+
 Every tool `warden setup` builds comes from a pinned public source, so a fresh
 install needs nothing from a local checkout. That includes Warden's own
 [deep_crawler](https://github.com/EteRnityAtom/deep_crawler) repository, which
