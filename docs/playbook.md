@@ -888,6 +888,14 @@ nothing.
   provider queries, local processing, external listening, blocked. Native rate
   flags and job reservations are configuration, not measured totals — native
   traffic shows as **not measured**, never as zero requests.
+- A metered `httpx` run drops `-pa`: probing every address bypasses the
+  loopback proxy, so the probe returned nothing and reported zero requests.
+  The run logs `meter_flag_dropped`; native (unmetered) runs keep the flag.
+  CONNECT tunnels on any port are proxied, not just 80/443, because a wide
+  probe reaches 8443/4443/8888 the same way as 443.
+- A stage whose jobs all exit cleanly with no usable rows is reported `empty`
+  and logs `pipeline_stage_empty`, so a silent archive API (Wayback returns
+  nothing while its CDX endpoint times out) is not mistaken for coverage.
 - DNS, SYN, TLS handshakes and passive-provider API traffic are not counted as
   target HTTP requests; TLS/service adapters may correctly report zero.
 - Some adapters are gated on principle: raw-socket Smuggler (the meter cannot
@@ -923,6 +931,13 @@ positive output cap stops the producer and marks the job `output_capped`.
 | Per-job output lines (`--max-output-lines`) | follows candidate cap; 200,000 | `0` = job timeout only |
 | Pipeline `max_jobs` | 1,000 submitted jobs | `0` in the spec |
 | Stage `max_targets` | unset = every upstream row | positive per-node cap |
+
+The archetypes cap only the stages that multiply work: the permutation stage
+expands at most 10 seeds and the DNS stage runs at most 1000 names. Every
+other stage ships uncapped. A stored preset that leaves `alterx`/`dnsgen`/
+`gotator` or `dnsx`/`puredns`/`shuffledns` uncapped gets those budgets on the
+run (`repairs` in the preview and run view) unless it sets its own
+pipeline-wide `max_targets`; a stage that already has a cap is never changed.
 | HTTP evidence store | 256 records / 16 MB, 16 KiB body excerpts | — |
 | Evidence pins | `min(64, max_records/4)` | least-recently-selected released |
 | Custom tool reports | 8 MB each, 128 reports, 32 MB | export before eviction |

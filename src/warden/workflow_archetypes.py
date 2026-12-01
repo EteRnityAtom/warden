@@ -120,26 +120,41 @@ def _validation_node(identity, tool, source, *, max_targets=5):
                  on_upstream_failure="skip")
 
 
-def _unbounded(nodes):
-    """Ship archetypes without per-stage caps; the builder can add them back."""
-    return [{key: value for key, value in node.items() if key != "max_targets"}
+def _unbounded(nodes, keep=()):
+    """Ship archetypes without per-stage caps; the builder can add them back.
+
+    ``keep`` names the stages whose cap must survive: an uncapped permutation
+    stage multiplies every seed into hundreds of names, and an uncapped DNS
+    stage then dispatches one job per name. On a real target that spent the
+    whole candidate budget before the probe ran and queued tens of thousands
+    of jobs at the daemon's job rate.
+    """
+    return [{key: value for key, value in node.items()
+             if key != "max_targets" or node.get("id") in keep}
             for node in nodes]
 
 
 def _deep_recon_nodes():
     nodes = [
-        _node("asn", "asnmap", output="asset", max_targets=1),
+        _node("asn", "asnmap", output="asset", max_targets=1,
+              on_upstream_failure="skip"),
         _node("subdomains", "subfinder", output="asset"),
         _node("amass", "amass", output="asset"),
         _node("assetfinder", "assetfinder", output="asset"),
+        # Ten seeds expand into a few thousand permutations; the full seed set
+        # expanded into ~74k names on a 127-host target, which consumed the
+        # whole candidate buffer and made the dns stage take hours.
         _node("permutations", "alterx",
               _from("subdomains", "amass", "assetfinder", kind="asset", transform="host"),
-              output="asset", max_targets=50, on_upstream_failure="skip"),
+              output="asset", max_targets=10, on_upstream_failure="skip"),
+        # One DNS job per name: ~1000 lookups finish inside a normal run at
+        # the daemon's observed job rate, while an uncapped stage queued 74k.
         _node("dns", "dnsx",
               _from("subdomains", "amass", "assetfinder", "permutations", kind="asset"),
-              output="asset"),
+              output="asset", max_targets=1000),
         _node("ports", "naabu", _from("dns", kind="asset"), output="service",
-              options={"ports": "80,443,8000-8100"}, max_targets=20),
+              options={"ports": "80,443,8000-8100", "scan_type": "connect"},
+              max_targets=20),
         _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
               max_targets=100, options={"haddix_preset": True, "body_hash": True}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
@@ -191,7 +206,7 @@ def _deep_recon_nodes():
               output="endpoint", max_targets=200,
               options={"unique": "param", "params_only": True}),
     ]
-    return _unbounded(nodes + _handoff_nodes())
+    return _unbounded(nodes + _handoff_nodes(), keep={"permutations", "dns"})
 
 
 def _quick_nodes():
@@ -262,7 +277,8 @@ def _app_deep_nodes():
 
 def _continuous_nodes():
     nodes = [
-        _node("asn", "asnmap", output="asset", max_targets=1),
+        _node("asn", "asnmap", output="asset", max_targets=1,
+              on_upstream_failure="skip"),
         _node("subdomains", "subfinder", output="asset"),
         _node("dns", "dnsx", _from("subdomains", kind="asset"), output="asset"),
         # The seed is always probed: a single-host target has no subdomains,

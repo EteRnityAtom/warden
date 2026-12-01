@@ -963,8 +963,9 @@ async function refresh() {
   }
   refreshing = true;
   const epoch = viewEpoch;
-  const selectedLive = state.page === 'run-detail' && state.selectedRunId
-    && state.runs.some(run => run.id === state.selectedRunId);
+  // A deep link (#/runs/<id>) has no run list yet on the first refresh, so ask
+  // for the snapshot of any selected id; the endpoint answers for unknown ids.
+  const selectedLive = state.page === 'run-detail' && Boolean(state.selectedRunId);
   try {
     await loadWorkspaces();
     const osintKind = state.page === 'osint' ? text($('osint-kind')?.value) : '';

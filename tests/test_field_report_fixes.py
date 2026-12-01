@@ -482,3 +482,69 @@ def test_delete_confirmation_token_survives_process_state_changes():
     assert workspace_revision(base) == workspace_revision(stopped)
     # A restart is a new session and must still invalidate the confirmation.
     assert workspace_revision(base) != workspace_revision({**base, "identity": "other"})
+
+def test_uncapped_expansion_and_dns_stages_get_a_run_time_budget():
+    # A preset saved before these defaults carries no cap on alterx/dnsx, so the
+    # repair is what bounds the run, exactly as the archive repair does.
+    from warden.pipelines import repair_stage_budgets
+
+    spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
+        {"id": "permutations", "tool": "alterx", "input": "target", "output": "asset"},
+        {"id": "dns", "tool": "dnsx", "input": "target", "output": "asset"},
+        {"id": "dns-bounded", "tool": "dnsx", "input": "target", "output": "asset",
+         "max_targets": 5},
+    ]}
+    checked, repairs = repair_stage_budgets(spec)
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["permutations"]["max_targets"] == 25
+    assert nodes["dns"]["max_targets"] == 1000
+    assert nodes["dns-bounded"]["max_targets"] == 5
+    assert {row["node"] for row in repairs} == {"permutations", "dns"}
+    # Running the repaired graph again finds nothing to change.
+    _again, second = repair_stage_budgets(checked)
+    assert second == []
+
+
+def test_pipeline_wide_target_cap_leaves_stage_budgets_alone():
+    from warden.pipelines import repair_stage_budgets
+
+    spec = {"version": 1, "target": "https://lab.test/", "max_targets": 50,
+            "nodes": [{"id": "dns", "tool": "dnsx", "input": "target",
+                       "output": "asset"}]}
+    _checked, repairs = repair_stage_budgets(spec)
+    assert repairs == []
+    assert "max_targets" not in spec["nodes"][0]
+
+
+def test_naabu_scans_in_connect_mode_and_honours_the_scan_type_control():
+    # SYN mode is blind under WSL mirrored networking; connect mode is not.
+    command = command_for("naabu", "127.0.0.1", {"ports": "80,443"}, 100)
+    assert command[command.index("-s") + 1] == "connect"
+    syn = command_for("naabu", "127.0.0.1", {"ports": "80", "scan_type": "syn"}, 100)
+    assert syn[syn.index("-s") + 1] == "syn"
+
+
+def test_metered_httpx_drops_probe_all_ips():
+    # httpx -pa dials every address itself, so a metered probe with it produced
+    # zero admitted requests and no endpoints at all.
+    from warden.core import Controller, Scope
+
+    metered = Controller(Scope(["example.com"]), True, native_mode=True, meter_http=True)
+    _options, command = metered._prepare(
+        "httpx", "example.com", {"haddix_preset": True, "body_hash": True},
+        meter_proxy="http://127.0.0.1:9")
+    assert "-pa" not in command
+    direct = Controller(Scope(["example.com"]), True, native_mode=True)
+    _options, command = direct._prepare("httpx", "example.com", {"haddix_preset": True})
+    assert "-pa" in command
+
+
+def test_deep_recon_bounds_expansion_and_marks_asn_optional():
+    from warden.workflow_archetypes import list_archetypes
+
+    nodes = {node["id"]: node for node in list_archetypes()[0]["pipeline"]["nodes"]}
+    assert nodes["permutations"]["max_targets"] == 10
+    assert nodes["dns"]["max_targets"] == 1000
+    # An unreachable ASNmap API must not fail the whole run.
+    assert nodes["asn"]["on_upstream_failure"] == "skip"
+    assert nodes["ports"]["options"]["scan_type"] == "connect"

@@ -394,6 +394,36 @@ def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
     return spec, rewired, warnings
 
 
+# Expansion and validation stages whose cost is one job per produced name, or a
+# multiplication of every seed. A preset saved without a cap runs them
+# unbounded, which on a real target spends the candidate buffer and the run
+# budget before coverage stages get a turn.
+STAGE_BUDGETS = {"alterx": 25, "dnsgen": 25, "gotator": 25,
+                 "dnsx": 1000, "puredns": 500, "shuffledns": 500}
+
+
+def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
+    """Bound uncapped expansion/DNS stages of a stored preset at run time.
+
+    The pipeline-wide ``max_targets`` is the operator's own ceiling, so a
+    preset that sets it is left alone; a stage that already carries one is
+    as well. Only the defaults no preset could have chosen knowingly are
+    added, and every addition is reported like the archive repair.
+    """
+    if spec.get("max_targets"):
+        return spec, []
+    capped = []
+    for node in spec.get("nodes") or []:
+        limit = STAGE_BUDGETS.get(node.get("tool"))
+        if limit is None or node.get("max_targets"):
+            continue
+        node["max_targets"] = limit
+        capped.append({"node": node.get("id"), "tool": node.get("tool"),
+                       "max_targets": limit,
+                       "reason": "uncapped stage would exhaust the candidate budget"})
+    return spec, capped
+
+
 def url_params(target: str, tools: list[str], options=None, max_targets=0, timeout=3600) -> dict:
     from .adapters.native_args import expand
     from .core import Rejected
@@ -502,10 +532,12 @@ async def start(controller, specification, *, resume=None, resume_of=None):
     spec = with_tool_defaults(validate(controller, specification, skip_tool_ids=preserved),
                               controller)
     spec, archive_repairs, archive_warnings = repair_archive_inputs(spec)
-    if archive_repairs:
+    spec, budget_repairs = repair_stage_budgets(spec)
+    repairs = archive_repairs + budget_repairs
+    if repairs:
         controller.event("pipeline_repaired",
-                         nodes=[row["node"] for row in archive_repairs],
-                         reason="archive stages now read the live probe output")
+                         nodes=[row["node"] for row in repairs], detail=repairs,
+                         reason="stored preset stages repaired for this run")
     for row in archive_warnings:
         controller.event("pipeline_warning", node=row["node"], reason=row["reason"])
     try:
@@ -542,8 +574,8 @@ async def start(controller, specification, *, resume=None, resume_of=None):
            "summary": {"submitted": 0, "truncated": 0, "held": 0, "capped": 0,
                        "params_only": spec['params_only']},
            "nodes": views}
-    if archive_repairs:
-        run["repairs"] = archive_repairs
+    if repairs:
+        run["repairs"] = repairs
     if archive_warnings:
         run["warnings"] = archive_warnings
     if resume_of:
@@ -791,6 +823,13 @@ async def execute(controller, run, spec, *, resume=None):
             # subfinder on a host seed, or every result dropped by policy).
             # "succeeded" hides that from the stage board; "empty" does not.
             view["state"] = "empty"
+            if view["jobs"]:
+                # A clean exit with no usable rows is not coverage. Name the
+                # stage so an empty result (an archive API timeout, a probe
+                # that returned nothing) is visible instead of silent.
+                controller.event("pipeline_stage_empty", run=run["id"], node=identity,
+                                 tool=node["tool"],
+                                 reason="every input job exited without usable output")
         await controller._checkpoint_node_finished_async(
             run['id'], identity, view['state'], collected,
             producer_job=view['jobs'][0] if view['jobs'] else 'stage',

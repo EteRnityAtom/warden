@@ -43,7 +43,8 @@ def sample_target(controller, spec, node):
 
 
 async def preview(controller, specification):
-    from .pipelines import repair_archive_inputs, validate, with_tool_defaults
+    from .pipelines import (repair_archive_inputs, repair_stage_budgets, validate,
+                           with_tool_defaults)
     from .planning import prepare
 
     try:
@@ -53,6 +54,8 @@ async def preview(controller, specification):
     # Show the graph that will actually run: a stored preset that still feeds
     # archive tools from the seed nodes is repaired here exactly as on run.
     spec, repairs, warnings = repair_archive_inputs(spec)
+    spec, budget_repairs = repair_stage_budgets(spec)
+    repairs = repairs + budget_repairs
     rows, completed, layers = [], set(), []
     pending = {node['id']: node for node in spec['nodes']}
     while pending:

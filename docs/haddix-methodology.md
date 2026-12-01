@@ -119,6 +119,13 @@ review buckets for IDOR/SSRF/redirect/generic/traversal/XXE/NoSQL, adds the
 CRLF validator, and keeps the existing scope/rate/manual-verification gates.
 `gau`, `waybackurls` and `urlfinder` consume the live probe output, never the
 raw permutation seeds, so archive queries are not spent on NXDOMAIN hosts.
+The permutation stage expands at most 10 seeds and DNS validates at most 1000
+names: the full seed set expanded into ~74k permutations on a 127-host target,
+which filled the candidate buffer before the probe stage and queued hours of
+DNS work. `naabu` runs a connect scan by default (SYN finds nothing under WSL
+mirrored networking); pass `scan_type: syn` where raw sockets are reachable.
+`asnmap` is optional in the archetype, so an unreachable ASNmap API does not
+fail the run.
 The separate **Haddix Application Deep Dive** archetype applies the deep half
 of the loop to one authorized application without running apex discovery.
 

@@ -214,3 +214,47 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plain.urls, ["http://example.test/a"])
         self.assertEqual(secure.urls, ["https://example.test/b"])
         await meter.close()
+
+class CustomPortMeterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_to_a_custom_tls_port_is_metered(self):
+        """httpx tunnels https on 8443/4443/8888 as well as 443.
+
+        Refusing a CONNECT outside 80/443 wrote a plaintext rejection into the
+        client's TLS handshake, which the probe reported as a closed SSL
+        connection and never counted as a request.
+        """
+        authority = await asyncio.to_thread(Authority)
+        hits = []
+
+        async def handle(reader, writer):
+            try:
+                header = await reader.readuntil(b"\r\n\r\n")
+                hits.append(header)
+                payload = b"metered-fixture"
+                writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: "
+                             + str(len(payload)).encode()
+                             + b"\r\nConnection: close\r\n\r\n" + payload)
+                await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0,
+                                            ssl=authority.context("127.0.0.1"))
+        port = server.sockets[0].getsockname()[1]
+        upstream = ssl.create_default_context(cafile=str(authority.bundle))
+        meter = RequestMeter(SharedGovernor(10, 10), Scope(["127.0.0.1/32"]), 10,
+                             lambda *args, **kwargs: None, upstream_tls=upstream)
+        try:
+            url = await meter.start()
+            client_trust = ssl.create_default_context(cafile=str(meter.authority.bundle))
+            async with httpx.AsyncClient(proxy=url, verify=client_trust,
+                                         trust_env=False) as client:
+                response = await client.get(f"https://127.0.0.1:{port}/public")
+            self.assertEqual(response.text, "metered-fixture")
+            self.assertEqual(meter.requests, 1)
+            self.assertEqual(len(hits), 1)
+        finally:
+            await meter.close()
+            server.close()
+            await server.wait_closed()
+            authority.temporary.cleanup()

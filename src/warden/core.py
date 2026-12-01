@@ -386,7 +386,7 @@ TOOL_OPTIONS = {
     "nuclei": {"rate", "threads", "templates", "templates_approved", "sensitive_approved", "proxy", "profile", "severity", "tags"},
     "katana": {"rate", "threads", "sensitive_approved", "proxy", "profile", "depth", "js_crawl"},
     "whatweb": {"rate", "threads", "proxy"},
-    "naabu": {"rate", "threads", "ports"},
+    "naabu": {"rate", "threads", "ports", "scan_type"},
 }
 # Tools whose candidates are host:port records. The TLS scanners belong here:
 # they report the endpoint they audited, which is a service, not an asset.
@@ -829,8 +829,13 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         if not is_bare_host(target, host):
             raise Rejected("naabu requires a bare hostname or IP address")
         ports = validated_ports(opts.get("ports", "80,443"))
+        # Connect scan by default. naabu's SYN default is blind under WSL
+        # mirrored networking and in containers without raw-socket reach, where
+        # it reports no ports for hosts that answer on 80/443. The full word is
+        # spelled out because the shorthand is not accepted by every build.
+        scan = OPTION_META['scan_type'].validate(opts.get("scan_type", "connect"))
         return ["naabu", "-host", host, "-p", ports, "-rate", str(rate),
-                "-c", str(threads), "-s", "c", "-duc", "-j", "-silent", "-no-stdin"]
+                "-c", str(threads), "-s", scan, "-duc", "-j", "-silent", "-no-stdin"]
     if tool == "httpx":
         # Technology detection is part of the default probe so every subdomain
         # carries a stack without requiring a second tool invocation. Operators
@@ -1973,6 +1978,14 @@ class Controller:
 
                 command = compose(tool, command, native_extra, command_target or target,
                                   keep_rate=supplied_native_rate or not self.native_mode or self._metered(tool, options))
+        if self._metered(tool, options) and tool == "httpx" and "-pa" in command:
+            # httpx -pa resolves every address and dials each one itself, which
+            # bypasses the loopback proxy entirely: the probe then emits nothing
+            # and the run reports zero HTTP requests. It is only usable on the
+            # direct native path, so a metered run drops it and says so.
+            command = [token for token in command if token != "-pa"]
+            self.event("meter_flag_dropped", tool=tool, flag="-pa",
+                       reason="httpx -pa dials each address directly and cannot be metered")
         if self._metered(tool, options) and any(
                 token in {"-ss", "-screenshot", "--screenshot"} for token in command):
             # Native arg composition can also add the headless-browser flag.

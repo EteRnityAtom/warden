@@ -348,12 +348,20 @@ class RequestMeter:
                     if origin.path or origin.query or origin.fragment or origin.port is None:
                         raise ValueError("CONNECT requires a host and port authority")
                     seed_port = (self.seed.port or (443 if self.seed.scheme == "https" else 80)) if self.seed else None
-                    if self.seed and origin.port == seed_port and (origin.hostname == self.seed.hostname or self.fuzzing):
+                    if (self.seed and origin.port == seed_port
+                            and self.seed.scheme in {"http", "https"}
+                            and (origin.hostname == self.seed.hostname or self.fuzzing)):
                         scheme = self.seed.scheme
-                    elif origin.port in {80, 443}:
-                        scheme = "https" if origin.port == 443 else "http"
+                    elif origin.port == 80:
+                        scheme = "http"
                     else:
-                        raise ValueError("CONNECT protocol needs an explicitly bound HTTP(S) origin")
+                        # A CONNECT tunnel carries TLS: HTTP probes tunnel https
+                        # on 443 as well as on the alternate web ports (8443,
+                        # 4443, 8888). Refusing those turned an ordinary
+                        # wide-port probe into a plaintext 400 written into the
+                        # client's handshake, which it reports as a closed SSL
+                        # connection.
+                        scheme = "https"
                     origin = origin._replace(scheme=scheme)
                     if not self.allowed(origin.geturl() + "/"):
                         self.held(origin.geturl() + '/', reason='scope or request policy')

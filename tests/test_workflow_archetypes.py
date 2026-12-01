@@ -17,11 +17,16 @@ def _validated(archetype):
         asyncio.run(controller.close())
 
 
-def test_archetypes_ship_with_a_job_budget_and_no_per_stage_caps():
+def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
+    # Every other stage stays uncapped for the builder to bound. Expansion and
+    # DNS keep a cap: 127 seeds became ~74k permutations and every one of them
+    # became a DNS job, which exhausted the candidate buffer and the run budget.
     for archetype in list_archetypes():
         pipeline = archetype["pipeline"]
         assert pipeline["max_jobs"] == 1000 and pipeline["max_targets"] == 0
-        assert all("max_targets" not in node for node in _validated(archetype)["nodes"])
+        capped = {node["id"] for node in _validated(archetype)["nodes"]
+                  if "max_targets" in node}
+        assert capped <= {"permutations", "dns"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
