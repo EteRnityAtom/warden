@@ -117,6 +117,8 @@ The Haddix deep archetype opts the probe into the preset and body hash, adds
 the multi-source/permutation and JavaScript discovery stages, exposes manual
 review buckets for IDOR/SSRF/redirect/generic/traversal/XXE/NoSQL, adds the
 CRLF validator, and keeps the existing scope/rate/manual-verification gates.
+`gau`, `waybackurls` and `urlfinder` consume the live probe output, never the
+raw permutation seeds, so archive queries are not spent on NXDOMAIN hosts.
 The separate **Haddix Application Deep Dive** archetype applies the deep half
 of the loop to one authorized application without running apex discovery.
 

@@ -45,6 +45,20 @@ def test_every_archetype_gau_stage_uses_the_bounded_provider_set():
                for node in gau_nodes)
 
 
+def test_archive_stages_consume_live_endpoints_instead_of_raw_seeds():
+    # gau/waybackurls/urlfinder were wired to the seed nodes, so the ~99%
+    # NXDOMAIN permutation set became thousands of archive jobs for dead hosts.
+    checked = _validated(list_archetypes()[0])
+    for identity in ("passive", "wayback", "urlfinder"):
+        node = next(item for item in checked["nodes"] if item["id"] == identity)
+        assert node["input"]["from"] == ["probe"], identity
+        assert node["input"]["kind"] == "endpoint", identity
+        assert node["input"]["transform"] == "host", identity
+    continuous = _validated(list_archetypes()[3])
+    passive = next(item for item in continuous["nodes"] if item["id"] == "passive")
+    assert passive["input"] == {"from": ["probe"], "kind": "endpoint", "transform": "host"}
+
+
 def test_every_archetype_has_exactly_one_phase_for_each_stage():
     for archetype in list_archetypes():
         checked = _validated(archetype)

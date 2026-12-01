@@ -370,7 +370,11 @@ def url_params(target: str, tools: list[str], options=None, max_targets=0, timeo
     for tool in selected:
         if tool not in crawlers:
             continue
-        source = ({"from": ["httpx"], "kind": "endpoint"} if "httpx" in selected and tool not in {"gau", "waybackurls", "waymore", "urlfinder"}
+        # Archive providers query hostnames that are already known to answer;
+        # handing them raw seeds sent them after permutations that never
+        # resolve. Every crawler now consumes the live probe output when httpx
+        # is selected, and the conversion below keeps their host-only input.
+        source = ({"from": ["httpx"], "kind": "endpoint"} if "httpx" in selected
                   else dict(base) if seed_ids else {"from": [], "include_target": True})
         if not source["from"]:
             # A literal transform is represented by a target input plus the

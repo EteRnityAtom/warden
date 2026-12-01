@@ -102,12 +102,9 @@
       "tool": "gau",
       "input": {
         "from": [
-          "subdomains",
-          "amass",
-          "assetfinder",
-          "permutations"
+          "probe"
         ],
-        "kind": "asset",
+        "kind": "endpoint",
         "transform": "host"
       },
       "output": "endpoint",
@@ -120,12 +117,9 @@
       "tool": "waybackurls",
       "input": {
         "from": [
-          "subdomains",
-          "amass",
-          "assetfinder",
-          "permutations"
+          "probe"
         ],
-        "kind": "asset",
+        "kind": "endpoint",
         "transform": "host"
       },
       "output": "endpoint",
@@ -136,11 +130,9 @@
       "tool": "urlfinder",
       "input": {
         "from": [
-          "subdomains",
-          "amass",
-          "assetfinder"
+          "probe"
         ],
-        "kind": "asset",
+        "kind": "endpoint",
         "transform": "host"
       },
       "output": "endpoint",

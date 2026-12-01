@@ -749,6 +749,13 @@ bash warden.sh preset-run web-check --target http://127.0.0.1:8000/
 bash warden.sh preset-remove web-check
 ```
 
+Archive stages (`gau`, `waybackurls`, `urlfinder`) are
+wired to the live `probe` (`httpx`) output, not to the raw seed nodes: archive
+providers only index hosts that answered, and a permutation set is almost
+entirely NXDOMAIN. A preset saved before 0.2.8 keeps the graph it stored, so
+reload the archetype in the builder and save it again (with `--replace`) to pick
+up the live-endpoint wiring.
+
 Presets store configuration only — never results or credentials. A preset may
 omit `target` as a template; it cannot run until a target is supplied. Overwrite
 requires `--replace`. Known typed file options are made absolute relative to the

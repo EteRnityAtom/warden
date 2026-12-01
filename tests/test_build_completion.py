@@ -304,6 +304,17 @@ def test_selected_validation_stages_are_auto_wired_to_parameter_urls():
     assert url_params('https://lab.test', ['katana', 'dalfox'], max_targets=3)['nodes'][-1]['max_targets'] == 3
 
 
+def test_parameter_recipe_sends_archive_tools_to_live_hosts_only():
+    plan = url_params('https://lab.test',
+                      ['subfinder', 'httpx', 'gau', 'waybackurls', 'urlfinder', 'katana'])
+    nodes = {node['id']: node for node in plan['nodes']}
+    for tool in ('gau', 'waybackurls', 'urlfinder'):
+        assert nodes[tool]['input']['from'] == ['httpx'], tool
+        assert nodes[tool]['input']['kind'] == 'endpoint', tool
+        assert nodes[tool]['input']['transform'] == 'host', tool
+    assert nodes['katana']['input'] == {'from': ['httpx'], 'kind': 'endpoint', 'transform': 'url'}
+
+
 def test_parameter_recipe_retains_duplicate_content_urls_and_respects_explicit_override():
     from warden.adapters.native_args import expand
     from warden.core import command_for

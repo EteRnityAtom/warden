@@ -144,15 +144,16 @@ def _deep_recon_nodes():
               max_targets=100, options={"haddix_preset": True, "body_hash": True}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=50),
-        _node("passive", "gau", _from("subdomains", "amass", "assetfinder", "permutations",
-              kind="asset", transform="host"),
+        # Archive providers only index hosts that answered at some point; a
+        # permutation set is ~99% NXDOMAIN, so feeding it here dispatched
+        # thousands of jobs that could never return a URL. Consume the live
+        # probe output instead, exactly like crawl does.
+        _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
-        _node("wayback", "waybackurls", _from("subdomains", "amass", "assetfinder", "permutations",
-              kind="asset", transform="host"),
+        _node("wayback", "waybackurls", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100),
-        _node("urlfinder", "urlfinder", _from("subdomains", "amass", "assetfinder",
-              kind="asset", transform="host"), output="endpoint", max_targets=100,
-              on_upstream_failure="skip"),
+        _node("urlfinder", "urlfinder", _from("probe", kind="endpoint", transform="host"),
+              output="endpoint", max_targets=100, on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
@@ -269,7 +270,7 @@ def _continuous_nodes():
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
               output="endpoint", max_targets=100,
               options={"haddix_preset": True, "body_hash": True}),
-        _node("passive", "gau", _from("dns", kind="asset", transform="host"),
+        _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100),
