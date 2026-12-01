@@ -337,6 +337,63 @@ def with_tool_defaults(spec: dict, controller=None) -> dict:
     return spec
 
 
+# URL-history tools that query third-party archives by host name. They can only
+# return URLs for hosts that answered, so their input is the HTTP probe, never
+# the raw seed set (which is mostly permutations that never resolve).
+ARCHIVE_TOOLS = frozenset({"gau", "waybackurls", "waymore", "urlfinder"})
+
+
+def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
+    """Rewire archive stages of a stored graph onto its live probe stage.
+
+    A preset keeps the graph it was saved with, so presets written before the
+    0.2.9 fix still hand gau/waybackurls/urlfinder the seed nodes and spend
+    thousands of jobs on NXDOMAIN permutations. Rather than rewriting the
+    operator's file, the run (and preview) repairs the binding when the graph
+    has an HTTP probe that does not already depend on the archive stage, and
+    reports each change. Without a usable probe the stage is left alone and a
+    warning is returned instead.
+    """
+    nodes = spec.get("nodes") or []
+    probes = [node for node in nodes if node.get("tool") == "httpx"]
+    upstream = {node.get("id"): ([] if node.get("input") == "target"
+                               else list((node.get("input") or {}).get("from") or ()))
+                for node in nodes}
+
+    def ancestors(identity):
+        seen, stack = set(), list(upstream.get(identity, ()))
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(upstream.get(current, ()))
+        return seen
+
+    rewired, warnings = [], []
+    for node in nodes:
+        if node.get("tool") not in ARCHIVE_TOOLS:
+            continue
+        source = node.get("input")
+        if (not isinstance(source, dict) or source.get("kind") == "endpoint"
+                or not source.get("from")):
+            continue
+        probe = next((item for item in probes
+                      if node.get("id") not in ancestors(item.get("id"))), None)
+        if probe is None:
+            warnings.append({
+                "node": node.get("id"), "tool": node.get("tool"),
+                "reason": ("no HTTP probe stage can feed this archive stage; "
+                           "wire it to httpx on live endpoints before running"),
+            })
+            continue
+        previous = list(source.get("from") or ())
+        node["input"] = {"from": [probe["id"]], "kind": "endpoint", "transform": "host"}
+        rewired.append({"node": node.get("id"), "tool": node.get("tool"),
+                        "from": previous, "to": probe["id"]})
+    return spec, rewired, warnings
+
+
 def url_params(target: str, tools: list[str], options=None, max_targets=0, timeout=3600) -> dict:
     from .adapters.native_args import expand
     from .core import Rejected
@@ -444,6 +501,13 @@ async def start(controller, specification, *, resume=None, resume_of=None):
     # longer installed; only stages that will actually launch are validated.
     spec = with_tool_defaults(validate(controller, specification, skip_tool_ids=preserved),
                               controller)
+    spec, archive_repairs, archive_warnings = repair_archive_inputs(spec)
+    if archive_repairs:
+        controller.event("pipeline_repaired",
+                         nodes=[row["node"] for row in archive_repairs],
+                         reason="archive stages now read the live probe output")
+    for row in archive_warnings:
+        controller.event("pipeline_warning", node=row["node"], reason=row["reason"])
     try:
         async with (asyncio.timeout(max(0, deadline - time.monotonic()))
                     if deadline is not None else nullcontext()):
@@ -478,6 +542,10 @@ async def start(controller, specification, *, resume=None, resume_of=None):
            "summary": {"submitted": 0, "truncated": 0, "held": 0, "capped": 0,
                        "params_only": spec['params_only']},
            "nodes": views}
+    if archive_repairs:
+        run["repairs"] = archive_repairs
+    if archive_warnings:
+        run["warnings"] = archive_warnings
     if resume_of:
         run["resume_of"] = resume_of
     controller._checkpoint_start_run(run, spec)

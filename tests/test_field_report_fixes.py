@@ -28,6 +28,118 @@ from warden.store.model import SCHEMA
 from warden.web_sessions import retained_data, workspace_revision
 
 
+def _stale_deep_recon_spec():
+    from warden.workflow_archetypes import list_archetypes
+
+    spec = list_archetypes()[0]["pipeline"]
+    spec["target"] = "https://lab.test/"
+    for node in spec["nodes"]:
+        # The pre-0.2.9 wiring: archive providers read the raw seed nodes.
+        if node["id"] in {"passive", "wayback", "urlfinder"}:
+            node["input"] = {"from": ["subdomains", "amass", "assetfinder", "permutations"],
+                             "kind": "asset", "transform": "host"}
+    return spec
+
+
+def test_stale_preset_archive_stages_are_rewired_onto_the_live_probe():
+    from warden.pipelines import repair_archive_inputs
+
+    spec, repaired, warnings = repair_archive_inputs(_stale_deep_recon_spec())
+    nodes = {node["id"]: node for node in spec["nodes"]}
+    for identity in ("passive", "wayback", "urlfinder"):
+        assert nodes[identity]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                           "transform": "host"}
+    assert {row["node"] for row in repaired} == {"passive", "wayback", "urlfinder"}
+    assert warnings == []
+    # A second pass has nothing left to change.
+    again, repaired_again, warnings_again = repair_archive_inputs(spec)
+    assert repaired_again == [] and warnings_again == []
+
+
+def test_archive_stage_without_a_usable_probe_is_left_alone_and_warned():
+    from warden.pipelines import repair_archive_inputs
+
+    spec = {"version": 1, "target": "https://lab.test/", "nodes": [
+        {"id": "seeds", "tool": "subfinder", "input": "target", "output": "asset"},
+        {"id": "passive", "tool": "gau",
+         "input": {"from": ["seeds"], "kind": "asset", "transform": "host"},
+         "output": "endpoint"},
+    ]}
+    checked, repaired, warnings = repair_archive_inputs(spec)
+    assert repaired == [] and warnings and warnings[0]["node"] == "passive"
+    assert checked["nodes"][1]["input"]["from"] == ["seeds"]
+
+    cyclic = {"version": 1, "target": "https://lab.test/", "nodes": [
+        {"id": "seeds", "tool": "subfinder", "input": "target", "output": "asset"},
+        {"id": "passive", "tool": "gau",
+         "input": {"from": ["seeds"], "kind": "asset", "transform": "host"},
+         "output": "endpoint"},
+        {"id": "probe", "tool": "httpx",
+         "input": {"from": ["passive"], "kind": "endpoint"}, "output": "endpoint"},
+    ]}
+    checked, repaired, warnings = repair_archive_inputs(cyclic)
+    assert repaired == [] and warnings and "no HTTP probe" in warnings[0]["reason"]
+    assert checked["nodes"][1]["input"]["from"] == ["seeds"]
+
+
+def _stale_small_spec():
+    # Same stale binding as a stored preset, without the archetype's tools so the
+    # test does not depend on what this machine has installed.
+    return {"version": 1, "name": "stale", "target": "https://lab.test/", "nodes": [
+        {"id": "seeds", "tool": "subfinder", "input": "target", "output": "asset"},
+        {"id": "probe", "tool": "httpx",
+         "input": {"from": ["seeds"], "kind": "asset"}, "output": "endpoint"},
+        {"id": "passive", "tool": "gau",
+         "input": {"from": ["seeds"], "kind": "asset", "transform": "host"},
+         "output": "endpoint"},
+    ]}
+
+
+def test_stale_preset_preview_and_run_show_the_repaired_graph():
+    import warden.pipelines as pipelines
+    import warden.planning as planning
+    from warden import pipeline_inspect
+    from warden.core import Controller, Scope
+
+    seen = {}
+
+    async def fake_prepare(controller, tool, target, options):
+        return {"valid": True, "tool": tool, "target": target}
+
+    async def fake_target(self, tool, target, options):
+        return options, [], frozenset()
+
+    async def fake_wordlist(self, tool, options):
+        return None
+
+    async def capture(controller, run, spec, *, resume=None):
+        seen["spec"] = spec
+        run["state"] = "succeeded"
+
+    async def scenario():
+        controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+        try:
+            with patch.object(planning, "prepare", fake_prepare):
+                preview = await pipeline_inspect.preview(controller, _stale_small_spec())
+            with (patch.object(pipelines, "execute", capture),
+                  patch.object(Controller, "_prepare_target", fake_target),
+                  patch.object(Controller, "_check_wordlist", fake_wordlist)):
+                view = await pipelines.start(controller, _stale_small_spec())
+                await controller.runs[view["id"]]["task"]
+            return preview, view
+        finally:
+            await controller.close()
+
+    preview, view = asyncio.run(scenario())
+    rows = {row["id"]: row for row in preview["nodes"]}
+    assert rows["passive"]["dependencies"] == ["probe"]
+    assert [row["node"] for row in preview["repairs"]] == ["passive"]
+    assert [row["node"] for row in view["repairs"]] == ["passive"]
+    ran = {node["id"]: node for node in seen["spec"]["nodes"]}
+    assert ran["passive"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                      "transform": "host"}
+
+
 def test_authorizing_a_scope_file_implies_enforcement():
     # The README flow: --scope FILE --authorized must not report authorized
     # while leaving enforcement off.

@@ -752,9 +752,12 @@ bash warden.sh preset-remove web-check
 Archive stages (`gau`, `waybackurls`, `urlfinder`) are
 wired to the live `probe` (`httpx`) output, not to the raw seed nodes: archive
 providers only index hosts that answered, and a permutation set is almost
-entirely NXDOMAIN. A preset saved before 0.2.8 keeps the graph it stored, so
-reload the archetype in the builder and save it again (with `--replace`) to pick
-up the live-endpoint wiring.
+entirely NXDOMAIN. A preset keeps the graph it was saved with, so one saved
+before 0.2.9 still names the seed nodes; `preset-preview` and `preset-run`
+repair that binding onto the graph's `httpx` stage and report it in
+`repairs` (the run view shows the same list). A graph with no usable probe is
+left untouched and reported under `warnings` instead of running archive jobs
+against raw seeds.
 
 Presets store configuration only — never results or credentials. A preset may
 omit `target` as a template; it cannot run until a target is supplied. Overwrite

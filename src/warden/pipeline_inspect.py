@@ -43,13 +43,16 @@ def sample_target(controller, spec, node):
 
 
 async def preview(controller, specification):
-    from .pipelines import validate, with_tool_defaults
+    from .pipelines import repair_archive_inputs, validate, with_tool_defaults
     from .planning import prepare
 
     try:
         spec = with_tool_defaults(validate(controller, specification), controller)
     except (ValueError, TypeError, KeyError) as error:
         return {'valid': False, 'errors': [str(error)], 'nodes': [], 'execution_performed': False}
+    # Show the graph that will actually run: a stored preset that still feeds
+    # archive tools from the seed nodes is repaired here exactly as on run.
+    spec, repairs, warnings = repair_archive_inputs(spec)
     rows, completed, layers = [], set(), []
     pending = {node['id']: node for node in spec['nodes']}
     while pending:
@@ -77,10 +80,15 @@ async def preview(controller, specification):
                      'on_upstream_failure': node.get('on_upstream_failure', 'continue'),
                      'example_plan': plan})
     errors = [{'node': row['id'], 'errors': row['example_plan'].get('errors', [])} for row in rows if not row['example_plan']['valid']]
-    return {'valid': not errors, 'name': spec.get('name', 'pipeline'), 'target': spec['target'],
-            'layers': layers, 'nodes': rows, 'errors': errors, 'execution_performed': False,
-            'note': 'Dependent nodes show example argv for the seed. Discovered inputs are validated again at runtime.',
-            'limits': {key: spec[key] for key in ('max_targets', 'max_jobs', 'timeout')}}
+    result = {'valid': not errors, 'name': spec.get('name', 'pipeline'), 'target': spec['target'],
+              'layers': layers, 'nodes': rows, 'errors': errors, 'execution_performed': False,
+              'note': 'Dependent nodes show example argv for the seed. Discovered inputs are validated again at runtime.',
+              'limits': {key: spec[key] for key in ('max_targets', 'max_jobs', 'timeout')}}
+    if repairs:
+        result['repairs'] = repairs
+    if warnings:
+        result['warnings'] = warnings
+    return result
 
 
 def _drop_summary(jobs) -> tuple[int, dict[str, int]]:
