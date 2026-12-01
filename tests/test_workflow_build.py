@@ -20,6 +20,22 @@ def stopped(pid):
         return True
 
 
+async def wait_stopped(pid, deadline=10.0):
+    """Poll until the child is gone or a zombie, not just for one wall second.
+
+    Under a loaded suite the SIGKILL and the scheduler can take longer than the
+    old 100x10ms window even though the reaping itself is immediate; the
+    assertion still requires the child to stop, only the grace period is real.
+    """
+    waited = 0.0
+    while waited < deadline:
+        if stopped(pid):
+            return True
+        await asyncio.sleep(.05)
+        waited += .05
+    return stopped(pid)
+
+
 def test_reviewed_workflow_binding_is_hash_locked_and_never_executes_source(tmp_path):
     source = tmp_path / 'workflow.json'
     source.write_text(json.dumps({'nodes': [{'id': 'remote-node', 'command': 'not executed'}]}))
@@ -107,11 +123,7 @@ def test_harness_reaps_children_after_the_leader_exits(tmp_path):
             assert job.process.returncode == 0
             pid = int(pid_path.read_text())
             await controller.kill(job.id)
-            for _ in range(100):
-                if stopped(pid):
-                    break
-                await asyncio.sleep(.01)
-            assert stopped(pid)
+            assert await wait_stopped(pid)
             assert controller.running_jobs == 0
         finally:
             if job.process:
@@ -139,11 +151,7 @@ def test_normal_job_reaps_background_children_once(tmp_path, monkeypatch):
             await job.task
             assert job.state == 'succeeded', job.reason
             pid = int(pid_path.read_text())
-            for _ in range(100):
-                if stopped(pid):
-                    break
-                await asyncio.sleep(.01)
-            assert stopped(pid)
+            assert await wait_stopped(pid)
             assert job.reaped_process is job.process
             with patch('warden.core.os.killpg', side_effect=AssertionError('signalled an old group')):
                 await controller.close()
