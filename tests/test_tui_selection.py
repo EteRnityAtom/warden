@@ -128,13 +128,15 @@ def test_select_target_launch_only_explicit_tools_and_keep_live_cursor():
                 daemon.jobs[-1].candidates = 7
                 roster = point_at(app, 'subfinder')
                 cursor = roster.cursor_coordinate
-                await app.refresh_view()
+                # Forced: a timer poll may already be in flight, and a plain
+                # refresh would coalesce into it and paint its older snapshot.
+                await app.refresh_view(force=True)
                 assert roster.cursor_coordinate == cursor
                 assert cell(app, 'subfinder', 'state') == 'running'
                 assert cell(app, 'subfinder', 'count') == '7'
                 assert roster.get_cell('subfinder', 'state').style == 'bold green'
                 daemon.jobs[-1].state = 'succeeded'
-                await app.refresh_view()
+                await app.refresh_view(force=True)
                 assert cell(app, 'subfinder', 'state') == 'idle'
                 assert cell(app, 'subfinder', 'count') == '7'
                 app._history_truncated = True

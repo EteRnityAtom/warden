@@ -535,9 +535,19 @@ class WardenApp(App):
         main.set_class((self.size.height if height is None else height) < 32, 'short')
 
     async def action_refresh_view(self):
-        await self.refresh_view()
+        # F5 means "show me the daemon now": a coalesced call would repaint the
+        # snapshot of a poll that started before the keypress.
+        await self.refresh_view(force=True)
 
     async def refresh_view(self, force=False):
+        """Poll the daemon and repaint the panels.
+
+        Without ``force`` a call coalesces into a refresh already in flight for
+        this epoch and then returns without a pass of its own, so the painted
+        state can predate the call. Callers that need a read beginning after the
+        call - every mutation path, and F5 - pass ``force=True``, which cancels
+        the in-flight pass before starting its own.
+        """
         if not self.is_running or not self.is_mounted:
             return
         if not self.profile:
