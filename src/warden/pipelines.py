@@ -24,6 +24,38 @@ PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstim
 # (for example subfinder on an exact-host scope) returns nothing. Otherwise a
 # single-host engagement silently starts probe, crawl and tech with zero inputs.
 SEED_FALLBACK_TOOLS = frozenset({"httpx", "katana", "tlsx", "whatweb"})
+# Validation stages are what the graph is for, so a discovery stage may not run
+# through the whole remaining budget: a share is kept until they have had their
+# turn.
+VALIDATION_STAGE_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "commix", "sstimap",
+                                    "crlfuzz", "nuclei"})
+VALIDATION_TAIL_SHARE = 0.4
+
+
+def stage_deadline(run, spec, node):
+    """Latest time this stage may still be running, given the run's deadline.
+
+    ``None`` means no bound: the run has no deadline, or the stage is local and
+    instant. A discovery stage stops at the point that leaves
+    ``VALIDATION_TAIL_SHARE`` of the remaining time for validation, so one slow
+    parameter or fingerprint stage cannot consume the whole budget and leave the
+    exploit half of the graph blocked with no work done.
+    """
+    deadline = spec.get('_deadline_at')
+    if deadline is None or node['tool'] == 'url-triage':
+        return None
+    now = time.monotonic()
+    if deadline <= now:
+        return now
+    if node['tool'] in VALIDATION_STAGE_TOOLS:
+        return deadline
+    views = run['nodes']
+    waiting = any(other['tool'] in VALIDATION_STAGE_TOOLS
+                  and views.get(other['id'], {}).get('state') == 'queued'
+                  for other in spec['nodes'])
+    if not waiting:
+        return deadline
+    return deadline - (deadline - now) * VALIDATION_TAIL_SHARE
 # A pipeline is bounded by default: an unattended workflow cannot submit an
 # unbounded number of jobs. An explicit 0 in the specification is the
 # documented opt-out for an engagement that needs the whole fan-out.
@@ -751,6 +783,23 @@ async def execute(controller, run, spec, *, resume=None):
                              state=view['state'], output_count=len(ordered))
             return
         controller.event('pipeline_stage', run=run['id'], node=identity, state=view['state'], input_count=len(ordered))
+        # A discovery stage yields the reserved tail instead of consuming the
+        # rest of the run; its jobs inherit the same bound so a tool times out
+        # before the stage is cancelled out from under it.
+        boundary = stage_deadline(run, spec, node)
+        job_deadline = spec["_deadline_at"]
+        if boundary is not None and (job_deadline is None or boundary < job_deadline):
+            job_deadline = boundary
+        if boundary is not None and boundary <= time.monotonic() and ordered:
+            view.update(state="skipped", ended=time.time(),
+                        reason="stage budget exhausted; the reserved validation share is protected")
+            outputs[identity] = set()
+            stage_failures.append(f"{tool}: {view['reason']}")
+            controller._checkpoint_node_finished(run['id'], identity, 'skipped',
+                                                 reason=view['reason'])
+            controller.event('pipeline_stage_budget', run=run['id'], node=identity,
+                             reason=view['reason'], input_count=len(ordered))
+            return
 
         async def launch(value):
             if spec["max_jobs"] and run["summary"]["submitted"] >= spec["max_jobs"]:
@@ -763,7 +812,7 @@ async def execute(controller, run, spec, *, resume=None):
                     'checkpoint_input_id': input_ids.get(value),
                 })
             submitted = await controller.submit(
-                tool, value, bounded_job_options(node["options"], spec["_deadline_at"]),
+                tool, value, bounded_job_options(node["options"], job_deadline),
                 run_id=run["id"], **checkpoint_kwargs)
             job = controller.jobs[submitted["id"]]
             view["jobs"].append(job.id)
@@ -778,17 +827,45 @@ async def execute(controller, run, spec, *, resume=None):
                 raise Rejected(f"{tool}: {job.reason or job.state}")
             return job.id
 
-        results = await bounded_gather(launch, ordered, stage_width(controller),
-                                       return_exceptions=True)
+        timed_out = False
+        try:
+            async with (asyncio.timeout(max(0, boundary - time.monotonic()))
+                        if boundary is not None else nullcontext()):
+                results = await bounded_gather(launch, ordered, stage_width(controller),
+                                               return_exceptions=True)
+        except TimeoutError:
+            timed_out = True
+            results = []
+            for job_id in list(view["jobs"]):
+                try:
+                    await controller.kill(job_id)
+                except Exception:  # noqa: BLE001 - a job that already finished cannot be killed
+                    pass
         capped = [result for result in results if isinstance(result, BudgetReached)]
         errors = [str(result) for result in results
                   if isinstance(result, BaseException) and not isinstance(result, BudgetReached)]
         if capped:
             # A spent budget is one run-level limit, not one failure per input.
             run["summary"]["capped"] = run["summary"].get("capped", 0) + len(capped)
-        if errors:
-            stage_failures.extend(errors)
-            view.update(state="partial" if view["jobs"] else "failed", reason="; ".join(errors)[:1000])
+        if timed_out:
+            view.update(state="partial" if view["jobs"] else "failed",
+                        reason="stage deadline share exhausted; reserved time kept for later stages")
+            stage_failures.append(f"{tool}: {view['reason']}")
+            controller.event('pipeline_stage_budget', run=run['id'], node=identity,
+                             reason=view['reason'], jobs=len(view['jobs']))
+        elif errors:
+            reason = "; ".join(errors)[:1000]
+            limited = (boundary is not None and spec["_deadline_at"] is not None
+                       and boundary < spec["_deadline_at"])
+            if limited and any("timeout" in error.lower() for error in errors):
+                # The jobs were stopped by this stage's slice of the run deadline
+                # rather than by their own option: name the limit that did it.
+                reason = ("stage deadline share exhausted; reserved time kept for later "
+                          f"stages ({reason})")
+                controller.event('pipeline_stage_budget', run=run['id'], node=identity,
+                                 reason=reason, jobs=len(view['jobs']))
+            stage_failures.append(f"{tool}: {reason}")
+            view.update(state="partial" if view["jobs"] else "failed", reason=reason)
         elif capped:
             view.update(state="partial",
                         reason=f"job budget reached: {len(capped)} input(s) not launched")

@@ -513,11 +513,23 @@ def _usage_error(job) -> bool:
 
 
 def _tolerated_exits(tool: str) -> frozenset[int]:
-    """Exit codes an adapter declares as a completed scan, not a failure."""
+    """Exit codes an adapter declares as a completed scan, not a failure.
+
+    A spec may compute them from the installed build (dalfox changed what exit
+    1 means between majors); the static set stays as the fallback.
+    """
     from .adapters.registry import get as adapter_for
 
     spec = getattr(adapter_for(tool), "spec", None)
-    return getattr(spec, "nonzero_ok", frozenset()) if spec is not None else frozenset()
+    if spec is None:
+        return frozenset()
+    dynamic = getattr(spec, "ok_codes", None)
+    if dynamic is not None:
+        try:
+            return frozenset(dynamic())
+        except (OSError, ValueError, TypeError):
+            pass
+    return getattr(spec, "nonzero_ok", frozenset())
 TOOLS |= set(_adapter_names())
 HTTP_TOOLS |= _adapter_http_tools()
 MONITOR_TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx",

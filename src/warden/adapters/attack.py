@@ -11,6 +11,9 @@ from __future__ import annotations
 import ipaddress
 import re
 import shutil
+import subprocess
+from functools import lru_cache
+from pathlib import Path
 
 from .base import ParsedLine
 from .spec import (
@@ -145,26 +148,71 @@ def _service_line(host: str, port: str) -> ParsedLine | None:
         host = str(address)
     return ParsedLine(service(host, number), event_type="OPEN_TCP_PORT")
 
+
+@lru_cache(maxsize=16)
+def _dalfox_major_version(path: str, mtime_ns: int, size: int) -> int:
+    """Major version of one installed dalfox build, or 2 when it is unreadable.
+
+    v2 (Go) runs ``dalfox url <target>`` and v3 (Rust) renamed the single-target
+    subcommand to ``scan``; both take the target positionally.
+    """
+    for probe in (["version"], ["--version"]):
+        try:
+            result = subprocess.run([path, *probe], capture_output=True, text=True,
+                                    timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            continue
+        match = re.search(r"\bv(\d+)\.", (result.stdout or "") + (result.stderr or ""))
+        if match:
+            return int(match.group(1))
+    return 2
+
+
+def dalfox_major_version() -> int:
+    """Major version of the dalfox that PATH will actually launch."""
+    from ..environment import installed_binary
+
+    path = shutil.which("dalfox") or installed_binary("dalfox")
+    if not path:
+        return 2
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return 2
+    return _dalfox_major_version(str(Path(path).resolve()), info.st_mtime_ns, info.st_size)
+
+
+def dalfox_argv(target: str, _options: dict, _rate: int) -> list[str]:
+    url = parameterized_url(target, "dalfox")
+    subcommand = "scan" if dalfox_major_version() >= 3 else "url"
+    return ["dalfox", subcommand, url, "--silence"]
+
+
+def dalfox_ok_codes() -> frozenset[int]:
+    """v2 exits 0 with or without a finding; v3 exits 1 when it found one."""
+    return frozenset({0, 1}) if dalfox_major_version() >= 3 else frozenset({0})
+
+
 SPECS = (
-    # The dalfox shipped by Kali is the Rust rewrite: it takes the target as
-    # `--url` and rejects the positional form, it has no --no-spinner flag, and
-    # it exits 2 when a scan completes with no findings. -S/--silence keeps
-    # stdout to findings.
+    # dalfox renamed its single-target subcommand between majors and flipped its
+    # exit codes: v2 (Go) takes `dalfox url <target>`, exits 0 whether or not it
+    # found anything, and exits 1 only when it could not run; v3 (Rust) takes
+    # `dalfox scan <target>`, exits 1 when it reported a finding and 2 on an
+    # input/config/runtime error. -S/--silence keeps stdout to findings.
     ToolSpec("dalfox", "dalfox",
-             lambda t, o, r: ["dalfox", "url", "--url", parameterized_url(t, "dalfox"),
-                              "--silence"],
+             dalfox_argv,
              dalfox_line,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
-             nonzero_ok=frozenset({2}),
-             # Exit 2 means "finished, nothing found" only when it is not clap
-             # rejecting the argv.
+             ok_codes=dalfox_ok_codes,
+             verify_flags=True,
+             # An argv the installed build rejects is never a scan outcome.
              usage_error_re=re.compile(
-                 r"(^|\s)error:|required arguments were not provided|unexpected argument"
-                 r"|Usage: dalfox"),
-             notes="XSS probes; a [POC][V] line carries the vulnerable URL; "
-                   "exit 2 means the scan finished without a finding"),
+                 r"(?i)unknown flag|unexpected argument|required arguments were not provided"
+                 r"|(^|\s)error:|usage: dalfox"),
+             notes="XSS probes; a [POC] line carries the candidate URL; v2 exits 0 with "
+                   "or without a finding, v3 exits 1 when it reported one and 2 on error"),
     ToolSpec("sqlmap", "sqlmap",
              lambda t, o, r: ["sqlmap", "-u", parameterized_url(t, "sqlmap"), "--batch",
                               "--level", "1", "--risk", "1", "--smart", "--flush-session"],

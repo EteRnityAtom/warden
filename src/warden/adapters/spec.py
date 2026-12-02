@@ -225,6 +225,14 @@ class ToolSpec:
     # own argv: dalfox exits 2 both for "scan finished, nothing found" and for a
     # rejected flag, so the usage text decides which one this is.
     usage_error_re: re.Pattern | None = None
+    # A build whose success codes differ by major version supplies a callable;
+    # it is consulted instead of the static declaration above so an upgraded
+    # binary does not need a Warden release to report its own outcomes.
+    ok_codes: Callable[[], frozenset[int]] | None = None
+    # Verify every long switch in the built argv against the installed binary's
+    # own help before launch (see adapters/preflight.py). Off by default: it
+    # costs one cached subprocess and only tools whose argv drifted need it.
+    verify_flags: bool = False
     # The pinned build refuses to start without the shared HTTP meter (it is
     # patched to require the proxy), so readiness must say so up front.
     requires_meter: bool = False
@@ -323,7 +331,17 @@ class SpecAdapter(Adapter):
             raise Rejected("adapter argv must produce a bounded list of text arguments")
         if self.spec.proxy_flag and options.get("proxy"):
             command.extend([self.spec.proxy_flag, options["proxy"]])
-        return apply(self.name, command, options)
+        final = apply(self.name, command, options)
+        if self.spec.verify_flags:
+            from .preflight import unsupported_flags
+
+            rejected = unsupported_flags(final)
+            if rejected:
+                raise Rejected(
+                    f"{self.name} does not accept {', '.join(rejected)}: the installed "
+                    "binary's help does not list it, so this adapter's argv is out of "
+                    "date with the build that would run it")
+        return final
 
     def parse_line(self, line: str) -> ParsedLine | None:
         return self.spec.parse(line)
