@@ -410,13 +410,15 @@ daemon's cap is dropped for that launch rather than failing the run.
 
 ### Known limitations
 
-- **dalfox v2 can crash in its headless step.** The measured case is a metered
-  dead target: every request came back as a proxy error (an unreachable
-  upstream), dalfox v2 entered its headless browser step and panicked inside
-  chromedp, exiting 2. `why` reports cause `crash` and names chromedp; the proxy
-  answers did reach the tool, so the fault is inside dalfox rather than the
-  meter. A crash is not retried. dalfox v3 exits 0 for the same target, and
-  `tests/test_dalfox_live.py` measures both majors in CI.
+- **dalfox v2 can crash in its headless step.** v2 verifies findings in a
+  headless browser, and when that browser cannot be allocated it panics inside
+  chromedp and exits 2. Measured twice: on a metered dead target whose every
+  request came back as a proxy error (an unreachable upstream), and on an
+  ordinary metered finding scan in CI. `why` reports cause `crash` and names
+  chromedp; on the dead target the proxy answers did reach the tool, so the
+  fault is inside dalfox rather than the meter. A crash is not retried. dalfox
+  v3 exits 0 for the same target, and `tests/test_dalfox_live.py` measures both
+  majors in CI.
 
 ---
 

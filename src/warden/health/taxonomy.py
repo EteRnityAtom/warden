@@ -47,7 +47,7 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
 # not a precondition, because the same panic can arrive by another route.
 CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     "dalfox": ((re.compile(r"chromedp", re.IGNORECASE),
-                "dalfox panicked inside chromedp, its headless browser step; the measured "
+                "dalfox panicked inside chromedp, its headless browser step; a measured "
                 "case is a metered target that answered only with proxy errors, where the "
                 "answers did arrive and the crash was still inside dalfox"),),
 }
