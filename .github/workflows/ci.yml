@@ -12,6 +12,57 @@ jobs:
   kali-tests:
     uses: ./.github/workflows/kali-daemon-tests.yml
 
+  # dalfox changed both its argv and its exit codes between majors: v2.13 takes
+  # `dalfox url <target>` and exits 0 whether it found something or not; v3 takes
+  # `dalfox scan <target>`, exits 1 on a finding and 2 on an error. The fake
+  # binaries in the suite pin Warden's handling but would not notice the real
+  # tools drifting again, so each major is downloaded and executed here.
+  dalfox-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: v2.13.0
+            asset: dalfox-linux-amd64.tar.gz
+            major: "2"
+          - tag: v3.3.0
+            asset: dalfox-v3.3.0-linux-x86_64.tar.gz
+            major: "3"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install project and dev tools
+        run: pip install -e ".[dev]"
+
+      # tests/test_dalfox_live.py skips itself when dalfox is missing, so the
+      # install is checked rather than trusted: a silent download failure must
+      # fail this job, not turn the run into a skip.
+      - name: Install the real dalfox ${{ matrix.major }} binary
+        run: |
+          mkdir -p /tmp/dalfox "$HOME/.local/bin"
+          curl -fsSL -o dalfox.tar.gz \
+            "https://github.com/hahwul/dalfox/releases/download/${{ matrix.tag }}/${{ matrix.asset }}"
+          tar xzf dalfox.tar.gz -C /tmp/dalfox
+          # v2's tarball holds the binary itself, v3's holds a directory.
+          binary=$(find /tmp/dalfox -type f \( -name dalfox -o -name dalfox-linux-amd64 \) | head -1)
+          test -n "$binary"
+          install -m 0755 "$binary" "$HOME/.local/bin/dalfox"
+          "$HOME/.local/bin/dalfox" version || "$HOME/.local/bin/dalfox" -V
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Pytest against the real binary
+        env:
+          WARDEN_DALFOX_MAJOR: ${{ matrix.major }}
+        run: python -m pytest tests/test_dalfox_live.py -q
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
