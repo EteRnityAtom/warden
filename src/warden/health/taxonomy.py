@@ -42,14 +42,14 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
 
 # A crash whose circumstances are known: the cause stays "crash" so the job is
 # not retried, but "tool exited with code 2" alone leaves an operator guessing
-# at whether the target, the meter or the tool is at fault. Measured dalfox v2:
-# given proxy answers for a dead upstream it enters its headless step and panics
-# inside chromedp.
+# at whether the target, the meter or the tool is at fault. The note reports what
+# the captured stderr shows; the circumstance it was measured in stays an example,
+# not a precondition, because the same panic can arrive by another route.
 CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     "dalfox": ((re.compile(r"chromedp", re.IGNORECASE),
-                "dalfox panicked in chromedp, its headless browser step, after a metered "
-                "target answered only with proxy errors; the answers arrived and the crash "
-                "is inside dalfox"),),
+                "dalfox panicked inside chromedp, its headless browser step; the measured "
+                "case is a metered target that answered only with proxy errors, where the "
+                "answers did arrive and the crash was still inside dalfox"),),
 }
 
 REMEDIATIONS = {

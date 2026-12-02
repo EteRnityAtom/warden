@@ -48,6 +48,8 @@ class CrashNoteTests(unittest.TestCase):
         self.assertEqual(classify(2, CHROMEDP_PANIC, "dalfox"), "crash")
         note = diagnose(2, CHROMEDP_PANIC, "dalfox")
         self.assertIn("chromedp", note)
+        # The panic is the claim; proxy errors are the measured example.
+        self.assertIn("measured case", note)
         self.assertIn("proxy errors", note)
 
     def test_a_crash_note_only_applies_to_the_tool_it_was_measured_on(self):
