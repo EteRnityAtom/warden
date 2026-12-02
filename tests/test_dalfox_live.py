@@ -93,12 +93,11 @@ def test_installed_build_uses_its_own_argv_and_exit_codes():
         # checks, and the fixture is loopback, so the cap is raised here.
         ctrl = Controller(Scope(["127.0.0.1/32"]), True, rate_cap=200)
         try:
-            # v2 verifies a finding in a headless browser, and a machine where
-            # that browser cannot be allocated panics inside chromedp (measured
-            # in CI: exit 2), losing the scan this test measures. The control
-            # maps to --skip-headless for the installed v2 only; v3 has no such
-            # switch, so its argv is unchanged.
-            options = {"skip_headless": True} if major == 2 else {}
+            # Passed to both majors on purpose: v2 must receive
+            # --skip-headless (its headless step panics where no browser can be
+            # allocated), and v3 - which dropped the switch - must keep exactly
+            # the argv it had. Both cases are measured on the real binary.
+            options = {"skip_headless": True}
 
             async def scan(target: str):
                 submitted = await ctrl.submit("dalfox", target, options)
@@ -109,10 +108,16 @@ def test_installed_build_uses_its_own_argv_and_exit_codes():
             finding = await scan(f"http://127.0.0.1:{port}/?q=1")
             assert finding.state == "succeeded", finding.reason
             assert finding.command[1] == subcommand, finding.command
+            # The option reached the job, so the per-major assertions below
+            # measure the mapping rather than an option this test forgot.
+            assert finding.options.get("skip_headless") is True, finding.options
             if major == 2:
                 # The control must reach the real binary's argv, not only the
                 # fake adapter's: this is the argv that triggered the crash.
                 assert "--skip-headless" in finding.command, finding.command
+            else:
+                # v3 has no such switch; asking for it must not touch its argv.
+                assert "--skip-headless" not in finding.command, finding.command
             # v3's finding exit code must be tolerated; v2's is 0.
             assert finding.returncode == (1 if major >= 3 else 0), (
                 finding.returncode, list(finding.stderr)[-3:])
