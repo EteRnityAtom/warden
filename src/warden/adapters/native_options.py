@@ -248,7 +248,17 @@ NATIVE_OPTIONS = {
                 'mining_dict': boolean('--mining-dict', 'Mine dictionary parameters'),
                 'deep_domxss': boolean('--deep-domxss', 'Deep DOM XSS testing (slower)'),
                 'waf_evasion': boolean('--waf-evasion', 'Slow down when a WAF is detected'),
-                'skip_bav': boolean('--skip-bav', 'Skip basic another-vulnerability analysis')},
+                'skip_bav': boolean('--skip-bav', 'Skip basic another-vulnerability analysis'),
+                # v2 verifies findings in a headless browser and panics inside
+                # chromedp when it cannot allocate one, losing the whole scan.
+                # v3 has no such switch, so its argv must stay as it is.
+                'skip_headless': NativeOption(
+                    '--skip-headless',
+                    OptionMeta('bool', 'Skip the headless browser step (v2 only)',
+                               help='dalfox v2 only: skips the headless verification step, which '
+                                    'panics inside chromedp when no browser can be allocated. '
+                                    'v3 has no such switch, so its argv is unchanged.'),
+                    style='switch')},
     'sqlmap': {'threads': integer('--threads', 'Concurrent HTTP requests', 10),
                 'native_timeout': timeout('--timeout'), 'retries': retry(),
                 'delay_seconds': integer('--delay', 'Delay between requests (seconds)', 60, minimum=0),
@@ -398,6 +408,13 @@ def validate(tool: str, options: dict):
         raise Rejected('Minimum response size exceeds the maximum')
 
 
+def dalfox_major() -> int:
+    """The installed dalfox major, for the one switch only v2 defines."""
+    from .attack import dalfox_major_version
+
+    return dalfox_major_version()
+
+
 def _remove(command, flag, takes_value=True):
     # Only reviewed scalar flags are replaced; never search/replace inside an
     # arbitrary target, body or user string.
@@ -418,6 +435,9 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if key not in options:
             continue
         value = options[key]
+        if tool == 'dalfox' and key == 'skip_headless' and dalfox_major() >= 3:
+            # v3 dropped the switch; its argv must not grow one.
+            continue
         if rule.style in {'naabu_service', 'preset'}:
             continue
         if rule.style == 'inverse_switch':

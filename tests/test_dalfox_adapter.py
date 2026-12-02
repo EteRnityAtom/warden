@@ -30,6 +30,7 @@ Usage:
 
 Flags:
       --proxy string    Send all requests through a proxy server.
+      --skip-headless   Skip headless browser-based scanning (DOM XSS and inJS verification).
   -S, --silence         Only print PoC code and progress.
 """
 
@@ -110,6 +111,33 @@ class DalfoxVersionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job.state, "succeeded", job.reason)
             self.assertEqual([c["value"] for c in ctrl.candidates], [TARGET])
             self.assertIn("scan", [line.strip() for line in log.read_text().splitlines()])
+
+    async def test_v2_skips_the_headless_step_only_when_asked(self):
+        """The switch is opt-in: the default argv is what the adapter always sent."""
+        with tempfile.TemporaryDirectory() as directory:
+            _binary, log = fake_dalfox(directory, "2.13.0", HELP_V2, 0)
+            ctrl = Controller(Scope(["127.0.0.1/32"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("dalfox", TARGET, {"skip_headless": True})
+                job = ctrl.jobs[submitted["id"]]
+                await job.task
+            self.assertEqual(job.state, "succeeded", job.reason)
+            argv = [line.strip() for line in log.read_text().splitlines()]
+            self.assertIn("--skip-headless", argv)
+
+    async def test_v3_has_no_headless_switch_and_its_argv_does_not_grow_one(self):
+        """v3 dropped --skip-headless; asking for it must not reach its argv."""
+        with tempfile.TemporaryDirectory() as directory:
+            _binary, log = fake_dalfox(directory, "3.0.0", HELP_V3, 1)
+            ctrl = Controller(Scope(["127.0.0.1/32"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("dalfox", TARGET, {"skip_headless": True})
+                job = ctrl.jobs[submitted["id"]]
+                await job.task
+            self.assertEqual(job.state, "succeeded", job.reason)
+            argv = [line.strip() for line in log.read_text().splitlines()]
+            self.assertNotIn("--skip-headless", argv)
+            self.assertIn("scan", argv)
 
     async def test_v3_exit_two_is_a_failure(self):
         with tempfile.TemporaryDirectory() as directory:

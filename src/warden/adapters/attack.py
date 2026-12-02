@@ -212,7 +212,8 @@ SPECS = (
                  r"(?i)unknown flag|unexpected argument|required arguments were not provided"
                  r"|(^|\s)error:|usage: dalfox"),
              notes="XSS probes; a [POC] line carries the candidate URL; v2 exits 0 with "
-                   "or without a finding, v3 exits 1 when it reported one and 2 on error"),
+                   "or without a finding, v3 exits 1 when it reported one and 2 on error; "
+                   "skip_headless drops v2's headless verification step (v3 has no such switch)"),
     ToolSpec("sqlmap", "sqlmap",
              lambda t, o, r: ["sqlmap", "-u", parameterized_url(t, "sqlmap"), "--batch",
                               "--level", "1", "--risk", "1", "--smart", "--flush-session"],

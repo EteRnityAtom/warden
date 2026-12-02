@@ -93,8 +93,15 @@ def test_installed_build_uses_its_own_argv_and_exit_codes():
         # checks, and the fixture is loopback, so the cap is raised here.
         ctrl = Controller(Scope(["127.0.0.1/32"]), True, rate_cap=200)
         try:
+            # v2 verifies a finding in a headless browser, and a machine where
+            # that browser cannot be allocated panics inside chromedp (measured
+            # in CI: exit 2), losing the scan this test measures. The control
+            # maps to --skip-headless for the installed v2 only; v3 has no such
+            # switch, so its argv is unchanged.
+            options = {"skip_headless": True} if major == 2 else {}
+
             async def scan(target: str):
-                submitted = await ctrl.submit("dalfox", target, {})
+                submitted = await ctrl.submit("dalfox", target, options)
                 job = ctrl.jobs[submitted["id"]]
                 await asyncio.wait_for(job.task, 300)
                 return job

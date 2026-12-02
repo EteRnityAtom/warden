@@ -418,7 +418,8 @@ daemon's cap is dropped for that launch rather than failing the run.
   chromedp; on the dead target the proxy answers did reach the tool, so the
   fault is inside dalfox rather than the meter. A crash is not retried. dalfox
   v3 exits 0 for the same target, and `tests/test_dalfox_live.py` measures both
-  majors in CI.
+  majors in CI. On v2 the `skip_headless` control adds `--skip-headless`, which
+  drops that step; v3 has no such switch and its argv is unchanged.
 
 ---
 
