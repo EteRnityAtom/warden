@@ -40,7 +40,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install project and dev tools
-        run: pip install -e ".[dev]"
+        run: pip install -q -e ".[dev]"
 
       # tests/test_dalfox_live.py skips itself when dalfox is missing, so the
       # install is checked rather than trusted: a silent download failure must
@@ -61,7 +61,7 @@ jobs:
       - name: Pytest against the real binary
         env:
           WARDEN_DALFOX_MAJOR: ${{ matrix.major }}
-        run: python -m pytest tests/test_dalfox_live.py -q
+        run: python -m pytest tests/test_dalfox_live.py -q --tb=line
 
   test:
     runs-on: ubuntu-latest
