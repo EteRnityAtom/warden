@@ -233,6 +233,10 @@ class ToolSpec:
     # own help before launch (see adapters/preflight.py). Off by default: it
     # costs one cached subprocess and only tools whose argv drifted need it.
     verify_flags: bool = False
+    # Extra help suffixes read alongside --help (sqlmap keeps --smart in -hh).
+    help_probes: tuple[str, ...] = ()
+    # Switches the tool accepts but hides from help, so absence is not drift.
+    hidden_flags: frozenset[str] = frozenset()
     # The pinned build refuses to start without the shared HTTP meter (it is
     # patched to require the proxy), so readiness must say so up front.
     requires_meter: bool = False
@@ -335,7 +339,8 @@ class SpecAdapter(Adapter):
         if self.spec.verify_flags:
             from .preflight import unsupported_flags
 
-            rejected = unsupported_flags(final)
+            rejected = unsupported_flags(final, self.spec.help_probes,
+                                        self.spec.hidden_flags)
             if rejected:
                 raise Rejected(
                     f"{self.name} does not accept {', '.join(rejected)}: the installed "

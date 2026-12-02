@@ -221,6 +221,9 @@ SPECS = (
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
+             # --smart is documented only in sqlmap's advanced help (-hh).
+             verify_flags=True,
+             help_probes=("-hh",),
              notes="level 1 / risk 1 only; a confirmed injection reports the tested URL"),
     ToolSpec("ghauri", "ghauri",
              lambda t, o, r: ["ghauri", "-u", parameterized_url(t, "ghauri"), "--batch",
@@ -230,6 +233,7 @@ SPECS = (
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
+             verify_flags=True,
              notes="level 1 / risk 1 only; a confirmed injection reports the tested URL"),
     ToolSpec("commix", "commix",
              # Jobs run with stdin redirected, and commix then switches to
@@ -249,6 +253,9 @@ SPECS = (
              proxy_flag="--proxy",
              http=True,
              prompt_reply="quit\n",
+             verify_flags=True,
+             # commix accepts --ignore-stdin but declares it with help=SUPPRESS.
+             hidden_flags=frozenset({"--ignore-stdin"}),
              notes="non-interactive, level 1; a confirmed injection reports the tested URL"),
     ToolSpec("sstimap", "sstimap",
              lambda t, o, r: [sstimap_binary(), "-u", parameterized_url(t, "sstimap"),
@@ -258,6 +265,7 @@ SPECS = (
              options=frozenset(),
              proxy_flag="-p",
              http=True,
+             verify_flags=True,
              notes="SSTI detection in predetermined mode; a confirmed injection reports the tested URL"),
     ToolSpec("crlfuzz", "crlfuzz",
              lambda t, o, r: ["crlfuzz", "-u", http_url(t, "crlfuzz"), "-s"],
