@@ -81,6 +81,7 @@ def adapter_inventory() -> list[dict]:
     ``unverified`` until the adapter's smoke check runs against a lab target.
     """
     from .adapters.registry import SPEC_BY_NAME
+    from .catalog import OPERATOR_INPUTS
 
     rows = []
     for name, spec in sorted(SPEC_BY_NAME.items()):
@@ -95,6 +96,7 @@ def adapter_inventory() -> list[dict]:
                 launch = "error"
         rows.append({"name": name, "binary": spec.binary, "present": bool(binary),
                      'launchable': not bool(spec.blocked_reason), 'blocked_reason': spec.blocked_reason,
+                     'required_inputs': list(OPERATOR_INPUTS.get(name, ())),
                      "launch": launch, "http": spec.http,
                      "execution": "unverified", "notes": spec.notes})
     return rows

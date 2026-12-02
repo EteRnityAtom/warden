@@ -32,17 +32,17 @@ def test_auth_configuration_matches_each_provider_cli():
     assert not any(arg.startswith('-auth') for arg in command)
 
 
-def test_asnmap_missing_credentials_rejects_before_creating_a_job():
+def test_asnmap_runs_unauthenticated_so_readiness_and_launch_agree():
     from unittest.mock import patch
 
-    import pytest
-
-    from warden.core import Controller, Rejected, Scope
+    from warden.core import Controller, Scope
 
     with patch('warden.secrets._keyring', return_value=None):
         controller = Controller(Scope(['example.com']), True)
-    with pytest.raises(Rejected, match='requires PDCP_API_KEY'):
-        controller._prepare('asnmap', 'example.com', {})
+    # No key is demanded: the adapter's own -auth=false is the reviewed route,
+    # and a stored PDCP_API_KEY is only forwarded when it exists.
+    _options, command = controller._prepare('asnmap', 'example.com', {})
+    assert '-auth=false' in command
     assert not controller.jobs
 
 

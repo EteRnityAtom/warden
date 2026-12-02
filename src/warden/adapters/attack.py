@@ -97,6 +97,55 @@ def testssl_openssl() -> str:
     return installed_binary("warden-testssl-openssl") or "warden-testssl-openssl"
 
 
+@lru_cache(maxsize=8)
+def _testssl_flags(path: str, mtime_ns: int, size: int) -> frozenset[str]:
+    """Long switches the installed testssl help lists, or none when unreadable.
+
+    Kali ships testssl builds both with and without ``--socket-timeout`` /
+    ``--openssl-timeout``. Passing a switch the build does not know aborts the
+    whole run with "unrecognized option" before a single test executes, which
+    is the same argv-drift class of bug the dalfox adapter already guards.
+    """
+    try:
+        result = subprocess.run([path, "--help"], capture_output=True, text=True,
+                                timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return frozenset()
+    text = (result.stdout or "") + (result.stderr or "")
+    if not re.search(r"(?im)^\s*(usage|options)\b", text):
+        return frozenset()
+    return frozenset(re.findall(r"(?<![\w-])(--[A-Za-z][\w-]*)", text))
+
+
+def testssl_supports(flag: str) -> bool:
+    """Whether the testssl that PATH launches lists one long switch.
+
+    Unreadable help counts as unsupported: both timeouts are optional, so a
+    wrapper whose help cannot be captured must not receive them.
+    """
+    from ..environment import installed_binary
+
+    path = shutil.which("testssl") or installed_binary("testssl")
+    if not path:
+        return False
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return False
+    return flag in _testssl_flags(str(Path(path).resolve()), info.st_mtime_ns, info.st_size)
+
+
+def testssl_argv(target: str, _options: dict, _rate: int) -> list[str]:
+    command = ["testssl", "--openssl", testssl_openssl(), "--quiet", "--color", "0",
+               "--warnings", "batch"]
+    # Only the installed build's own help decides whether these exist.
+    for flag in ("--socket-timeout", "--openssl-timeout"):
+        if testssl_supports(flag):
+            command.extend([flag, "5"])
+    command.extend(["-p", "-s", host_port(target, "testssl")])
+    return command
+
+
 def sstimap_binary() -> str:
     """Accept the upstream names without silently choosing a different tool."""
     for name in ("SSTImap", "sstimap", "sstimap.py"):
@@ -294,14 +343,16 @@ SPECS = (
     # -p/-s bound the run to protocols and standard cipher categories: the full
     # test suite exceeds a fixture budget and says nothing extra about the adapter.
     ToolSpec("testssl", "testssl",
-             lambda t, o, r: ["testssl", "--openssl", testssl_openssl(),
-                              "--quiet", "--color", "0", "--warnings", "batch",
-                              "--socket-timeout", "5", "--openssl-timeout", "5",
-                              "-p", "-s", host_port(t, "testssl")],
+             testssl_argv,
              testssl_line,
              options=frozenset(),
              http=True,
-             notes="TLS review of one host:port; protocols plus cipher categories only"),
+             # A build that renamed a timeout switch must fail in the plan, not
+             # in the target's first second.
+             verify_flags=True,
+             notes="TLS review of one host:port; protocols plus cipher categories only; "
+                   "the socket/openssl timeouts are passed only when the installed "
+                   "build's own help lists them"),
     # Evidence: against a self-signed fixture sslyze prints the full scan results
     # and then exits 1 (trust-store errors), so 1 means "scan done, problems seen".
     ToolSpec("sslyze", "sslyze",

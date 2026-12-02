@@ -420,6 +420,35 @@ daemon's cap is dropped for that launch rather than failing the run.
   v3 exits 0 for the same target, and `tests/test_dalfox_live.py` measures both
   majors in CI. On v2 the `skip_headless` control adds `--skip-headless`, which
   drops that step; v3 has no such switch and its argv is unchanged.
+- **testssl's timeout switches depend on the build.** Kali ships builds both
+  with and without `--socket-timeout` and `--openssl-timeout`; Warden reads the
+  installed binary's own `--help` and passes each one only when it is listed,
+  so a build that dropped a switch no longer fails with "unrecognized option".
+  A `native_timeout`/`openssl_timeout` request the build cannot honour is
+  omitted rather than passed. Any other long switch Warden sends is checked
+  against the same help before launch.
+- **gobuster on a wildcard host.** A host that answers every path (wildcard
+  DNS, a CDN error page) makes gobuster abort with exit 1 and no results.
+  Before a metered gobuster job reads its wordlist, Warden fetches two
+  random paths through the job's own proxy; when both answers have the same
+  length it records `filter_size` for that length (shown as `wildcard_filter`
+  in `events`) and gobuster excludes it. An explicit `filter_size` skips the
+  probe. The two probe requests count against the job's rate.
+- **asnmap runs unauthenticated by default.** Its adapter passes `-auth=false`;
+  a `PDCP_API_KEY` stored with `key-set` is forwarded in the environment when
+  present, only to lift provider rate limits. Readiness does not demand a key,
+  so a launch is never refused for one. On a network that cannot reach the
+  provider API the job fails with the tool's own error, which `why` reports.
+- **dmarc-recon needs your reverse-lookup database.** Warden installs the
+  binary and its wrapper but never supplies or downloads the SQLite index of
+  your own DMARC reports; `readiness dmarc-recon` reports `runtime input
+  required: dmarc_db` until you name the file, and `tools`/`doctor` list the
+  same required input. A run without it is rejected before launch.
+- **Local source scanners and integrations are not target smokes.**
+  `gitleaks` and `trufflehog` scan a local source snapshot (`run-source`),
+  `bbot` launches with `launch-bbot`, and `trickest-cli` with `run-trickest`.
+  `smoke` names that launch path instead of claiming no adapter exists, and
+  `tools`/`doctor` show the same `verify_with` route.
 
 ---
 

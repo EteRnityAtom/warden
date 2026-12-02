@@ -438,6 +438,13 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if tool == 'dalfox' and key == 'skip_headless' and dalfox_major() >= 3:
             # v3 dropped the switch; its argv must not grow one.
             continue
+        if tool == 'testssl' and key in {'native_timeout', 'openssl_timeout'}:
+            # The installed build may predate these switches; omit rather than
+            # abort the scan with "unrecognized option".
+            from .attack import testssl_supports
+
+            if not testssl_supports(rule.flag):
+                continue
         if rule.style in {'naabu_service', 'preset'}:
             continue
         if rule.style == 'inverse_switch':

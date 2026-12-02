@@ -84,7 +84,12 @@ async def main():
                         await app.workers.wait_for_complete()
                         assert ffuf.state == 'killed' and ffuf.view()['pid'] is None
                         others = [job for job in controller.jobs.values() if job is not ffuf]
-                        assert all(job.state == 'running' and job.view()['pid'] for job in others)
+                        # The one-request tools (katana, httpx) can finish before the
+                        # kill round-trip returns; what the check must prove is that
+                        # the group cleanup stopped only ffuf.
+                        assert all(job.state in {'running', 'succeeded'} for job in others), [
+                            (job.tool, job.state) for job in others]
+                        assert all(job.view()['pid'] for job in others if job.state == 'running')
                         report.update(passed=True, process_rows=rows, stopped_job=ffuf.id,
                             stopped_last_pid=ffuf.view()['last_pid'], other_tools_running=[job.tool for job in others],
                             method='real FFUF/Katana/Feroxbuster/Gobuster/HTTPx -> TUI K -> IPC -> group cleanup')

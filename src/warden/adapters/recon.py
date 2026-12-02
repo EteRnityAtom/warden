@@ -263,7 +263,8 @@ SPECS = (
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,
              options=frozenset(),
-             notes="domain-to-network mapping; consumes one page per query"),
+             notes="domain-to-network mapping; unauthenticated by default (-auth=false), "
+                   "a stored PDCP_API_KEY is forwarded when present"),
     ToolSpec("tlsx", "tlsx",
              lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '5', '-retry', '1'],
              json_line,

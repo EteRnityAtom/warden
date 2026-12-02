@@ -13,7 +13,9 @@ from functools import lru_cache
 from pathlib import Path
 
 API_VERSION = 2
-REQUIRED_KEYS = {"asnmap": ("PDCP_API_KEY",), "trickest": ("TRICKEST_TOKEN",)}
+# asnmap is not listed: its adapter passes -auth=false and runs unauthenticated,
+# so a missing key must not make readiness disagree with the launch.
+REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",)}
 DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
                 "testssl": ("warden-testssl-openssl",)}
 INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),

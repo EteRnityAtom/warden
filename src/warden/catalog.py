@@ -6,6 +6,10 @@ import shutil
 from .core import TOOLS
 
 MVP_REQUIRED = {"subfinder", "httpx", "ffuf", "nuclei", "katana", "bbot"}
+# Tools whose required input Warden cannot supply itself: readiness reports
+# them unready until the operator names the file, and the inventory/doctor rows
+# name the same input so "installed" is never read as "ready to launch".
+OPERATOR_INPUTS = {"dmarc-recon": ("dmarc_db",)}
 RUNTIME_REQUIRED = TOOLS | {"bbot", "trickest-cli", "notify"}
 
 GROUPS = {
@@ -42,6 +46,11 @@ def inventory(*, native_mode=False) -> list[dict]:
                          "mvp_required": name in MVP_REQUIRED,
                          "runtime_required": name in RUNTIME_REQUIRED,
                          "adapter": "implemented" if name in TOOLS | source_tools or name in {"bbot", "trickest-cli"} else "pending",
+                         'verify_with': ('run-source' if name in source_tools else
+                                         'launch-bbot' if name == 'bbot' else
+                                         'run-trickest' if name == 'trickest-cli' else
+                                         'smoke' if name in SPEC_BY_NAME else None),
+                         'required_inputs': list(OPERATOR_INPUTS.get(name, ())),
                          "job_kind": "source" if name in source_tools else 'report' if mode == 'report-ingestion' else
                                      'integration' if mode == 'integration' else 'target' if mode == 'target-job' else None,
                          "smoke": evidence.get(name, "unverified")})
@@ -55,6 +64,7 @@ def inventory(*, native_mode=False) -> list[dict]:
         blocked = '' if native_mode else getattr(SPEC_BY_NAME.get(name), 'blocked_reason', '')
         rows.append({'name': name, 'category': 'adapter', 'support_mode': 'target-job',
                      'launchable': not blocked, 'blocked_reason': blocked,
+                     'verify_with': 'smoke', 'required_inputs': list(OPERATOR_INPUTS.get(name, ())),
                      'by_design': name in BY_DESIGN,
                      'present': shutil.which(executable) is not None, 'mvp_required': name in MVP_REQUIRED,
                      'runtime_required': True, 'adapter': 'implemented', 'job_kind': 'target',

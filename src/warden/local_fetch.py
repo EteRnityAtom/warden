@@ -100,3 +100,30 @@ async def subjs_document(meter, proxy: str, target: str, timeout: int = 15):
     parser.feed(bytes(body).decode("utf-8", "replace"))
     document = "".join('<script src="' + html.escape(url, quote=True) + '"></script>' for url in parser.links)
     return LocalDocument(document.encode())
+
+
+async def wildcard_lengths(proxy: str | None, bundle, target: str, *, samples: int = 2,
+                           timeout: float = 10.0) -> list[int]:
+    """Lengths of random paths the target answers, or ``[]`` when they vary.
+
+    A wildcard host (wildcard DNS, a CDN error page) answers every path with
+    the same body, which makes a directory brute force abort with exit 1 and
+    no results. Two equal answers fetched through the same scope-gated proxy
+    are the length a content scanner should exclude; one answer proves
+    nothing, and a fetch error is reported as no evidence rather than raised.
+    """
+    lengths: list[int] = []
+    verify = ssl.create_default_context(cafile=str(bundle)) if bundle else False
+    async with httpx.AsyncClient(proxy=proxy, verify=verify, trust_env=False,
+                                 follow_redirects=False, timeout=timeout) as client:
+        for index in range(max(2, samples)):
+            # Different-length paths: a server that echoes the path back would
+            # otherwise look as constant as a wildcard page.
+            token = secrets.token_hex(4 if index == 0 else 12)
+            url = f"{target.rstrip('/')}/warden-wildcard-{token}"
+            try:
+                response = await client.get(url)
+            except httpx.HTTPError:
+                return []
+            lengths.append(len(response.content))
+    return lengths if len(set(lengths)) == 1 else []

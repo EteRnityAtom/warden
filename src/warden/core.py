@@ -1824,9 +1824,9 @@ class Controller:
         spec = getattr(adapter, 'spec', None)
         if spec is not None and spec.blocked_reason and not self.native_mode:
             raise Rejected(spec.blocked_reason)
-        if tool == 'asnmap' and not self.native_mode and not self.secrets.get('PDCP_API_KEY'):
-            raise Rejected('ASNMap requires PDCP_API_KEY; configure it with key-set before launch. '
-                           'Warden will not open an interactive provider login')
+        # asnmap runs unauthenticated by default (its own -auth=false): a stored
+        # PDCP_API_KEY is forwarded when present, and never demanded here, so
+        # readiness and launch agree on what the installed build will do.
         if tool in {"puredns", "shuffledns"} and shutil.which("massdns") is None:
             raise Rejected(f"{tool} requires massdns; run setup to install the dependency")
         if tool == "testssl":
@@ -2464,9 +2464,9 @@ class Controller:
             if self.checkpoints is not None:
                 env["WARDEN_RESUME_OWNER"] = self.checkpoints.owner_id
         if job.tool == 'asnmap':
+            # Optional: the adapter passes -auth=false, so a stored key only
+            # lifts the provider's rate limits.
             token = self.secrets.get('PDCP_API_KEY')
-            if not token and not self.native_mode:
-                raise Rejected('ASNMap requires PDCP_API_KEY; configure it with key-set before launch')
             if token:
                 env['PDCP_API_KEY'] = token
         # Tools may write reports, session caches or default configuration even
@@ -2543,6 +2543,15 @@ class Controller:
                                          upstream_tls=await asyncio.to_thread(
                                              upstream_context, job.options.get("upstream_ca")))
                 job.meter_url = await job.meter.start()
+                if job.tool == 'gobuster' and not job.options.get('filter_size'):
+                    # A wildcard host answers every path, and gobuster aborts on
+                    # it with exit 1 and no results; measure the answer through
+                    # this same meter and exclude it instead.
+                    lengths = await self._wildcard_lengths(job)
+                    if lengths:
+                        job.options['filter_size'] = ','.join(sorted({str(value) for value in lengths}))
+                        self.event('wildcard_filter', job=job.id,
+                                   exclude_length=job.options['filter_size'])
             job.meter.job_bucket.rate = job.rate
             job.meter.rate_limited = False
             command = (custom.command(job.target, {**runtime, 'proxy': job.meter_url}) if custom is not None else
@@ -2944,6 +2953,17 @@ class Controller:
         # meter, including mediated-fetch tools whose native client has no proxy.
         return tool in HTTP_TOOLS and tool not in (
             SERVICE_TOOLS | {"tlsx", "testssl", "sslyze", "sslscan"})
+
+    async def _wildcard_lengths(self, job) -> list[int]:
+        """Constant answer length to a random path, or [] when there is none."""
+        base = job.target.rstrip('/')
+        if not self.scope.allows(base + '/warden-wildcard-probe'):
+            return []
+        from .local_fetch import wildcard_lengths
+
+        authority = getattr(getattr(job, 'meter', None), 'authority', None)
+        bundle = getattr(authority, 'bundle', None)
+        return await wildcard_lengths(job.meter_url, bundle, base)
 
     def _metered(self, tool, options=None):
         options = options or {}
@@ -5582,6 +5602,18 @@ class Controller:
 
         adapter = adapter_for(tool)
         if adapter is None:
+            # Say which launch path actually covers this tool instead of
+            # claiming nothing is implemented for one inventory calls ready.
+            from .planning import INTEGRATIONS
+            from .source_jobs import TOOLS as _source_tools
+
+            if tool in _source_tools:
+                raise Rejected(f"{tool} scans a local source snapshot, not a target; "
+                               f"verify it with run-source")
+            for name, (_binary, command) in INTEGRATIONS.items():
+                if tool in {name, _binary}:
+                    raise Rejected(f"{name} is launched with {command}, not a spec "
+                                   f"adapter; a target smoke does not apply")
             raise Rejected(f"no adapter is implemented for {tool}")
         if not self.authorized:
             raise Rejected("authorization gate is closed")
