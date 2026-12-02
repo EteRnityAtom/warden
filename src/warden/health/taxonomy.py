@@ -40,6 +40,18 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
 }
 
+# A crash whose circumstances are known: the cause stays "crash" so the job is
+# not retried, but "tool exited with code 2" alone leaves an operator guessing
+# at whether the target, the meter or the tool is at fault. Measured dalfox v2:
+# given proxy answers for a dead upstream it enters its headless step and panics
+# inside chromedp.
+CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "dalfox": ((re.compile(r"chromedp", re.IGNORECASE),
+                "dalfox panicked in chromedp, its headless browser step, after a metered "
+                "target answered only with proxy errors; the answers arrived and the crash "
+                "is inside dalfox"),),
+}
+
 REMEDIATIONS = {
     "missing": "Install or repair the executable, then run fix",
     "rate_limit": "Lower the rate and retry after backoff",
@@ -77,6 +89,11 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
         return "stalled with no output"
     if "wall clock timeout" in tail:
         return "wall clock timeout"
+    # After Warden's own control markers, whose lines it appends itself, and
+    # before words a crash dump could quote from a response.
+    note = crash_note(tail, tool)
+    if note:
+        return note
     if 429 in codes or "rate limit" in tail:
         return "rate limited; reduce rate and retry"
     if 403 in codes or has(tail, WAF_WORDS):
@@ -93,6 +110,14 @@ def signature(tail: str, tool: str | None) -> str:
     for pattern, cause in SIGNATURES.get(tool or "", ()):
         if pattern.search(tail):
             return cause
+    return ""
+
+
+def crash_note(tail: str, tool: str | None) -> str:
+    """The known circumstance behind a crash, when the tool has one measured."""
+    for pattern, note in CRASH_NOTES.get(tool or "", ()):
+        if pattern.search(tail):
+            return note
     return ""
 
 
@@ -129,5 +154,5 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["REMEDIATIONS", "SIGNATURES", "classify", "diagnose", "signature",
-           "statuses", "tail_of"]
+__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "classify", "crash_note",
+           "diagnose", "signature", "statuses", "tail_of"]

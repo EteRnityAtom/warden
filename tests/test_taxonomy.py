@@ -4,6 +4,13 @@ import unittest
 
 from warden.health.taxonomy import classify, diagnose, statuses
 
+# The tail measured from dalfox v2.13.0 behind a metered dead target in CI.
+CHROMEDP_PANIC = [
+    "panic: runtime error: invalid memory address or nil pointer dereference",
+    "github.com/chromedp/chromedp.(*Allocator).Allocate(...)",
+    "\t/home/runner/go/pkg/mod/github.com/chromedp/chromedp@v0.14.2/allocate.go:214 +0xd27",
+]
+
 
 class StatusParsingTests(unittest.TestCase):
     def test_status_codes_need_a_response_context(self):
@@ -34,6 +41,19 @@ class ClassificationTests(unittest.TestCase):
     def test_diagnose_matches_classification(self):
         self.assertIn("WAF", diagnose(1, ["status 403 returned by edge"]))
         self.assertIn("authentication", diagnose(1, ["invalid token supplied"]))
+
+
+class CrashNoteTests(unittest.TestCase):
+    def test_a_measured_crash_says_what_the_tool_was_doing(self):
+        self.assertEqual(classify(2, CHROMEDP_PANIC, "dalfox"), "crash")
+        note = diagnose(2, CHROMEDP_PANIC, "dalfox")
+        self.assertIn("chromedp", note)
+        self.assertIn("proxy errors", note)
+
+    def test_a_crash_note_only_applies_to_the_tool_it_was_measured_on(self):
+        self.assertEqual(diagnose(2, CHROMEDP_PANIC, "whatweb"),
+                         "tool exited with code 2")
+        self.assertEqual(diagnose(2, CHROMEDP_PANIC), "tool exited with code 2")
 
 
 if __name__ == "__main__":

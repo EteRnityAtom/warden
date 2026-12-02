@@ -408,6 +408,16 @@ and `-D` keep their native comment/extension semantics.
 pre-fill: preview and submit revalidate everything. A saved `rate` above the
 daemon's cap is dropped for that launch rather than failing the run.
 
+### Known limitations
+
+- **dalfox v2 can crash on a metered dead target.** When every request comes
+  back as a proxy error (an unreachable upstream, for example), dalfox v2 starts
+  its headless browser step and can panic inside chromedp, exiting 2. `why`
+  reports cause `crash` and names chromedp; the proxy answers did reach the
+  tool, so the fault is inside dalfox rather than the meter. A crash is not
+  retried. dalfox v3 exits 0 for the same target, and
+  `tests/test_dalfox_live.py` measures both majors in CI.
+
 ---
 
 ## 6. Custom tools and plugins
