@@ -342,7 +342,9 @@ def test_selected_launch_crosses_real_ipc_without_launching_other_tools():
                         assert {j['tool'] for j in reply['result']} == {'subfinder', 'amass'}
                         assert len(reply['result']) == 2
                         assert all(j['state'] == 'succeeded' for j in reply['result'])
-                        await app.refresh_view()
+                        # Forced: the timer poll may still be in flight, and a
+                        # plain refresh would coalesce into its older snapshot.
+                        await app.refresh_view(force=True)
                         assert cell(app, 'katana', 'state') == 'idle'
                 finally:
                     service.cancel()
