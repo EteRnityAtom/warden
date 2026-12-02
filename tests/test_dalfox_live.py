@@ -115,10 +115,18 @@ def test_installed_build_uses_its_own_argv_and_exit_codes():
             assert len([item for item in ctrl.candidates
                         if item["kind"] == "finding_candidate"]) == len(hits)
 
-            # Behind the meter the tool never sees the refused connection, so
-            # neither major gets to report it; the raw code is checked below.
-            dead = await scan(f"http://127.0.0.1:{_closed_port()}/?q=1")
-            assert dead.state == "succeeded" and dead.returncode == 0
+            # Behind the meter the tool never sees the refused connection:
+            # it is handed proxy answers, and v3 calls that a clean scan.
+            # v2 is not measured here. Given proxy answers it starts its
+            # headless verification and sometimes panics in chromedp (exit 2)
+            # on a runner without Chrome, so its outcome says whether a
+            # browser was allocatable, not whether the transport is sound.
+            # Its refused-target code is measured on the binary below.
+            if major >= 3:
+                dead = await scan(f"http://127.0.0.1:{_closed_port()}/?q=1")
+                assert dead.state == "succeeded" and dead.returncode == 0, (
+                    dead.state, dead.reason, dead.cause, dead.returncode,
+                    list(dead.stderr)[-3:])
         finally:
             await ctrl.close()
             server.shutdown()
