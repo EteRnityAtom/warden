@@ -109,6 +109,10 @@ def test_installed_build_uses_its_own_argv_and_exit_codes():
             finding = await scan(f"http://127.0.0.1:{port}/?q=1")
             assert finding.state == "succeeded", finding.reason
             assert finding.command[1] == subcommand, finding.command
+            if major == 2:
+                # The control must reach the real binary's argv, not only the
+                # fake adapter's: this is the argv that triggered the crash.
+                assert "--skip-headless" in finding.command, finding.command
             # v3's finding exit code must be tolerated; v2's is 0.
             assert finding.returncode == (1 if major >= 3 else 0), (
                 finding.returncode, list(finding.stderr)[-3:])
