@@ -96,7 +96,8 @@ def client_path(value: str, base: Path | None = None) -> str:
 
 
 def resolve_tool_files(options: dict, base: Path | None = None) -> dict:
-    for name in ("wordlist", "templates", "resolvers", "trusted_resolvers", "upstream_ca", "rotation", "fingerprints"):
+    for name in ("wordlist", "templates", "resolvers", "trusted_resolvers", "upstream_ca", "rotation",
+                 "fingerprints", "dmarc_db", "openintel_db"):
         value = options.get(name)
         if isinstance(value, str) and not value.startswith("@"):
             options[name] = client_path(value, base)
@@ -197,6 +198,10 @@ def parser():
     r.add_argument('--native-args', help='quoted native flags; alternatively append -- followed by native flags')
     r.add_argument('--exact-args', help='complete native argv after the executable; supports {target}, {host}, {url}')
     r.add_argument("--wordlist")
+    r.add_argument('--dmarc-db', dest='dmarc_db',
+                   help='dmarc-recon: operator-supplied reverse-lookup SQLite file')
+    r.add_argument('--openintel-db', dest='openintel_db',
+                   help="openintel-subs: operator-supplied OpenINTEL subs.db snapshot")
     r.add_argument('--fuzz-url', help='FFUF HTTP(S) template with uppercase FUZZ in path, query or hostname')
     r.add_argument('--request-body', help='FFUF body template; native equivalent -d')
     r.add_argument('--headers', help='FFUF JSON array of headers; native -H may be repeated')
@@ -404,6 +409,8 @@ def parser():
     smoke.add_argument("--expected", default="asset",
                        choices=("asset", "endpoint", "service", "finding_candidate"))
     smoke.add_argument("--wordlist")
+    smoke.add_argument('--dmarc-db', dest='dmarc_db')
+    smoke.add_argument('--openintel-db', dest='openintel_db')
     smoke.add_argument("--resolvers")
     smoke.add_argument('--fingerprints')
     smoke.add_argument('--scheme', choices=('http', 'https'))
@@ -876,7 +883,7 @@ def main():
             options["attempt_timeout"] = args.attempt_timeout
         if args.native_args is not None:
             options['native_args'] = args.native_args
-        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "proxy", "upstream_ca", "rotation", "profile", "verb", "threads", "rate", "fingerprints", "scheme", 'fuzz_url', 'request_body', 'headers', 'exact_args'):
+        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "proxy", "upstream_ca", "rotation", "profile", "verb", "threads", "rate", "fingerprints", "scheme", 'fuzz_url', 'request_body', 'headers', 'exact_args', 'dmarc_db', 'openintel_db'):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
@@ -936,7 +943,7 @@ def main():
         options = {"timeout": args.timeout}
         if args.native_args is not None:
             options['native_args'] = args.native_args
-        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "rate", "threads", "proxy", "upstream_ca", "fingerprints", "scheme"):
+        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "rate", "threads", "proxy", "upstream_ca", "fingerprints", "scheme", "dmarc_db", "openintel_db"):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value

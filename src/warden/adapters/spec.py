@@ -187,6 +187,16 @@ def dmarc_db(values: dict, tool: str) -> str:
     return str(Path(path).resolve())
 
 
+def openintel_db(values: dict, tool: str) -> str:
+    """The operator's own OpenINTEL subs.db; Warden never supplies or fetches one."""
+    from warden.core import Rejected
+
+    path = values.get("openintel_db")
+    if not isinstance(path, str) or not Path(path).is_file():
+        raise Rejected(f"{tool} requires an existing openintel_db SQLite file")
+    return str(Path(path).resolve())
+
+
 def resolver_list(values: dict, tool: str, field: str = "resolvers") -> str:
     from warden.core import Rejected
 

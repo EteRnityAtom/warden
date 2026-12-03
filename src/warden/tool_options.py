@@ -39,6 +39,8 @@ def tool_schema(tool: str, rate_cap: int | None = None) -> dict[str, OptionMeta]
             schema[name] = replace(schema[name], required=True)
     if tool == 'dmarc-recon' and 'dmarc_db' in schema:
         schema['dmarc_db'] = replace(schema['dmarc_db'], required=True)
+    if tool == 'openintel-subs' and 'openintel_db' in schema:
+        schema['openintel_db'] = replace(schema['openintel_db'], required=True)
     if 'rate' in schema:
         if tool == 'masscan':
             schema['rate'] = replace(schema['rate'], label='Rate (packets/sec)')

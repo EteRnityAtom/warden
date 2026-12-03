@@ -471,6 +471,30 @@ daemon's cap is dropped for that launch rather than failing the run.
   recorded. A CSV/TSV with `domain` and `rua` columns (or the same as JSON) is
   loaded without DNS. The schema is one table, `domains(domain, rua)`, which is
   all `dmarc-recon` reads; it opens the file read-only and never writes it.
+  The TBHM toolkit's own `dmarc_recon.db`
+  (`dmarc_records(domain, ..., rua, ruf, ...)`, addresses stored as
+  `mailto:`-prefixed lists) is read as supplied: the table is detected when
+  `--table` is not given, addresses are normalised on both sides, and `ruf` is
+  consulted when that column exists.
+- **openintel-subs reads your OpenINTEL snapshot offline.** The TBHM 2026
+  toolkit ships `openintel-subs`: a ~2.5 GB SQLite file of `domains(domain,
+  sub)` rows from five years of Umbrella-toplist forward DNS, plus a small CLI
+  that queries it. Warden drives the data through a bundled stdlib reader, so
+  there is no binary to build and nothing to compile. `readiness
+  openintel-subs` reports `runtime input required: openintel_db` until you name
+  the file: `run openintel-subs example.com --openintel_db
+  ~/openintel-subs/subs.db`, or the same field in the tool form. The file is
+  opened read-only, no query reaches the target or a provider, and each
+  in-scope subdomain becomes an asset candidate in the Surface and
+  `subdomains` views.
+- **httpx-waf adds the WAF behind a 403 page.** Upstream httpx reports
+  `cdn_name` from IP ranges only; the TBHM `httpx-waf` build fingerprints the
+  blocking response and emits `waf_name`. Warden already stores that field as
+  host metadata, so once that build is the `httpx-waf` binary on PATH the
+  label appears in the Surface "WAF / CDN" column and host detail. Warden does
+  not vendor or build Go code: `readiness httpx-waf` names the build command
+  (`cd httpx-waf && go build -o ~/.local/bin/httpx-waf ./cmd/httpx`). The label
+  is display metadata, never a vulnerability claim.
 - **Local source scanners and integrations are not target smokes.**
   `gitleaks` and `trufflehog` scan a local source snapshot (`run-source`),
   `bbot` launches with `launch-bbot`, and `trickest-cli` with `run-trickest`.

@@ -437,8 +437,12 @@ def _body_waf(record) -> str:
     """A WAF/CDN name is display metadata, not a vulnerability claim."""
     if not isinstance(record, dict):
         return ""
+    # httpx-waf answers "App" when it matches no known WAF signature: that is
+    # its fallback bucket, not a product, so a real cdn_name is what an
+    # operator can act on. A matched WAF name still wins over the CDN.
     value = next((record.get(key) for key in ("waf", "waf_name", "cdn_name")
-                  if isinstance(record.get(key), str) and record[key].strip()), "")
+                  if isinstance(record.get(key), str) and record[key].strip()
+                  and record[key].strip().lower() != "app"), "")
     return value.strip()[:120] if value else ""
 
 

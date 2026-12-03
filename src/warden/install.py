@@ -102,6 +102,8 @@ RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186f
 MANUAL_SOURCES: dict[str, str] = {
     "smuggler": "pipx install smuggler; Warden keeps it unlaunchable until malformed "
                 "HTTP can be metered and scope-gated",
+    "httpx-waf": "build the TBHM httpx-waf fork and put it on PATH: "
+                 "cd httpx-waf && go build -o ~/.local/bin/httpx-waf ./cmd/httpx",
 }
 # Implemented but deliberately unlaunchable. Doctor separates "cannot" from
 # "not installed" so an operator does not hunt for a package that must not exist.
@@ -206,6 +208,8 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "ctfr", "binary": binary, "source": CTFR_SOURCE}
     if name == "dmarc-recon":
         return {"method": "dmarc-recon", "binary": binary, "source": "warden/data/dmarc_recon.py"}
+    if name == "openintel-subs":
+        return {"method": "openintel-subs", "binary": binary, "source": "warden/data/openintel_subs.py"}
     if name == "tracking-relations":
         return {"method": "tracking-relations", "binary": binary, "source": "warden/data/tracking_relations.py"}
     if repair and name in RUST_MODULES:
@@ -656,6 +660,34 @@ def _install_ctfr() -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+# Warden-authored scripts are copied into the private staging directory at
+# install time and launched from there, so a changed script only takes effect
+# once staging runs again. Presence alone would keep launching the old copy.
+BUNDLED_SCRIPTS: dict[str, tuple[str, str]] = {
+    "dmarc-recon": ("dmarc_recon.py", "dmarc_recon.py"),
+    "openintel-subs": ("openintel_subs.py", "openintel_subs.py"),
+    "tracking-relations": ("tracking_relations.py", "tracking_relations.py"),
+}
+
+
+def _stale_bundled_script(name: str) -> bool:
+    """Whether a staged Warden script no longer matches the packaged copy."""
+    entry = BUNDLED_SCRIPTS.get(name)
+    if entry is None:
+        return False
+    data_name, stage_name = entry
+    staged = engine._private_root() / 'warden-scripts' / stage_name
+    if not staged.is_file():
+        return False
+    from importlib import resources
+
+    try:
+        packaged = resources.files('warden').joinpath(f'data/{data_name}').read_bytes()
+        return staged.read_bytes() != packaged
+    except OSError:
+        return False
+
+
 def _stage_bundled_script(data_name: str, stage_name: str) -> Path:
     """Copy a Warden-authored script from package data into a private, writable staging path."""
     from importlib import resources
@@ -705,6 +737,18 @@ def _install_dmarc_recon() -> None:
     script = _stage_bundled_script('dmarc_recon.py', 'dmarc_recon.py')
     engine._command([python, str(script), '--help'], timeout=30)
     _write_script_launcher('warden-dmarc-recon', python, script)
+
+
+def _install_openintel_subs() -> None:
+    """Stage Warden's own OpenINTEL reader; stdlib-only, so system python3 is enough."""
+    from .core import Rejected
+
+    python = shutil.which('python3')
+    if python is None:
+        raise Rejected('openintel-subs requires a system python3')
+    script = _stage_bundled_script('openintel_subs.py', 'openintel_subs.py')
+    engine._command([python, str(script), '--help'], timeout=30)
+    _write_script_launcher('warden-openintel-subs', python, script)
 
 
 def _install_tracking_relations() -> None:
@@ -1032,6 +1076,11 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                 if checked["state"] != "ready":
                     plan = _source_plan(name, binary, {}, repair=True)
                     report["notes"].append(f"{name} launcher is present but broken; repair requested")
+                elif _stale_bundled_script(name):
+                    # The launcher works; the script it launches is an older
+                    # copy than this checkout ships, so staging must run again.
+                    plan = _source_plan(name, binary, {}, repair=True)
+                    report["notes"].append(f"{name} staged script is out of date; refreshing it")
             plans[name] = plan
             if plan["method"] == "present":
                 report["tools"][name] = {"state": "ready", "method": "present",
@@ -1100,6 +1149,8 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                     _install_graphw00f()
                 elif plan["method"] == "dmarc-recon":
                     _install_dmarc_recon()
+                elif plan["method"] == "openintel-subs":
+                    _install_openintel_subs()
                 elif plan["method"] == "tracking-relations":
                     _install_tracking_relations()
                 elif plan["method"] == "testssl-runtime":

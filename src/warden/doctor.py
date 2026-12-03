@@ -18,6 +18,10 @@ FLAGS = {
     "naabu": {"-host", "-p", "-rate", "-c", "-s", "-duc", "-j", "-silent", "-no-stdin"},
     "amass": {"-h"},
     "httpx": {"-u", "-rl", "-t", "-json", "-silent", "-duc", "-proxy"},
+    # -title/-td are what Warden's probe needs from the patched build: -title is
+    # the switch its fingerprint runs under, -td keeps tech detection identical
+    # to httpx's default probe.
+    "httpx-waf": {"-u", "-rl", "-t", "-json", "-td", "-title", "-silent", "-duc"},
     "ffuf": {"-u", "-w", "-X", "-rate", "-t", "-json", "-s", "-x"},
     "nuclei": {"-u", "-jsonl", "-omit-raw", "-ni", "-dr", "-duc", "-rl", "-c", "-p", "-H"},
     "katana": {"-u", "-jsonl", "-omit-raw", "-omit-body", "-fs", "-cs", "-cos", "-d", "-dr", "-duc", "-rl", "-c", "-proxy", "-H"},

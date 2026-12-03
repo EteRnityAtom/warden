@@ -57,6 +57,8 @@ OPTION_META = {
     'templates': OptionMeta('path', 'Reviewed local Nuclei templates', directory=True),
     'dmarc_db': OptionMeta('path', 'Local DMARC reverse-lookup SQLite database',
         help='A read-only SQLite file the operator built or supplied; never bundled or fetched by Warden.'),
+    'openintel_db': OptionMeta('path', 'OpenINTEL subs.db snapshot (SQLite)',
+        help='The ~2.5 GB subs.db published with openintel-subs; opened read-only and never bundled, fetched or written by Warden.'),
     'templates_approved': OptionMeta('bool', 'I reviewed and approve these HTTP-only templates'),
     'sensitive_approved': OptionMeta('bool', 'Explicitly approve sensitive HTTP paths for this run'),
     'unsafe_verb_approved': OptionMeta('bool', 'Explicitly approve state-changing HTTP methods'),
