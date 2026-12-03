@@ -60,3 +60,39 @@ def test_arjun_native_delay_and_threads_are_not_silently_overwritten():
     for raw in ('--stable -t2', '--stable -d1', '-d1 -t2'):
         with pytest.raises(Rejected, match='Arjun'):
             adapter.build_cmd('https://example.com', {'native_args': raw}, 5)
+
+
+def test_a_stored_pdcp_key_switches_asnmap_to_an_authenticated_probe(tmp_path):
+    """asnmap reads PDCP_API_KEY only while its own auth check is on."""
+    import asyncio
+    import os
+    from unittest.mock import patch
+
+    from warden.core import Controller, Scope
+
+    binary = tmp_path / 'asnmap'
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ASNMAP_ARGV"\n'
+                      'printf "104.16.0.0/14\\n"\n')
+    binary.chmod(0o700)
+    argv_file = tmp_path / 'argv.txt'
+
+    async def scenario():
+        controller = Controller(Scope([], enforce=False), True)
+        controller.secrets.set('PDCP_API_KEY', 'test-key-not-real')
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH'],
+                    'ASNMAP_ARGV': str(argv_file)}):
+                submitted = await controller.submit('asnmap', 'example.com', {})
+                job = controller.jobs[submitted['id']]
+                await job.task
+            return job
+        finally:
+            await controller.close()
+
+    with patch('warden.secrets._keyring', return_value=None):
+        job = asyncio.run(scenario())
+    arguments = argv_file.read_text().split()
+    assert '-auth' in arguments
+    assert '-auth=false' not in arguments
+    assert job.candidates == 1

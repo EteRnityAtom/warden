@@ -229,6 +229,10 @@ def _surface_endpoint_probe(candidate: dict) -> tuple[int | None, int | None]:
 
 def _surface_host_of(value: str) -> str | None:
     """Lower-case host a candidate value belongs to, or ``None`` without one."""
+    if network_of(value) is not None:
+        # A network has no host-level surface to group, and reading its first
+        # octet as a hostname would invent a host that was never observed.
+        return None
     try:
         if "://" in value:
             host = urlsplit(value).hostname
@@ -306,6 +310,28 @@ def is_bare_host(value: str, host: str) -> bool:
         return value.rstrip(".").lower() == host
 
 
+NETWORKS = (ipaddress.IPv4Network, ipaddress.IPv6Network)
+
+
+def network_of(value: str) -> str | None:
+    """The canonical CIDR a value is, or ``None`` when it is not one.
+
+    asnmap answers with network ranges. A range is a discovered network, not a
+    hostname, so it is retained as its own canonical asset value instead of
+    being dropped as a malformed host. A bare address is not a range: it stays
+    on the host path, including the /32 form a caller may write.
+    """
+    if not isinstance(value, str) or "/" not in value:
+        return None
+    text = value.strip()
+    if not text or any(character.isspace() for character in text):
+        return None
+    try:
+        return str(ipaddress.ip_network(text, strict=False))
+    except ValueError:
+        return None
+
+
 class Scope:
     def __init__(self, lines: list[str], *, enforce: bool = True):
         self.enforce = enforce
@@ -344,6 +370,14 @@ class Scope:
     def allows(self, target: str) -> bool:
         if not self.enforce:
             return isinstance(target, str) and bool(target) and '\x00' not in target
+        network = network_of(target)
+        if network is not None:
+            # A range is authorised only when an authorised CIDR rule covers all
+            # of it: a domain rule never authorises a network, and a wider
+            # reported range is not silently narrowed to the authorised part.
+            return any(isinstance(rule, NETWORKS)
+                       and ipaddress.ip_network(network).subnet_of(rule)
+                       for rule in self.rules)
         host = host_of(target)
         try:
             ip = ipaddress.ip_address(host)
@@ -1481,7 +1515,8 @@ class Controller:
                     added += 1
             if not added:
                 for candidate in self.candidates[-2_000:]:
-                    if candidate.get("kind") in {"asset", "endpoint"}:
+                    if (candidate.get("kind") in {"asset", "endpoint"}
+                            and network_of(str(candidate.get("value", ""))) is None):
                         if self.osint.add_target(str(candidate.get("value", ""))):
                             added += 1
         self.osint.start()
@@ -2468,11 +2503,14 @@ class Controller:
             if self.checkpoints is not None:
                 env["WARDEN_RESUME_OWNER"] = self.checkpoints.owner_id
         if job.tool == 'asnmap':
-            # Optional: the adapter passes -auth=false, so a stored key only
-            # lifts the provider's rate limits.
+            # asnmap reads PDCP_API_KEY only while its own auth check is on. The
+            # default argv turns that off so an install without a key never
+            # blocks on a terminal prompt; a stored key flips it back on.
             token = self.secrets.get('PDCP_API_KEY')
             if token:
                 env['PDCP_API_KEY'] = token
+                if '-auth=false' in command:
+                    command[command.index('-auth=false')] = '-auth'
         # Tools may write reports, session caches or default configuration even
         # without an output flag. Keep those side effects out of the checkout
         # and operator home; only explicit save/export persists scan state.
@@ -3449,10 +3487,14 @@ class Controller:
                         value = (f"[{expected_host}]:{service.port}" if ":" in expected_host
                                  else f"{expected_host}:{service.port}")
             else:
-                asset_host = host_of(value)
-                if not is_bare_host(value, asset_host):
-                    raise Rejected("asset is not a bare hostname or IP address")
-                value = asset_host
+                network = network_of(value)
+                if network is not None:
+                    value = network
+                else:
+                    asset_host = host_of(value)
+                    if not is_bare_host(value, asset_host):
+                        raise Rejected("asset is not a bare hostname or IP address")
+                    value = asset_host
         except (ValueError, Rejected):
             self._drop(job, "invalid candidate shape", value)
             return
@@ -5304,6 +5346,7 @@ class Controller:
             if recipe.probe:
                 hosts = [run["target"], *sorted(host for host in seed.observed
                                                 if host != run["target"]
+                                                and network_of(host) is None
                                                 and self.scope.allows(host))]
                 if run["max_hosts"] and len(hosts) > run["max_hosts"]:
                     self.event("recipe_truncated", run=run["id"], stage="hosts",

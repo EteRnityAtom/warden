@@ -666,7 +666,7 @@ def adapt_input(tool: str, value: str) -> str:
 
 
 async def execute(controller, run, spec, *, resume=None):
-    from .core import Rejected, host_of
+    from .core import Rejected, host_of, network_of
 
     outputs = {}
     tasks = {}
@@ -703,8 +703,12 @@ async def execute(controller, run, spec, *, resume=None):
                                                      reason=view['reason'])
                 controller.event('pipeline_stage', run=run['id'], node=identity, state='skipped', reason=view['reason'])
                 return
+            # No reviewed stage takes a bare range: the host and url transforms
+            # cannot use one, and probing it would invent a host from the first
+            # octet. A range stays an observation; it is never a stage input.
             inputs = {value for ref in source["from"] for kind, value in outputs[ref]
-                      if source.get("kind") is None or kind == source["kind"]}
+                      if (source.get("kind") is None or kind == source["kind"])
+                      and network_of(value) is None}
             if source.get("include_target"):
                 inputs.add(spec["target"])
             if source.get("params_only"):
