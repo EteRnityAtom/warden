@@ -107,8 +107,8 @@ def _testssl_flags(path: str, mtime_ns: int, size: int) -> frozenset[str]:
     is the same argv-drift class of bug the dalfox adapter already guards.
     """
     try:
-        result = subprocess.run([path, "--help"], capture_output=True, text=True,
-                                timeout=10, check=False)
+        result = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return frozenset()
     text = (result.stdout or "") + (result.stderr or "")
@@ -207,8 +207,8 @@ def _dalfox_major_version(path: str, mtime_ns: int, size: int) -> int:
     """
     for probe in (["version"], ["--version"]):
         try:
-            result = subprocess.run([path, *probe], capture_output=True, text=True,
-                                    timeout=5, check=False)
+            result = subprocess.run([path, *probe], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.TimeoutExpired, UnicodeError):
             continue
         match = re.search(r"\bv(\d+)\.", (result.stdout or "") + (result.stderr or ""))

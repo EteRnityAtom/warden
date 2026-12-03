@@ -202,8 +202,8 @@ def amass_preflight() -> str | None:
         stamp = (info.st_mtime, info.st_size)
         cached = _AMASS_VERSION.get(binary)
         if cached is None or cached[0] != stamp:
-            done = subprocess.run([binary, "-version"], capture_output=True,
-                                  text=True, timeout=10)
+            done = subprocess.run([binary, "-version"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=10)
             cached = (stamp, (done.stdout + done.stderr).strip())
             _AMASS_VERSION[binary] = cached
     except (OSError, subprocess.SubprocessError):
