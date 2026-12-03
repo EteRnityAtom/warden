@@ -430,17 +430,21 @@ def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
 # multiplication of every seed. A preset saved without a cap runs them
 # unbounded, which on a real target spends the candidate buffer and the run
 # budget before coverage stages get a turn.
-STAGE_BUDGETS = {"alterx": 25, "dnsgen": 25, "gotator": 25,
+STAGE_BUDGETS = {"alterx": 10, "dnsgen": 25, "gotator": 25,
                  "dnsx": 1000, "puredns": 500, "shuffledns": 500}
+# A seed cap alone does not bound a permutation stage: every seed expands into
+# its own result set, and alterx used to emit ~14k names from 25 seeds before
+# DNS ran. These are the tools' own generation limits, applied per job.
+GENERATION_LIMITS = {"alterx": ("result_limit", 100)}
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
     """Bound uncapped expansion/DNS stages of a stored preset at run time.
 
     The pipeline-wide ``max_targets`` is the operator's own ceiling, so a
-    preset that sets it is left alone; a stage that already carries one is
-    as well. Only the defaults no preset could have chosen knowingly are
-    added, and every addition is reported like the archive repair.
+    preset that sets it is left alone; a stage that already carries one is as
+    well. Only the defaults no preset could have chosen knowingly are added,
+    and every addition is reported like the archive repair.
     """
     if spec.get("max_targets"):
         return spec, []
@@ -450,9 +454,19 @@ def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
         if limit is None or node.get("max_targets"):
             continue
         node["max_targets"] = limit
-        capped.append({"node": node.get("id"), "tool": node.get("tool"),
-                       "max_targets": limit,
-                       "reason": "uncapped stage would exhaust the candidate budget"})
+        repair = {"node": node.get("id"), "tool": node.get("tool"),
+                  "max_targets": limit,
+                  "reason": "uncapped stage would exhaust the candidate budget"}
+        key, ceiling = GENERATION_LIMITS.get(node.get("tool"), (None, None))
+        if key is not None:
+            options = node.get("options")
+            if not isinstance(options, dict):
+                options = {}
+                node["options"] = options
+            if not isinstance(options.get(key), int):
+                options[key] = ceiling
+                repair[key] = ceiling
+        capped.append(repair)
     return spec, capped
 
 

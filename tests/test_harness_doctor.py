@@ -28,7 +28,13 @@ class KitTests(unittest.IsolatedAsyncioTestCase):
             self.skipTest("Windows-side kit unavailable")
         result = doctor(root)
         self.assertEqual(result["harnesses"]["orchestration_harness.sh"]["syntax"], "ok")
-        self.assertEqual(len(result["verify_scripts"]), 17)
+        # The kit is operator-owned and grows over time, so pin behaviour rather
+        # than a kit size: every script present is reported, and each parses.
+        found = sorted(path.name for path in root.glob("verify_*.sh"))
+        self.assertGreaterEqual(len(found), 17)
+        self.assertEqual(sorted(result["verify_scripts"]), found)
+        self.assertEqual({name: row["syntax"] for name, row in result["verify_scripts"].items()
+                          if row["syntax"] != "ok"}, {})
 
     async def test_wordlist_catalogue_is_read_only(self):
         with tempfile.TemporaryDirectory() as directory:

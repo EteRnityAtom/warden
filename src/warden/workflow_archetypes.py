@@ -143,10 +143,13 @@ def _deep_recon_nodes():
         _node("assetfinder", "assetfinder", output="asset"),
         # Ten seeds expand into a few thousand permutations; the full seed set
         # expanded into ~74k names on a 127-host target, which consumed the
-        # whole candidate buffer and made the dns stage take hours.
+        # whole candidate buffer and made the dns stage take hours. The tool's
+        # own -limit bounds each seed's output, so the stage cannot outgrow the
+        # dns budget (10 seeds x 100 permutations) before DNS sees it.
         _node("permutations", "alterx",
               _from("subdomains", "amass", "assetfinder", kind="asset", transform="host"),
-              output="asset", max_targets=10, on_upstream_failure="skip"),
+              output="asset", max_targets=10, on_upstream_failure="skip",
+              options={"result_limit": 100}),
         # One DNS job per name: ~1000 lookups finish inside a normal run at
         # the daemon's observed job rate, while an uncapped stage queued 74k.
         _node("dns", "dnsx",

@@ -61,7 +61,14 @@ if [[ ! -x "$warden_venv/bin/python" ]]; then
   fi
 fi
 
-"$warden_venv/bin/python" -m pip install --disable-pip-version-check "$installer_dir"
+# A source checkout also gets the test gate's tools. Installing runtime
+# dependencies alone left `python3 scripts/pytest_gate.py` with no pytest in a
+# development checkout, so the suite could not run against the installed code.
+install_target="$installer_dir"
+if [[ -e "$installer_dir/.git" ]]; then
+  install_target="$installer_dir[dev]"
+fi
+"$warden_venv/bin/python" -m pip install --disable-pip-version-check "$install_target"
 
 # `warden setup` exits 0 whenever Warden itself can still run, so its status
 # says nothing about the tool roster. Read the report instead: printing

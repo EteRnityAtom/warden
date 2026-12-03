@@ -2766,6 +2766,13 @@ class Controller:
             await asyncio.wait_for(asyncio.gather(job.process.wait(), *readers, watcher),
                                    None if (adapter.spec.long_running if hasattr(adapter, 'definition') else self._long_running(job.tool)) else timeout)
             job.returncode = job.process.returncode
+            if (job.tool == 'asnmap' and job.returncode == 1
+                    and not job.stderr and not job.candidates):
+                # asnmap exits 1 when a lookup returns no mapping rows, and also
+                # when the provider call fails. The silent, empty case is the
+                # first: a provider error writes its own text to stderr, which
+                # the exit check above still treats as a failure.
+                job.clean_negative = True
             if hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'file':
                 from .tool_reports import read_report
 

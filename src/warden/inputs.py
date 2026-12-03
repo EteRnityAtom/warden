@@ -10,14 +10,21 @@ Only inputs with an honest, format-correct default belong here: kiterunner's
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 # Tools that consume a plain-text wordlist and a plain resolver list.
 TEXT_WORDLIST_TOOLS = frozenset({"puredns", "shuffledns"})
 RESOLVER_TOOLS = frozenset({"puredns", "shuffledns"})
+# dnsx answers through a compiled-in public resolver list unless one is named.
+# Those servers are filtered or slow on some networks (WSL's NAT in particular),
+# where every lookup stalled for seconds; the host's own nameservers are the
+# path every other resolution Warden makes already takes.
+NAMESERVER_RESOLVER_TOOLS = frozenset({"dnsx"})
 
 DEFAULT_RESOLVERS = "resources/resolvers.txt"
 SYSTEM_RESOLVERS = "/usr/share/seclists/Miscellaneous/dns-resolvers.txt"
+RESOLV_CONF = Path("/etc/resolv.conf")
 
 
 def default_wordlist() -> str | None:
@@ -49,10 +56,47 @@ def default_resolvers() -> str | None:
         return None
 
 
+def system_resolvers() -> str | None:
+    """Stage this host's configured nameservers as a dnsx resolver file.
+
+    ``/etc/resolv.conf`` is not a resolver list, so its ``nameserver`` entries
+    are copied to a private file under the data root. The copy is compared
+    before it is rewritten, so a daemon restart is not required when WSL
+    regenerates the file, and a read-only data root simply falls back to the
+    advertised resolver list.
+    """
+    from .environment import data_root
+
+    try:
+        lines = RESOLV_CONF.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    servers = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "nameserver":
+            server = fields[1]
+            if server not in servers and re.fullmatch(r"[0-9A-Fa-f:.%]+", server):
+                servers.append(server)
+    if not servers:
+        return None
+    content = "\n".join(servers) + "\n"
+    try:
+        target = data_root() / "resources" / "system-resolvers.txt"
+        if not target.is_file() or target.read_text(encoding="utf-8") != content:
+            target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    return str(target)
+
+
 def default_input(tool: str, key: str) -> str | None:
     """The file Warden would use for one required option, or None."""
     if key == "wordlist" and tool in TEXT_WORDLIST_TOOLS:
         return default_wordlist()
+    if key in {"resolvers", "trusted_resolvers"} and tool in NAMESERVER_RESOLVER_TOOLS:
+        return system_resolvers() or default_resolvers()
     if key in {"resolvers", "trusted_resolvers"} and tool in RESOLVER_TOOLS:
         return default_resolvers()
     return None

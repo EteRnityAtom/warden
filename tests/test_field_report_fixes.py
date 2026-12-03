@@ -496,7 +496,8 @@ def test_uncapped_expansion_and_dns_stages_get_a_run_time_budget():
     ]}
     checked, repairs = repair_stage_budgets(spec)
     nodes = {node["id"]: node for node in checked["nodes"]}
-    assert nodes["permutations"]["max_targets"] == 25
+    assert nodes["permutations"]["max_targets"] == 10
+    assert nodes["permutations"]["options"]["result_limit"] == 100
     assert nodes["dns"]["max_targets"] == 1000
     assert nodes["dns-bounded"]["max_targets"] == 5
     assert {row["node"] for row in repairs} == {"permutations", "dns"}

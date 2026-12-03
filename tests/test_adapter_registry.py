@@ -128,7 +128,7 @@ class RegistryTests(unittest.TestCase):
         for tool, line, value in (
                 ("assetfinder", "api.example.com", "api.example.com"),
                 ("waybackurls", "https://example.com/public", "https://example.com/public"),
-                ("dnsx", '{"host":"example.com","a":["192.0.2.1"]}', "example.com"),
+                ("dnsx", '{"host":"example.com","status_code":"NOERROR","a":["192.0.2.1"]}', "example.com"),
                 ("gau", '{"url":"https://example.com/public"}', "https://example.com/public"),
                 ("whatweb", "https://example.com [200 OK]", "https://example.com"),
                 ("naabu", '{"host":"example.com","port":443}', "example.com:443")):

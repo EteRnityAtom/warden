@@ -434,16 +434,43 @@ daemon's cap is dropped for that launch rather than failing the run.
   length it records `filter_size` for that length (shown as `wildcard_filter`
   in `events`) and gobuster excludes it. An explicit `filter_size` skips the
   probe. The two probe requests count against the job's rate.
+- **dnsx resolves through the host's own nameservers by default.** Its
+  compiled-in public resolver list answered in seconds per name (or not at all)
+  on WSL's NAT, so 1,000 permutations took many minutes. When no `resolvers`
+  list is selected, Warden copies the `nameserver` entries from
+  `/etc/resolv.conf` to `<data root>/resources/system-resolvers.txt` and passes
+  that file with `-r`. An explicit `resolvers` option still wins.
+- **A dnsx record is only an asset when it actually answers.** `dnsx -j`
+  prints a record for NXDOMAIN too; the parser keeps only a
+  `status_code: NOERROR` answer carrying an `a`, `aaaa`, `cname`, `mx` or `ns`
+  value. A 1,000-name permutation set that claimed 783 "resolved" hosts now
+  reports the few names that exist.
+- **Permutation stages are bounded at the tool.** alterx's own `-limit` caps
+  each seed's output: the deep-recon archetype uses 100 per seed across 10
+  seeds, and a stored preset with no cap is repaired to the same 10 x 100.
+  Uncapped, 25 seeds emitted ~14,000 names and filled the candidate buffer
+  before the DNS stage could run.
+- **an empty ASN lookup is an empty stage, not a failed one.** asnmap exits 1
+  when a lookup finds no mapping rows. A silent exit 1 with no output is now a
+  completed, empty job (`empty` stage); a provider error keeps its stderr text
+  and remains a failure, as does any other exit code.
 - **asnmap runs unauthenticated by default.** Its adapter passes `-auth=false`;
   a `PDCP_API_KEY` stored with `key-set` is forwarded in the environment when
   present, only to lift provider rate limits. Readiness does not demand a key,
   so a launch is never refused for one. On a network that cannot reach the
   provider API the job fails with the tool's own error, which `why` reports.
-- **dmarc-recon needs your reverse-lookup database.** Warden installs the
-  binary and its wrapper but never supplies or downloads the SQLite index of
-  your own DMARC reports; `readiness dmarc-recon` reports `runtime input
-  required: dmarc_db` until you name the file, and `tools`/`doctor` list the
-  same required input. A run without it is rejected before launch.
+- **dmarc-recon needs your reverse-lookup database, and the repository builds
+  it.** Warden installs the binary and its wrapper but never supplies or
+  downloads the SQLite index of your own DMARC reports; `readiness
+  dmarc-recon` reports `runtime input required: dmarc_db` until you name the
+  file, and `tools`/`doctor` list the same required input. A run without it is
+  rejected before launch. Build the file from the domains you already have
+  (aggregate reports' `policy_published` domains, a scope list) with
+  `python3 scripts/build_dmarc_db.py domains.txt --db ~/dmarc.sqlite`: each
+  domain's own `_dmarc` TXT record is resolved and its `rua`/`ruf` address
+  recorded. A CSV/TSV with `domain` and `rua` columns (or the same as JSON) is
+  loaded without DNS. The schema is one table, `domains(domain, rua)`, which is
+  all `dmarc-recon` reads; it opens the file read-only and never writes it.
 - **Local source scanners and integrations are not target smokes.**
   `gitleaks` and `trufflehog` scan a local source snapshot (`run-source`),
   `bbot` launches with `launch-bbot`, and `trickest-cli` with `run-trickest`.
@@ -975,11 +1002,13 @@ positive output cap stops the producer and marks the job `output_capped`.
 | Stage `max_targets` | unset = every upstream row | positive per-node cap |
 
 The archetypes cap only the stages that multiply work: the permutation stage
-expands at most 10 seeds and the DNS stage runs at most 1000 names. Every
-other stage ships uncapped. A stored preset that leaves `alterx`/`dnsgen`/
-`gotator` or `dnsx`/`puredns`/`shuffledns` uncapped gets those budgets on the
-run (`repairs` in the preview and run view) unless it sets its own
-pipeline-wide `max_targets`; a stage that already has a cap is never changed.
+expands at most 10 seeds at 100 generated names each, and the DNS stage runs at
+most 1000 names. Every other stage ships uncapped. A stored preset that leaves
+`alterx`/`dnsgen`/`gotator` or `dnsx`/`puredns`/`shuffledns` uncapped gets
+those budgets on the run (`repairs` in the preview and run view) unless it sets
+its own pipeline-wide `max_targets`; a stage that already has a cap is never
+changed. alterx also gets its own `-limit`, because a seed cap alone does not
+bound what each seed expands into.
 | HTTP evidence store | 256 records / 16 MB, 16 KiB body excerpts | — |
 | Evidence pins | `min(64, max_records/4)` | least-recently-selected released |
 | Custom tool reports | 8 MB each, 128 reports, 32 MB | export before eviction |
@@ -1285,10 +1314,15 @@ design, credentials, data licensing or a browser runtime — see
 
 ```bash
 bash warden.sh --python scripts/docs_screenshots.py      # rebuilds docs/images
-bash warden.sh --python -m pytest -q
+python3 scripts/pytest_gate.py                            # the full gate
 bash warden.sh --python -m ruff check src tests scripts
 bash warden.sh --python scripts/verify_adapters.py
 ```
+
+`bash install.sh` installs the `dev` extra (pytest and pyflakes) when it runs
+from a source checkout, so `scripts/pytest_gate.py` has its runner. A pip
+install of a release stays runtime-only; add `pip install -e '.[dev]'` to a
+development venv yourself.
 
 The screenshot script serves a loopback fixture, starts a throwaway daemon, runs
 five tools plus a pipeline, and captures the console pages through Firefox

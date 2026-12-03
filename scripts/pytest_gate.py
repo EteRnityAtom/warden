@@ -46,12 +46,25 @@ def _collection_error(entries: list[str]) -> str | None:
     return (done.stdout + done.stderr).strip()
 
 
+def _require_pytest() -> None:
+    """Fail with the install command instead of pytest's import error."""
+    checked = subprocess.run([sys.executable, "-m", "pytest", "--version"],
+                             cwd=ROOT, capture_output=True, text=True)
+    if checked.returncode == 0:
+        return
+    raise SystemExit(
+        f"pytest is not installed for {sys.executable}.\n"
+        "A source checkout gets it from `bash install.sh`, or install it here:\n"
+        f"  {sys.executable} -m pip install -e '.[dev]'")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--kali-only", action="store_true",
                         help="run only the tests that need a Kali daemon")
     arguments = parser.parse_args()
 
+    _require_pytest()
     entries = _entries()
     if arguments.kali_only:
         # pytest itself fails if one of these is gone, so no separate check.
