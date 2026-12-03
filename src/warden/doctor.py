@@ -94,7 +94,12 @@ def adapter_inventory() -> list[dict]:
         launch = "unavailable"
         if binary:
             try:
-                result = subprocess.run([binary, "-h"], capture_output=True, text=True,
+                # Some implemented binaries (kxss) define no flags and read their
+                # input from stdin, so an inherited stdin leaves `-h` waiting for
+                # input until the timeout and reads as a launch failure. A closed
+                # stdin returns at once and the row reports what help it printed.
+                result = subprocess.run([binary, "-h"], stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True,
                                         timeout=10, check=False)
                 launch = "lists-help" if (result.stdout or result.stderr) else "no-help"
             except (OSError, subprocess.TimeoutExpired):
