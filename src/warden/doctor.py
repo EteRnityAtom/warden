@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 from .catalog import inventory
-from .environment import kit_root as default_kit_root
+from .environment import installed_binary, kit_root as default_kit_root
 
 FLAGS = {
     "subfinder": {"-d", "-all", "-rl", "-silent", "-duc"},
@@ -46,7 +45,9 @@ SCRIPT_PROVIDES = {
 
 
 def check_tool(name: str, flags: set[str]) -> dict:
-    binary = shutil.which(name)
+    # Same lookup as the catalog row, so a setup install in the managed bin
+    # agrees here instead of reading as missing from a shell without it on PATH.
+    binary = installed_binary(name)
     if not binary:
         return {"present": False, "flags": "unavailable", "execution": "unverified"}
     try:
@@ -89,7 +90,7 @@ def adapter_inventory() -> list[dict]:
 
     rows = []
     for name, spec in sorted(SPEC_BY_NAME.items()):
-        binary = shutil.which(spec.binary)
+        binary = installed_binary(spec.binary)
         launch = "unavailable"
         if binary:
             try:
@@ -122,7 +123,7 @@ def doctor(kit_root: Path | None = None) -> dict:
         "tools": {name: check_tool(name, flags) for name, flags in FLAGS.items()},
         "bbot": {**_probe(next(spec for spec in MVP_REQUIRED if spec.name == "bbot")),
                  "execution": "unverified"},
-        "trickest": {"present": shutil.which("trickest-cli") is not None,
+        "trickest": {"present": installed_binary("trickest-cli") is not None,
                      "execution": "unverified", "cloud_scope_contract": "operator binding required"},
         "kit_root": str(kit_root),
         "harnesses": {name: check_script(kit_root / name) for name in HARNESSES},
