@@ -161,8 +161,11 @@ or a reviewed template collection:
   credential-leak providers, ad/analytics relationships, and `ip.thc.org`
   offline data.
 - Crunchbase/Aleph acquisitions and mobile APK analysis.
-- DMARC, reverse-WHOIS or other provider plugins. The custom-tool mechanism can
-  host a local executable, but no key-bearing provider is enabled by default.
+- Hosted DMARC-report providers, reverse-WHOIS and other key-bearing provider
+  plugins. `dmarc-recon` makes its own `_dmarc.<domain>` query and reverse-
+  looks the report address in the operator's local database; the custom-tool
+  mechanism can host a local executable, but no provider is enabled by
+  default.
 - Child/related-ASN expansion beyond what the selected source returns, and
   cert-SAN harvesting over arbitrary CIDRs. Those are separate seed-expansion
   changes, not a preset flag.
