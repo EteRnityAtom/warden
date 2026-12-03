@@ -100,8 +100,11 @@ RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186f
 # (a repo clone, a licence, a credential). Reported with the step to take,
 # never silently guessed.
 MANUAL_SOURCES: dict[str, str] = {
-    "smuggler": "pipx install smuggler; Warden keeps it unlaunchable until malformed "
-                "HTTP can be metered and scope-gated",
+    # There is no `smuggler` package on PyPI, so pipx cannot supply it: upstream
+    # ships a single script and the payload directories next to it.
+    "smuggler": "clone https://github.com/defparam/smuggler and put smuggler.py on "
+                "PATH; Warden keeps it unlaunchable until malformed HTTP can be "
+                "metered and scope-gated",
     "httpx-waf": "build the TBHM httpx-waf fork and put it on PATH: "
                  "cd httpx-waf && go build -o ~/.local/bin/httpx-waf ./cmd/httpx",
 }
@@ -246,8 +249,8 @@ def _probe(name: str, binary: str) -> dict:
         return engine._probe(reviewed)
     try:
         if name == "amass":
-            result = subprocess.run([path, "-version"], capture_output=True, text=True,
-                                    timeout=10, check=False)
+            result = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
             text = result.stdout + result.stderr
             good = "v4." in text
             return {"state": "ready" if good else "incompatible", "path": path,
@@ -258,8 +261,8 @@ def _probe(name: str, binary: str) -> dict:
             if b"DEFENSIVE-HOLD" in prefix or b"this is NOT the real tool" in prefix:
                 return {"state": "incompatible", "path": path,
                         "detail": "PyPI's graphw00f is a placeholder, not the tool; run setup to install dolevf/graphw00f"}
-            result = subprocess.run([path, "-l"], capture_output=True, text=True,
-                                    timeout=10, check=False)
+            result = subprocess.run([path, "-l"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
             good = result.returncode == 0 and "graphql" in (result.stdout + result.stderr).lower()
             return {"state": "ready" if good else "incompatible", "path": path,
                     "detail": "" if good else "graphw00f did not list its detection technologies"}
@@ -271,7 +274,8 @@ def _probe(name: str, binary: str) -> dict:
                 validate_fingerprints,
             )
 
-            version = subprocess.run([path, '--version'], capture_output=True, text=True, timeout=10, check=False)
+            version = subprocess.run([path, '--version'], stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=10, check=False)
             if version.returncode or BUILD_VERSION not in version.stdout:
                 return {'state': 'incompatible', 'path': path, 'detail': 'reviewed proxy-required Subzy build is missing'}
             try:
@@ -290,8 +294,8 @@ def _probe(name: str, binary: str) -> dict:
         if name == "masscan":
             from .config.masscan import BUILD_VERSION
 
-            result = subprocess.run([path, "--version"], capture_output=True,
-                                    text=True, timeout=10, check=False)
+            result = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
             good = result.returncode in {0, 1} and BUILD_VERSION in result.stdout + result.stderr
             return {"state": "ready" if good else "incompatible", "path": path,
                     'detail': '' if good else 'reviewed nonblocking-capture Masscan build is required; run setup'}
@@ -545,6 +549,7 @@ def _install_secretfinder() -> None:
         raise Rejected("SecretFinder checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdin=subprocess.DEVNULL,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            timeout=10, check=False).returncode != 0:
         stale = source / ("venv.stale." + str(int(time.time())))
@@ -596,6 +601,7 @@ def _install_linkfinder() -> None:
         raise Rejected("LinkFinder checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdin=subprocess.DEVNULL,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            timeout=10, check=False).returncode != 0:
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
@@ -642,6 +648,7 @@ def _install_ctfr() -> None:
         raise Rejected("CTFR checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdin=subprocess.DEVNULL,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            timeout=10, check=False).returncode != 0:
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
@@ -835,6 +842,7 @@ def _install_graphw00f() -> None:
         raise Rejected("graphw00f checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
+                                           stdin=subprocess.DEVNULL,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            timeout=10, check=False).returncode != 0:
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
