@@ -1,8 +1,6 @@
 """Required toolkit inventory. Inventory is separate from verified adapters."""
 from __future__ import annotations
 
-import shutil
-
 from .core import TOOLS
 
 MVP_REQUIRED = {"subfinder", "httpx", "ffuf", "nuclei", "katana", "bbot"}
@@ -23,7 +21,7 @@ GROUPS = {
 
 def inventory(*, native_mode=False) -> list[dict]:
     from .adapters.registry import SPEC_BY_NAME, compatibility, custom_report
-    from .environment import data_root
+    from .environment import data_root, installed_binary
     from .install import BY_DESIGN, shipped_tools
     from .source_jobs import TOOLS as source_tools
 
@@ -42,7 +40,7 @@ def inventory(*, native_mode=False) -> list[dict]:
                                        and (native_mode or not getattr(SPEC_BY_NAME.get(name), 'blocked_reason', '')),
                          'blocked_reason': '' if native_mode else getattr(SPEC_BY_NAME.get(name), 'blocked_reason', ''),
                          'by_design': name in BY_DESIGN,
-                         "present": shutil.which(executable) is not None,
+                         "present": installed_binary(executable) is not None,
                          "mvp_required": name in MVP_REQUIRED,
                          "runtime_required": name in RUNTIME_REQUIRED,
                          "adapter": "implemented" if name in TOOLS | source_tools or name in {"bbot", "trickest-cli"} else "pending",
@@ -66,7 +64,7 @@ def inventory(*, native_mode=False) -> list[dict]:
                      'launchable': not blocked, 'blocked_reason': blocked,
                      'verify_with': 'smoke', 'required_inputs': list(OPERATOR_INPUTS.get(name, ())),
                      'by_design': name in BY_DESIGN,
-                     'present': shutil.which(executable) is not None, 'mvp_required': name in MVP_REQUIRED,
+                     'present': installed_binary(executable) is not None, 'mvp_required': name in MVP_REQUIRED,
                      'runtime_required': True, 'adapter': 'implemented', 'job_kind': 'target',
                      'smoke': evidence.get(name, 'unverified')})
     return rows

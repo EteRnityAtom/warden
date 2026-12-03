@@ -310,16 +310,14 @@ def is_bare_host(value: str, host: str) -> bool:
         return value.rstrip(".").lower() == host
 
 
-NETWORKS = (ipaddress.IPv4Network, ipaddress.IPv6Network)
-
-
-def network_of(value: str) -> str | None:
-    """The canonical CIDR a value is, or ``None`` when it is not one.
+def network_of(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """The network a value is, or ``None`` when it is not one.
 
     asnmap answers with network ranges. A range is a discovered network, not a
     hostname, so it is retained as its own canonical asset value instead of
     being dropped as a malformed host. A bare address is not a range: it stays
-    on the host path, including the /32 form a caller may write.
+    on the host path, including the /32 form a caller may write. The parsed
+    network is returned so callers can compare rules without reparsing it.
     """
     if not isinstance(value, str) or "/" not in value:
         return None
@@ -327,7 +325,7 @@ def network_of(value: str) -> str | None:
     if not text or any(character.isspace() for character in text):
         return None
     try:
-        return str(ipaddress.ip_network(text, strict=False))
+        return ipaddress.ip_network(text, strict=False)
     except ValueError:
         return None
 
@@ -375,8 +373,10 @@ class Scope:
             # A range is authorised only when an authorised CIDR rule covers all
             # of it: a domain rule never authorises a network, and a wider
             # reported range is not silently narrowed to the authorised part.
-            return any(isinstance(rule, NETWORKS)
-                       and ipaddress.ip_network(network).subnet_of(rule)
+            # Matching the rule's class keeps the families apart: subnet_of()
+            # raises rather than answering when the versions differ, so a scope
+            # file mixing IPv4 and IPv6 rules must not be compared across them.
+            return any(isinstance(rule, type(network)) and network.subnet_of(rule)
                        for rule in self.rules)
         host = host_of(target)
         try:
@@ -3488,13 +3488,13 @@ class Controller:
                                  else f"{expected_host}:{service.port}")
             else:
                 network = network_of(value)
-                if network is not None:
-                    value = network
-                else:
+                if network is None:
                     asset_host = host_of(value)
                     if not is_bare_host(value, asset_host):
                         raise Rejected("asset is not a bare hostname or IP address")
                     value = asset_host
+                else:
+                    value = str(network)
         except (ValueError, Rejected):
             self._drop(job, "invalid candidate shape", value)
             return

@@ -16,9 +16,9 @@ from warden.core import Controller, Scope, _surface_host_of, network_of
 
 class NetworkValue(unittest.TestCase):
     def test_a_range_is_canonicalised_and_an_address_is_not_a_range(self):
-        self.assertEqual(network_of("104.16.0.0/14"), "104.16.0.0/14")
-        self.assertEqual(network_of(" 172.66.128.9/19 "), "172.66.128.0/19")
-        self.assertEqual(network_of("2001:db8::/32"), "2001:db8::/32")
+        self.assertEqual(str(network_of("104.16.0.0/14")), "104.16.0.0/14")
+        self.assertEqual(str(network_of(" 172.66.128.9/19 ")), "172.66.128.0/19")
+        self.assertEqual(str(network_of("2001:db8::/32")), "2001:db8::/32")
         self.assertIsNone(network_of("104.16.0.0"))
         self.assertIsNone(network_of("example.com"))
         self.assertIsNone(network_of("https://example.com/path"))
@@ -32,6 +32,18 @@ class NetworkValue(unittest.TestCase):
         self.assertFalse(Scope(["coderabbit.ai"]).allows("104.16.0.0/14"))
         self.assertFalse(Scope(["104.16.0.0/20"]).allows("104.16.0.0/14"))
         self.assertFalse(scope.allows("172.66.128.0/19"))
+
+    def test_a_mixed_family_scope_file_answers_for_both_families(self):
+        # subnet_of() raises across address families, so a scope file holding
+        # an IPv4 and an IPv6 rule must not compare them.
+        scope = Scope(["192.0.2.0/24", "2001:db8::/32"])
+        self.assertTrue(scope.allows("192.0.2.0/25"))
+        self.assertTrue(scope.allows("2001:db8::/48"))
+        self.assertTrue(scope.allows("192.0.2.4"))
+        self.assertTrue(scope.allows("2001:db8::1"))
+        self.assertFalse(scope.allows("198.51.100.0/24"))
+        self.assertFalse(scope.allows("2001:db9::/48"))
+        self.assertFalse(Scope(["2001:db8::/32"]).allows("198.51.100.0/24"))
 
     def test_a_range_has_no_host_surface(self):
         self.assertIsNone(_surface_host_of("104.16.0.0/14"))

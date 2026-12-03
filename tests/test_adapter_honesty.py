@@ -144,6 +144,29 @@ def test_smoke_names_the_launch_path_for_tools_without_a_spec_adapter():
     asyncio.run(scenario())
 
 
+def test_a_managed_bin_install_reports_present_without_path(tmp_path, monkeypatch):
+    from warden.environment import managed_bin
+
+    monkeypatch.setattr("warden.environment.data_root", lambda: tmp_path)
+    on_path = tmp_path / "path"
+    on_path.mkdir()
+    monkeypatch.setenv("PATH", str(on_path))
+
+    installed = managed_bin() / "gobuster"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("#!/bin/sh\n")
+    installed.chmod(0o700)
+
+    rows = {row["name"]: row for row in inventory()}
+    assert rows["gobuster"]["present"] is True
+    assert rows["amass"]["present"] is False
+
+    loose = on_path / "amass"
+    loose.write_text("#!/bin/sh\n")
+    loose.chmod(0o700)
+    assert {row["name"]: row for row in inventory()}["amass"]["present"] is True
+
+
 def test_inventory_names_the_verification_route_and_operator_inputs():
     rows = {row["name"]: row for row in inventory()}
 
