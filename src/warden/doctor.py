@@ -51,7 +51,10 @@ def check_tool(name: str, flags: set[str]) -> dict:
     if not binary:
         return {"present": False, "flags": "unavailable", "execution": "unverified"}
     try:
-        result = subprocess.run([binary, "-h"], capture_output=True, text=True,
+        # Flagless binaries read stdin, so a closed stdin keeps the probe from
+        # waiting on input until the timeout and reading as a launch error.
+        result = subprocess.run([binary, "-h"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True,
                                 timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"present": True, "flags": "error", "detail": str(exc), "execution": "unverified"}
