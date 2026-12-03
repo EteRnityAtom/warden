@@ -305,8 +305,10 @@ def _probe(name: str, binary: str) -> dict:
             return {"state": "ready" if result.returncode == 0 else "incompatible",
                     "path": path,
                     "detail": "" if result.returncode == 0 else "kxss did not accept an empty URL batch"}
-        result = subprocess.run([path, "--help"], capture_output=True,
-                                text=True, timeout=10, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10, check=False)
         text = (result.stdout + result.stderr).lower()
         broken = any(marker in text for marker in (
             "traceback (most recent call last)", "modulenotfounderror:", "importerror:",
@@ -344,8 +346,9 @@ def _prefer_working_apt_launcher(binary: str) -> None:
     command = (["/usr/bin/python3", "/usr/lib/python3/dist-packages/dirsearch/dirsearch.py"]
                if binary == "dirsearch" else [str(candidate)])
     try:
-        probe = subprocess.run([*command, "--help"], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=10, check=False)
+        probe = subprocess.run([*command, "--help"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return
     if probe.returncode != 0:

@@ -370,8 +370,11 @@ def _probe(spec: InstallSpec) -> dict:
         return {"state": "ready" if good else "incompatible", "path": binary,
                 "help": checked}
     try:
-        result = subprocess.run([binary, "--help"], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([binary, "--help"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=10, check=False)
         good = result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         good = False

@@ -57,8 +57,10 @@ def _binary_signature_error(executable: str, mtime_ns: int, size: int,
     CLI; the required tokens distinguish them. No target is contacted.
     """
     try:
-        result = subprocess.run([executable, "--help"], capture_output=True,
-                                text=True, timeout=5, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([executable, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return f"{Path(executable).name} compatibility probe failed: {type(exc).__name__}"
     help_text = result.stdout + result.stderr
