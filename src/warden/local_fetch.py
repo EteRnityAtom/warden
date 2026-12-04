@@ -11,6 +11,8 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from .meter import REQUEST_TIMEOUT
+
 
 class ScriptLinks(HTMLParser):
     def __init__(self, base: str):
@@ -130,11 +132,11 @@ async def _scripts_document(meter, proxy: str, target: str, timeout: int) -> byt
                    for url in parser.links).encode()
 
 
-async def subjs_document(meter, proxy: str, target: str, timeout: int = 15):
+async def subjs_document(meter, proxy: str, target: str, timeout: int = REQUEST_TIMEOUT):
     return LocalDocument(await _scripts_document(meter, proxy, target, timeout))
 
 
-async def subjs_documents(meter, proxy: str, targets, timeout: int = 15):
+async def subjs_documents(meter, proxy: str, targets, timeout: int = REQUEST_TIMEOUT):
     """One local document per target, skipping a page that cannot be fetched.
 
     A batch is worth one refused URL: a 404 or a redirect loop on one page must

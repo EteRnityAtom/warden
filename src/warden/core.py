@@ -2652,6 +2652,7 @@ class Controller:
             job.proxy_route = "metered/" + mode
             if mode == "mediated-fetch":
                 from .local_fetch import subjs_documents
+                from .meter import REQUEST_TIMEOUT
 
                 if job.local_document is not None:
                     await job.local_document.close()
@@ -2660,9 +2661,12 @@ class Controller:
                 # parser never reaches the network itself.
                 targets = list(job.stdin_targets or [job.target])
                 try:
+                    # native_timeout bounds the parser, not the origin: a page
+                    # fetch is worth one meter request, so it gets that
+                    # allowance unless the operator asked for something else.
                     job.local_document = await subjs_documents(
                         job.meter, job.meter_url, targets,
-                        job.options.get('native_timeout', 15))
+                        job.options.get('native_timeout', REQUEST_TIMEOUT))
                 except ValueError as exc:
                     if job.rate_limit_hits:
                         job.returncode = 1
