@@ -1885,7 +1885,11 @@ class Controller:
         # provider answers unauthorized and asnmap's own error path opens
         # /dev/tty, which a headless daemon can never answer. Refuse the launch
         # and name the fix instead of letting it fail as a stage error.
-        if (tool == "asnmap" and not self.native_mode
+        #
+        # This holds in native mode too. Restricting it to the metered mode let
+        # a native run launch an unauthenticated asnmap, which printed its
+        # banner, answered nothing and left the stage "empty" with no cause.
+        if (tool == "asnmap"
                 and not (isinstance(options, dict) and options.get("exact_args"))
                 and not self.secrets.get("PDCP_API_KEY")):
             raise Rejected(

@@ -46,6 +46,12 @@ def test_asnmap_without_a_key_is_unlaunchable_instead_of_prompting():
     # launch can answer, so the launch is refused with the fix instead.
     with pytest.raises(Rejected, match='PDCP API key'):
         controller._prepare('asnmap', 'example.com', {})
+    with patch('warden.secrets._keyring', return_value=None):
+        native = Controller(Scope(['example.com']), True, native_mode=True)
+    # Native mode is not exempt either: an unauthenticated asnmap printed its
+    # banner, answered nothing and left the stage empty with no cause.
+    with pytest.raises(Rejected, match='PDCP API key'):
+        native._prepare('asnmap', 'example.com', {})
     state = readiness(controller, 'asnmap')
     assert state['ready'] is False
     assert state['missing_keys'] == ['PDCP_API_KEY']
