@@ -407,6 +407,13 @@ SENSITIVE = re.compile(rf"(?:^|[/_.-])(?:{SENSITIVE_TOKENS})(?:$|[/_.-])", re.IG
 KATANA_EXCLUDE = (rf"(?i)^https?://[^/?#]+(?:.*[/_.?&=;-](?:{SENSITIVE_TOKENS})"
                   r"(?:$|[/_.?&#=;-])|.*%[0-9a-f]{2})")
 HTTP_TOOLS = {"httpx", "ffuf", "nuclei", "katana", "whatweb"}
+# Tools that must reach the network through the job's meter even in native mode.
+# None of them takes a proxy flag: subjs is a static Go binary whose only
+# verified route is mediated-fetch, and the two JavaScript parsers read the
+# proxy from the environment. Native mode ran all three direct, so they fetched
+# pages and bundles outside the scope-gated meter and returned nothing behind
+# Cloudflare.
+ALWAYS_METERED_TOOLS = frozenset({"subjs", "linkfinder", "secretfinder"})
 SENSITIVE_OVERRIDABLE = {"ffuf", "nuclei", "katana", "httpx", "whatweb"}
 TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx", "ffuf", "nuclei", "katana", "whatweb", "naabu"}
 TOOL_OPTIONS = {
@@ -3070,12 +3077,11 @@ class Controller:
         options = options or {}
         if options.get('exact_args'):
             return False
-        if tool == 'subjs':
-            # subjs has no proxy flag; its only verified route fetches every
-            # page through the job's meter and serves the parser a local
-            # document. Native mode skipped that route, so subjs fetched the
-            # pages itself, timed out on every Cloudflare-fronted host, and the
-            # JavaScript stages downstream never received a target.
+        if tool in ALWAYS_METERED_TOOLS:
+            # subjs fetches every page through the job's meter and serves the
+            # parser a local document; linkfinder and secretfinder take the
+            # meter as http_proxy from the environment. Native mode skipped
+            # that, so they fetched outside the scope gate.
             return True
         from .adapters.registry import get
 

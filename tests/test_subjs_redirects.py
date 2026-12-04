@@ -1,12 +1,15 @@
 import asyncio
 import os
+import re
 from unittest.mock import patch
 
 import pytest
 
+from warden.adapters.registry import get as adapter_for
 from warden.core import Controller, Scope
 from warden.local_fetch import subjs_document
 from warden.meter import RequestMeter, SharedGovernor
+from warden.routing import route_for
 
 
 @pytest.mark.parametrize('mode', ['in-scope', 'outside', 'loop'])
@@ -174,3 +177,43 @@ def test_batched_subjs_is_mediated_even_in_native_mode(tmp_path):
     assert sorted(set(hits)) == ['/a', '/missing']
     assert job.state == 'succeeded', job.reason
     assert len(candidates) == 1
+
+
+@pytest.mark.parametrize('tool, binary_name', [('linkfinder', 'linkfinder'),
+                                               ('secretfinder', 'SecretFinder')])
+def test_javascript_parsers_are_metered_in_native_mode(tmp_path, tool, binary_name):
+    """Both parsers read the proxy from the environment, not a flag.
+
+    Native mode ran them direct, so they fetched bundles outside the meter and
+    the scope gate.
+    """
+    capture = tmp_path / 'capture'
+    binary = tmp_path / binary_name
+    binary.write_text('#!/bin/sh\nprintf "%s" "$http_proxy" > "$CAPTURE"\n', encoding='utf-8')
+    binary.chmod(0o700)
+
+    async def scenario():
+        controller = Controller(Scope(['127.0.0.1/32']), True, native_mode=True,
+                                parallel=1, rate_cap=20)
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH'],
+                    'CAPTURE': str(capture)}):
+                submitted = await controller.submit(
+                    tool, 'http://127.0.0.1:9/app.js', {'timeout': 60, 'rate': 10})
+                job = controller.jobs[submitted['id']]
+                await asyncio.wait_for(asyncio.shield(job.task), 60)
+            return job
+        finally:
+            await controller.close()
+
+    job = asyncio.run(scenario())
+
+    assert job.use_meter is True and job.native_mode is False
+    assert job.proxy_route == 'metered/environment'
+    assert route_for(tool, 'http://127.0.0.1:18080', False,
+                     adapter_for(tool).spec) == 'environment'
+    # The tool itself received a loopback proxy from the environment; the
+    # daemon only exports one for the environment route.
+    captured = capture.read_text().strip()
+    assert re.fullmatch(r'http://127\.0\.0\.1:\d+', captured), captured
