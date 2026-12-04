@@ -13,9 +13,10 @@ from functools import lru_cache
 from pathlib import Path
 
 API_VERSION = 2
-# asnmap is not listed: its adapter passes -auth=false and runs unauthenticated,
-# so a missing key must not make readiness disagree with the launch.
-REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",)}
+# asnmap's -auth=false only disables the interactive configurator. Its API
+# still requires a key: without one the lookup is rejected and asnmap opens a
+# terminal prompt no headless run can answer, so it is not launchable.
+REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",), "asnmap": ("PDCP_API_KEY",)}
 DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
                 "testssl": ("warden-testssl-openssl",)}
 INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),

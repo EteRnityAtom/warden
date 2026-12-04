@@ -1015,6 +1015,9 @@ class Job:
     template_bundle: object | None = field(default=None, repr=False)
     tool_workspace: object | None = field(default=None, repr=False)
     local_document: object | None = field(default=None, repr=False)
+    # The targets a batched stage handed this job, kept because a retry must
+    # re-fetch the same pages after stdin_data became the local document URLs.
+    stdin_targets: list[str] | None = field(default=None, repr=False)
     staged_templates: str | None = field(default=None, repr=False)
     # HTTP status per observed URL, so a crawl stage only spends a slot on a
     # host that actually served a page instead of a 403 wildcard/error page.
@@ -1863,9 +1866,19 @@ class Controller:
         spec = getattr(adapter, 'spec', None)
         if spec is not None and spec.blocked_reason and not self.native_mode:
             raise Rejected(spec.blocked_reason)
-        # asnmap runs unauthenticated by default (its own -auth=false): a stored
-        # PDCP_API_KEY is forwarded when present, and never demanded here, so
-        # readiness and launch agree on what the installed build will do.
+        # asnmap's -auth flag configures credentials interactively, so the
+        # adapter always passes -auth=false and no launch may open a terminal
+        # prompt. It still needs a PDCP key in the environment: without one the
+        # provider answers unauthorized and asnmap's own error path opens
+        # /dev/tty, which a headless daemon can never answer. Refuse the launch
+        # and name the fix instead of letting it fail as a stage error.
+        if (tool == "asnmap" and not self.native_mode
+                and not (isinstance(options, dict) and options.get("exact_args"))
+                and not self.secrets.get("PDCP_API_KEY")):
+            raise Rejected(
+                "asnmap requires a PDCP API key: without one the provider rejects "
+                "the lookup and asnmap tries to prompt on a terminal the daemon "
+                "does not have. Store one with 'warden key-set PDCP_API_KEY'")
         if tool in {"puredns", "shuffledns"} and shutil.which("massdns") is None:
             raise Rejected(f"{tool} requires massdns; run setup to install the dependency")
         if tool == "testssl":
@@ -2092,7 +2105,8 @@ class Controller:
                      checkpoint_run_id: str | None = None,
                      checkpoint_node_id: str | None = None,
                      checkpoint_input_id: str | None = None,
-                     run_id: str | None = None) -> dict:
+                     run_id: str | None = None,
+                     stdin_values: list[str] | None = None) -> dict:
         from .adapters.registry import get as adapter_for
 
         # The budget starts at submission, not at process spawn: resolver lookups,
@@ -2136,6 +2150,24 @@ class Controller:
         if (adapter is not None and hasattr(adapter, 'definition') and
                 adapter.definition['input']['kind'] == 'path' and adapter.definition['input']['mode'] == 'stdin'):
             job.stdin_data = None
+        if stdin_values is not None:
+            # A batched stage hands one job several targets. Only a tool whose
+            # stdin contract is one independent target per line can batch, and
+            # every extra target passes the same scope gate as the first.
+            if job.stdin_data is None:
+                raise Rejected(f"{tool} does not read a target list on stdin")
+            values = [str(value) for value in stdin_values]
+            if not 1 <= len(values) <= 1000:
+                raise Rejected("a batched job needs 1 to 1000 stdin targets")
+            url_stdin = tool in {"hakrawler", "subjs"} or getattr(adapter, "stdin_kind", "host") == "url"
+            lines = []
+            for value in values:
+                if not self.scope.allows(value):
+                    self.event("scope_block", target=value)
+                    raise Rejected("target is out of scope")
+                lines.append(value if url_stdin else host_of(value))
+            job.stdin_data = "\n".join(dict.fromkeys(lines)) + "\n"
+            job.stdin_targets = list(dict.fromkeys(values))
         from .routing import route_for
 
         spec = getattr(adapter_for(tool), "spec", None)
@@ -2503,14 +2535,12 @@ class Controller:
             if self.checkpoints is not None:
                 env["WARDEN_RESUME_OWNER"] = self.checkpoints.owner_id
         if job.tool == 'asnmap':
-            # asnmap reads PDCP_API_KEY only while its own auth check is on. The
-            # default argv turns that off so an install without a key never
-            # blocks on a terminal prompt; a stored key flips it back on.
+            # The argv is never rewritten here: the adapter always passes
+            # -auth=false, and the key only ever travels in the environment,
+            # never in the plan, the options or a checkpoint.
             token = self.secrets.get('PDCP_API_KEY')
             if token:
                 env['PDCP_API_KEY'] = token
-                if '-auth=false' in command:
-                    command[command.index('-auth=false')] = '-auth'
         # Tools may write reports, session caches or default configuration even
         # without an output flag. Keep those side effects out of the checkout
         # and operator home; only explicit save/export persists scan state.
@@ -2608,19 +2638,30 @@ class Controller:
                 command = wrap(command, job.proxy_file)
             job.proxy_route = "metered/" + mode
             if mode == "mediated-fetch":
-                from .local_fetch import subjs_document
+                from .local_fetch import subjs_documents
 
                 if job.local_document is not None:
                     await job.local_document.close()
+                # A batched stage hands one job several URLs; each page is
+                # fetched through this job's meter and served privately, so the
+                # parser never reaches the network itself.
+                targets = list(job.stdin_targets or [job.target])
                 try:
-                    job.local_document = await subjs_document(job.meter, job.meter_url, job.target,
-                                                               job.options.get('native_timeout', 15))
+                    job.local_document = await subjs_documents(
+                        job.meter, job.meter_url, targets,
+                        job.options.get('native_timeout', 15))
                 except ValueError as exc:
                     if job.rate_limit_hits:
                         job.returncode = 1
                         return
                     raise Rejected(str(exc)) from exc
-                job.stdin_data = await job.local_document.start() + "\n"
+                if job.local_document.skipped:
+                    # One unreachable page in a batch is reported, not fatal.
+                    self.event('job_note', job=job.id, tool=job.tool,
+                               skipped=len(job.local_document.skipped),
+                               reason="; ".join(f"{target}: {why}" for target, why
+                                                in job.local_document.skipped)[:500])
+                job.stdin_data = "\n".join(await job.local_document.start()) + "\n"
             for key in list(env):
                 if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
                     env.pop(key)
@@ -2808,6 +2849,17 @@ class Controller:
             await asyncio.wait_for(asyncio.gather(job.process.wait(), *readers, watcher),
                                    None if (adapter.spec.long_running if hasattr(adapter, 'definition') else self._long_running(job.tool)) else timeout)
             job.returncode = job.process.returncode
+            if (job.tool == 'asnmap' and job.returncode != 0
+                    and any('Could not read input from terminal' in text
+                            or 'Enter PDCP API Key' in text or '/dev/tty' in text
+                            for text in job.stderr)):
+                # A rejected or missing key sends asnmap into its interactive
+                # credential prompt. Name the cause here; without it the stage
+                # only reports a fatal /dev/tty error from a tool that looks
+                # like it was configured not to ask.
+                job.stderr.append(
+                    "asnmap could not authenticate with PDCP; store a working key "
+                    "with 'warden key-set PDCP_API_KEY'")
             if (job.tool == 'asnmap' and job.returncode == 1
                     and not job.stderr and not job.candidates):
                 # asnmap exits 1 when a lookup returns no mapping rows, and also
@@ -3018,6 +3070,13 @@ class Controller:
         options = options or {}
         if options.get('exact_args'):
             return False
+        if tool == 'subjs':
+            # subjs has no proxy flag; its only verified route fetches every
+            # page through the job's meter and serves the parser a local
+            # document. Native mode skipped that route, so subjs fetched the
+            # pages itself, timed out on every Cloudflare-fronted host, and the
+            # JavaScript stages downstream never received a target.
+            return True
         from .adapters.registry import get
 
         adapter = get(tool)

@@ -68,6 +68,11 @@ _HANDOFFS = (
 )
 
 
+# A validator that hangs must fail inside the run: one commix job produced
+# no output for 666 s and left an otherwise finished run partial.
+_VALIDATION_LIMITS = {"commix": {"timeout": 600, "stall_timeout": 300}}
+
+
 def _handoff_nodes(source="triage"):
     nodes = []
     for bucket, tool, cap in _HANDOFFS:
@@ -117,7 +122,7 @@ def _validation_node(identity, tool, source, *, max_targets=5):
     # into a failure; the triage node itself still records its counts.
     return _node(identity, tool, _from(source, kind="endpoint", params_only=True),
                  output="finding_candidate", max_targets=max_targets,
-                 on_upstream_failure="skip")
+                 on_upstream_failure="skip", options=_VALIDATION_LIMITS.get(tool))
 
 
 def _unbounded(nodes, keep=()):
@@ -159,7 +164,9 @@ def _deep_recon_nodes():
               options={"ports": "80,443,8000-8100", "scan_type": "connect"},
               max_targets=20),
         _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
-              max_targets=100, options={"haddix_preset": True, "body_hash": True}),
+              max_targets=100,
+              options={"haddix_preset": True, "body_hash": True,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=50),
         # Archive providers only index hosts that answered at some point; a
@@ -191,12 +198,15 @@ def _deep_recon_nodes():
                     kind="endpoint", transform="url"),
               output="endpoint", max_targets=50),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip",
+              options={"timeout": 180, "stall_timeout": 120}),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip",
+              options={"timeout": 600, "stall_timeout": 300}),
         _node("dirs", "dirsearch", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "threads": 2}),
+              options={"wordlist": "@quick-hits", "threads": 2,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("endpoints", "url-triage",
               _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
@@ -237,15 +247,18 @@ def _app_deep_nodes():
     """One application, not a whole apex: map the app, then validate it."""
     nodes = [
         _node("probe", "httpx", output="endpoint", max_targets=5,
-              options={"haddix_preset": True, "body_hash": True}),
+              options={"haddix_preset": True, "body_hash": True,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=5, on_upstream_failure="skip"),
         _node("tech", "whatweb", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=10, on_upstream_failure="skip"),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=5, on_upstream_failure="skip"),
+              output="endpoint", max_targets=5, on_upstream_failure="skip",
+              options={"timeout": 180, "stall_timeout": 120}),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=5, on_upstream_failure="skip"),
+              output="endpoint", max_targets=5, on_upstream_failure="skip",
+              options={"timeout": 600, "stall_timeout": 300}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
@@ -262,7 +275,8 @@ def _app_deep_nodes():
               output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
         _node("dirs", "dirsearch", _from("probe", "crawl", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "threads": 2}),
+              options={"wordlist": "@quick-hits", "threads": 2,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("endpoints", "url-triage",
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs",
                     "scripts", "jslinks", "dirs", kind="endpoint"),
@@ -288,7 +302,8 @@ def _continuous_nodes():
         # so a dns-only handoff used to leave probe, katana and tech empty.
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
               output="endpoint", max_targets=100,
-              options={"haddix_preset": True, "body_hash": True}),
+              options={"haddix_preset": True, "body_hash": True,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
@@ -354,8 +369,12 @@ _ARCHETYPES = (
             "Every finding remains a candidate until manual verification.",
         ),
         # 0 means unlimited: no total job budget and no stage target truncation.
+        # The job budget still has to fit the per-host fan-out: a 105-endpoint
+        # probe spends ~900 jobs on the independent per-host stages (TLS,
+        # archives, crawl, WAF, GraphQL, content) before JavaScript, technology
+        # and validation get a turn, so 1000 left the exploit half unlaunched.
         "pipeline": {"version": 1, "name": "haddix-deep-recon", "max_targets": 0,
-                     "max_jobs": 1000, "timeout": 0, "nodes": _deep_recon_nodes()},
+                     "max_jobs": 4000, "timeout": 0, "nodes": _deep_recon_nodes()},
     },
     {
         "id": "haddix-app-deep-dive",

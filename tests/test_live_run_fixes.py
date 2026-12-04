@@ -68,6 +68,9 @@ class AsnmapOutcome(unittest.IsolatedAsyncioTestCase):
             from warden.core import Controller, Scope
 
             controller = Controller(Scope(["example.com"]), True)
+            # A PDCP key is required before asnmap may launch at all; this
+            # fixture only exercises the silent-exit classification.
+            controller.secrets.set("PDCP_API_KEY", "test-key-not-real")
             try:
                 with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"]}):
                     submitted = await controller.submit("asnmap", "example.com", {})

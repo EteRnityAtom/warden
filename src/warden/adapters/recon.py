@@ -263,10 +263,10 @@ SPECS = (
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,
              options=frozenset(),
-             notes="domain-to-network mapping; runs -auth=false so an install without "
-                   "a PDCP key never waits on a terminal prompt, and switches to -auth "
-                   "when Warden holds a PDCP_API_KEY, which is the only way asnmap reads "
-                   "that key"),
+             notes="domain-to-network mapping; -auth is never passed because it is the "
+                   "interactive credential configurator, and -auth=false only skips that "
+                   "prompt: the API still needs PDCP_API_KEY in the environment, so a "
+                   "missing key makes the launch unready instead of prompting"),
     ToolSpec("tlsx", "tlsx",
              lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '5', '-retry', '1'],
              json_line,

@@ -32,18 +32,57 @@ def test_auth_configuration_matches_each_provider_cli():
     assert not any(arg.startswith('-auth') for arg in command)
 
 
-def test_asnmap_runs_unauthenticated_so_readiness_and_launch_agree():
+def test_asnmap_without_a_key_is_unlaunchable_instead_of_prompting():
+    import pytest
+    from unittest.mock import patch
+
+    from warden.core import Controller, Rejected, Scope
+    from warden.planning import readiness
+
+    with patch('warden.secrets._keyring', return_value=None):
+        controller = Controller(Scope(['example.com']), True)
+    # -auth=false only skips the interactive configurator. The API still needs
+    # a key: a rejected lookup makes asnmap open /dev/tty, which no headless
+    # launch can answer, so the launch is refused with the fix instead.
+    with pytest.raises(Rejected, match='PDCP API key'):
+        controller._prepare('asnmap', 'example.com', {})
+    state = readiness(controller, 'asnmap')
+    assert state['ready'] is False
+    assert state['missing_keys'] == ['PDCP_API_KEY']
+    assert not controller.jobs
+
+
+def test_a_pipeline_skips_an_optional_asnmap_stage_without_a_key(tmp_path):
+    """An optional stage that cannot launch is skipped, not a dead run."""
+    import asyncio
+    import os
     from unittest.mock import patch
 
     from warden.core import Controller, Scope
 
-    with patch('warden.secrets._keyring', return_value=None):
+    binary = tmp_path / 'asnmap'
+    binary.write_text('#!/bin/sh\nexit 1\n')
+    binary.chmod(0o700)
+
+    async def scenario():
         controller = Controller(Scope(['example.com']), True)
-    # No key is demanded: the adapter's own -auth=false is the reviewed route,
-    # and a stored PDCP_API_KEY is only forwarded when it exists.
-    _options, command = controller._prepare('asnmap', 'example.com', {})
-    assert '-auth=false' in command
-    assert not controller.jobs
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                run = await controller.run_pipeline({
+                    'version': 1, 'target': 'example.com', 'timeout': 20,
+                    'nodes': [{'id': 'asn', 'tool': 'asnmap', 'input': 'target',
+                               'output': 'asset', 'on_upstream_failure': 'skip'}]})
+                await controller.runs[run['id']]['task']
+            return controller.runs[run['id']]
+        finally:
+            await controller.close()
+
+    with patch('warden.secrets._keyring', return_value=None):
+        state = asyncio.run(scenario())
+    assert state['nodes']['asn']['state'] == 'skipped'
+    assert 'PDCP API key' in state['nodes']['asn']['reason']
+    assert any('PDCP API key' in row['reason'] for row in state.get('warnings', []))
 
 
 def test_arjun_native_delay_and_threads_are_not_silently_overwritten():
@@ -62,16 +101,19 @@ def test_arjun_native_delay_and_threads_are_not_silently_overwritten():
             adapter.build_cmd('https://example.com', {'native_args': raw}, 5)
 
 
-def test_a_stored_pdcp_key_switches_asnmap_to_an_authenticated_probe(tmp_path):
-    """asnmap reads PDCP_API_KEY only while its own auth check is on."""
+def test_a_stored_pdcp_key_keeps_asnmap_noninteractive_and_travels_in_the_environment(tmp_path):
+    """A stored key is what makes asnmap work; -auth stays off so it never prompts."""
     import asyncio
     import os
     from unittest.mock import patch
 
     from warden.core import Controller, Scope
+    from warden.planning import prepare
 
     binary = tmp_path / 'asnmap'
-    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$ASNMAP_ARGV"\n'
+    binary.write_text('#!/bin/sh\n'
+                      'test -n "$PDCP_API_KEY" || exit 3\n'
+                      'printf "%s\\n" "$@" > "$ASNMAP_ARGV"\n'
                       'printf "104.16.0.0/14\\n"\n')
     binary.chmod(0o700)
     argv_file = tmp_path / 'argv.txt'
@@ -83,16 +125,23 @@ def test_a_stored_pdcp_key_switches_asnmap_to_an_authenticated_probe(tmp_path):
             with patch.dict(os.environ, {
                     'PATH': str(tmp_path) + os.pathsep + os.environ['PATH'],
                     'ASNMAP_ARGV': str(argv_file)}):
+                planned = await prepare(controller, 'asnmap', 'example.com', {})
                 submitted = await controller.submit('asnmap', 'example.com', {})
                 job = controller.jobs[submitted['id']]
                 await job.task
-            return job
+            return job, planned, list(controller.events)
         finally:
             await controller.close()
 
     with patch('warden.secrets._keyring', return_value=None):
-        job = asyncio.run(scenario())
+        job, planned, events = asyncio.run(scenario())
     arguments = argv_file.read_text().split()
-    assert '-auth' in arguments
-    assert '-auth=false' not in arguments
+    # The key travels in the environment; -auth would ask a terminal for it.
+    assert '-auth=false' in arguments
+    assert '-auth' not in arguments
+    assert job.state == 'succeeded'
     assert job.candidates == 1
+    # The previewed argv is the launched argv.
+    assert planned['argv'] == job.command
+    assert 'test-key-not-real' not in ' '.join(planned['argv'])
+    assert 'test-key-not-real' not in str(events)

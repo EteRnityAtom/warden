@@ -1,8 +1,10 @@
 import asyncio
+import os
+from unittest.mock import patch
 
 import pytest
 
-from warden.core import Scope
+from warden.core import Controller, Scope
 from warden.local_fetch import subjs_document
 from warden.meter import RequestMeter, SharedGovernor
 
@@ -45,3 +47,130 @@ def test_subjs_redirects_use_meter_and_final_url_base(mode):
             server.close()
             await server.wait_closed()
     asyncio.run(scenario())
+
+
+def test_a_batched_subjs_job_fetches_every_page_and_serves_one_document_each(tmp_path):
+    """One job covers several URLs; an unreachable page is reported, not fatal."""
+    pages = {'/a': '<script src="a.js"></script>',
+             '/b': '<script src="b.js"></script>'}
+    hits = []
+
+    async def handler(reader, writer):
+        try:
+            header = await reader.readuntil(b'\r\n\r\n')
+            path = header.split(b' ')[1].decode()
+            hits.append(path)
+            if path in pages:
+                body = pages[path].encode()
+                writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode() + body)
+            else:
+                writer.write(b'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            await writer.drain()
+        finally:
+            writer.close()
+
+    binary = tmp_path / 'subjs'
+    binary.write_text('#!/bin/sh\n'
+                      'while IFS= read -r line; do\n'
+                      '  [ -n "$line" ] || continue\n'
+                      "  printf '%s\\n' \"$line\"\n"
+                      'done\n', encoding='utf-8')
+    binary.chmod(0o700)
+
+    async def scenario():
+        server = await asyncio.start_server(handler, '127.0.0.1', 0)
+        port = server.sockets[0].getsockname()[1]
+        urls = [f'http://127.0.0.1:{port}/a', f'http://127.0.0.1:{port}/b',
+                f'http://127.0.0.1:{port}/missing']
+        controller = Controller(Scope(['127.0.0.1/32']), True, parallel=1, rate_cap=20)
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                submitted = await controller.submit(
+                    'subjs', urls[0], {'timeout': 60, 'rate': 10}, stdin_values=urls)
+                job = controller.jobs[submitted['id']]
+                await asyncio.wait_for(asyncio.shield(job.task), 60)
+            candidates = [candidate for candidate in controller.candidates
+                          if candidate['job'] == job.id]
+            notes = [event for event in controller.events if event['kind'] == 'job_note']
+            return job, candidates, notes, urls
+        finally:
+            await controller.close()
+            server.close()
+            await server.wait_closed()
+
+    job, candidates, notes, urls = asyncio.run(scenario())
+
+    # Three pages fetched through the meter, two of them served to the parser.
+    # (The controller's post-job OSINT read adds one more request for the target
+    # page, which is why the meter count is the proof of the batch itself.)
+    assert sorted(set(hits)) == ['/a', '/b', '/missing']
+    assert job.stdin_targets == urls
+    assert job.state == 'succeeded', job.reason
+    assert len(candidates) == 2
+    assert job.requests_sent == 3
+    assert len(notes) == 1 and notes[0]['skipped'] == 1
+    assert '/missing' in notes[0]['reason']
+
+
+def test_batched_subjs_is_mediated_even_in_native_mode(tmp_path):
+    """subjs has no proxy flag, so native mode must not hand it the network.
+
+    Left native, subjs fetched the pages itself, spent its own 15 s timeout on
+    every Cloudflare-fronted host, printed nothing, and linkfinder/secretfinder
+    never received a target to parse.
+    """
+    hits = []
+
+    async def handler(reader, writer):
+        try:
+            header = await reader.readuntil(b'\r\n\r\n')
+            path = header.split(b' ')[1].decode()
+            hits.append(path)
+            if path == '/a':
+                status, body = '200 OK', b'<script src="app.js"></script>'
+            else:
+                status, body = '404 Not Found', b''
+            writer.write(('HTTP/1.1 ' + status + '\r\nContent-Length: '
+                          + str(len(body)) + '\r\nConnection: close\r\n\r\n').encode() + body)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    binary = tmp_path / 'subjs'
+    binary.write_text('#!/bin/sh\n'
+                      'while IFS= read -r line; do\n'
+                      '  [ -n "$line" ] || continue\n'
+                      "  printf '%s\\n' \"$line\"\n"
+                      'done\n', encoding='utf-8')
+    binary.chmod(0o700)
+
+    async def scenario():
+        server = await asyncio.start_server(handler, '127.0.0.1', 0)
+        port = server.sockets[0].getsockname()[1]
+        urls = [f'http://127.0.0.1:{port}/a', f'http://127.0.0.1:{port}/missing']
+        controller = Controller(Scope(['127.0.0.1/32']), True, native_mode=True,
+                                parallel=1, rate_cap=20)
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                submitted = await controller.submit(
+                    'subjs', urls[0], {'timeout': 60, 'rate': 10}, stdin_values=urls)
+                job = controller.jobs[submitted['id']]
+                await asyncio.wait_for(asyncio.shield(job.task), 60)
+            candidates = [candidate for candidate in controller.candidates
+                          if candidate['job'] == job.id]
+            return job, candidates
+        finally:
+            await controller.close()
+            server.close()
+            await server.wait_closed()
+
+    job, candidates = asyncio.run(scenario())
+
+    assert job.use_meter is True and job.native_mode is False
+    assert job.proxy_route == 'metered/mediated-fetch'
+    # Both pages were fetched by the daemon through the meter, not by subjs.
+    assert sorted(set(hits)) == ['/a', '/missing']
+    assert job.state == 'succeeded', job.reason
+    assert len(candidates) == 1

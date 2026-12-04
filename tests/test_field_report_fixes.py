@@ -506,6 +506,28 @@ def test_uncapped_expansion_and_dns_stages_get_a_run_time_budget():
     assert second == []
 
 
+def test_crawl_fed_and_validation_stages_get_a_run_time_budget():
+    # A crawl of a large site emits thousands of endpoints; without a cap on
+    # the stages that consume them the whole job budget went to JavaScript
+    # preparation and no validator ever launched.
+    from warden.pipelines import repair_stage_budgets
+
+    spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
+        {"id": "scripts", "tool": "subjs", "input": "target", "output": "endpoint"},
+        {"id": "jslinks", "tool": "linkfinder", "input": "target", "output": "endpoint"},
+        {"id": "tech", "tool": "whatweb", "input": "target", "output": "endpoint"},
+        {"id": "xss", "tool": "dalfox", "input": "target", "output": "finding_candidate"},
+    ]}
+    checked, repairs = repair_stage_budgets(spec)
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["scripts"]["max_targets"] == 300
+    assert nodes["jslinks"]["max_targets"] == 100
+    assert nodes["tech"]["max_targets"] == 100
+    assert nodes["xss"]["max_targets"] == 20
+    assert {row["node"] for row in repairs} == {"scripts", "jslinks", "tech", "xss"}
+    assert all("candidate budget" in row["reason"] for row in repairs)
+
+
 def test_pipeline_wide_target_cap_leaves_stage_budgets_alone():
     from warden.pipelines import repair_stage_budgets
 

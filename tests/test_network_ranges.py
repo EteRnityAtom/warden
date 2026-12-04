@@ -59,6 +59,7 @@ class AsnmapRows(unittest.IsolatedAsyncioTestCase):
             binary.chmod(0o700)
             # An unscoped run authorises nothing, so both ranges are retained.
             controller = Controller(Scope([], enforce=False), True)
+            controller.secrets.set("PDCP_API_KEY", "test-key-not-real")
             try:
                 with patch.dict(os.environ,
                                 {"PATH": str(root) + os.pathsep + os.environ["PATH"]}):
@@ -84,6 +85,7 @@ class AsnmapRows(unittest.IsolatedAsyncioTestCase):
             # A domain scope says nothing about a network, so the row is dropped
             # for scope, which is the truthful reason.
             controller = Controller(Scope(["example.com"]), True)
+            controller.secrets.set("PDCP_API_KEY", "test-key-not-real")
             try:
                 with patch.dict(os.environ,
                                 {"PATH": str(root) + os.pathsep + os.environ["PATH"]}):

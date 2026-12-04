@@ -454,11 +454,13 @@ daemon's cap is dropped for that launch rather than failing the run.
   when a lookup finds no mapping rows. A silent exit 1 with no output is now a
   completed, empty job (`empty` stage); a provider error keeps its stderr text
   and remains a failure, as does any other exit code.
-- **asnmap runs unauthenticated by default.** Its adapter passes `-auth=false`;
-  a `PDCP_API_KEY` stored with `key-set` is forwarded in the environment when
-  present, only to lift provider rate limits. Readiness does not demand a key,
-  so a launch is never refused for one. On a network that cannot reach the
-  provider API the job fails with the tool's own error, which `why` reports.
+- **asnmap needs a PDCP key and never prompts.** Its adapter passes
+  `-auth=false` because `-auth` is the interactive credential configurator.
+  That flag only skips the startup prompt: the API still requires
+  `PDCP_API_KEY`, and a rejected lookup makes asnmap open `/dev/tty`, which no
+  headless job can answer. A key stored with `key-set` travels in the
+  environment; without one, readiness reports the missing key and the launch is
+  refused with that reason instead of failing later as a stage error.
 - **dmarc-recon needs your reverse-lookup database, and the repository builds
   it.** Warden installs the binary and its wrapper but never supplies or
   downloads the SQLite index of your own DMARC reports; `readiness
@@ -482,7 +484,7 @@ daemon's cap is dropped for that launch rather than failing the run.
   that queries it. Warden drives the data through a bundled stdlib reader, so
   there is no binary to build and nothing to compile. `readiness
   openintel-subs` reports `runtime input required: openintel_db` until you name
-  the file: `run openintel-subs example.com --openintel_db
+  the file: `run openintel-subs example.com --openintel-db
   ~/openintel-subs/subs.db`, or the same field in the tool form. The file is
   opened read-only, no query reaches the target or a provider, and each
   in-scope subdomain becomes an asset candidate in the Surface and
