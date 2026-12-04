@@ -922,7 +922,13 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             raise Rejected("whatweb requires an HTTP(S) URL")
         if rate != 1:
             raise Rejected("whatweb has no native rate flag; use the shared HTTP meter limit")
-        command = ["whatweb", "--color=never", "--no-errors", "--aggression=1",
+        # No --no-errors: WhatWeb's own "ERROR Opening: <url> - <cause>" line is
+        # the only diagnostic a zero-result scan can carry. Suppressing it made a
+        # page that could not be opened indistinguishable from a page with no
+        # fingerprints, so the stage reported "empty" with no cause. The line is
+        # not a URL, so the parser drops it as a candidate and the drop event
+        # keeps the text.
+        command = ["whatweb", "--color=never", "--aggression=1",
                    f"--max-threads={threads}", "--follow-redirect=never", target]
         if proxy:
             address = urlsplit(proxy)
