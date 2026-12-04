@@ -58,6 +58,49 @@ def test_asnmap_without_a_key_is_unlaunchable_instead_of_prompting():
     assert not controller.jobs
 
 
+def test_asnmap_accepts_a_key_from_the_environment_or_its_own_config(tmp_path, monkeypatch):
+    """A host already set up for asnmap outside Warden must not be refused."""
+    import pytest
+    from unittest.mock import patch
+
+    from warden.core import Controller, Rejected, Scope
+    from warden.planning import readiness
+
+    def controller():
+        with patch('warden.secrets._keyring', return_value=None):
+            return Controller(Scope(['example.com']), True, native_mode=True)
+
+    def allowed(instance):
+        try:
+            instance._prepare('asnmap', 'example.com', {})
+        except Rejected as exc:
+            # A different refusal (a missing binary, for instance) is fine; the
+            # key must not be the reason.
+            assert 'PDCP' not in str(exc)
+            return False
+        return True
+
+    monkeypatch.delenv('PDCP_API_KEY', raising=False)
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path))
+    without = controller()
+    with pytest.raises(Rejected, match='PDCP API key'):
+        without._prepare('asnmap', 'example.com', {})
+    assert readiness(without, 'asnmap')['missing_keys'] == ['PDCP_API_KEY']
+
+    monkeypatch.setenv('PDCP_API_KEY', 'env-key-not-real')
+    from_env = controller()
+    assert allowed(from_env)
+    assert readiness(from_env, 'asnmap')['missing_keys'] == []
+
+    monkeypatch.delenv('PDCP_API_KEY')
+    provider = tmp_path / 'asnmap'
+    provider.mkdir()
+    (provider / 'config.yaml').write_text('# provider config\napi_key: config-key-not-real\n')
+    from_config = controller()
+    assert allowed(from_config)
+    assert readiness(from_config, 'asnmap')['missing_keys'] == []
+
+
 def test_a_pipeline_skips_an_optional_asnmap_stage_without_a_key(tmp_path):
     """An optional stage that cannot launch is skipped, not a dead run."""
     import asyncio

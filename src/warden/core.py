@@ -310,6 +310,44 @@ def is_bare_host(value: str, host: str) -> bool:
         return value.rstrip(".").lower() == host
 
 
+PDCP_KEY_LINE = re.compile(r"^(?:pdcp_)?api[_-]?key\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def pdcp_key_source(store=None) -> str:
+    """Where a PDCP key is reachable from, or ``""`` when there is none.
+
+    asnmap authenticates from ``PDCP_API_KEY`` or from its own provider config,
+    so a host that is already set up outside Warden must not be refused here.
+    Only the source name is returned: the key itself never enters a log, an
+    event or a job record.
+    """
+    try:
+        if store is not None and store.get("PDCP_API_KEY"):
+            return "store"
+    except (KeyError, OSError, ValueError):
+        pass
+    if os.environ.get("PDCP_API_KEY", "").strip():
+        return "environment"
+    root = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    for relative in (os.path.join("asnmap", "config.yaml"),
+                     os.path.join("pdcp", "credentials.yaml")):
+        path = os.path.join(root, relative)
+        try:
+            if os.path.getsize(path) > 65536:
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    text = line.strip()
+                    if not text or text.startswith("#"):
+                        continue
+                    match = PDCP_KEY_LINE.match(text)
+                    if match and match.group(1).strip():
+                        return "config"
+        except OSError:
+            continue
+    return ""
+
+
 def network_of(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
     """The network a value is, or ``None`` when it is not one.
 
@@ -1891,11 +1929,12 @@ class Controller:
         # banner, answered nothing and left the stage "empty" with no cause.
         if (tool == "asnmap"
                 and not (isinstance(options, dict) and options.get("exact_args"))
-                and not self.secrets.get("PDCP_API_KEY")):
+                and not pdcp_key_source(self.secrets)):
             raise Rejected(
                 "asnmap requires a PDCP API key: without one the provider rejects "
                 "the lookup and asnmap tries to prompt on a terminal the daemon "
-                "does not have. Store one with 'warden key-set PDCP_API_KEY'")
+                "does not have. Store one with 'warden key-set PDCP_API_KEY', "
+                "export PDCP_API_KEY, or configure asnmap's own provider config")
         if tool in {"puredns", "shuffledns"} and shutil.which("massdns") is None:
             raise Rejected(f"{tool} requires massdns; run setup to install the dependency")
         if tool == "testssl":

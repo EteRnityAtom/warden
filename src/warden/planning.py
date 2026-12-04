@@ -117,7 +117,18 @@ def readiness(controller, tool: str, options: dict | None = None):
     blocked = getattr(spec, "blocked_reason", "")
     if controller.native_mode:
         blocked = ''
-    missing_keys = [] if controller.native_mode else [key for key in REQUIRED_KEYS.get(canonical, ()) if not controller.secrets.get(key)]
+    if canonical == "asnmap":
+        # A launch is refused without a reachable key in native mode too, so
+        # readiness has to agree, or a preview calls a stage ready that the
+        # launcher then rejects. Any source asnmap itself accepts counts.
+        from .core import pdcp_key_source
+
+        missing_keys = [] if pdcp_key_source(controller.secrets) else ["PDCP_API_KEY"]
+    elif controller.native_mode:
+        missing_keys = []
+    else:
+        missing_keys = [key for key in REQUIRED_KEYS.get(canonical, ())
+                        if not controller.secrets.get(key)]
     missing_dependencies = [name for name in DEPENDENCIES.get(tool, ()) if tool_path(name) is None]
     signature_error = _binary_signature_check(canonical, executable)
     effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
