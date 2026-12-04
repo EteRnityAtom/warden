@@ -2373,6 +2373,15 @@ class Controller:
                         self.event("tolerated_exit", job=job.id, tool=job.tool,
                                    code=job.returncode)
                     job.state, job.reason, job.cause, job.remediation = "succeeded", "", "", ""
+                    if job.lines == 0:
+                        # A clean exit with no record is a valid negative, but a
+                        # stage built on this job then reports "empty" with no
+                        # cause. Name the tool that produced nothing, so a binary
+                        # that quietly stopped working (a retired endpoint, a
+                        # budget shorter than the origin needs) is distinguishable
+                        # from a scan that genuinely found nothing.
+                        self.event("job_note", job=job.id, tool=job.tool,
+                                   produced="nothing", exit=job.returncode)
                     self._learn(job, host, 1)
                     for key in list(self.failures):
                         if key[:2] == (job.tool, host):

@@ -268,7 +268,10 @@ SPECS = (
                    "prompt: the API still needs PDCP_API_KEY in the environment, so a "
                    "missing key makes the launch unready instead of prompting"),
     ToolSpec("tlsx", "tlsx",
-             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '5', '-retry', '1'],
+             # -timeout 5 is tlsx's own default and too tight for a CDN edge:
+             # a measured host finished inside 15 s and returned nothing at 5,
+             # so the stage reported "empty" for a certificate that exists.
+             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '15', '-retry', '1'],
              json_line,
              options=frozenset(),
              http=True,

@@ -79,6 +79,23 @@ def has(tail: str, words) -> bool:
     return any(word in tail for word in words)
 
 
+def first_message(stderr, limit: int = 160) -> str:
+    """The tool's own first line, without the log prefix Go tools prepend.
+
+    A recognised cause wins over this text; it is the fallback for a failure the
+    vocabulary does not name, where "tool exited with code 1" alone leaves the
+    operator with no idea whether the target, the argv or the tool is at fault.
+    """
+    for raw in stderr or ():
+        text = " ".join(str(raw).split())
+        if not text:
+            continue
+        text = re.sub(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\s+", "", text)
+        if text:
+            return text[:limit]
+    return ""
+
+
 def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     """Human-readable diagnosis recorded on the job and printed by ``why``."""
     tail = tail_of(stderr)
@@ -102,6 +119,9 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
         return "authentication or API key failure"
     if has(tail, NETWORK_WORDS):
         return "network failure"
+    message = first_message(stderr)
+    if message:
+        return f"tool exited with code {returncode}: {message}"
     return f"tool exited with code {returncode}"
 
 
