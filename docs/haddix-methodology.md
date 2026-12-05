@@ -140,8 +140,11 @@ The Haddix deep archetype opts the probe into the preset and body hash, adds
 the multi-source/permutation and JavaScript discovery stages, exposes manual
 review buckets for IDOR/SSRF/redirect/generic/traversal/XXE/NoSQL, adds the
 CRLF validator, and keeps the existing scope/rate/manual-verification gates.
-`gau`, `waybackurls` and `urlfinder` consume the live probe output, never the
-raw permutation seeds, so archive queries are not spent on NXDOMAIN hosts.
+`gau` and `urlfinder` consume the live probe output, never the raw permutation
+seeds, so archive queries are not spent on NXDOMAIN hosts. The separate
+`waybackurls` stage was retired: its v0.1.0 build checks neither the HTTP
+status nor the JSON decode, so archive.org's 429 returns an empty result with
+exit 0, and `gau` already queries Wayback.
 The permutation stage expands at most 10 seeds and DNS validates at most 1000
 names: the full seed set expanded into ~74k permutations on a 127-host target,
 which filled the candidate buffer before the probe stage and queued hours of

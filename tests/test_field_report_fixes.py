@@ -33,6 +33,11 @@ def _stale_deep_recon_spec():
 
     spec = list_archetypes()[0]["pipeline"]
     spec["target"] = "https://lab.test/"
+    # A preset saved before the waybackurls stage was retired still carries it.
+    spec["nodes"].append({"id": "wayback", "tool": "waybackurls", "output": "endpoint",
+                          "input": {"from": ["subdomains", "amass", "assetfinder",
+                                             "permutations"],
+                                    "kind": "asset", "transform": "host"}})
     for node in spec["nodes"]:
         # The pre-0.2.9 wiring: archive providers read the raw seed nodes.
         if node["id"] in {"passive", "wayback", "urlfinder"}:

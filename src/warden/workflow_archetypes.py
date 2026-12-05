@@ -175,8 +175,6 @@ def _deep_recon_nodes():
         # probe output instead, exactly like crawl does.
         _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
-        _node("wayback", "waybackurls", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100),
         _node("urlfinder", "urlfinder", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
@@ -208,13 +206,13 @@ def _deep_recon_nodes():
               options={"wordlist": "@quick-hits", "threads": 2,
                        "timeout": 900, "stall_timeout": 300}),
         _node("endpoints", "url-triage",
-              _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
+              _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
               output="endpoint", max_targets=200, options={"unique": "endpoint"}),
         _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20),
         _node("triage", "url-triage",
-              _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
+              _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),
               output="endpoint", max_targets=200,
               options={"unique": "param", "params_only": True}),
@@ -339,7 +337,7 @@ _ARCHETYPES = (
             {"id": "surface", "name": "Ports, HTTP, technology and edge", "nodes": (
                 "ports", "probe", "tls", "tech", "waf", "graphql")},
             {"id": "urls", "name": "Archive, crawl, JavaScript and secrets", "nodes": (
-                "passive", "wayback", "urlfinder", "crawl", "deepjs", "scripts", "jslinks", "secrets")},
+                "passive", "urlfinder", "crawl", "deepjs", "scripts", "jslinks", "secrets")},
             {"id": "content", "name": "Directory and parameter discovery", "nodes": ("dirs", "endpoints", "params")},
             {"id": "triage", "name": "Normalise, deduplicate and classify", "nodes": ("triage",)},
             {"id": "review", "name": "Manual review queues", "nodes": (

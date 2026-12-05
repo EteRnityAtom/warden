@@ -844,7 +844,7 @@ bash warden.sh preset-run web-check --target http://127.0.0.1:8000/
 bash warden.sh preset-remove web-check
 ```
 
-Archive stages (`gau`, `waybackurls`, `urlfinder`) are
+Archive stages (`gau`, `urlfinder`) are
 wired to the live `probe` (`httpx`) output, not to the raw seed nodes: archive
 providers only index hosts that answered, and a permutation set is almost
 entirely NXDOMAIN. A preset keeps the graph it was saved with, so one saved
@@ -938,7 +938,7 @@ contract-shape matrix that sends no traffic.
 
 | Archetype | Shape |
 | --- | --- |
-| **Haddix Deep Recon → Exploit** | asnmap/subfinder/amass/assetfinder/alterx/dnsx/tlsx → naabu/httpx(wide preset + body hash)/whatweb/wafw00f/graphw00f → gau/waybackurls/urlfinder/katana/deep-crawler/subjs/linkfinder/secretfinder → dirsearch(`@quick-hits`)/url-triage/arjun → bucket triage → sqlmap/dalfox/sstimap/commix/crlfuzz |
+| **Haddix Deep Recon → Exploit** | asnmap/subfinder/amass/assetfinder/alterx/dnsx/tlsx → naabu/httpx(wide preset + body hash)/whatweb/wafw00f/graphw00f → gau/urlfinder/katana/deep-crawler/subjs/linkfinder/secretfinder → dirsearch(`@quick-hits`)/url-triage/arjun → bucket triage → sqlmap/dalfox/sstimap/commix/crlfuzz |
 | **Haddix Application Deep Dive** | the deep half for one authorized application; deliberately excludes subdomain/ASN/port/TLS-wide discovery |
 | **Quick URLs → Inject** | gau + katana + deep-crawler → whatweb → url-triage → arjun → url-triage(param) → bucket triage → validation |
 | **Continuous Asset Monitor** | recon only, scheduled; diffs `+added`/`-removed` values and `~changed` same-URL metadata (SHA-256 body hash, ASN, WAF/CDN) |

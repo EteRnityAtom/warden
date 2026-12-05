@@ -54,10 +54,10 @@ def test_every_archetype_gau_stage_uses_the_bounded_provider_set():
 
 
 def test_archive_stages_consume_live_endpoints_instead_of_raw_seeds():
-    # gau/waybackurls/urlfinder were wired to the seed nodes, so the ~99%
-    # NXDOMAIN permutation set became thousands of archive jobs for dead hosts.
+    # gau/urlfinder were wired to the seed nodes, so the ~99% NXDOMAIN
+    # permutation set became thousands of archive jobs for dead hosts.
     checked = _validated(list_archetypes()[0])
-    for identity in ("passive", "wayback", "urlfinder"):
+    for identity in ("passive", "urlfinder"):
         node = next(item for item in checked["nodes"] if item["id"] == identity)
         assert node["input"]["from"] == ["probe"], identity
         assert node["input"]["kind"] == "endpoint", identity
@@ -80,9 +80,13 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     checked = _validated(archetype)
     tools = {node["tool"] for node in checked["nodes"]}
     assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "gau",
-            "waybackurls", "katana", "deep-crawler", "subjs", "linkfinder",
+            "katana", "deep-crawler", "subjs", "linkfinder",
             "secretfinder", "whatweb", "dirsearch", "crlfuzz",
             "arjun", "url-triage", "sqlmap", "dalfox", "sstimap", "commix"} <= tools
+    # The separate waybackurls stage was retired: its v0.1.0 build never checks
+    # the HTTP status or a truncated body, so archive.org's 429 returns an empty
+    # result and exit 0, and gau already queries Wayback.
+    assert "waybackurls" not in tools
     triage_nodes = {node["id"]: node for node in checked["nodes"] if node["tool"] == "url-triage"}
     assert triage_nodes["endpoints"]["options"] == {"unique": "endpoint"}
     assert triage_nodes["triage"]["options"] == {"unique": "param", "params_only": True}
