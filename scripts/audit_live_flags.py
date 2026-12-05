@@ -29,6 +29,7 @@ FLAGS = {
     'shuffledns': '-retries 1 -wt 1 -batch-size 10 -t 1',
     'dnsgen': '-f -l 3', 'alterx': '-limit 5 -en', 'asnmap': '-t 1',
     'httpx': '-title,-sc -mc 200,301,302,403 -timeout 5 -retries 0 -t 1 -rl 2',
+    'httpx-waf': '-title,-sc -mc 200,301,302,403 -timeout 5 -retries 0 -t 1 -rl 2',
     'ffuf': '-mc 200,301,302,403,-fs 0 -timeout 5 -t 1 -maxtime 25 -fr "WARDEN_SMOKE_NEVER_MATCH"',
     'nuclei': '-timeout 5 -retries 0 -mhe 2',
     'katana': '-d 1 -timeout 5 -retry 0 -ct 20s -iqp',
@@ -64,7 +65,8 @@ FLAGS = {
     'kiterunner': '--timeout 5s --max-connection-per-host 1', 'smuggler': '-t 5 -x',
     # Structured options only: these adapters reject any native flag text, so an
     # empty plan is the reviewed answer rather than a missing entry.
-    'deep-crawler': '', 'dmarc-recon': '', 'sstimap': '', 'tracking-relations': '',
+    'deep-crawler': '', 'dmarc-recon': '', 'openintel-subs': '', 'sstimap': '',
+    'tracking-relations': '',
 }
 WEB = 'https://www.example.com'
 PARAM_TOOLS = {'sqlmap', 'ghauri', 'commix', 'dalfox', 'arjun', 'x8', 'kxss', 'crlfuzz'}

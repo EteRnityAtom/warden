@@ -53,9 +53,14 @@ class CrashNoteTests(unittest.TestCase):
         self.assertIn("proxy errors", note)
 
     def test_a_crash_note_only_applies_to_the_tool_it_was_measured_on(self):
-        self.assertEqual(diagnose(2, CHROMEDP_PANIC, "whatweb"),
-                         "tool exited with code 2")
-        self.assertEqual(diagnose(2, CHROMEDP_PANIC), "tool exited with code 2")
+        # The dalfox note never travels to another tool; that tool still reports
+        # its own captured panic instead of a bare exit code.
+        verdict = diagnose(2, CHROMEDP_PANIC, "whatweb")
+        self.assertTrue(verdict.startswith("tool exited with code 2"))
+        self.assertIn("panic", verdict)
+        self.assertNotIn("headless browser", verdict)
+        self.assertTrue(diagnose(2, CHROMEDP_PANIC).startswith(
+            "tool exited with code 2: panic: runtime error"))
 
 
 if __name__ == "__main__":

@@ -26,7 +26,8 @@ TOOLS = {
                      "httpx", "naabu", "masscan", "nmap", "rustscan", "gau", "waybackurls",
                      "urlfinder", "waymore", "katana", "gospider", "hakrawler", "feroxbuster",
                      "dirsearch", "gobuster", "wfuzz", "arjun", "x8", "linkfinder", "subjs",
-                     "secretfinder", "cero", "ctfr", "alterx", "dnsgen", "asnmap", "kxss", "whatweb"), "recon"),
+                     "secretfinder", "cero", "ctfr", "alterx", "dnsgen", "asnmap", "kxss", "whatweb",
+                     "openintel-subs", "httpx-waf"), "recon"),
 }
 
 

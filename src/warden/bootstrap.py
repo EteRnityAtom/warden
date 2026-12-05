@@ -194,8 +194,8 @@ def _go_compatible() -> bool:
     if not binary:
         return False
     try:
-        result = subprocess.run([binary, "version"], capture_output=True,
-                                text=True, timeout=10, check=False)
+        result = subprocess.run([binary, "version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
     match = re.search(r"\bgo(\d+)\.(\d+)", result.stdout)
@@ -286,8 +286,9 @@ def _bbot_module_importable(interpreter: str, module: str) -> bool:
 def _bbot_has_pip(interpreter: str) -> bool:
     try:
         return subprocess.run([interpreter, "-m", "pip", "--version"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=30, check=False).returncode == 0
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30,
+                              check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -355,8 +356,9 @@ def _probe(spec: InstallSpec) -> dict:
         good = checked.get("flags") == "ok" and checked.get("launch") != "broken"
         if spec.name == "bbot" and good:
             try:
-                version = subprocess.run([binary, "--version"], capture_output=True,
-                                         text=True, timeout=10, check=False)
+                version = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True, timeout=10,
+                                         check=False)
                 good = (version.returncode == 0 and
                         re.search(r"(?<![\d.])2\.7\.1(?![\d.])",
                                   version.stdout + version.stderr) is not None)
@@ -370,8 +372,11 @@ def _probe(spec: InstallSpec) -> dict:
         return {"state": "ready" if good else "incompatible", "path": binary,
                 "help": checked}
     try:
-        result = subprocess.run([binary, "--help"], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([binary, "--help"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=10, check=False)
         good = result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         good = False

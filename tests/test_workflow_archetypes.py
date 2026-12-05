@@ -21,9 +21,12 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
     # Every other stage stays uncapped for the builder to bound. Expansion and
     # DNS keep a cap: 127 seeds became ~74k permutations and every one of them
     # became a DNS job, which exhausted the candidate buffer and the run budget.
+    # Deep recon carries a larger budget because its per-host stages alone cost
+    # ~900 jobs on a 105-endpoint probe, which starved every validator at 1000.
     for archetype in list_archetypes():
         pipeline = archetype["pipeline"]
-        assert pipeline["max_jobs"] == 1000 and pipeline["max_targets"] == 0
+        expected = 4000 if archetype["id"] == "haddix-deep-recon" else 1000
+        assert pipeline["max_jobs"] == expected and pipeline["max_targets"] == 0
         capped = {node["id"] for node in _validated(archetype)["nodes"]
                   if "max_targets" in node}
         assert capped <= {"permutations", "dns"}, archetype["id"]
@@ -51,10 +54,10 @@ def test_every_archetype_gau_stage_uses_the_bounded_provider_set():
 
 
 def test_archive_stages_consume_live_endpoints_instead_of_raw_seeds():
-    # gau/waybackurls/urlfinder were wired to the seed nodes, so the ~99%
-    # NXDOMAIN permutation set became thousands of archive jobs for dead hosts.
+    # gau/urlfinder were wired to the seed nodes, so the ~99% NXDOMAIN
+    # permutation set became thousands of archive jobs for dead hosts.
     checked = _validated(list_archetypes()[0])
-    for identity in ("passive", "wayback", "urlfinder"):
+    for identity in ("passive", "urlfinder"):
         node = next(item for item in checked["nodes"] if item["id"] == identity)
         assert node["input"]["from"] == ["probe"], identity
         assert node["input"]["kind"] == "endpoint", identity
@@ -77,9 +80,13 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     checked = _validated(archetype)
     tools = {node["tool"] for node in checked["nodes"]}
     assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "gau",
-            "waybackurls", "katana", "deep-crawler", "subjs", "linkfinder",
+            "katana", "deep-crawler", "subjs", "linkfinder",
             "secretfinder", "whatweb", "dirsearch", "crlfuzz",
             "arjun", "url-triage", "sqlmap", "dalfox", "sstimap", "commix"} <= tools
+    # The separate waybackurls stage was retired: its v0.1.0 build never checks
+    # the HTTP status or a truncated body, so archive.org's 429 returns an empty
+    # result and exit 0, and gau already queries Wayback.
+    assert "waybackurls" not in tools
     triage_nodes = {node["id"]: node for node in checked["nodes"] if node["tool"] == "url-triage"}
     assert triage_nodes["endpoints"]["options"] == {"unique": "endpoint"}
     assert triage_nodes["triage"]["options"] == {"unique": "param", "params_only": True}
@@ -215,3 +222,31 @@ def test_bucket_filter_keeps_only_parameter_urls_with_matching_signals():
         "https://lab.test/item?id=42",
     ]
     assert triage(values, unique="param", params_only=True, bucket="all")["output"] == 5
+
+
+def test_slow_stages_ship_with_a_bounded_process_deadline():
+    # A web fingerprint, a GraphQL probe, a directory brute force, an HTTP probe
+    # and a command injector used to run on the job default with no bound, so
+    # one hung target held the stage and the run with it. A live commix job sat
+    # silent for 666 s and left an otherwise finished run partial, and a live
+    # probe straggler kept 30 downstream stages waiting.
+    bounded = {"probe", "dirs", "waf", "graphql", "cmdi"}
+    for archetype in list_archetypes():
+        for node in _validated(archetype)["nodes"]:
+            if node["id"] not in bounded:
+                continue
+            options = node.get("options") or {}
+            assert options.get("timeout", 0) > 0, (archetype["id"], node["id"])
+            assert 0 < options.get("stall_timeout", 0) < options["timeout"], (
+                archetype["id"], node["id"])
+    nodes = _validated(list_archetypes()[0])["nodes"]
+    assert next(node for node in nodes if node["id"] == "probe")["options"]["timeout"] == 900
+    # A live graphw00f job was still emitting output when its 300 s cap hit, so
+    # the GraphQL probe gets twice the deadline; commix stays tighter because a
+    # hung job produced no output at all.
+    assert next(node for node in nodes if node["id"] == "graphql")["options"]["timeout"] == 600
+    assert next(node for node in nodes if node["id"] == "cmdi")["options"]["timeout"] == 600
+    # The JavaScript chain consumes what subjs discovers, so a subjs stage that
+    # yields nothing leaves both parsers without a single target.
+    for identity in ("jslinks", "secrets"):
+        assert next(node for node in nodes if node["id"] == identity)["input"]["from"] == ["scripts"]

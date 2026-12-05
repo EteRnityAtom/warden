@@ -202,8 +202,8 @@ def amass_preflight() -> str | None:
         stamp = (info.st_mtime, info.st_size)
         cached = _AMASS_VERSION.get(binary)
         if cached is None or cached[0] != stamp:
-            done = subprocess.run([binary, "-version"], capture_output=True,
-                                  text=True, timeout=10)
+            done = subprocess.run([binary, "-version"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=10)
             cached = (stamp, (done.stdout + done.stderr).strip())
             _AMASS_VERSION[binary] = cached
     except (OSError, subprocess.SubprocessError):
@@ -263,10 +263,15 @@ SPECS = (
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,
              options=frozenset(),
-             notes="domain-to-network mapping; unauthenticated by default (-auth=false), "
-                   "a stored PDCP_API_KEY is forwarded when present"),
+             notes="domain-to-network mapping; -auth is never passed because it is the "
+                   "interactive credential configurator, and -auth=false only skips that "
+                   "prompt: the API still needs PDCP_API_KEY in the environment, so a "
+                   "missing key makes the launch unready instead of prompting"),
     ToolSpec("tlsx", "tlsx",
-             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '5', '-retry', '1'],
+             # -timeout 5 is tlsx's own default and too tight for a CDN edge:
+             # a measured host finished inside 15 s and returned nothing at 5,
+             # so the stage reported "empty" for a certificate that exists.
+             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '15', '-retry', '1'],
              json_line,
              options=frozenset(),
              http=True,

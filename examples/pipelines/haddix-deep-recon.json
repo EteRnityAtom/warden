@@ -116,19 +116,6 @@
       }
     },
     {
-      "id": "wayback",
-      "tool": "waybackurls",
-      "input": {
-        "from": [
-          "probe"
-        ],
-        "kind": "endpoint",
-        "transform": "host"
-      },
-      "output": "endpoint",
-      "options": {}
-    },
-    {
       "id": "urlfinder",
       "tool": "urlfinder",
       "input": {
@@ -262,7 +249,6 @@
       "input": {
         "from": [
           "passive",
-          "wayback",
           "urlfinder",
           "crawl",
           "tech",
@@ -298,7 +284,6 @@
       "input": {
         "from": [
           "passive",
-          "wayback",
           "urlfinder",
           "crawl",
           "tech",

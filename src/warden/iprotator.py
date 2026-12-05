@@ -307,8 +307,8 @@ class MubengGateway:
                     f"{getattr(value, 'stdout', '') or ''}{getattr(value, 'stderr', '') or ''}")
             else:
                 result = await asyncio.to_thread(
-                    subprocess.run, [binary, "--version"], capture_output=True,
-                    text=True, timeout=8, check=False)
+                    subprocess.run, [binary, "--version"], stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=8, check=False)
                 text = f"{result.stdout or ''}{result.stderr or ''}"
         except Exception:  # noqa: BLE001 - the version banner is cosmetic
             return ""

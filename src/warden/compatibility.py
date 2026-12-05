@@ -27,7 +27,7 @@ SAMPLE_VALUES = {
 }
 ASSET_OUTPUT = frozenset({
     "alterx", "amass", "asnmap", "assetfinder", "cero", "ctfr", "dnsgen",
-    "dnsx", "puredns", "shuffledns", "subfinder",
+    "dnsx", "puredns", "shuffledns", "subfinder", "openintel-subs",
 })
 FINDING_OUTPUT = frozenset({
     "commix", "crlfuzz", "dalfox", "ghauri", "kxss", "nomore403", "nuclei",
@@ -35,7 +35,7 @@ FINDING_OUTPUT = frozenset({
 })
 # A few HTTP=True adapters take a bare host, not a URL, despite the broad flag.
 HOST_INPUT_SPECIAL = frozenset({"subzy"})
-URL_INPUT_SPECIAL = frozenset({"ffuf", "httpx", "katana", "nuclei", "whatweb"})
+URL_INPUT_SPECIAL = frozenset({"ffuf", "httpx", "httpx-waf", "katana", "nuclei", "whatweb"})
 EXCLUDED_REASONS = {}
 
 

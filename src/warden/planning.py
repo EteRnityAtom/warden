@@ -13,9 +13,10 @@ from functools import lru_cache
 from pathlib import Path
 
 API_VERSION = 2
-# asnmap is not listed: its adapter passes -auth=false and runs unauthenticated,
-# so a missing key must not make readiness disagree with the launch.
-REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",)}
+# asnmap's -auth=false only disables the interactive configurator. Its API
+# still requires a key: without one the lookup is rejected and asnmap opens a
+# terminal prompt no headless run can answer, so it is not launchable.
+REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",), "asnmap": ("PDCP_API_KEY",)}
 DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
                 "testssl": ("warden-testssl-openssl",)}
 INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),
@@ -57,8 +58,10 @@ def _binary_signature_error(executable: str, mtime_ns: int, size: int,
     CLI; the required tokens distinguish them. No target is contacted.
     """
     try:
-        result = subprocess.run([executable, "--help"], capture_output=True,
-                                text=True, timeout=5, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([executable, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return f"{Path(executable).name} compatibility probe failed: {type(exc).__name__}"
     help_text = result.stdout + result.stderr
@@ -114,7 +117,18 @@ def readiness(controller, tool: str, options: dict | None = None):
     blocked = getattr(spec, "blocked_reason", "")
     if controller.native_mode:
         blocked = ''
-    missing_keys = [] if controller.native_mode else [key for key in REQUIRED_KEYS.get(canonical, ()) if not controller.secrets.get(key)]
+    if canonical == "asnmap":
+        # A launch is refused without a reachable key in native mode too, so
+        # readiness has to agree, or a preview calls a stage ready that the
+        # launcher then rejects. Any source asnmap itself accepts counts.
+        from .core import pdcp_key_source
+
+        missing_keys = [] if pdcp_key_source(controller.secrets) else ["PDCP_API_KEY"]
+    elif controller.native_mode:
+        missing_keys = []
+    else:
+        missing_keys = [key for key in REQUIRED_KEYS.get(canonical, ())
+                        if not controller.secrets.get(key)]
     missing_dependencies = [name for name in DEPENDENCIES.get(tool, ()) if tool_path(name) is None]
     signature_error = _binary_signature_check(canonical, executable)
     effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
