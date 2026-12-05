@@ -99,6 +99,12 @@ class LocalDocument:
 
 async def _scripts_document(meter, proxy: str, target: str, timeout: int) -> bytes:
     """The script tags of one page, rewritten as a standalone document."""
+    # The ceiling belongs to the origin fetch, never to the parser. A shorter
+    # value -- subjs' own -t start-up budget, or an operator option meant for
+    # the parser -- drops a page the meter would still have read. Every target
+    # then raises ReadTimeout, each job retries against the same budget, and
+    # the whole stage dies at the job deadline with the JavaScript chain empty.
+    timeout = max(timeout, REQUEST_TIMEOUT)
     trust = ssl.create_default_context(cafile=str(meter.authority.bundle))
     url = target
     async with httpx.AsyncClient(proxy=proxy, verify=trust, trust_env=False, follow_redirects=False, timeout=timeout) as client:

@@ -217,3 +217,58 @@ def test_javascript_parsers_are_metered_in_native_mode(tmp_path, tool, binary_na
     # daemon only exports one for the environment route.
     captured = capture.read_text().strip()
     assert re.fullmatch(r'http://127\.0\.0\.1:\d+', captured), captured
+
+
+def test_subjs_fetch_ceiling_never_falls_below_the_meter_allowance(tmp_path):
+    """A page slower than the parser's -t budget still reaches the parser.
+
+    The prefetch used to hand subjs' own start-up budget (15 s, later an
+    operator's native_timeout) to the HTTP client. Pages that answered between
+    that budget and the meter's 30 s allowance raised ReadTimeout on every
+    target; each job retried the same batch, and the stage died at the job
+    deadline with the JavaScript chain empty.
+    """
+    async def handler(reader, writer):
+        try:
+            await reader.readuntil(b'\r\n\r\n')
+            await asyncio.sleep(2)
+            body = b'<script src="app.js"></script>'
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(body)).encode()
+                         + b'\r\nConnection: close\r\n\r\n' + body)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    binary = tmp_path / 'subjs'
+    binary.write_text('#!/bin/sh\n'
+                      'while IFS= read -r line; do\n'
+                      '  [ -n "$line" ] || continue\n'
+                      "  printf '%s\n' \"$line\"\n"
+                      'done\n', encoding='utf-8')
+    binary.chmod(0o700)
+
+    async def scenario():
+        server = await asyncio.start_server(handler, '127.0.0.1', 0)
+        port = server.sockets[0].getsockname()[1]
+        url = f'http://127.0.0.1:{port}/slow'
+        controller = Controller(Scope(['127.0.0.1/32']), True, native_mode=True,
+                                parallel=1, rate_cap=20)
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                submitted = await controller.submit(
+                    'subjs', url, {'timeout': 60, 'rate': 10, 'native_timeout': 1})
+                job = controller.jobs[submitted['id']]
+                await asyncio.wait_for(asyncio.shield(job.task), 60)
+            candidates = [candidate for candidate in controller.candidates
+                          if candidate['job'] == job.id]
+            return job, candidates
+        finally:
+            await controller.close()
+            server.close()
+            await server.wait_closed()
+
+    job, candidates = asyncio.run(scenario())
+
+    assert job.state == 'succeeded', job.reason
+    assert len(candidates) == 1
