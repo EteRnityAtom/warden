@@ -182,15 +182,19 @@ def _deep_recon_nodes():
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
         _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
               options={"max_urls": 2000, "max_runtime": 10}),
+        # JavaScript and secret extraction run on whatever the earlier stages
+        # managed to produce: three stalled katana jobs out of 190 made crawl
+        # partial, and a skip-on-any-upstream-failure gate then discarded the
+        # 9,256 endpoints it had already crawled.
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("jslinks", "linkfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
+              output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", "scripts", "jslinks",
                     kind="endpoint", transform="url"),
@@ -262,15 +266,19 @@ def _app_deep_nodes():
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
         _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
               options={"max_urls": 2000, "max_runtime": 10}),
+        # JavaScript and secret extraction run on whatever the earlier stages
+        # managed to produce: three stalled katana jobs out of 190 made crawl
+        # partial, and a skip-on-any-upstream-failure gate then discarded the
+        # 9,256 endpoints it had already crawled.
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("jslinks", "linkfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
+              output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
         _node("dirs", "dirsearch", _from("probe", "crawl", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
               options={"wordlist": "@quick-hits", "threads": 2,

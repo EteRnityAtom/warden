@@ -129,6 +129,42 @@ def test_naabu_hostname_pin_and_ipv6_service_backend():
     asyncio.run(scenario())
 
 
+def test_naabu_resolution_retries_a_timeout_and_names_the_host():
+    # A burst of lookups can time out for hosts that resolve instantly on their
+    # own, and a bare TimeoutError made the ports stage fail with "cannot
+    # resolve naabu target: " -- an empty error that reads like no target.
+    calls = []
+
+    def flaky(host, port, *, type=None):
+        calls.append(host)
+        if len(calls) == 1:
+            raise TimeoutError()
+        return [(None, None, None, None, ('127.0.0.1', 0))]
+
+    async def scenario(resolver):
+        controller = Controller(Scope(['lab.invalid']), True)
+        try:
+            with patch('warden.core.socket.getaddrinfo', resolver):
+                _options, command, addresses = await controller._prepare_target(
+                    'naabu', 'lab.invalid', {'scan_type': 'connect'})
+            return command, addresses
+        finally:
+            await controller.close()
+
+    command, addresses = asyncio.run(scenario(flaky))
+    assert addresses == frozenset({'127.0.0.1'})
+    assert command[command.index('-host') + 1] == '127.0.0.1'
+    assert calls == ['lab.invalid', 'lab.invalid']
+
+    def dead(host, port, *, type=None):
+        raise TimeoutError()
+
+    with pytest.raises(Rejected) as failure:
+        asyncio.run(scenario(dead))
+    assert 'cannot resolve naabu target lab.invalid' in str(failure.value)
+    assert str(failure.value).endswith('no answer within 10 s')
+
+
 def test_shuffledns_rejects_native_trusted_resolver_port_bug_before_launch(tmp_path):
     resolvers = tmp_path / 'resolvers'
     resolvers.write_text('127.0.0.1:5353\n')

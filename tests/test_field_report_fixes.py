@@ -567,6 +567,17 @@ def test_metered_httpx_drops_probe_all_ips():
     assert "-pa" in command
 
 
+def test_deep_recon_runs_javascript_and_secrets_on_partial_upstream_stages():
+    from warden.workflow_archetypes import get_archetype
+
+    for identity in ('haddix-deep-recon', 'haddix-app-deep-dive'):
+        nodes = {node['id']: node for node in get_archetype(identity)['pipeline']['nodes']}
+        # A crawl that stalled a few jobs still produced thousands of
+        # endpoints; the JavaScript and secret stages must run on them.
+        for stage in ('scripts', 'jslinks', 'secrets'):
+            assert nodes[stage]['on_upstream_failure'] == 'continue', (identity, stage)
+
+
 def test_deep_recon_bounds_expansion_and_marks_asn_optional():
     from warden.workflow_archetypes import list_archetypes
 

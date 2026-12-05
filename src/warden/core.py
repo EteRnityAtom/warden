@@ -2125,6 +2125,36 @@ class Controller:
         spec = getattr(adapter_for(tool), "spec", None)
         return 1 if spec is not None and spec.rate_unit == "packets" else options["rate"]
 
+    async def _resolve_host(self, tool: str, host: str) -> frozenset[str]:
+        """Resolve one scanning target, retrying a lookup that timed out.
+
+        A burst of lookups can time out for hosts that answer in a fraction of
+        a second on their own: 27 of 115 ports inputs timed out during a full
+        recon. ``wait_for`` raises a bare ``TimeoutError``, so the failure was
+        reported as ``cannot resolve naabu target: `` -- an empty error that
+        reads like an empty target. The lookup is retried once, and every
+        failure names the host and its reason so a genuine resolution failure
+        cannot be mistaken for a missing target.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                answers = await asyncio.wait_for(asyncio.to_thread(
+                    socket.getaddrinfo, host, None, type=socket.SOCK_STREAM), 10)
+            except TimeoutError:
+                if attempt >= 2:
+                    raise Rejected(f"cannot resolve {tool} target {host}: "
+                                   "no answer within 10 s") from None
+                continue
+            except OSError as exc:
+                detail = getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
+                raise Rejected(f"cannot resolve {tool} target {host}: {detail}") from exc
+            resolved = frozenset(str(ipaddress.ip_address(answer[4][0])) for answer in answers)
+            if not resolved:
+                raise Rejected(f"{tool} target {host} resolved to no addresses")
+            return resolved
+
     async def _prepare_target(self, tool: str, target: str, options: dict):
         from .adapters.registry import get as adapter_for
 
@@ -2144,14 +2174,7 @@ class Controller:
             try:
                 resolved_ips = frozenset({str(ipaddress.ip_address(host))})
             except ValueError:
-                try:
-                    answers = await asyncio.wait_for(asyncio.to_thread(
-                        socket.getaddrinfo, host, None, type=socket.SOCK_STREAM), 10)
-                except (OSError, TimeoutError) as exc:
-                    raise Rejected(f"cannot resolve {tool} target: {exc}") from exc
-                resolved_ips = frozenset(str(ipaddress.ip_address(answer[4][0])) for answer in answers)
-            if not resolved_ips:
-                raise Rejected(f"{tool} target resolved to no addresses")
+                resolved_ips = await self._resolve_host(tool, host)
             if tool in {"masscan", "nmap", "naabu"}:
                 command_target = min(resolved_ips, key=lambda value: (ipaddress.ip_address(value).version, value))
         options, command = self._prepare(tool, target, options, command_target)
