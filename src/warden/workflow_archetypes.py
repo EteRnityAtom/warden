@@ -173,8 +173,13 @@ def _deep_recon_nodes():
         # permutation set is ~99% NXDOMAIN, so feeding it here dispatched
         # thousands of jobs that could never return a URL. Consume the live
         # probe output instead, exactly like crawl does.
-        _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
+        # waymore replaces gau here: all four gau lanes exit 0 with zero rows
+        # on this target (its CDX page loop stops at the first 429 and still
+        # reports success), while waymore pages the same API, retries the 429
+        # and prints each provider failure.
+        _node("passive", "waymore", _from("probe", kind="endpoint", transform="host"),
+              output="endpoint", max_targets=100,
+              options={"timeout": 900, "stall_timeout": 600}),
         _node("urlfinder", "urlfinder", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
@@ -213,15 +218,20 @@ def _deep_recon_nodes():
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
               output="endpoint", max_targets=200, options={"unique": "endpoint"}),
+        # Filtered and spread across hosts in warden.params_inputs: the old
+        # 50-target budget went to the apex's assets and redirects only.
         _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20),
+              output="endpoint", max_targets=300),
         _node("triage", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),
               output="endpoint", max_targets=200,
               options={"unique": "param", "params_only": True}),
     ]
-    return _unbounded(nodes + _handoff_nodes(), keep={"permutations", "dns"})
+    # Archive and parameter stages keep their caps too: both launch one job
+    # per input and were spending the run on the seed's own URLs.
+    return _unbounded(nodes + _handoff_nodes(),
+                      keep={"permutations", "dns", "passive", "params"})
 
 
 def _quick_nodes():

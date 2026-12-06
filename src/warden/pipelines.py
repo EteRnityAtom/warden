@@ -420,6 +420,12 @@ def with_tool_defaults(spec: dict, controller=None) -> dict:
 # the raw seed set (which is mostly permutations that never resolve).
 ARCHIVE_TOOLS = frozenset({"gau", "waybackurls", "waymore", "urlfinder"})
 
+# A parameter-discovery stage spends one job per URL. The generic seed-first
+# priority handed arjun the apex's static assets, redirect-only http:// values
+# and crawler artifacts first, so a 50-target stage never reached an
+# application host. These stages pick their inputs with warden.params_inputs.
+PARAMS_INPUT_TOOLS = frozenset({"arjun", "x8"})
+
 
 def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
     """Rewire archive stages of a stored graph onto its live probe stage.
@@ -819,6 +825,12 @@ async def execute(controller, run, spec, *, resume=None):
                 value = adapt_input(tool, value)
                 if tool in {"subfinder", "amass", "assetfinder"}:
                     value = seed_domain(value, controller.scope)
+            if tool == "waymore":
+                # waymore queries a bare domain's subdomains, so one apex job
+                # covers every live host the probe found. One archive query per
+                # host made archive.org rate-limit all 98 jobs and the stage
+                # stored almost nothing.
+                value = seed_domain(value, controller.scope)
             transformed.add(value)
         if (not transformed and isinstance(source, dict) and source.get("from")
                 and not source.get("params_only")
@@ -828,6 +840,8 @@ async def execute(controller, run, spec, *, resume=None):
                 transformed.add(seed)
                 controller.event("pipeline_seed_fallback", run=run["id"],
                                  node=identity, tool=tool)
+        limits = [value for value in (spec['max_targets'], node.get('max_targets')) if value]
+        limit = min(limits) if limits else None
         triage_summary = None
         if tool == 'url-triage':
             from .triage import triage
@@ -839,14 +853,23 @@ async def execute(controller, run, spec, *, resume=None):
                                     extension=options.get('extension'),
                                     exclude_static=options.get('exclude_static', False))
             ordered = triage_summary['urls']
+        elif tool in PARAMS_INPUT_TOOLS:
+            # Filter static/redirect-only inputs and interleave the rest across
+            # hosts; the truncation below still records "kept N of M".
+            from .params_inputs import select as select_params_inputs
+
+            ordered, params_summary = select_params_inputs(transformed, limit)
+            view['params_inputs'] = params_summary
+            if (params_summary['static_asset'] or params_summary['escaped']
+                    or params_summary['redirect_only']):
+                controller.event("pipeline_params_inputs", run=run["id"], node=identity,
+                                 **params_summary)
         else:
             # Alphabetical order put a deep subdomain ahead of the seed and its
             # www host. Prefer the operator's seed, its apex and www host, then
             # shallow hosts and short URLs, so a bounded stage spends its budget
             # on the main site.
             ordered = sorted(transformed, key=lambda value: target_priority(value, spec['target']))
-        limits = [value for value in (spec['max_targets'], node.get('max_targets')) if value]
-        limit = min(limits) if limits else None
         if limit is not None and len(ordered) > limit:
             dropped = len(ordered) - limit
             run["summary"]["truncated"] += dropped
@@ -1014,12 +1037,31 @@ async def execute(controller, run, spec, *, resume=None):
                                   or candidate["kind"] == node["output"]))
         outputs[identity] = collected
         view.update(ended=time.time(), output_count=len(outputs[identity]))
+        archive_errors = []
+        if tool == "waymore":
+            # waymore exits 0 even when every provider failed, so its exit code
+            # is not the failure signal: its stderr status lines are.
+            from .archive import provider_errors
+
+            for job_id in view["jobs"]:
+                job = controller.jobs.get(job_id)
+                if job is not None:
+                    archive_errors.extend(provider_errors(getattr(job, "stderr", ())))
+            archive_errors = list(dict.fromkeys(archive_errors))[:6]
+            if archive_errors:
+                controller.event("archive_provider_errors", run=run["id"], node=identity,
+                                 errors=archive_errors, output_count=len(collected))
         if view["state"] == "succeeded" and not collected:
             # The tool exited cleanly but produced nothing usable (an empty
             # subfinder on a host seed, or every result dropped by policy).
             # "succeeded" hides that from the stage board; "empty" does not.
             view["state"] = "empty"
-            if view["jobs"]:
+            if archive_errors:
+                # No URLs plus provider errors is a failed archive query, not an
+                # archive that legitimately holds nothing for this target.
+                view["reason"] = "archive providers failed: " + "; ".join(archive_errors)
+                stage_failures.append(f"{tool}: {view['reason']}")
+            elif view["jobs"]:
                 # A clean exit with no usable rows is not coverage. Name the
                 # stage so an empty result (an archive API timeout, a probe
                 # that returned nothing) is visible instead of silent.

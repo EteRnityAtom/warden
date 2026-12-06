@@ -1,0 +1,131 @@
+"""Choose the inputs a bounded parameter-discovery stage can afford.
+
+The deep recon's params stage spent its 50 targets on the seed alone: static
+assets (``favicon.ico``, ``favicon-16x16.png?v=4``, ``manifest.webmanifest``),
+``%5C``-escaped crawler artifacts and ``http://coderabbit.ai/`` which only
+301s to https.  arjun then reported "No parameters were discovered" and no
+application host was ever tested.
+
+These helpers are local filters: they send nothing.  They drop values that
+cannot carry a parameter and interleave the rest across hosts so a bounded
+stage reaches application and API subdomains instead of spending every job on
+the seed.
+"""
+
+from __future__ import annotations
+
+from urllib.parse import urlsplit, urlunsplit
+
+from .triage import EXTENSION_TO_FAMILY, extension_of, normalize
+
+# Catalog families whose files never take a parameter. ``config`` stays
+# eligible: ``.json``/``.xml`` are API surfaces, not assets. ``script`` stays
+# eligible for its dynamic suffixes (``.asmx``, ``.cgi``, ``.pl``).
+STATIC_FAMILIES = frozenset({"image", "font", "style", "media", "archive",
+                             "database", "crypto", "backup", "log", "document"})
+# Static members of the ``script`` family, which also holds dynamic endpoints.
+STATIC_SCRIPT_SUFFIXES = frozenset({"js", "mjs", "cjs", "jsx", "ts", "tsx",
+                                    "map", "java", "coffee"})
+# Suffixes that never carry a parameter and are not in a catalog family.
+STATIC_SUFFIXES = frozenset({"webmanifest", "appcache", "manifest", "vtt",
+                             "rss", "atom"})
+
+
+def _https_twin(url: str) -> str:
+    parts = urlsplit(url)
+    return urlunsplit(("https", parts.netloc, parts.path, parts.query, ""))
+
+
+def is_eligible(url: str) -> bool:
+    """True when a parameter scan of this already-normalised URL can learn something."""
+    lowered = url.lower()
+    if "%5c" in lowered or "\\" in url:
+        # A crawler handed over a Windows path fragment; arjun would escape it
+        # again and test a URL no server routes.
+        return False
+    suffix = extension_of(url)
+    if suffix in STATIC_SUFFIXES or suffix in STATIC_SCRIPT_SUFFIXES:
+        return False
+    return EXTENSION_TO_FAMILY.get(suffix) not in STATIC_FAMILIES
+
+
+def select(urls, limit: int | None = None) -> tuple[list[str], dict]:
+    """Return ``(ordered, summary)`` of parameter-discovery inputs.
+
+    Static assets, escaped path artifacts and ``http://`` values whose
+    ``https://`` twin is already in the set are dropped.  The remaining URLs
+    are interleaved one per host per round, so a bounded stage spends its slots
+    on several live hosts instead of the first 50 rows of the apex.
+
+    The returned list is not truncated: the caller applies the stage limit so
+    its "kept N of M" bookkeeping stays in one place.  ``limit`` only sizes the
+    per-host share.
+    """
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for value in urls or ():
+        if not isinstance(value, str):
+            continue
+        item = normalize(value)
+        if item is None or item in seen:
+            continue
+        seen.add(item)
+        normalized.append(item)
+
+    https_forms = {item for item in normalized if urlsplit(item).scheme == "https"}
+    summary = {"input": len(normalized), "static_asset": 0, "escaped": 0,
+               "redirect_only": 0, "eligible": 0, "hosts": 0}
+    kept: list[str] = []
+    for item in normalized:
+        if "%5c" in item.lower() or "\\" in item:
+            summary["escaped"] += 1
+        elif not is_eligible(item):
+            summary["static_asset"] += 1
+        elif urlsplit(item).scheme == "http" and _https_twin(item) in https_forms:
+            summary["redirect_only"] += 1
+        else:
+            kept.append(item)
+
+    groups: dict[str, list[str]] = {}
+    for item in kept:
+        groups.setdefault(urlsplit(item).hostname or "", []).append(item)
+    for group in groups.values():
+        # A URL that already carries a query is a route the application answers
+        # per parameter: a live arjun run found ``signing, automation`` on
+        # ``/pricing?plan=pro`` and nothing on the SPA roots.  Deeper paths come
+        # next (application routes, not the marketing root); a short CDN path
+        # still ranks behind both.
+        group.sort(key=lambda item: (0 if urlsplit(item).query else 1,
+                                     -urlsplit(item).path.rstrip("/").count("/"),
+                                     len(item)))
+    summary["eligible"] = len(kept)
+    summary["hosts"] = len(groups)
+
+    hosts = sorted(groups, key=lambda name: (-len(groups[name]), name))
+    share = max(4, -(-limit // max(1, len(hosts)))) if limit else None
+    ordered: list[str] = []
+    taken = dict.fromkeys(hosts, 0)
+    while True:
+        progressed = False
+        for host in hosts:
+            group = groups[host]
+            if not group or (share is not None and taken[host] >= share):
+                continue
+            ordered.append(group.pop(0))
+            taken[host] += 1
+            progressed = True
+        if not progressed:
+            break
+    if limit and len(ordered) < limit:
+        # A host with fewer URLs than its share leaves slots unfilled; fill them
+        # from the hosts that still have inputs rather than under-spend.
+        for host in hosts:
+            for item in groups[host]:
+                if len(ordered) >= limit:
+                    break
+                ordered.append(item)
+    return ordered, summary
+
+
+__all__ = ["STATIC_FAMILIES", "STATIC_SCRIPT_SUFFIXES", "STATIC_SUFFIXES",
+           "is_eligible", "select"]

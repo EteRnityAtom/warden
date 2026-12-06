@@ -29,7 +29,9 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
         assert pipeline["max_jobs"] == expected and pipeline["max_targets"] == 0
         capped = {node["id"] for node in _validated(archetype)["nodes"]
                   if "max_targets" in node}
-        assert capped <= {"permutations", "dns"}, archetype["id"]
+        # Archive and parameter stages also ship capped: both launch one job
+        # per input and were spending the run on the seed's own URLs.
+        assert capped <= {"permutations", "dns", "params", "passive"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -45,12 +47,17 @@ def test_archetype_catalog_has_the_four_profile_workflow_shapes():
     assert list_archetypes()[0]["pipeline"]["nodes"]
 
 
-def test_every_archetype_gau_stage_uses_the_bounded_provider_set():
-    gau_nodes = [node for archetype in list_archetypes()
-                 for node in _validated(archetype)["nodes"] if node["tool"] == "gau"]
-    assert len(gau_nodes) >= 3
+def test_every_archetype_archive_stage_has_a_bounded_configuration():
+    nodes = [node for archetype in list_archetypes()
+             for node in _validated(archetype)["nodes"]]
+    gau_nodes = [node for node in nodes if node["tool"] == "gau"]
+    assert gau_nodes
     assert all(node["options"].get("providers") == "wayback,commoncrawl,otx,urlscan"
                for node in gau_nodes)
+    # Deep recon uses waymore: gau's four lanes exit 0 with zero rows on a live
+    # target, so its archive stage would stay empty there.
+    waymore_nodes = [node for node in nodes if node["tool"] == "waymore"]
+    assert len(waymore_nodes) == 1
 
 
 def test_archive_stages_consume_live_endpoints_instead_of_raw_seeds():
@@ -79,7 +86,7 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     archetype = list_archetypes()[0]
     checked = _validated(archetype)
     tools = {node["tool"] for node in checked["nodes"]}
-    assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "gau",
+    assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "waymore",
             "katana", "deep-crawler", "subjs", "linkfinder",
             "secretfinder", "whatweb", "dirsearch", "crlfuzz",
             "arjun", "url-triage", "sqlmap", "dalfox", "sstimap", "commix"} <= tools
@@ -87,6 +94,10 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     # the HTTP status or a truncated body, so archive.org's 429 returns an empty
     # result and exit 0, and gau already queries Wayback.
     assert "waybackurls" not in tools
+    # gau's lanes all exit 0 with zero rows; the archive stage uses waymore.
+    passive = next(node for node in checked["nodes"] if node["id"] == "passive")
+    assert passive["tool"] == "waymore"
+    assert "gau" not in tools
     triage_nodes = {node["id"]: node for node in checked["nodes"] if node["tool"] == "url-triage"}
     assert triage_nodes["endpoints"]["options"] == {"unique": "endpoint"}
     assert triage_nodes["triage"]["options"] == {"unique": "param", "params_only": True}

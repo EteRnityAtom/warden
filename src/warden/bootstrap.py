@@ -49,6 +49,9 @@ MVP_REQUIRED = (
 EXTENDED_REQUIRED = MVP_REQUIRED + (
     InstallSpec("assetfinder", "go", "github.com/tomnomnom/assetfinder@v0.1.1"),
     InstallSpec("gau", "go", "github.com/lc/gau/v2/cmd/gau@v2.2.4"),
+    # 8.9 is the release whose stdout/-oU and stderr provider-status contract
+    # the adapter parses; pinned like every other module here.
+    InstallSpec("waymore", "pipx", "waymore==8.9"),
     InstallSpec("waybackurls", "go", "github.com/tomnomnom/waybackurls@v0.1.0"),
     InstallSpec("dnsx", "go", "github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1"),
     InstallSpec("naabu", "go", "github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.7.0"),

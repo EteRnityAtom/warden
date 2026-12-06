@@ -36,6 +36,19 @@ NMAP = re.compile(r"Host:\s+(\S+)\s+\([^)]*\)\s+Ports:\s+(.+?)(?:\s+Ignored Stat
 RUSTSCAN = re.compile(r"^(\S+)\s*->\s*\[([^\]]*)\]")
 
 
+def waymore_line(line: str) -> ParsedLine | None:
+    """Keep the URL lines waymore writes to its -oU stream.
+
+    Provider status lines ("Wayback - [ ERR ] ...") normally go to stderr, but
+    a build that mixes them into stdout must not turn them into endpoint
+    candidates, so only a line that starts with a URL is accepted.
+    """
+    value = line.strip()
+    if not value.startswith(("http://", "https://")):
+        return None
+    return url_line(value)
+
+
 def masscan_line(line: str) -> ParsedLine | None:
     match = MASSCAN.search(line)
     if not match:
@@ -282,12 +295,17 @@ SPECS = (
              plain_line,
              options=frozenset({"rate"}),
              notes="passive URL archive query; no packets reach the target"),
+    # waymore consumes stdin whenever it is not a TTY, so the target is fed on
+    # stdin and -i is only a fallback. -ow is mandatory: without it waymore
+    # continues a previous run's output file and replays its URLs.
     ToolSpec("waymore", "waymore",
              lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
-                              "-oU", "/dev/stdout"],
-             plain_line,
+                              "-oU", "/dev/stdout", "-ow", "-r", "2"],
+             waymore_line,
              options=frozenset(),
-             notes="passive archive query; this build has no -silent, URL output goes to -oU"),
+             stdin=True,
+             notes="passive archive query; URLs go to stdout, provider status to stderr, "
+                   "and the process exits 0 even when every provider failed"),
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
                               "-t", "1", "-c", str(threads(o)), "-d", "1",

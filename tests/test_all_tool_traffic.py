@@ -189,3 +189,24 @@ def test_naabu_swallowed_child_error_is_not_a_success(tmp_path):
         await controller._cleanup_job(job)
         await controller.close()
     asyncio.run(scenario())
+
+
+def test_waymore_is_fed_on_stdin_and_overwrites_its_output_file():
+    # waymore silently exits 0 without output when stdin is not a TTY and -i is
+    # ignored, so the adapter must feed the target on stdin. Without -ow it
+    # continues a previous run's output file and replays stale URLs.
+    adapter = get("waymore")
+    command = adapter.build_cmd("lab.invalid", {}, 5)
+    assert adapter.spec.stdin is True
+    assert "-ow" in command
+    assert command[command.index("-oU") + 1] == "/dev/stdout"
+    assert command[command.index("-mode") + 1] == "U"
+
+
+def test_waymore_keeps_urls_and_drops_provider_status_lines():
+    from warden.adapters.recon import waymore_line
+
+    parsed = waymore_line("https://lab.test/pricing?x=1")
+    assert parsed is not None and parsed.value == "https://lab.test/pricing?x=1"
+    assert waymore_line("Wayback - [ ERR ] Connection error for page") is None
+    assert waymore_line("") is None
