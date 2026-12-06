@@ -50,6 +50,23 @@ def test_urls_seen_to_answer_4xx_are_not_arjun_inputs():
     assert summary["eligible"] == 2
 
 
+def test_open_ports_no_probe_ever_answered_are_not_arjun_inputs():
+    # naabu found these services, but no HTTP probe got a response, so arjun can
+    # only fail to connect or speak TLS at a plain-HTTP port and abort.
+    values = ["http://lab.test:8443/", "https://lab.test/",
+              "http://api.lab.test:8080/v3/config"]
+    ordered, summary = select(values, statuses={"https://lab.test/": 200})
+    assert ordered == ["https://lab.test/"]
+    assert summary["unprobed_port"] == 2
+
+
+def test_a_port_that_answered_stays_an_arjun_input():
+    ordered, summary = select(["https://lab.test:8443/"],
+                              statuses={"https://lab.test:8443/": 200})
+    assert ordered == ["https://lab.test:8443/"]
+    assert summary["unprobed_port"] == 0
+
+
 def test_an_unknown_status_keeps_the_url():
     ordered, summary = select(["https://lab.test/x"], statuses={"https://other.test/": 500})
     assert ordered == ["https://lab.test/x"]

@@ -52,10 +52,10 @@ def is_eligible(url: str) -> bool:
 def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], dict]:
     """Return ``(ordered, summary)`` of parameter-discovery inputs.
 
-    Static assets, escaped path artifacts, ``http://`` values whose ``https://``
-    twin is already in the set and URLs already seen to answer 4xx/5xx are
+    Static assets, escaped path artifacts, ``http://`` values whose     ``https://`` twin is already in the set and URLs already seen to answer 4xx/5xx are
     dropped: arjun aborts with an upstream ``AttributeError`` on a target whose
     base URL answers an error, so a slot spent there can never find a parameter.
+    The same holds for a non-standard port no HTTP probe ever answered.
     An unknown status is not evidence of an error and keeps the URL.  The
     remaining URLs are interleaved one per host per round, so a bounded stage
     spends its slots on several live hosts instead of the first 50 rows of the
@@ -78,18 +78,32 @@ def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], di
 
     https_forms = {item for item in normalized if urlsplit(item).scheme == "https"}
     summary = {"input": len(normalized), "static_asset": 0, "escaped": 0,
-               "redirect_only": 0, "unanswered": 0, "eligible": 0, "hosts": 0}
+               "redirect_only": 0, "unanswered": 0, "unprobed_port": 0,
+               "eligible": 0, "hosts": 0}
     known = statuses if isinstance(statuses, dict) else {}
+    # A scheme+authority that answered at least once, so a URL on it is a page
+    # the run's HTTP probe reached.
+    answered = set()
+    for url in known:
+        parts = urlsplit(url)
+        answered.add((parts.scheme.lower(), parts.netloc.lower()))
     kept: list[str] = []
     for item in normalized:
+        parts = urlsplit(item)
         if "%5c" in item.lower() or "\\" in item:
             summary["escaped"] += 1
         elif not is_eligible(item):
             summary["static_asset"] += 1
-        elif urlsplit(item).scheme == "http" and _https_twin(item) in https_forms:
+        elif parts.scheme == "http" and _https_twin(item) in https_forms:
             summary["redirect_only"] += 1
         elif isinstance(known.get(item), int) and 400 <= known[item] <= 599:
             summary["unanswered"] += 1
+        elif (parts.port not in (None, 80, 443)
+                and (parts.scheme.lower(), parts.netloc.lower()) not in answered):
+            # A port scan found a service here but no HTTP probe ever got a
+            # response from it, so arjun can only fail to connect (or speak TLS
+            # at a plain-HTTP port) and abort.
+            summary["unprobed_port"] += 1
         else:
             kept.append(item)
 
