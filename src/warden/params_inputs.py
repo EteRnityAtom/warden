@@ -49,13 +49,17 @@ def is_eligible(url: str) -> bool:
     return EXTENSION_TO_FAMILY.get(suffix) not in STATIC_FAMILIES
 
 
-def select(urls, limit: int | None = None) -> tuple[list[str], dict]:
+def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], dict]:
     """Return ``(ordered, summary)`` of parameter-discovery inputs.
 
-    Static assets, escaped path artifacts and ``http://`` values whose
-    ``https://`` twin is already in the set are dropped.  The remaining URLs
-    are interleaved one per host per round, so a bounded stage spends its slots
-    on several live hosts instead of the first 50 rows of the apex.
+    Static assets, escaped path artifacts, ``http://`` values whose ``https://``
+    twin is already in the set and URLs already seen to answer 4xx/5xx are
+    dropped: arjun aborts with an upstream ``AttributeError`` on a target whose
+    base URL answers an error, so a slot spent there can never find a parameter.
+    An unknown status is not evidence of an error and keeps the URL.  The
+    remaining URLs are interleaved one per host per round, so a bounded stage
+    spends its slots on several live hosts instead of the first 50 rows of the
+    apex.
 
     The returned list is not truncated: the caller applies the stage limit so
     its "kept N of M" bookkeeping stays in one place.  ``limit`` only sizes the
@@ -74,7 +78,8 @@ def select(urls, limit: int | None = None) -> tuple[list[str], dict]:
 
     https_forms = {item for item in normalized if urlsplit(item).scheme == "https"}
     summary = {"input": len(normalized), "static_asset": 0, "escaped": 0,
-               "redirect_only": 0, "eligible": 0, "hosts": 0}
+               "redirect_only": 0, "unanswered": 0, "eligible": 0, "hosts": 0}
+    known = statuses if isinstance(statuses, dict) else {}
     kept: list[str] = []
     for item in normalized:
         if "%5c" in item.lower() or "\\" in item:
@@ -83,6 +88,8 @@ def select(urls, limit: int | None = None) -> tuple[list[str], dict]:
             summary["static_asset"] += 1
         elif urlsplit(item).scheme == "http" and _https_twin(item) in https_forms:
             summary["redirect_only"] += 1
+        elif isinstance(known.get(item), int) and 400 <= known[item] <= 599:
+            summary["unanswered"] += 1
         else:
             kept.append(item)
 

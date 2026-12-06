@@ -178,6 +178,23 @@ def bounded_job_options(options: dict, deadline_at: float | None) -> dict:
     return capped
 
 
+def observed_statuses(controller, run) -> dict[str, int]:
+    """HTTP status each URL answered, as seen by this run's own jobs.
+
+    arjun aborts with an upstream traceback on a target whose base URL answers
+    4xx/5xx, so a bounded params stage must not spend a slot there.  The map is
+    limited to this run's jobs: a status from an earlier run says nothing about
+    what the target answers now.
+    """
+    statuses: dict[str, int] = {}
+    for job_id in run.get("job_ids") or ():
+        job = controller.jobs.get(job_id)
+        observed = getattr(job, "observed_status", None) if job is not None else None
+        if isinstance(observed, dict):
+            statuses.update(observed)
+    return statuses
+
+
 def crawlable_urls(probes) -> set[str]:
     """Probe URLs that answered 2xx/3xx and are worth crawling.
 
@@ -858,10 +875,11 @@ async def execute(controller, run, spec, *, resume=None):
             # hosts; the truncation below still records "kept N of M".
             from .params_inputs import select as select_params_inputs
 
-            ordered, params_summary = select_params_inputs(transformed, limit)
+            ordered, params_summary = select_params_inputs(
+                transformed, limit, statuses=observed_statuses(controller, run))
             view['params_inputs'] = params_summary
             if (params_summary['static_asset'] or params_summary['escaped']
-                    or params_summary['redirect_only']):
+                    or params_summary['redirect_only'] or params_summary['unanswered']):
                 controller.event("pipeline_params_inputs", run=run["id"], node=identity,
                                  **params_summary)
         else:

@@ -1,4 +1,5 @@
 from warden.params_inputs import is_eligible, select
+from warden.pipelines import observed_statuses
 
 
 def test_static_assets_and_escaped_paths_are_not_arjun_inputs():
@@ -34,6 +35,38 @@ def test_redirect_only_http_is_dropped_when_the_https_twin_exists():
                                "http://only-http.lab.test/status"])
     assert ordered == ["https://lab.test/", "http://only-http.lab.test/status"]
     assert summary["redirect_only"] == 1
+
+
+def test_urls_seen_to_answer_4xx_are_not_arjun_inputs():
+    # arjun exits with an upstream AttributeError on a base URL that answers an
+    # error, so those slots can never discover a parameter.
+    values = ["https://lab.test/", "https://gone.lab.test/",
+              "https://lab.test/api/v1/dev", "https://unknown.lab.test/route"]
+    statuses = {"https://lab.test/": 200, "https://gone.lab.test/": 404,
+                "https://lab.test/api/v1/dev": 403}
+    ordered, summary = select(values, statuses=statuses)
+    assert ordered == ["https://lab.test/", "https://unknown.lab.test/route"]
+    assert summary["unanswered"] == 2
+    assert summary["eligible"] == 2
+
+
+def test_an_unknown_status_keeps_the_url():
+    ordered, summary = select(["https://lab.test/x"], statuses={"https://other.test/": 500})
+    assert ordered == ["https://lab.test/x"]
+    assert summary["unanswered"] == 0
+
+
+def test_observed_statuses_reads_only_this_runs_jobs():
+    class _Job:
+        def __init__(self, statuses):
+            self.observed_status = statuses
+
+    class _Controller:
+        jobs = {"a": _Job({"https://lab.test/": 404}), "b": _Job({"https://lab.test/dev": 200})}
+
+    statuses = observed_statuses(_Controller(), {"job_ids": ["a", "b", "missing"]})
+    assert statuses == {"https://lab.test/": 404, "https://lab.test/dev": 200}
+    assert observed_statuses(_Controller(), {}) == {}
 
 
 def test_answerable_routes_rank_before_the_spa_root():
