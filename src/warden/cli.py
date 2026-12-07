@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import getpass
 import json
 import sys
@@ -26,6 +27,21 @@ def default_socket() -> Path:
     and the CLI resolve this one path.
     """
     return data_root() / "run" / "warden.sock"
+
+
+def daemon_unavailable(socket: Path, error: BaseException) -> str:
+    """The CLI's explanation for a daemon it could not reach.
+
+    A refused UNIX-socket connection is not a slow or gated daemon: the path
+    exists and nothing is listening on it, which is exactly what a daemon that
+    died without unlinking its socket leaves behind. Name that instead of the
+    bare errno, so the operator knows to start the daemon or remove the file.
+    """
+    if isinstance(error, ConnectionRefusedError) or getattr(error, "errno", None) == errno.ECONNREFUSED:
+        return (f"the daemon is dead and {socket} is a stale socket "
+                f"(the file exists but nothing is listening on it); "
+                f"start the daemon or remove the file")
+    return str(error)
 
 
 def scope_enforcement(scope, enforce_scope: bool, authorized: bool = False) -> bool:
@@ -70,7 +86,8 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
         try:
             snapshot = asyncio.run(request(socket, {"cmd": "run-get", "run": run_id}))
         except (ConnectionError, OSError) as exc:
-            result["result"]["wait_error"] = f"daemon unavailable while following the run: {exc}"
+            result["result"]["wait_error"] = ("daemon unavailable while following the run: "
+                                               f"{daemon_unavailable(socket, exc)}")
             break
         if not snapshot.get("ok"):
             result["result"]["wait_error"] = snapshot.get("error", "run-get failed")
@@ -1119,7 +1136,7 @@ def main():
     try:
         result = asyncio.run(request(args.socket, data))
     except (ConnectionError, OSError) as exc:
-        raise SystemExit(f"daemon unavailable: {exc}") from exc
+        raise SystemExit(f"daemon unavailable: {daemon_unavailable(args.socket, exc)}") from exc
     if (args.cmd == "run-recipe" and result.get("ok") and not args.no_wait
             and isinstance(result.get("result"), dict)
             and isinstance(result["result"].get("id"), str)):
