@@ -287,12 +287,15 @@ def _deep_recon_nodes():
     # the deep crawl: it now reads the probe's live endpoints instead of the
     # bare target, and an uncapped stage would run one 10-minute crawl per
     # live host.
-    # The content stage keeps its cap for the same reason: read from the
-    # probe's live endpoints it would otherwise launch one dirsearch job per
-    # live host (210 measured) at five requests a second each.
+    # The per-host stages keep their caps for the same reason: read from the
+    # probe's live endpoints (210 measured) each of them launched one job per
+    # endpoint. The written caps bound that fan-out instead: TLS 50, crawl
+    # 100, WAF 10, GraphQL 10, urlfinder 100, port scan 20, dirsearch 20 and
+    # the deep crawl 1.
     return _unbounded(nodes + _handoff_nodes(),
                       keep={"permutations", "dns", "passive", "preparams", "params",
-                            "deepjs", "dirs"})
+                            "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
+                            "urlfinder", "ports"})
 
 
 def _quick_nodes():

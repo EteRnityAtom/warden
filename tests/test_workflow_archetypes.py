@@ -29,11 +29,12 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
         assert pipeline["max_jobs"] == expected and pipeline["max_targets"] == 0
         capped = {node["id"] for node in _validated(archetype)["nodes"]
                   if "max_targets" in node}
-        # Archive, parameter and deep-crawl stages also ship capped: each
-        # launches one job per input, and the crawl now reads the probe's live
-        # endpoints rather than the single seed target.
+        # Archive, parameter and every per-host stage ship capped: each
+        # launches one job per input, and they now read the probe's live
+        # endpoints rather than a handful of seeds.
         assert capped <= {"permutations", "dns", "preparams", "params", "passive",
-                          "deepjs", "dirs"}, archetype["id"]
+                          "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
+                          "urlfinder", "ports"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -145,6 +146,13 @@ def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
                                         "transform": "url"}
     for identity in ("tls", "passive", "urlfinder", "crawl", "waf", "graphql", "dirs"):
         assert nodes[identity]["input"]["from"] == ["probe"], identity
+    # Each of these launches one job per input, so their written caps must
+    # survive into the shipped preset instead of being stripped.
+    assert {identity: nodes[identity]["max_targets"] for identity in
+            ("tls", "crawl", "waf", "graphql", "urlfinder", "ports",
+             "dirs", "deepjs")} == {
+                "tls": 50, "crawl": 100, "waf": 10, "graphql": 10,
+                "urlfinder": 100, "ports": 20, "dirs": 20, "deepjs": 1}
 
 
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
