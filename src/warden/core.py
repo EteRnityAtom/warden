@@ -41,7 +41,7 @@ from .findings import (TRIAGE_NOTE_REQUIRED, TRIAGE_STATES, canonical_finding_id
                        semantic_finding_identity)
 from .health import remediate
 from .health.supervisor import Supervisor
-from .health.taxonomy import REMEDIATIONS, classify, diagnose
+from .health.taxonomy import REMEDIATIONS, classify, diagnose, tolerated_crash
 from .store.model import SCHEMA, TOOL_COVERAGE_SCHEMA
 from .store.candidates import (BoundedSet, CandidateIndex, CandidateSelection,
                                CandidateStore, CandidateView, SurfaceSet)
@@ -2431,6 +2431,21 @@ class Controller:
                         "succeeded", job.reason, "", "")
                     break
                 tolerated = job.adapter.spec.nonzero_ok if hasattr(job.adapter, 'definition') else _tolerated_exits(job.tool)
+                # A tool that died in its own pre-flight tested nothing on this
+                # target, so its crash is an empty result rather than a stage
+                # failure.  Only a measured signature counts (arjun on a base
+                # URL that answers 4xx/5xx), and the event keeps it visible.
+                upstream = tolerated_crash(list(job.stderr), job.tool)
+                if upstream and job.returncode != 0:
+                    job.state, job.reason, job.cause, job.remediation = (
+                        "succeeded", "", "", "")
+                    self.event("tolerated_crash", job=job.id, tool=job.tool,
+                               code=job.returncode, note=upstream)
+                    self._learn(job, host, 1)
+                    for key in list(self.failures):
+                        if key[:2] == (job.tool, host):
+                            self.failures.pop(key)
+                    break
                 # A tolerated code still fails when the tool is rejecting its
                 # own argv (dalfox exits 2 for both outcomes).
                 if (job.returncode == 0 or job.returncode in tolerated and not _usage_error(job)

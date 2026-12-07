@@ -2,7 +2,7 @@
 
 import unittest
 
-from warden.health.taxonomy import classify, diagnose, statuses
+from warden.health.taxonomy import classify, diagnose, statuses, tolerated_crash
 
 # The tail measured from dalfox v2.13.0 behind a metered dead target in CI.
 CHROMEDP_PANIC = [
@@ -41,6 +41,35 @@ class ClassificationTests(unittest.TestCase):
     def test_diagnose_matches_classification(self):
         self.assertIn("WAF", diagnose(1, ["status 403 returned by edge"]))
         self.assertIn("authentication", diagnose(1, ["invalid token supplied"]))
+
+
+# The tail measured from arjun 2.2.7 against a target whose base URL answers
+# 4xx: its own stability probe crashes before it tests a parameter.
+ARJUN_PROBE_CRASH = [
+    "[*] Scanning 0/1: https://sst.test/",
+    "[*] Probing the target for stability",
+    "Traceback (most recent call last):",
+    "  File \"/usr/lib/python3/dist-packages/arjun/__main__.py\", line 135, in initialize",
+    "    print('%s Target returned HTTP %i, this may cause problems.' % (bad, request.status_code))",
+    "AttributeError: 'dict' object has no attribute 'status_code'",
+]
+
+
+class ToleratedCrashTests(unittest.TestCase):
+    def test_arjun_probe_crash_leaves_nothing_to_test(self):
+        note = tolerated_crash(ARJUN_PROBE_CRASH, "arjun")
+        self.assertIn("stability probe", note)
+        self.assertIn("nothing to discover", note)
+
+    def test_the_signature_does_not_travel_to_another_tool(self):
+        # Another tool printing these words is failing for its own reason and
+        # must still be reported as a failure.
+        self.assertEqual(tolerated_crash(ARJUN_PROBE_CRASH, "x8"), "")
+        self.assertEqual(tolerated_crash(ARJUN_PROBE_CRASH, None), "")
+
+    def test_a_different_arjun_failure_is_not_tolerated(self):
+        self.assertEqual(tolerated_crash(["[!] Wordlist not found"], "arjun"), "")
+        self.assertEqual(tolerated_crash([], "arjun"), "")
 
 
 class CrashNoteTests(unittest.TestCase):

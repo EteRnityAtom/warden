@@ -52,6 +52,16 @@ CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                 "answers did arrive and the crash was still inside dalfox"),),
 }
 
+# A crash that produces no work at all, measured on a real target: arjun 2.2.7
+# dies inside its own stability probe when the base URL answers an error, before
+# it tests a single parameter, so the job has discovered exactly nothing. That is
+# an empty result, not a stage failure: the tool never reached the target.
+TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "arjun": ((re.compile(r"'dict' object has no attribute 'status_code'", re.IGNORECASE),
+               "arjun crashed in its own stability probe on a base URL that answered "
+               "an error, before testing a parameter; there was nothing to discover"),),
+}
+
 REMEDIATIONS = {
     "missing": "Install or repair the executable, then run fix",
     "rate_limit": "Lower the rate and retry after backoff",
@@ -133,6 +143,19 @@ def signature(tail: str, tool: str | None) -> str:
     return ""
 
 
+def tolerated_crash(stderr, tool: str | None) -> str:
+    """The note for a crash that leaves nothing to test, or an empty string.
+
+    Only the measured signature counts, and only for the tool it was measured
+    on: the same words in another tool's output are that tool's own failure.
+    """
+    tail = tail_of(stderr)
+    for pattern, note in TOLERATED_CRASHES.get(tool or "", ()):
+        if pattern.search(tail):
+            return note
+    return ""
+
+
 def crash_note(tail: str, tool: str | None) -> str:
     """The known circumstance behind a crash, when the tool has one measured."""
     for pattern, note in CRASH_NOTES.get(tool or "", ()):
@@ -174,5 +197,5 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "classify", "crash_note",
-           "diagnose", "signature", "statuses", "tail_of"]
+__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "TOLERATED_CRASHES", "classify",
+           "crash_note", "diagnose", "signature", "statuses", "tail_of", "tolerated_crash"]
