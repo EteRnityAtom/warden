@@ -884,7 +884,8 @@ async def execute(controller, run, spec, *, resume=None):
                 transformed, limit, statuses=observed_statuses(controller, run))
             view['params_inputs'] = params_summary
             if (params_summary['static_asset'] or params_summary['escaped']
-                    or params_summary['redirect_only'] or params_summary['unanswered']):
+                    or params_summary['redirect_only'] or params_summary['unanswered']
+                    or params_summary['duplicate_route']):
                 controller.event("pipeline_params_inputs", run=run["id"], node=identity,
                                  **params_summary)
         else:

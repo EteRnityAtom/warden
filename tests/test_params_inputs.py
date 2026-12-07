@@ -59,6 +59,34 @@ def test_a_non_standard_port_is_still_judged_by_its_status():
     assert ordered == ["https://lab.test:8443/"]
 
 
+def test_one_slot_per_route_not_per_port():
+    # A live run spent three of one host's four slots on the same
+    # ``/api/surveys/`` route at 80, 8080 and 8443 and never reached the API
+    # routes behind it that carry parameters.
+    values = [
+        "https://lab.test/api/surveys/?token=abc",
+        "http://lab.test:8080/api/surveys/?token=abc",
+        "https://lab.test:8443/api/surveys/?token=abc",
+        "https://lab.test/api/v1/dev",
+        "https://lab.test/api/v1/rest",
+        "https://lab.test/api/v3/docs",
+    ]
+    ordered, summary = select(values)
+    assert ordered == ["https://lab.test/api/surveys/?token=abc",
+                       "https://lab.test/api/v1/dev",
+                       "https://lab.test/api/v1/rest",
+                       "https://lab.test/api/v3/docs"]
+    assert summary["duplicate_route"] == 2
+    assert summary["eligible"] == 4
+
+
+def test_the_same_path_with_a_different_query_is_a_different_route():
+    ordered, summary = select(["https://lab.test/search?q=a",
+                               "https://lab.test/search?q=b"])
+    assert len(ordered) == 2
+    assert summary["duplicate_route"] == 0
+
+
 def test_an_unknown_status_keeps_the_url():
     ordered, summary = select(["https://lab.test/x"], statuses={"https://other.test/": 500})
     assert ordered == ["https://lab.test/x"]

@@ -79,7 +79,7 @@ def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], di
 
     https_forms = {item for item in normalized if urlsplit(item).scheme == "https"}
     summary = {"input": len(normalized), "static_asset": 0, "escaped": 0,
-               "redirect_only": 0, "unanswered": 0,
+               "redirect_only": 0, "unanswered": 0, "duplicate_route": 0,
                "eligible": 0, "hosts": 0}
     known = statuses if isinstance(statuses, dict) else {}
     kept: list[str] = []
@@ -108,7 +108,23 @@ def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], di
         group.sort(key=lambda item: (0 if urlsplit(item).query else 1,
                                      -urlsplit(item).path.rstrip("/").count("/"),
                                      len(item)))
-    summary["eligible"] = len(kept)
+        # One slot per route.  The same path and query on another port is the
+        # same handler, and a live run that spent three slots on
+        # ``/api/surveys/`` at 80, 8080 and 8443 never reached the four
+        # ``/api/v1|v3`` routes of the same host that carry parameters.  The
+        # sort above keeps the standard-port https form, which is shortest.
+        routes: set[tuple[str, str]] = set()
+        unique: list[str] = []
+        for item in group:
+            parts = urlsplit(item)
+            route = (parts.path.rstrip("/"), parts.query)
+            if route in routes:
+                summary["duplicate_route"] += 1
+                continue
+            routes.add(route)
+            unique.append(item)
+        group[:] = unique
+    summary["eligible"] = sum(len(group) for group in groups.values())
     summary["hosts"] = len(groups)
 
     hosts = sorted(groups, key=lambda name: (-len(groups[name]), name))
