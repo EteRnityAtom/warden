@@ -42,7 +42,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_stdin_tools_declare_their_input_mode(self):
         stdin = registry.stdin_tools()
-        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "waybackurls"})
+        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "waybackurls", "waymore"})
 
     def test_spec_adapter_rejects_unknown_options(self):
         spec = ToolSpec("demo", "demo", lambda t, o, r: ["demo"], lambda line: None)
