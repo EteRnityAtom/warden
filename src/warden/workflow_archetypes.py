@@ -220,7 +220,24 @@ def _deep_recon_nodes():
               output="endpoint", max_targets=200, options={"unique": "endpoint"}),
         # Filtered and spread across hosts in warden.params_inputs: the old
         # 50-target budget went to the apex's assets and redirects only.
-        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+        # The status pre-probe runs first. Endpoints arrive from archives and
+        # crawls, where no HTTP probe ever stamped a status, and arjun aborts
+        # with an upstream traceback on a base URL that answers 4xx/5xx. It is
+        # capped above the params cap so the 4xx filter can still fill the
+        # stage after dropping what would only have crashed.
+        _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=400,
+              options={"haddix_preset": True, "rank_params": True,
+                       "timeout": 900, "stall_timeout": 300}),
+        # The stage ranks the whole endpoint pool, not just what was probed:
+        # re-ranking the probe's own rewritten output shifted the 300 slots
+        # towards generated static chunks and away from application routes
+        # (measured: 83 static paths and 14 query routes, 7 parameters, against
+        # 54/19 and 18 before).  Both sources feed the same ranking, so the
+        # probed 400 still cover the first 300 slots and every one of them
+        # arrives with a status this run observed.
+        _node("params", "arjun",
+              _from("preparams", "endpoints", kind="endpoint", transform="url"),
               output="endpoint", max_targets=300),
         _node("triage", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
@@ -229,9 +246,10 @@ def _deep_recon_nodes():
               options={"unique": "param", "params_only": True}),
     ]
     # Archive and parameter stages keep their caps too: both launch one job
-    # per input and were spending the run on the seed's own URLs.
+    # per input and were spending the run on the seed's own URLs. The status
+    # pre-probe in front of params keeps its cap for the same reason.
     return _unbounded(nodes + _handoff_nodes(),
-                      keep={"permutations", "dns", "passive", "params"})
+                      keep={"permutations", "dns", "passive", "preparams", "params"})
 
 
 def _quick_nodes():
@@ -245,7 +263,12 @@ def _quick_nodes():
               output="endpoint", max_targets=30),
         _node("endpoints", "url-triage", _from("gau", "katana", "deepjs", "tech", kind="endpoint"),
               output="endpoint", max_targets=100, options={"unique": "endpoint"}),
-        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+        # arjun aborts on a base URL that answers 4xx/5xx and crawled URLs
+        # carry no status, so a bounded probe stamps every input first.
+        _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=40,
+              options={"rank_params": True, "timeout": 900, "stall_timeout": 300}),
+        _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20),
         _node("triage", "url-triage",
               _from("gau", "katana", "deepjs", "tech", "params", kind="endpoint"),
@@ -297,7 +320,12 @@ def _app_deep_nodes():
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs",
                     "scripts", "jslinks", "dirs", kind="endpoint"),
               output="endpoint", max_targets=200, options={"unique": "endpoint"}),
-        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+        # arjun aborts on a base URL that answers 4xx/5xx and crawled URLs
+        # carry no status, so a bounded probe stamps every input first.
+        _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=40,
+              options={"rank_params": True, "timeout": 900, "stall_timeout": 300}),
+        _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20),
         _node("triage", "url-triage",
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs", "scripts",
@@ -356,7 +384,8 @@ _ARCHETYPES = (
                 "ports", "probe", "tls", "tech", "waf", "graphql")},
             {"id": "urls", "name": "Archive, crawl, JavaScript and secrets", "nodes": (
                 "passive", "urlfinder", "crawl", "deepjs", "scripts", "jslinks", "secrets")},
-            {"id": "content", "name": "Directory and parameter discovery", "nodes": ("dirs", "endpoints", "params")},
+            {"id": "content", "name": "Directory and parameter discovery", "nodes": (
+                "dirs", "endpoints", "preparams", "params")},
             {"id": "triage", "name": "Normalise, deduplicate and classify", "nodes": ("triage",)},
             {"id": "review", "name": "Manual review queues", "nodes": (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
@@ -408,7 +437,7 @@ _ARCHETYPES = (
             {"id": "routes", "name": "Crawl, JavaScript and secrets", "nodes": (
                 "crawl", "deepjs", "scripts", "jslinks", "secrets")},
             {"id": "content", "name": "Content and parameter discovery", "nodes": (
-                "dirs", "endpoints", "params")},
+                "dirs", "endpoints", "preparams", "params")},
             {"id": "triage", "name": "Normalise and classify", "nodes": ("triage",)},
             {"id": "review", "name": "Manual application-review queues", "nodes": (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
@@ -453,7 +482,7 @@ _ARCHETYPES = (
         "phases": (
             {"id": "urls", "name": "Archive and crawl", "nodes": ("gau", "katana", "deepjs", "tech")},
             {"id": "sort", "name": "Sort endpoints and parameters", "nodes": (
-                "endpoints", "params", "triage", "bucket-idor", "bucket-traversal",
+                "endpoints", "preparams", "params", "triage", "bucket-idor", "bucket-traversal",
                 "bucket-xxe", "bucket-nosql", "bucket-ssrf", "bucket-redirect", "bucket-generic")},
             {"id": "inject", "name": "Bucket-matched injection checks", "nodes": (
                 "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",

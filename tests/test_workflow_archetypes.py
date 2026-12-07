@@ -31,7 +31,7 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
                   if "max_targets" in node}
         # Archive and parameter stages also ship capped: both launch one job
         # per input and were spending the run on the seed's own URLs.
-        assert capped <= {"permutations", "dns", "params", "passive"}, archetype["id"]
+        assert capped <= {"permutations", "dns", "preparams", "params", "passive"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -115,6 +115,20 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert probe["options"]["body_hash"] is True
     tls = next(node for node in checked["nodes"] if node["id"] == "tls")
     assert tls["output"] == "asset"
+    # arjun aborts on a base URL that answers 4xx/5xx, and archive/crawl URLs
+    # carry no status, so a bounded HTTP probe stamps one for every input the
+    # params stage can draw: it ranks like the params stage and is capped wider
+    # so dropping the 4xx answers still fills the 300-target stage.
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    preparams = nodes["preparams"]
+    assert preparams["tool"] == "httpx"
+    assert preparams["input"] == {"from": ["endpoints"], "kind": "endpoint",
+                                  "transform": "url"}
+    assert preparams["max_targets"] == 400
+    assert preparams["options"]["rank_params"] is True
+    assert nodes["params"]["input"] == {"from": ["preparams", "endpoints"],
+                                        "kind": "endpoint", "transform": "url"}
+    assert nodes["params"]["max_targets"] == 300
 
 
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
@@ -133,6 +147,10 @@ def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queue
         assert node["options"]["params_only"] is True
     assert any(node["tool"] == "secretfinder" and node["output"] == "finding_candidate"
                for node in checked["nodes"])
+    # Every params stage reads a probed input, never a raw crawl result.
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["params"]["input"]["from"] == ["preparams"]
+    assert nodes["preparams"]["tool"] == "httpx"
     phase_ids = {node_id for phase in archetype["phases"] for node_id in phase["nodes"]}
     assert phase_ids == {node["id"] for node in checked["nodes"]}
 
@@ -154,6 +172,8 @@ def test_quick_archetype_is_a_small_url_and_injection_chain():
     assert "asnmap" not in tools
     assert {"gau", "katana", "deep-crawler", "arjun", "url-triage", "sqlmap",
             "dalfox", "sstimap", "commix"} <= set(tools)
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["params"]["input"]["from"] == ["preparams"]
 
 
 def test_continuous_archetype_is_recon_only_and_has_a_scheduleable_shape():

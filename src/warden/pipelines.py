@@ -87,7 +87,7 @@ class BudgetReached(Exception):
 BATCH_STDIN_TOOLS = {"dnsx": 100, "subjs": 10}
 # Options that configure a stage rather than one job. They are removed before
 # an adapter validates a launch, so they never reach prepare() or submit().
-STAGE_ONLY_OPTIONS = frozenset({"batch_size"})
+STAGE_ONLY_OPTIONS = frozenset({"batch_size", "rank_params"})
 
 
 def stage_batch_size(tool: str, options: dict) -> int | None:
@@ -338,6 +338,8 @@ def validate(controller, specification: dict, *, check_tools=True,
         if not isinstance(node.get("options", {}), dict):
             raise Rejected("node options must be an object")
         node.setdefault("options", {})
+        if type(node["options"].get("rank_params", False)) is not bool:
+            raise Rejected("rank_params must be a boolean")
         if not virtual:
             # Stage-level knobs are accepted only where they mean something,
             # and are stripped in launch_options() before any adapter sees them.
@@ -870,17 +872,19 @@ async def execute(controller, run, spec, *, resume=None):
                                     extension=options.get('extension'),
                                     exclude_static=options.get('exclude_static', False))
             ordered = triage_summary['urls']
-        elif tool in PARAMS_INPUT_TOOLS:
+        elif tool in PARAMS_INPUT_TOOLS or node.get('options', {}).get('rank_params'):
             # Filter static/redirect-only inputs and interleave the rest across
             # hosts; the truncation below still records "kept N of M".
+            # A status pre-probe sets rank_params so it spends its own cap on
+            # the same URLs the params stage would draw, and arjun then reads
+            # its output with a real status code behind every input.
             from .params_inputs import select as select_params_inputs
 
             ordered, params_summary = select_params_inputs(
                 transformed, limit, statuses=observed_statuses(controller, run))
             view['params_inputs'] = params_summary
             if (params_summary['static_asset'] or params_summary['escaped']
-                    or params_summary['redirect_only'] or params_summary['unanswered']
-                    or params_summary['unprobed_port']):
+                    or params_summary['redirect_only'] or params_summary['unanswered']):
                 controller.event("pipeline_params_inputs", run=run["id"], node=identity,
                                  **params_summary)
         else:
