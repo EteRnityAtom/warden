@@ -131,6 +131,20 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert nodes["params"]["max_targets"] == 300
 
 
+def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
+    checked = _validated(list_archetypes()[0])
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["probe"]["options"]["match_codes"] == "200-500"
+    # The port scan and the deep crawl sit behind the probe gate: an
+    # unresolvable host now costs one probe and launches nothing else.
+    assert nodes["ports"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                       "transform": "host"}
+    assert nodes["deepjs"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                        "transform": "url"}
+    for identity in ("tls", "passive", "urlfinder", "crawl", "waf", "graphql", "dirs"):
+        assert nodes[identity]["input"]["from"] == ["probe"], identity
+
+
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
     archetype = list_archetypes()[1]
     checked = _validated(archetype)

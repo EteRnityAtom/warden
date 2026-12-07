@@ -73,6 +73,12 @@ _HANDOFFS = (
 _VALIDATION_LIMITS = {"commix": {"timeout": 600, "stall_timeout": 300}}
 
 
+# The HTTP probe is the pipeline's alive gate: only a host that answers with
+# a 200-500 status leaves it. The bound is written as a range; the httpx
+# adapter spells it out, because that binary rejects a range in -mc.
+ALIVE_STATUS_CODES = "200-500"
+
+
 def _handoff_nodes(source="triage"):
     nodes = []
     for bucket, tool, cap in _HANDOFFS:
@@ -151,21 +157,35 @@ def _deep_recon_nodes():
         # whole candidate buffer and made the dns stage take hours. The tool's
         # own -limit bounds each seed's output, so the stage cannot outgrow the
         # dns budget (10 seeds x 100 permutations) before DNS sees it.
+        # amass does not gate DNS. It spent 325 s on the reviewed target and
+        # returned no host subfinder had not already found: 100 assets, one
+        # unique value, and that value was the apex. DNS therefore starts from
+        # subfinder, assetfinder and the permutations instead of idling until
+        # amass finishes; the amass stage still runs as an observation and its
+        # assets stay in the candidate store.
         _node("permutations", "alterx",
-              _from("subdomains", "amass", "assetfinder", kind="asset", transform="host"),
+              _from("subdomains", "assetfinder", kind="asset", transform="host"),
               output="asset", max_targets=10, on_upstream_failure="skip",
               options={"result_limit": 100}),
         # One DNS job per name: ~1000 lookups finish inside a normal run at
         # the daemon's observed job rate, while an uncapped stage queued 74k.
         _node("dns", "dnsx",
-              _from("subdomains", "amass", "assetfinder", "permutations", kind="asset"),
+              _from("subdomains", "assetfinder", "permutations", kind="asset"),
               output="asset", max_targets=1000),
-        _node("ports", "naabu", _from("dns", kind="asset"), output="service",
+        # The port scan runs behind the alive gate, not on every resolved name:
+        # on the reviewed run it spent 98 s on 117 names, most of which never
+        # answered HTTP. It now sees only the hosts the probe kept.
+        _node("ports", "naabu", _from("probe", kind="endpoint", transform="host"),
+              output="service",
               options={"ports": "80,443,8000-8100", "scan_type": "connect"},
               max_targets=20),
+        # Alive gate: only hosts that answer with a 200-500 status leave this
+        # stage. Everything below reads it, so an unresolvable or
+        # non-responding host costs one probe and never launches another tool.
         _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
               max_targets=100,
               options={"haddix_preset": True, "body_hash": True,
+                       "match_codes": ALIVE_STATUS_CODES,
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=50),
@@ -185,7 +205,19 @@ def _deep_recon_nodes():
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+        # No rate override: the crawler keeps Warden's 1 req/s adapter default.
+        # That flag does not bound the stage. With a 300-URL cap and a
+        # 1-minute runtime bound, rate=1/concurrency=5 finished in 72 s and
+        # rate=15/concurrency=5 in 70 s, both emitting the same 300 records:
+        # the time goes on emitting what passive discovery already found, not
+        # on request pacing. Higher concurrency is worse, not faster: at
+        # rate=15 with 20 threads the crawler ignored its 3-minute runtime
+        # bound, burned CPU for over half an hour and wrote no artifact.
+        # The deep crawl starts from a probed URL rather than the bare target,
+        # so it cannot spend its runtime crawling a host that answered nothing.
+        _node("deepjs", "deep-crawler",
+              _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=1,
               options={"max_urls": 2000, "max_runtime": 10}),
         # JavaScript and secret extraction run on whatever the earlier stages
         # managed to produce: three stalled katana jobs out of 190 made crawl
@@ -210,9 +242,13 @@ def _deep_recon_nodes():
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=10, on_upstream_failure="skip",
               options={"timeout": 600, "stall_timeout": 300}),
+        # 4.9x on a measured job: the 419-entry @quick-hits list took 454 s at
+        # the adapter's 1 req/s default and 92 s at rate 5 with four threads,
+        # same target and the same one hit. The daemon's per-host cap still
+        # bounds every job, so the stage stays inside the reviewed limit.
         _node("dirs", "dirsearch", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "threads": 2,
+              options={"wordlist": "@quick-hits", "threads": 4, "rate": 5,
                        "timeout": 900, "stall_timeout": 300}),
         _node("endpoints", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
@@ -297,7 +333,19 @@ def _app_deep_nodes():
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+        # No rate override: the crawler keeps Warden's 1 req/s adapter default.
+        # That flag does not bound the stage. With a 300-URL cap and a
+        # 1-minute runtime bound, rate=1/concurrency=5 finished in 72 s and
+        # rate=15/concurrency=5 in 70 s, both emitting the same 300 records:
+        # the time goes on emitting what passive discovery already found, not
+        # on request pacing. Higher concurrency is worse, not faster: at
+        # rate=15 with 20 threads the crawler ignored its 3-minute runtime
+        # bound, burned CPU for over half an hour and wrote no artifact.
+        # The deep crawl starts from a probed URL rather than the bare target,
+        # so it cannot spend its runtime crawling a host that answered nothing.
+        _node("deepjs", "deep-crawler",
+              _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=1,
               options={"max_urls": 2000, "max_runtime": 10}),
         # JavaScript and secret extraction run on whatever the earlier stages
         # managed to produce: three stalled katana jobs out of 190 made crawl
@@ -411,6 +459,9 @@ _ARCHETYPES = (
             ("Archive, crawl, JavaScript, technology, WAF and GraphQL stages are separate so an "
              "operator can remove any source that is not authorized or not installed before preview."),
             "dirsearch uses the bundled @quick-hits wordlist; replace it with @common in the builder if desired.",
+            ("Only endpoints that answer with a 200-500 status are used after the HTTP probe: "
+             "the port scan, archives, crawl, JavaScript, content and parameter stages never "
+             "launch against a host that answered nothing."),
             "Every finding remains a candidate until manual verification.",
         ),
         # 0 means unlimited: no total job budget and no stage target truncation.

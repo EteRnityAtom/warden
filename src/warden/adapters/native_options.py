@@ -463,6 +463,16 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
             extra.extend('-' + record for record in value.split(','))
             continue
         _remove(command, rule.flag)
+        if tool == 'httpx' and rule.grammar == 'status' and '-' in str(value):
+            # httpx's -mc/-fc parse integers only: a range such as 200-500 is a
+            # fatal error ("strconv.Atoi: invalid syntax"), while Warden's status
+            # grammar accepts ranges. Spell the range out for this tool.
+            codes = [str(code) for item in str(value).split(',')
+                     for code in range(int(item.split('-')[0]), int(item.split('-')[-1]) + 1)]
+            if len(codes) > 500:
+                from warden.core import Rejected
+                raise Rejected('Select at most 500 HTTP status codes for httpx')
+            value = ','.join(codes)
         if rule.style == 'repeat':
             values = value.split(',')
             if rule.grammar == 'status':
