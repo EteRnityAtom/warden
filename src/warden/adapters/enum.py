@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shutil
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .spec import (
@@ -91,8 +93,46 @@ def wfuzz_line(line: str):
     return ParsedLine(value)
 
 
+_ARJUN_LAUNCH: list[str] | None = None
+
+
+def launch_prefix(binary: str | None, wrapper) -> list[str]:
+    """The command prefix for arjun: itself, or its interpreter and the wrapper.
+
+    arjun's own stability probe crashes on a target that answers an error, so it
+    runs through a wrapper that keeps its output and exit code.  The wrapper must
+    run under the interpreter from arjun's shebang: that is where its package is
+    installed, and the daemon's virtualenv cannot import it.
+    """
+    if not binary or not Path(wrapper).is_file():
+        return ["arjun"]
+    try:
+        with open(binary, "rb") as handle:
+            shebang = handle.readline().decode("utf-8", "replace").strip()
+    except OSError:
+        return ["arjun"]
+    if not shebang.startswith("#!"):
+        return ["arjun"]
+    parts = shebang[2:].split()
+    if not parts or not Path(parts[0]).name.startswith("python"):
+        return ["arjun"]
+    # ``-I`` keeps the wrapper's own directory off sys.path: it lives beside a
+    # module called ``enum``, which would otherwise shadow the stdlib one while
+    # Python imports ``re``.  It also leaves arjun's system dist-packages intact.
+    return [parts[0], "-I", str(wrapper)]
+
+
+def arjun_launch() -> list[str]:
+    """The arjun command prefix, decided once from the installed binary."""
+    global _ARJUN_LAUNCH
+    if _ARJUN_LAUNCH is None:
+        _ARJUN_LAUNCH = launch_prefix(shutil.which("arjun"),
+                                      Path(__file__).with_name("arjun_compat.py"))
+    return _ARJUN_LAUNCH
+
+
 def arjun_command(target: str, options: dict, cap: int) -> list[str]:
-    command = ["arjun", "-u", http_url(target, "arjun"), "-t", str(threads(options, default=1)),
+    command = [*arjun_launch(), "-u", http_url(target, "arjun"), "-t", str(threads(options, default=1)),
                "--disable-redirects", "--rate-limit", str(rate(options, cap))]
     if options.get("wordlist"):
         command.extend(["-w", wordlist(options, "arjun")])
