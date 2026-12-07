@@ -1,4 +1,4 @@
-from warden.params_inputs import is_eligible, select
+from warden.params_inputs import is_eligible, ranks_as_route, select
 from warden.pipelines import observed_statuses
 
 
@@ -85,6 +85,29 @@ def test_the_same_path_with_a_different_query_is_a_different_route():
                                "https://lab.test/search?q=b"])
     assert len(ordered) == 2
     assert summary["duplicate_route"] == 0
+
+
+def test_a_cache_buster_does_not_outrank_a_real_route():
+    # A live run gave one host's slot to a PostHog beacon
+    # ``/api/surveys/?_=...&token=phc_...`` ahead of ``/api/v1/dev``, which is
+    # where the parameter was actually found.
+    values = [
+        "https://lab.test/api/surveys/?_=1782400141594&token=phc_abc&ver=1.393.5",
+        "https://lab.test/flags/?_=1782400141130&compression=base64&v=2",
+        "https://lab.test/api/v1/dev",
+        "https://lab.test/api/v1/rest",
+    ]
+    ordered, _summary = select(values)
+    assert ordered.index("https://lab.test/api/v1/dev") < ordered.index(
+        "https://lab.test/api/surveys/?_=1782400141594&token=phc_abc&ver=1.393.5")
+    # A query that names a real parameter still ranks first, as it did before.
+    ordered, _summary = select(["https://lab.test/pricing?plan=pro",
+                                "https://lab.test/api/v1/dev"])
+    assert ordered[0] == "https://lab.test/pricing?plan=pro"
+    # A campaign id is not evidence of a parameter either.
+    assert ranks_as_route("utm_source=newsletter&id=7") is False
+    assert ranks_as_route("plan=pro") is True
+    assert ranks_as_route("") is False
 
 
 def test_an_unknown_status_keeps_the_url():

@@ -14,7 +14,7 @@ the seed.
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from .triage import EXTENSION_TO_FAMILY, extension_of, normalize
 
@@ -26,6 +26,18 @@ STATIC_FAMILIES = frozenset({"image", "font", "style", "media", "archive",
 # Static members of the ``script`` family, which also holds dynamic endpoints.
 STATIC_SCRIPT_SUFFIXES = frozenset({"js", "mjs", "cjs", "jsx", "ts", "tsx",
                                     "map", "java", "coffee"})
+# Query keys that defeat a cache or tag a campaign instead of naming an
+# application parameter.  A URL carrying one is still tested, but it no longer
+# outranks a real route: ``/api/surveys/?_=1782400141594&token=phc_...``, a
+# PostHog beacon, took one of ``k.coderabbit.ai``'s four slots from
+# ``/api/v1/dev``, which is where a parameter was actually found.
+CACHE_OR_TRACKING_KEYS = frozenset({
+    "_", "v", "ver", "version", "ts", "timestamp", "cb", "cache", "cachebust",
+    "dpl", "nocache", "ref", "referrer", "fbclid", "gclid", "msclkid",
+    "mc_cid", "mc_eid", "utm_source", "utm_medium", "utm_campaign", "utm_term",
+    "utm_content", "utm_id",
+})
+
 # Suffixes that never carry a parameter and are not in a catalog family.
 STATIC_SUFFIXES = frozenset({"webmanifest", "appcache", "manifest", "vtt",
                              "rss", "atom"})
@@ -47,6 +59,17 @@ def is_eligible(url: str) -> bool:
     if suffix in STATIC_SUFFIXES or suffix in STATIC_SCRIPT_SUFFIXES:
         return False
     return EXTENSION_TO_FAMILY.get(suffix) not in STATIC_FAMILIES
+
+
+def ranks_as_route(query: str) -> bool:
+    """True when the query is evidence the route answers per parameter.
+
+    A cache-buster or campaign id is added by the client or the campaign, not
+    read by the application, so a URL carrying one ranks with the plain routes
+    instead of ahead of them.  It stays eligible either way.
+    """
+    keys = {key.lower() for key, _value in parse_qsl(query, keep_blank_values=True)}
+    return bool(keys) and not keys & CACHE_OR_TRACKING_KEYS
 
 
 def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], dict]:
@@ -102,10 +125,11 @@ def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], di
     for group in groups.values():
         # A URL that already carries a query is a route the application answers
         # per parameter: a live arjun run found ``signing, automation`` on
-        # ``/pricing?plan=pro`` and nothing on the SPA roots.  Deeper paths come
-        # next (application routes, not the marketing root); a short CDN path
-        # still ranks behind both.
-        group.sort(key=lambda item: (0 if urlsplit(item).query else 1,
+        # ``/pricing?plan=pro`` and nothing on the SPA roots.  A cache-buster or
+        # campaign id is not that evidence, so it ranks with the plain routes.
+        # Deeper paths come next (application routes, not the marketing root); a
+        # short CDN path still ranks behind both.
+        group.sort(key=lambda item: (0 if ranks_as_route(urlsplit(item).query) else 1,
                                      -urlsplit(item).path.rstrip("/").count("/"),
                                      len(item)))
         # One slot per route.  The same path and query on another port is the
@@ -153,5 +177,5 @@ def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], di
     return ordered, summary
 
 
-__all__ = ["STATIC_FAMILIES", "STATIC_SCRIPT_SUFFIXES", "STATIC_SUFFIXES",
-           "is_eligible", "select"]
+__all__ = ["CACHE_OR_TRACKING_KEYS", "STATIC_FAMILIES", "STATIC_SCRIPT_SUFFIXES",
+           "STATIC_SUFFIXES", "is_eligible", "ranks_as_route", "select"]
