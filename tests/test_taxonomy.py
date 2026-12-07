@@ -67,6 +67,26 @@ class ToleratedCrashTests(unittest.TestCase):
         self.assertEqual(tolerated_crash(ARJUN_PROBE_CRASH, "x8"), "")
         self.assertEqual(tolerated_crash(ARJUN_PROBE_CRASH, None), "")
 
+    def test_a_traceback_that_only_quotes_the_probe_line_still_fails(self):
+        # The same words in another frame are an arjun failure somewhere else,
+        # so the job must still be reported as failed.
+        elsewhere = [
+            "Traceback (most recent call last):",
+            '  File "/usr/lib/python3/dist-packages/arjun/core/anomaly.py", line 42, in scan',
+            "    bad = '%s Target returned HTTP %i' % (url, request.status_code)",
+            "AttributeError: 'dict' object has no attribute 'status_code'",
+        ]
+        self.assertEqual(tolerated_crash(elsewhere, "arjun"), "")
+
+    def test_the_probe_frames_must_come_in_order(self):
+        reordered = [
+            "AttributeError: 'dict' object has no attribute 'status_code'",
+            "Target returned HTTP 403",
+            '  File ".../arjun/__main__.py", line 135, in initialize',
+            "",
+        ]
+        self.assertEqual(tolerated_crash(reordered, "arjun"), "")
+
     def test_a_different_arjun_failure_is_not_tolerated(self):
         self.assertEqual(tolerated_crash(["[!] Wordlist not found"], "arjun"), "")
         self.assertEqual(tolerated_crash([], "arjun"), "")

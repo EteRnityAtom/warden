@@ -56,10 +56,18 @@ CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
 # dies inside its own stability probe when the base URL answers an error, before
 # it tests a single parameter, so the job has discovered exactly nothing. That is
 # an empty result, not a stage failure: the tool never reached the target.
+# The whole probe frame chain is required, in order: the ``initialize`` frame,
+# then the print of the bad status, then the AttributeError it dies on. A crash
+# that merely quotes one of those lines, or fails somewhere else in arjun, does
+# not match and stays a failure.
 TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
-    "arjun": ((re.compile(r"'dict' object has no attribute 'status_code'", re.IGNORECASE),
-               "arjun crashed in its own stability probe on a base URL that answered "
-               "an error, before testing a parameter; there was nothing to discover"),),
+    "arjun": ((re.compile(
+        r"in initialize\s*\n"
+        r"(?=[\s\S]*target returned http[\s\S]*"
+        r"'dict' object has no attribute 'status_code')",
+        re.IGNORECASE), "arjun crashed in its own stability probe on a base URL "
+        "that answered an error, before testing a parameter; there was nothing "
+        "to discover"),),
 }
 
 REMEDIATIONS = {
