@@ -29,9 +29,11 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
         assert pipeline["max_jobs"] == expected and pipeline["max_targets"] == 0
         capped = {node["id"] for node in _validated(archetype)["nodes"]
                   if "max_targets" in node}
-        # Archive and parameter stages also ship capped: both launch one job
-        # per input and were spending the run on the seed's own URLs.
-        assert capped <= {"permutations", "dns", "preparams", "params", "passive"}, archetype["id"]
+        # Archive, parameter and deep-crawl stages also ship capped: each
+        # launches one job per input, and the crawl now reads the probe's live
+        # endpoints rather than the single seed target.
+        assert capped <= {"permutations", "dns", "preparams", "params", "passive",
+                          "deepjs"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():

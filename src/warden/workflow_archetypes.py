@@ -283,9 +283,13 @@ def _deep_recon_nodes():
     ]
     # Archive and parameter stages keep their caps too: both launch one job
     # per input and were spending the run on the seed's own URLs. The status
-    # pre-probe in front of params keeps its cap for the same reason.
+    # pre-probe in front of params keeps its cap for the same reason. So does
+    # the deep crawl: it now reads the probe's live endpoints instead of the
+    # bare target, and an uncapped stage would run one 10-minute crawl per
+    # live host.
     return _unbounded(nodes + _handoff_nodes(),
-                      keep={"permutations", "dns", "passive", "preparams", "params"})
+                      keep={"permutations", "dns", "passive", "preparams", "params",
+                            "deepjs"})
 
 
 def _quick_nodes():
