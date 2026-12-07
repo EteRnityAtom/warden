@@ -287,9 +287,12 @@ def _deep_recon_nodes():
     # the deep crawl: it now reads the probe's live endpoints instead of the
     # bare target, and an uncapped stage would run one 10-minute crawl per
     # live host.
+    # The content stage keeps its cap for the same reason: read from the
+    # probe's live endpoints it would otherwise launch one dirsearch job per
+    # live host (210 measured) at five requests a second each.
     return _unbounded(nodes + _handoff_nodes(),
                       keep={"permutations", "dns", "passive", "preparams", "params",
-                            "deepjs"})
+                            "deepjs", "dirs"})
 
 
 def _quick_nodes():
@@ -321,8 +324,12 @@ def _quick_nodes():
 def _app_deep_nodes():
     """One application, not a whole apex: map the app, then validate it."""
     nodes = [
+        # Same alive gate as the apex workflow: an application that answers
+        # outside 200-500 gets no technology, crawl, JavaScript, content or
+        # parameter stage at all.
         _node("probe", "httpx", output="endpoint", max_targets=5,
               options={"haddix_preset": True, "body_hash": True,
+                       "match_codes": ALIVE_STATUS_CODES,
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=5, on_upstream_failure="skip"),

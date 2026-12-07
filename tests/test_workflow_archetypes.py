@@ -33,7 +33,7 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
         # launches one job per input, and the crawl now reads the probe's live
         # endpoints rather than the single seed target.
         assert capped <= {"permutations", "dns", "preparams", "params", "passive",
-                          "deepjs"}, archetype["id"]
+                          "deepjs", "dirs"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -166,6 +166,8 @@ def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queue
     # Every params stage reads a probed input, never a raw crawl result.
     nodes = {node["id"]: node for node in checked["nodes"]}
     assert nodes["params"]["input"]["from"] == ["preparams"]
+    # The application workflow applies the same 200-500 alive gate.
+    assert nodes["probe"]["options"]["match_codes"] == "200-500"
     assert nodes["preparams"]["tool"] == "httpx"
     phase_ids = {node_id for phase in archetype["phases"] for node_id in phase["nodes"]}
     assert phase_ids == {node["id"] for node in checked["nodes"]}
