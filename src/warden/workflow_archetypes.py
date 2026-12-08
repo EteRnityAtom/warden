@@ -437,7 +437,12 @@ def _continuous_nodes():
     # template does: each launches one job per live endpoint, so a scheduled
     # tick would otherwise fan out one archive query, one 1500-URL crawl, one
     # technology scan and one deep crawl per live host, every interval.
-    return _unbounded(nodes, keep={"passive", "crawl", "tech", "deepjs"})
+    # Triage keeps its cap too: it ranks every endpoint the stages above emit,
+    # and on a reviewed tick the uncapped stage read 15,140 inputs while the
+    # bucket filter then kept only its own first 50. Bounding the ranking at 100
+    # keeps the same review value for a fraction of the input.
+    return _unbounded(nodes, keep={"passive", "crawl", "tech", "deepjs",
+                                   "triage", "bucket-idor"})
 
 
 _ARCHETYPES = (
