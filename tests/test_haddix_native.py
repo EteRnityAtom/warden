@@ -71,25 +71,36 @@ def test_alive_gate_probe_drops_the_per_ip_dialing_but_keeps_the_ports():
 
 def test_wide_preset_and_gate_probe_are_mutually_exclusive():
     # gate_probe is the wide preset minus -pa, so both together would silently
-    # drop the flag haddix_preset documents; the builder refuses instead.
-    with pytest.raises(Rejected, match="mutually exclusive"):
-        command_for('httpx', 'https://lab.test',
-                    {'haddix_preset': True, 'gate_probe': True}, 5)
+    # drop the flag haddix_preset documents; the builder refuses instead, with
+    # the message the shared predicate owns.
+    from warden.adapters.options import probe_preset_conflict
+
+    options = {'haddix_preset': True, 'gate_probe': True}
+    message = probe_preset_conflict(options)
+    assert message and "mutually exclusive" in message
+    assert probe_preset_conflict({'gate_probe': True}) is None
+    with pytest.raises(Rejected) as refused:
+        command_for('httpx', 'https://lab.test', options, 5)
+    assert str(refused.value) == message
 
 
 def test_pipeline_submit_rejects_conflicting_probe_presets():
     # The builder refuses the pair, but a submitted pipeline used to find out
     # only when its stage launched the first job; it must fail at submit.
+    from warden.adapters.options import probe_preset_conflict
     from warden.pipelines import validate
 
+    message = probe_preset_conflict({"haddix_preset": True, "gate_probe": True})
     controller = Controller(Scope(["lab.test"]), True, native_mode=True)
     try:
         spec = {"version": 1, "target": "https://lab.test/", "nodes": [
             {"id": "probe", "tool": "httpx", "input": "target",
              "output": "endpoint",
              "options": {"haddix_preset": True, "gate_probe": True}}]}
-        with pytest.raises(Rejected, match="mutually exclusive"):
+        with pytest.raises(Rejected) as refused:
             validate(controller, spec, check_tools=False)
+        # Same predicate, so submit-time and build-time refusals cannot drift.
+        assert message in str(refused.value)
         for options in ({"haddix_preset": True}, {"gate_probe": True}):
             spec["nodes"][0]["options"] = dict(options)
             checked = validate(controller, spec, check_tools=False)

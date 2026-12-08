@@ -35,6 +35,20 @@ class OptionMeta:
 # accept these names, so a shared runtime setting never depends on the tool kind.
 COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'meter_http', 'exact_args'})
 
+
+def probe_preset_conflict(options: dict) -> str | None:
+    """The refusal for one httpx command's preset options, or None.
+
+    gate_probe is the wide preset without -pa, so asking for both is
+    contradictory: one option promises the all-IP dialing the other removes.
+    Both pipeline validation and the reviewed argv builder read this one
+    predicate, so a submitted spec and a built command cannot disagree about
+    which combinations are legal.
+    """
+    if options.get("haddix_preset") and options.get("gate_probe"):
+        return "httpx options haddix_preset and gate_probe are mutually exclusive"
+    return None
+
 OPTION_META = {
     'exact_args': OptionMeta('str', 'Exact native arguments (optional; use {target})',
         help='Complete native argument list. Overrides generated argv; include input/output flags yourself. No shell evaluation.'),

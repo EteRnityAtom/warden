@@ -301,10 +301,13 @@ def _deep_recon_nodes():
     # endpoint. The written caps bound that fan-out instead: TLS 50, crawl
     # 100, WAF 10, GraphQL 10, urlfinder 100, port scan 20, dirsearch 20 and
     # the deep crawl 1.
+    # Triage keeps its cap the way the continuous monitor's does: it ranks every
+    # endpoint the stages above emit (14,324 inputs on a reviewed run), and the
+    # 50-target bucket filters behind it can only use the first 200 slots.
     return _unbounded(nodes + _handoff_nodes(),
                       keep={"permutations", "dns", "passive", "preparams", "params",
                             "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
-                            "urlfinder", "ports"})
+                            "urlfinder", "ports", "triage"})
 
 
 def _quick_nodes():

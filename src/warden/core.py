@@ -935,14 +935,15 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # Technology detection is part of the default probe so every subdomain
         # carries a stack without requiring a second tool invocation. Operators
         # can still disable it with the structured tech_detect=false control.
+        from .adapters.options import probe_preset_conflict
+
         wide = bool(opts.get("haddix_preset"))
         gate = bool(opts.get("gate_probe"))
-        if wide and gate:
-            # gate_probe is the wide preset without -pa, so asking for both is
-            # contradictory: one option promises the all-IP dialing the other
-            # removes. Refuse instead of silently dropping the flag one of
-            # them documents.
-            raise Rejected("httpx options haddix_preset and gate_probe are mutually exclusive")
+        conflict = probe_preset_conflict(opts)
+        if conflict:
+            # Same predicate pipeline validation uses, so a submission and its
+            # built command cannot disagree about the preset pair.
+            raise Rejected(conflict)
         command = ["httpx", "-u", target, "-silent", "-duc", "-rl", str(rate),
                    "-t", "15" if (wide or gate) else str(threads),
                    "-td", "-json"]

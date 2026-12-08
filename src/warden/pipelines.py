@@ -16,6 +16,8 @@ import uuid
 from contextlib import nullcontext
 from urllib.parse import parse_qsl, urlsplit
 
+from .adapters.options import probe_preset_conflict
+
 # These scanners place a payload into a named query parameter. Warden still
 # rejects a bare endpoint at the adapter boundary; this keeps a hand-written
 # graph from silently handing them non-parameter URLs in the first place.
@@ -338,12 +340,13 @@ def validate(controller, specification: dict, *, check_tools=True,
         if not isinstance(node.get("options", {}), dict):
             raise Rejected("node options must be an object")
         node.setdefault("options", {})
-        if node["options"].get("haddix_preset") and node["options"].get("gate_probe"):
-            # httpx refuses this pair when it builds a command, but a submitted
-            # pipeline must fail here instead of after its stage has launched
-            # jobs and half the run exists.
-            raise Rejected(f"node {identity} sets haddix_preset and gate_probe, "
-                           "which are mutually exclusive")
+        # httpx refuses a contradictory preset pair when it builds a command,
+        # but a submitted pipeline must fail here instead of after its stage
+        # has launched jobs and half the run exists. One shared predicate keeps
+        # this check and the argv builder from drifting.
+        conflict = probe_preset_conflict(node["options"])
+        if conflict:
+            raise Rejected(f"node {identity}: {conflict}")
         if type(node["options"].get("rank_params", False)) is not bool:
             raise Rejected("rank_params must be a boolean")
         if not virtual:

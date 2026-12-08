@@ -137,6 +137,10 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert nodes["params"]["input"] == {"from": ["preparams", "endpoints"],
                                         "kind": "endpoint", "transform": "url"}
     assert nodes["params"]["max_targets"] == 300
+    # Triage keeps its cap the way the continuous monitor's does: uncapped it
+    # ranked all 14,324 endpoints of a reviewed run, while the 50-target bucket
+    # filters behind it can only use the first 200 slots.
+    assert nodes["triage"]["max_targets"] == 200
 
 
 def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
