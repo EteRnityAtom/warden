@@ -53,6 +53,22 @@ def test_httpx_spells_out_a_status_range_because_its_parser_rejects_one():
     assert '200-500' not in command
 
 
+def test_alive_gate_probe_drops_the_per_ip_dialing_but_keeps_the_ports():
+    # Measured on five coderabbit.ai hosts: -pa turned 20 URLs into 68 rows at
+    # 239 s, while the gate probe emitted the same 20 URLs in 122 s. -ports is
+    # what adds the :8080 and :8443 endpoints, so the gate keeps it, and
+    # -timeout/-retries made no measurable difference (228.7 s against 239.5 s).
+    command = command_for('httpx', 'https://lab.test', {
+        'gate_probe': True, 'body_hash': True, 'threads': 5,
+    }, 5)
+    for flag in ('-sc', '-title', '-cl', '-server', '-asn', '-location', '-fr',
+                 '-ports', '-random-agent', '-hash', '-td'):
+        assert flag in command, flag
+    assert '-pa' not in command
+    assert command[command.index('-ports') + 1] == '80,8080,443,8443,4443,8888'
+    assert command[command.index('-t') + 1] == '15'
+
+
 def test_haddix_preset_is_opt_in():
     command = command_for('httpx', 'https://lab.test', {'rate': 2}, 5)
     assert '-pa' not in command and '-sc' not in command

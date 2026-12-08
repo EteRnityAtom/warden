@@ -460,7 +460,7 @@ TOOL_OPTIONS = {
     "gau": {"rate", "threads"},
     "waybackurls": {"rate", "threads"},
     "dnsx": {"rate", "threads"},
-    "httpx": {"rate", "threads", "proxy", "haddix_preset", "body_hash", "screenshot"},
+    "httpx": {"rate", "threads", "proxy", "haddix_preset", "gate_probe", "body_hash", "screenshot"},
     "ffuf": {"rate", "threads", "wordlist", "verb", "unsafe_verb_approved", "sensitive_approved", "proxy", "recursion", "recursion_depth", "recursion_strategy", "fuzz_url", "request_body", "headers"},
     "nuclei": {"rate", "threads", "templates", "templates_approved", "sensitive_approved", "proxy", "profile", "severity", "tags"},
     "katana": {"rate", "threads", "sensitive_approved", "proxy", "profile", "depth", "js_crawl"},
@@ -935,18 +935,26 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # Technology detection is part of the default probe so every subdomain
         # carries a stack without requiring a second tool invocation. Operators
         # can still disable it with the structured tech_detect=false control.
+        wide = bool(opts.get("haddix_preset"))
+        gate = bool(opts.get("gate_probe"))
         command = ["httpx", "-u", target, "-silent", "-duc", "-rl", str(rate),
-                   "-t", "15" if opts.get("haddix_preset") else str(threads),
+                   "-t", "15" if (wide or gate) else str(threads),
                    "-td", "-json"]
-        if opts.get("haddix_preset"):
+        if wide or gate:
             # Haddix's default wide probe: response identity, host metadata,
-            # redirect location, all-IP probing and the common alternate web
-            # ports. The target is still the single scoped URL/host; scope is
-            # enforced before and after parsing, and -pa only probes addresses
-            # already resolved for that host.
-            command[1:1] = ["-sc", "-title", "-cl", "-server", "-asn", "-location",
-                            "-fr", "-ports", "80,8080,443,8443,4443,8888", "-pa",
-                            "-random-agent"]
+            # redirect location and the common alternate web ports. The target
+            # is still the single scoped URL/host; scope is enforced before and
+            # after parsing.
+            flags = ["-sc", "-title", "-cl", "-server", "-asn", "-location", "-fr",
+                     "-ports", "80,8080,443,8443,4443,8888"]
+            if not gate:
+                # -pa dials every resolved address and emitted only per-IP
+                # duplicates of the same URL: on five coderabbit.ai hosts it
+                # produced 68 rows for the same 20 URLs at 239 s, against 20
+                # rows at 122 s without it. The gate probe skips it; -ports is
+                # what adds the :8080/:8443 endpoints, so it stays.
+                flags.append("-pa")
+            command[1:1] = flags + ["-random-agent"]
         if opts.get("body_hash"):
             command.extend(["-hash", "sha256"])
         if opts.get("screenshot"):

@@ -76,6 +76,8 @@ OPTION_META = {
     'timing': OptionMeta('int', 'Nmap timing template (0–4)', minimum=0, maximum=4),
     'haddix_preset': OptionMeta('bool', 'Haddix wide-probe preset',
         help='HTTPX: adds status, title, content length, server, ASN, redirect location, all-IP probing and common alternate web ports.'),
+    'gate_probe': OptionMeta('bool', 'Alive-gate wide probe',
+        help='HTTPX: the wide probe without -pa all-IP dialing; keeps status, title, length, server, ASN, redirect location and the alternate web ports.'),
     'body_hash': OptionMeta('bool', 'Record SHA-256 body hash',
         help='HTTPX: adds -hash sha256; continuous diff can then detect a changed body at the same URL.'),
     'screenshot': OptionMeta('bool', 'Capture headless screenshots',

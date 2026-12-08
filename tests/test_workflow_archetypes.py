@@ -115,7 +115,11 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
                for node in checked["nodes"])
     assert "SSRF" in " ".join(archetype["notes"])
     probe = next(node for node in checked["nodes"] if node["id"] == "probe")
-    assert probe["options"]["haddix_preset"] is True
+    # The alive gate runs the wide probe without -pa: the all-IP dialing only
+    # duplicated the same URLs at twice the stage cost (measured 239 s vs
+    # 122 s over five hosts), while -ports still contributes :8080/:8443.
+    assert probe["options"]["gate_probe"] is True
+    assert "haddix_preset" not in probe["options"]
     assert probe["options"]["body_hash"] is True
     tls = next(node for node in checked["nodes"] if node["id"] == "tls")
     assert tls["output"] == "asset"

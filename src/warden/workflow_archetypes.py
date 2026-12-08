@@ -182,9 +182,12 @@ def _deep_recon_nodes():
         # Alive gate: only hosts that answer with a 200-500 status leave this
         # stage. Everything below reads it, so an unresolvable or
         # non-responding host costs one probe and never launches another tool.
+        # gate_probe is the wide probe without -pa: on five reviewed hosts -pa
+        # emitted 68 rows for the same 20 URLs at 239 s, against 20 rows at
+        # 122 s without it, and -ports (the :8080/:8443 endpoints) stays on.
         _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
               max_targets=100,
-              options={"haddix_preset": True, "body_hash": True,
+              options={"gate_probe": True, "body_hash": True,
                        "match_codes": ALIVE_STATUS_CODES,
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
@@ -331,7 +334,7 @@ def _app_deep_nodes():
         # outside 200-500 gets no technology, crawl, JavaScript, content or
         # parameter stage at all.
         _node("probe", "httpx", output="endpoint", max_targets=5,
-              options={"haddix_preset": True, "body_hash": True,
+              options={"gate_probe": True, "body_hash": True,
                        "match_codes": ALIVE_STATUS_CODES,
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
@@ -411,7 +414,7 @@ def _continuous_nodes():
         # nothing.
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
               output="endpoint", max_targets=100,
-              options={"haddix_preset": True, "body_hash": True,
+              options={"gate_probe": True, "body_hash": True,
                        "match_codes": ALIVE_STATUS_CODES,
                        "timeout": 900, "stall_timeout": 300}),
         _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),

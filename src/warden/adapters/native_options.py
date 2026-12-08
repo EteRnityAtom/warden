@@ -82,6 +82,8 @@ NATIVE_OPTIONS = {
               # switch. They are expanded in core's reviewed HTTPX builder.
               'haddix_preset': NativeOption('', OptionMeta('bool', 'Haddix wide-probe preset',
                   help='Adds -sc -title -cl -server -asn -location -fr -pa, the common alternate web ports, and a 15-thread probe.'), style='preset'),
+              'gate_probe': NativeOption('', OptionMeta('bool', 'Alive-gate wide probe',
+                  help='The wide probe without -pa all-IP dialing: -sc -title -cl -server -asn -location -fr, the alternate web ports and a 15-thread probe. Measured at half the wall clock of the full preset for the same URLs.'), style='preset'),
               'body_hash': NativeOption('', OptionMeta('bool', 'Record SHA-256 body hash',
                   help='Adds native -hash sha256 so continuous monitoring can detect a changed JavaScript/HTML body at the same URL.'), style='preset'),
               'screenshot': NativeOption('', OptionMeta('bool', 'Capture headless screenshots',
