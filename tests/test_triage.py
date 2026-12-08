@@ -121,6 +121,58 @@ def test_url_triage_node_hands_deduplicated_parameters_to_validation():
     asyncio.run(scenario())
 
 
+def test_url_triage_stage_reports_kept_and_available_counts():
+    # url-triage dedups before it bounds, so a capped stage still reports every
+    # endpoint it read. The view carries both numbers: a live monitor tick read
+    # 6,212 inputs, kept 100 of the 289 parameter URLs it had collapsed them
+    # into, and looked uncapped while only the run summary said otherwise.
+    async def scenario():
+        controller = Controller(Scope(["lab.test", "*.lab.test"]), True)
+
+        async def submit(tool, target, options, **kwargs):
+            job = Job(str(len(controller.jobs) + 1), tool, target, [], options=dict(options))
+            controller.jobs[job.id] = job
+
+            async def emit():
+                if tool == "katana":
+                    for url in (
+                        "https://lab.test/search?b=2&a=1",
+                        "https://lab.test/item?id=42",
+                        "https://lab.test/plain",
+                    ):
+                        controller._candidate(job, json.dumps({"request": {"endpoint": url}}))
+                job.state = "succeeded"
+
+            job.task = asyncio.create_task(emit())
+            return job.view()
+
+        spec = {
+            "version": 1, "target": "https://lab.test/",
+            "nodes": [
+                {"id": "crawl", "tool": "katana", "input": "target", "output": "endpoint"},
+                {"id": "triage", "tool": "url-triage",
+                 "input": {"from": ["crawl"], "kind": "endpoint"},
+                 "output": "endpoint", "max_targets": 1,
+                 "options": {"unique": "param", "params_only": True}},
+            ],
+        }
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(controller, "submit", submit)
+            result = await controller.run_pipeline(spec)
+            await controller.runs[result["id"]]["task"]
+        run = controller.runs[result["id"]]
+        view = run["nodes"]["triage"]
+        assert view["input_count"] == 3
+        assert view["available_count"] == 2
+        assert view["kept_count"] == 1
+        assert view["output_count"] == 1
+        assert run["summary"]["truncated_stages"]["triage"] == {
+            "kept": 1, "dropped": 1, "available": 2}
+        await controller.close()
+
+    asyncio.run(scenario())
+
+
 def test_url_triage_validation_and_per_node_limits():
     controller = Controller(Scope(["lab.test"]), True)
     base = {"version": 1, "target": "https://lab.test/",

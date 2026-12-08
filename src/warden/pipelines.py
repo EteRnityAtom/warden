@@ -900,8 +900,15 @@ async def execute(controller, run, spec, *, resume=None):
             run["summary"].setdefault("truncated_stages", {})[identity] = {
                 "kept": limit, "dropped": dropped, "available": len(ordered)}
             controller.event("recipe_truncated", run=run["id"], stage=identity, total=len(ordered), limit=limit)
+        # Both numbers land on the stage view: url-triage collapses thousands of
+        # endpoints into a few hundred parameter URLs and only then applies its
+        # cap, so input_count (everything it read) makes a capped stage look
+        # uncapped. available_count is what the stage would have emitted and
+        # kept_count is what it actually emitted.
+        view["available_count"] = len(ordered)
         if limit is not None:
             ordered = ordered[:limit]
+        view["kept_count"] = len(ordered)
         input_ids = await controller._checkpoint_inputs_async(run['id'], identity, ordered)
         view.update(state="running" if ordered else "empty",
                     input_count=triage_summary['input'] if triage_summary else len(ordered),
