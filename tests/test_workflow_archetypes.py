@@ -31,11 +31,14 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
                   if "max_targets" in node}
         # Archive, parameter and every per-host stage ship capped: each
         # launches one job per input, and they now read the probe's live
-        # endpoints rather than a handful of seeds.
+        # endpoints rather than a handful of seeds. The validators keep the
+        # caps written for them (one job per matched URL), so a preset-level
+        # max_targets cannot strip the only bound on their fan-out.
         assert capped <= {"permutations", "dns", "preparams", "params", "passive",
                           "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
                           "urlfinder", "ports", "tech", "triage",
-                          "bucket-idor"}, archetype["id"]
+                          "bucket-idor", "sqli", "xss", "ssti", "cmdi",
+                          "crlf"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -138,9 +141,14 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
                                         "kind": "endpoint", "transform": "url"}
     assert nodes["params"]["max_targets"] == 300
     # Triage keeps its cap the way the continuous monitor's does: uncapped it
-    # ranked all 14,324 endpoints of a reviewed run, while the 50-target bucket
-    # filters behind it can only use the first 200 slots.
+    # ranked all 14,336 endpoints of a reviewed run, while the bucket filters
+    # behind it are local stages that launch no jobs of their own.
     assert nodes["triage"]["max_targets"] == 200
+    # The validators carry their caps on the nodes, so the run-time repair table
+    # is not the only thing standing between a bucket and one job per URL.
+    for validator, cap in (("sqli", 5), ("xss", 20), ("ssti", 5),
+                           ("cmdi", 5), ("crlf", 10)):
+        assert nodes[validator]["max_targets"] == cap, validator
 
 
 def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():

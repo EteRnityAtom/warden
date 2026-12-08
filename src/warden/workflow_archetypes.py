@@ -302,12 +302,19 @@ def _deep_recon_nodes():
     # 100, WAF 10, GraphQL 10, urlfinder 100, port scan 20, dirsearch 20 and
     # the deep crawl 1.
     # Triage keeps its cap the way the continuous monitor's does: it ranks every
-    # endpoint the stages above emit (14,324 inputs on a reviewed run), and the
-    # 50-target bucket filters behind it can only use the first 200 slots.
+    # endpoint the stages above emit (14,336 inputs on a reviewed run, 565
+    # emitted without a cap), so the bucket filters behind it now see at most
+    # 200. The buckets themselves carry no run-time cap - they are local
+    # filters that launch no jobs - so their written 50 bounds the operator's
+    # review list, not the job fan-out.
+    # The validators keep the caps written in _HANDOFFS (5/20/5/5/10) rather
+    # than depending on the run-time repair, which is skipped as soon as a
+    # preset sets a pipeline-wide max_targets.
     return _unbounded(nodes + _handoff_nodes(),
                       keep={"permutations", "dns", "passive", "preparams", "params",
                             "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
-                            "urlfinder", "ports", "triage"})
+                            "urlfinder", "ports", "triage", "sqli", "xss", "ssti",
+                            "cmdi", "crlf"})
 
 
 def _quick_nodes():
