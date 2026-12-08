@@ -77,6 +77,27 @@ def test_wide_preset_and_gate_probe_are_mutually_exclusive():
                     {'haddix_preset': True, 'gate_probe': True}, 5)
 
 
+def test_pipeline_submit_rejects_conflicting_probe_presets():
+    # The builder refuses the pair, but a submitted pipeline used to find out
+    # only when its stage launched the first job; it must fail at submit.
+    from warden.pipelines import validate
+
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+    try:
+        spec = {"version": 1, "target": "https://lab.test/", "nodes": [
+            {"id": "probe", "tool": "httpx", "input": "target",
+             "output": "endpoint",
+             "options": {"haddix_preset": True, "gate_probe": True}}]}
+        with pytest.raises(Rejected, match="mutually exclusive"):
+            validate(controller, spec, check_tools=False)
+        for options in ({"haddix_preset": True}, {"gate_probe": True}):
+            spec["nodes"][0]["options"] = dict(options)
+            checked = validate(controller, spec, check_tools=False)
+            assert checked["nodes"][0]["options"] == options
+    finally:
+        asyncio.run(controller.close())
+
+
 def test_haddix_preset_is_opt_in():
     command = command_for('httpx', 'https://lab.test', {'rate': 2}, 5)
     assert '-pa' not in command and '-sc' not in command
