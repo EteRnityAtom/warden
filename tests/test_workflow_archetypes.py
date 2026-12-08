@@ -34,7 +34,7 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
         # endpoints rather than a handful of seeds.
         assert capped <= {"permutations", "dns", "preparams", "params", "passive",
                           "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
-                          "urlfinder", "ports"}, archetype["id"]
+                          "urlfinder", "ports", "tech"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -225,7 +225,11 @@ def test_continuous_probe_applies_the_same_200_to_500_alive_gate():
     # preset's uncapping pass so a tick launches one crawl, not one per host.
     assert nodes["deepjs"]["input"] == {"from": ["probe"], "kind": "endpoint",
                                         "transform": "url"}
-    assert nodes["deepjs"]["max_targets"] == 1
+    # The per-host stages keep the caps written on them, as the deep recon
+    # template does, so one tick cannot launch one job per live endpoint.
+    assert {identity: nodes[identity]["max_targets"] for identity in
+            ("passive", "crawl", "tech", "deepjs")} == {
+                "passive": 100, "crawl": 100, "tech": 30, "deepjs": 1}
 
 
 def test_scheduled_workflow_diff_reports_new_and_removed_candidate_values():

@@ -433,10 +433,11 @@ def _continuous_nodes():
               options={"unique": "param", "params_only": True}),
         _bucket_node("bucket-idor", "idor", "triage", max_targets=50),
     ]
-    # The deep crawl keeps its cap: it reads the probe's live endpoints now, so
-    # an uncapped stage would launch a 1500-URL crawl per live host on every
-    # scheduled tick. One job on the first live endpoint is the whole intent.
-    return _unbounded(nodes, keep={"deepjs"})
+    # The per-host stages keep the caps written on them, the way the deep recon
+    # template does: each launches one job per live endpoint, so a scheduled
+    # tick would otherwise fan out one archive query, one 1500-URL crawl, one
+    # technology scan and one deep crawl per live host, every interval.
+    return _unbounded(nodes, keep={"passive", "crawl", "tech", "deepjs"})
 
 
 _ARCHETYPES = (
