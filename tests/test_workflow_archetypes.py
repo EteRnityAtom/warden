@@ -202,6 +202,11 @@ def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queue
             "crlfuzz"} <= tools
     triage = next(node for node in checked["nodes"] if node["id"] == "triage")
     assert triage["options"] == {"unique": "param", "params_only": True}
+    for node in checked["nodes"]:
+        if node["id"].startswith("bucket-"):
+            # Static assets and image-optimizer routes carry transform
+            # parameters, not inputs; a validator pointed at one wasted 3,600 s.
+            assert node["options"]["exclude_static"] is True, node["id"]
     for bucket in ("idor", "ssrf", "redirect", "generic"):
         node = next(node for node in checked["nodes"] if node["id"] == "bucket-" + bucket)
         assert node["options"]["params_only"] is True

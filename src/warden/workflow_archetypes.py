@@ -117,10 +117,16 @@ def _from(*identities, kind=None, transform=None, params_only=False, include_tar
 
 
 def _bucket_node(identity, bucket, source, *, max_targets=50):
-    """Create a local bucket filter over the shared parameter triage."""
+    """Create a local bucket filter over the shared parameter triage.
+
+    Static assets and asset-transformer routes (/_next/image, /_ipx/, …) are
+    dropped here: their query parameters are resize instructions, not inputs,
+    and one validator job against such a URL ran 3,600 s before timing out.
+    """
     return _node(identity, "url-triage", _from(source, kind="endpoint"),
                  output="endpoint", max_targets=max_targets,
-                 options={"unique": "param", "params_only": True, "bucket": bucket})
+                 options={"unique": "param", "params_only": True,
+                          "exclude_static": True, "bucket": bucket})
 
 
 def _validation_node(identity, tool, source, *, max_targets=5):

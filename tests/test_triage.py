@@ -24,6 +24,30 @@ def test_normalize_is_stable_and_safe():
     assert normalize("https://lab.test:99999/") is None
 
 
+def test_buckets_drop_asset_transformer_and_static_endpoints():
+    # The Next.js image optimizer carries query parameters that are resize
+    # instructions, not inputs: one sstimap job against such a URL ran 3,600 s
+    # before its wall-clock timeout. A static file with a cache-busting query
+    # is the same waste, so bucket handoffs drop both.
+    values = [
+        "https://www.coderabbit.ai/_next/image?url=https%3A%2F%2Fcdn.test%2Fa.png&w=128&q=75",
+        "https://www.coderabbit.ai/cdn-cgi/image/width=200/hero.png?v=1",
+        "https://www.coderabbit.ai/logo.svg?cache=1",
+        "https://www.coderabbit.ai/_ipx/w_640/photo.jpg?fit=cover",
+        "https://www.coderabbit.ai/search?q=deploy&page=2",
+    ]
+    summary = triage(values, unique="param", params_only=True, bucket="all",
+                     exclude_static=True)
+    assert summary["urls"] == ["https://www.coderabbit.ai/search?page=2&q=deploy"]
+    assert summary["static_count"] == 4
+    assert summary["static_filtered"] == 4
+    # Without the switch every optimizer URL still reaches the bucket, which is
+    # how the preset behaved before it was set on the handoff nodes.
+    loose = triage(values, unique="param", params_only=True, bucket="all")
+    assert len(loose["urls"]) == 5
+    assert loose["static_filtered"] == 0
+
+
 def test_parameter_index_rejects_static_path_and_base64_noise():
     noisy = "https://lab.test/_static/?-eJyNjcEJgDAQBP-1it0CQhq1C"
     encoded = "https://lab.test/api?_eJyNjcEJgDAQBP1it0CQhq1C=1&real=ok"
