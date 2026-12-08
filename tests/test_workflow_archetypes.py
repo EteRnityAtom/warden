@@ -149,6 +149,12 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     for validator, cap in (("sqli", 5), ("xss", 20), ("ssti", 5),
                            ("cmdi", 5), ("crlf", 10)):
         assert nodes[validator]["max_targets"] == cap, validator
+    # A hanging validator fails inside the run: one sstimap job ran past 1,100 s
+    # against the run's 3,600 s wall clock, and commix once produced nothing
+    # for 666 s. Both carry the same 10-minute ceiling and 5-minute stall bound.
+    for validator in ("ssti", "cmdi"):
+        assert nodes[validator]["options"] == {"timeout": 600,
+                                               "stall_timeout": 300}, validator
 
 
 def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():

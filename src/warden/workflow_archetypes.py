@@ -69,8 +69,11 @@ _HANDOFFS = (
 
 
 # A validator that hangs must fail inside the run: one commix job produced
-# no output for 666 s and left an otherwise finished run partial.
-_VALIDATION_LIMITS = {"commix": {"timeout": 600, "stall_timeout": 300}}
+# no output for 666 s and left an otherwise finished run partial, and one
+# sstimap job against an app page ran past 1,100 s against the run's 3,600 s
+# wall clock. Both get a 10-minute ceiling and a 5-minute stall bound.
+_VALIDATION_LIMITS = {"commix": {"timeout": 600, "stall_timeout": 300},
+                      "sstimap": {"timeout": 600, "stall_timeout": 300}}
 
 
 # The HTTP probe is the pipeline's alive gate: only a host that answers with

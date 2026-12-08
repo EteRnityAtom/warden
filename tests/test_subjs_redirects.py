@@ -116,6 +116,64 @@ def test_a_batched_subjs_job_fetches_every_page_and_serves_one_document_each(tmp
     assert '/missing' in notes[0]['reason']
 
 
+def test_a_host_that_refuses_every_page_is_an_empty_result(tmp_path):
+    """An edge 403 on every page is no scripts, not a failed batch.
+
+    coderabbit.ai answered 403 to all 300 subjs targets; 16 of 30 batched jobs
+    failed and the deep recon run finished partial with an otherwise healthy
+    JavaScript chain.
+    """
+    hits = []
+
+    async def handler(reader, writer):
+        try:
+            header = await reader.readuntil(b'\r\n\r\n')
+            hits.append(header.split(b' ')[1].decode())
+            writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n'
+                         b'Connection: close\r\n\r\n')
+            await writer.drain()
+        finally:
+            writer.close()
+
+    # A parser that finds nothing prints nothing; the refusal path serves it one
+    # empty document instead of failing the job.
+    binary = tmp_path / 'subjs'
+    binary.write_text('#!/bin/sh\ncat > /dev/null\n', encoding='utf-8')
+    binary.chmod(0o700)
+
+    async def scenario():
+        server = await asyncio.start_server(handler, '127.0.0.1', 0)
+        port = server.sockets[0].getsockname()[1]
+        urls = [f'http://127.0.0.1:{port}/a', f'http://127.0.0.1:{port}/b']
+        controller = Controller(Scope(['127.0.0.1/32']), True, parallel=1, rate_cap=20)
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                submitted = await controller.submit(
+                    'subjs', urls[0], {'timeout': 60, 'rate': 10}, stdin_values=urls)
+                job = controller.jobs[submitted['id']]
+                await asyncio.wait_for(asyncio.shield(job.task), 60)
+            candidates = [candidate for candidate in controller.candidates
+                          if candidate['job'] == job.id]
+            notes = [event for event in controller.events if event['kind'] == 'job_note']
+            return job, candidates, notes
+        finally:
+            await controller.close()
+            server.close()
+            await server.wait_closed()
+
+    job, candidates, notes = asyncio.run(scenario())
+
+    assert sorted(set(hits)) == ['/a', '/b']
+    assert job.state == 'succeeded', job.reason
+    assert candidates == []
+    # The refusals are reported, and the job still exits clean with nothing
+    # produced instead of failing and marking the stage partial.
+    refusal_notes = [note for note in notes if 'skipped' in note]
+    assert len(refusal_notes) == 1 and refusal_notes[0]['skipped'] == 2
+    assert '403' in refusal_notes[0]['reason']
+
+
 def test_batched_subjs_is_mediated_even_in_native_mode(tmp_path):
     """subjs has no proxy flag, so native mode must not hand it the network.
 

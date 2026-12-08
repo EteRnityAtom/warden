@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import re
 import secrets
 import ssl
 from html.parser import HTMLParser
@@ -138,6 +139,15 @@ async def _scripts_document(meter, proxy: str, target: str, timeout: int) -> byt
                    for url in parser.links).encode()
 
 
+# The origin answered a status other than 200. That is a refusal of the page,
+# not a broken fetch: coderabbit.ai answers 403 to every page subjs asks for.
+_HTTP_REFUSAL = re.compile(r"returned HTTP \d{3}$")
+
+
+def _refused(reason: str) -> bool:
+    return bool(_HTTP_REFUSAL.search(reason))
+
+
 async def subjs_document(meter, proxy: str, target: str, timeout: int = REQUEST_TIMEOUT):
     return LocalDocument(await _scripts_document(meter, proxy, target, timeout))
 
@@ -157,6 +167,14 @@ async def subjs_documents(meter, proxy: str, targets, timeout: int = REQUEST_TIM
             skipped.append((str(target), str(exc) or type(exc).__name__))
     if not documents:
         reason = skipped[0][1] if skipped else "no target was supplied"
+        if skipped and all(_refused(why) for _target, why in skipped):
+            # A host that refuses every page is an empty result, not a broken
+            # tool: every batched job used to fail with the edge's 403 and mark
+            # the whole run partial. The refusals stay in ``skipped`` so the
+            # job note still reports them.
+            document = LocalDocument(b"")
+            document.skipped = skipped
+            return document
         raise ValueError(f"SubJS document fetch failed for every target ({reason})")
     document = LocalDocument(documents)
     document.skipped = skipped
