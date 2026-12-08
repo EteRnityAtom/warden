@@ -192,6 +192,10 @@ def test_url_triage_stage_reports_kept_and_available_counts():
         assert view["output_count"] == 1
         assert run["summary"]["truncated_stages"]["triage"] == {
             "kept": 1, "dropped": 1, "available": 2}
+        # A cap the preset chose bounds the fan-out by design; it must not turn
+        # an otherwise clean run partial. Every reviewed deep recon run was
+        # "partial" purely because its stages kept fewer inputs than they saw.
+        assert run["state"] == "succeeded", run["reason"]
         await controller.close()
 
     asyncio.run(scenario())

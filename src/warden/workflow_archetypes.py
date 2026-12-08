@@ -296,7 +296,7 @@ def _deep_recon_nodes():
         _node("triage", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),
-              output="endpoint", max_targets=200,
+              output="endpoint", max_targets=500,
               options={"unique": "param", "params_only": True}),
     ]
     # Archive and parameter stages keep their caps too: both launch one job
@@ -310,12 +310,13 @@ def _deep_recon_nodes():
     # endpoint. The written caps bound that fan-out instead: TLS 50, crawl
     # 100, WAF 10, GraphQL 10, urlfinder 100, port scan 20, dirsearch 20 and
     # the deep crawl 1.
-    # Triage keeps its cap the way the continuous monitor's does: it ranks every
-    # endpoint the stages above emit (14,336 inputs on a reviewed run, 565
-    # emitted without a cap), so the bucket filters behind it now see at most
-    # 200. The buckets themselves carry no run-time cap - they are local
-    # filters that launch no jobs - so their written 50 bounds the operator's
-    # review list, not the job fan-out.
+    # Triage keeps a cap the way the continuous monitor's does, but a larger
+    # one: it is the only gate in front of thirteen buckets, so a 200-cap left
+    # ssti, cmdi, crlf, traversal and xxe with no URLs at all (627 parameter
+    # URLs were available on a reviewed run). 500 restores the buckets while
+    # still bounding what they rank. The buckets themselves carry no run-time
+    # cap - they are local filters that launch no jobs - so their written 50
+    # bounds the operator's review list, not the job fan-out.
     # The validators keep the caps written in _HANDOFFS (5/20/5/5/10) rather
     # than depending on the run-time repair, which is skipped as soon as a
     # preset sets a pipeline-wide max_targets.

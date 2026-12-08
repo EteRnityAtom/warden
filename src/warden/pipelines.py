@@ -1120,7 +1120,12 @@ async def execute(controller, run, spec, *, resume=None):
             for node in spec["nodes"]:
                 tasks[node["id"]] = asyncio.create_task(stage(node))
             await asyncio.gather(*tasks.values())
-        run["state"] = ("partial" if stage_failures or run["summary"]["truncated"]
+        # A preset's own stage caps bound the fan-out by design, so a stage that
+        # kept 500 of 5,034 inputs is not a gap: every truncation is already
+        # recorded per stage in truncated_stages and reported by its own event.
+        # Only real trouble -- a stage error, a request held by policy, or the
+        # job budget running out -- turns the run partial.
+        run["state"] = ("partial" if stage_failures
                          or run['summary']['held'] or run["summary"].get("capped")
                          else "succeeded")
         if run["state"] == "partial":

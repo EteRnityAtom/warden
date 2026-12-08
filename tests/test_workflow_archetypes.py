@@ -140,10 +140,10 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert nodes["params"]["input"] == {"from": ["preparams", "endpoints"],
                                         "kind": "endpoint", "transform": "url"}
     assert nodes["params"]["max_targets"] == 300
-    # Triage keeps its cap the way the continuous monitor's does: uncapped it
-    # ranked all 14,336 endpoints of a reviewed run, while the bucket filters
-    # behind it are local stages that launch no jobs of their own.
-    assert nodes["triage"]["max_targets"] == 200
+    # Triage keeps a cap the way the continuous monitor's does, but one large
+    # enough for the thirteen buckets behind it: at 200, ssti/cmdi/crlf/
+    # traversal/xxe got no URLs at all from the 627 parameter URLs available.
+    assert nodes["triage"]["max_targets"] == 500
     # The validators carry their caps on the nodes, so the run-time repair table
     # is not the only thing standing between a bucket and one job per URL.
     for validator, cap in (("sqli", 5), ("xss", 20), ("ssti", 5),
