@@ -221,6 +221,11 @@ def test_continuous_probe_applies_the_same_200_to_500_alive_gate():
     for identity in ("passive", "crawl"):
         assert nodes[identity]["input"]["from"] == ["probe"], identity
     assert nodes["tech"]["input"]["from"] == ["passive", "crawl", "deepjs"]
+    # The deep crawl is fed by the gated probe too, and its cap survives the
+    # preset's uncapping pass so a tick launches one crawl, not one per host.
+    assert nodes["deepjs"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                        "transform": "url"}
+    assert nodes["deepjs"]["max_targets"] == 1
 
 
 def test_scheduled_workflow_diff_reports_new_and_removed_candidate_values():

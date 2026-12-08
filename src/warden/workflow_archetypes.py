@@ -418,7 +418,11 @@ def _continuous_nodes():
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100),
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+        # The deep crawl starts from the probe's live endpoint, not the raw
+        # target: started on the seed it crawled a host that answered nothing.
+        _node("deepjs", "deep-crawler",
+              _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=1,
               options={"max_urls": 1500, "max_runtime": 5}),
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", kind="endpoint", transform="url"),
@@ -429,7 +433,10 @@ def _continuous_nodes():
               options={"unique": "param", "params_only": True}),
         _bucket_node("bucket-idor", "idor", "triage", max_targets=50),
     ]
-    return _unbounded(nodes)
+    # The deep crawl keeps its cap: it reads the probe's live endpoints now, so
+    # an uncapped stage would launch a 1500-URL crawl per live host on every
+    # scheduled tick. One job on the first live endpoint is the whole intent.
+    return _unbounded(nodes, keep={"deepjs"})
 
 
 _ARCHETYPES = (
