@@ -160,6 +160,22 @@ def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
                 "urlfinder": 100, "ports": 20, "dirs": 20, "deepjs": 1}
 
 
+def test_no_archetype_stage_dials_every_resolved_address():
+    # -pa emitted only per-IP duplicates of URLs the probe already had, at 2x
+    # the wall clock (measured 239 s vs 122 s over five hosts). The alive gates
+    # and the parameter pre-probe run the gate probe instead; no shipped stage
+    # asks for the all-IP dialing.
+    nodes = {node["id"]: node for node in _validated(list_archetypes()[0])["nodes"]}
+    assert nodes["preparams"]["options"]["gate_probe"] is True
+    assert "haddix_preset" not in nodes["preparams"]["options"]
+    for archetype in list_archetypes():
+        for node in _validated(archetype)["nodes"]:
+            if node["tool"] != "httpx":
+                continue
+            assert not (node.get("options") or {}).get("haddix_preset"), (
+                archetype["id"], node["id"])
+
+
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
     archetype = list_archetypes()[1]
     checked = _validated(archetype)
