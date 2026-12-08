@@ -125,10 +125,14 @@ def progress(controller, identity):
             'elapsed_seconds': round(max(0, (end or now) - start), 2) if start else None, 'reason': node.get('reason', '')}
         dropped, dropped_reasons = _drop_summary(jobs)
         row.update(dropped=dropped, dropped_reasons=dropped_reasons)
+        # available_count/kept_count: a stage that dedups before it bounds
+        # (url-triage) reads far more than it emits, so both numbers travel
+        # with the row instead of only inside the run summary.
         for field in ('bucket', 'bucket_counts', 'bucket_filtered', 'extension',
                       'exclude_static', 'extension_counts', 'extension_families',
                       'static_count', 'parameterized', 'endpoint_count',
-                      'extension_filtered', 'static_filtered'):
+                      'extension_filtered', 'static_filtered',
+                      'available_count', 'kept_count'):
             if node.get(field) is not None:
                 row[field] = node[field]
         rows.append(row)
