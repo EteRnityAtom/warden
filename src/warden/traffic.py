@@ -4,13 +4,15 @@ PROTOCOL_TOOLS = frozenset({'nmap', 'naabu', 'masscan', 'rustscan', 'cero', 'tls
                             'testssl', 'sslyze', 'sslscan', 'puredns', 'shuffledns', 'dnsx', 'dmarc-recon'})
 PASSIVE_TOOLS = frozenset({'subfinder', 'assetfinder', 'gau', 'waybackurls', 'amass',
                            'asnmap', 'urlfinder', 'waymore', 'ctfr'})
-LOCAL_TOOLS = frozenset({'dnsgen', 'alterx', 'gitleaks', 'trufflehog'})
+LOCAL_TOOLS = frozenset({'dnsgen', 'alterx', 'gitleaks', 'trufflehog', 'openintel-subs'})
 NO_NATIVE_CONTROLS = {
     'ctfr': 'This binary exposes only target/output flags, which Warden manages. Use the job timeout.',
     'kxss': 'This binary has no native tunable flags. Use scoped URL input and the shared meter/job limits.',
     'deep-crawler': 'Crawl bounds (max_urls, max_runtime, concurrency, rate, request timeout) are Warden options mapped by the bridge; no extra native flags are exposed.',
     'sstimap': 'Runs in predetermined detection mode; use the scoped URL, job timeout and shared HTTP meter. No extra native flags are exposed.',
     'dmarc-recon': 'This script exposes only the domain and dmarc_db path, which Warden manages. Use the job timeout.',
+    'openintel-subs': 'Reads a local SQLite snapshot only, with no native tunable flags and no target traffic. Use the job timeout.',
+    'httpx-waf': 'Warden maps rate and concurrency (-rl/-t) plus the shared proxy and preset controls; the WAF label comes from the patched build itself, not from a shown switch.',
     'tracking-relations': 'This script exposes only the fetched URL and the shared meter proxy. Use the job timeout and shared HTTP meter.',
 }
 LIMIT_FIELDS = frozenset({'threads', 'ports', 'depth', 'retries', 'native_timeout', 'native_timeout_ms',

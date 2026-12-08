@@ -68,6 +68,17 @@ _HANDOFFS = (
 )
 
 
+# A validator that hangs must fail inside the run: one commix job produced
+# no output for 666 s and left an otherwise finished run partial.
+_VALIDATION_LIMITS = {"commix": {"timeout": 600, "stall_timeout": 300}}
+
+
+# The HTTP probe is the pipeline's alive gate: only a host that answers with
+# a 200-500 status leaves it. The bound is written as a range; the httpx
+# adapter spells it out, because that binary rejects a range in -mc.
+ALIVE_STATUS_CODES = "200-500"
+
+
 def _handoff_nodes(source="triage"):
     nodes = []
     for bucket, tool, cap in _HANDOFFS:
@@ -117,7 +128,7 @@ def _validation_node(identity, tool, source, *, max_targets=5):
     # into a failure; the triage node itself still records its counts.
     return _node(identity, tool, _from(source, kind="endpoint", params_only=True),
                  output="finding_candidate", max_targets=max_targets,
-                 on_upstream_failure="skip")
+                 on_upstream_failure="skip", options=_VALIDATION_LIMITS.get(tool))
 
 
 def _unbounded(nodes, keep=()):
@@ -146,70 +157,145 @@ def _deep_recon_nodes():
         # whole candidate buffer and made the dns stage take hours. The tool's
         # own -limit bounds each seed's output, so the stage cannot outgrow the
         # dns budget (10 seeds x 100 permutations) before DNS sees it.
+        # amass does not gate DNS. It spent 325 s on the reviewed target and
+        # returned no host subfinder had not already found: 100 assets, one
+        # unique value, and that value was the apex. DNS therefore starts from
+        # subfinder, assetfinder and the permutations instead of idling until
+        # amass finishes; the amass stage still runs as an observation and its
+        # assets stay in the candidate store.
         _node("permutations", "alterx",
-              _from("subdomains", "amass", "assetfinder", kind="asset", transform="host"),
+              _from("subdomains", "assetfinder", kind="asset", transform="host"),
               output="asset", max_targets=10, on_upstream_failure="skip",
               options={"result_limit": 100}),
         # One DNS job per name: ~1000 lookups finish inside a normal run at
         # the daemon's observed job rate, while an uncapped stage queued 74k.
         _node("dns", "dnsx",
-              _from("subdomains", "amass", "assetfinder", "permutations", kind="asset"),
+              _from("subdomains", "assetfinder", "permutations", kind="asset"),
               output="asset", max_targets=1000),
-        _node("ports", "naabu", _from("dns", kind="asset"), output="service",
+        # The port scan runs behind the alive gate, not on every resolved name:
+        # on the reviewed run it spent 98 s on 117 names, most of which never
+        # answered HTTP. It now sees only the hosts the probe kept.
+        _node("ports", "naabu", _from("probe", kind="endpoint", transform="host"),
+              output="service",
               options={"ports": "80,443,8000-8100", "scan_type": "connect"},
               max_targets=20),
+        # Alive gate: only hosts that answer with a 200-500 status leave this
+        # stage. Everything below reads it, so an unresolvable or
+        # non-responding host costs one probe and never launches another tool.
         _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
-              max_targets=100, options={"haddix_preset": True, "body_hash": True}),
+              max_targets=100,
+              options={"haddix_preset": True, "body_hash": True,
+                       "match_codes": ALIVE_STATUS_CODES,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=50),
         # Archive providers only index hosts that answered at some point; a
         # permutation set is ~99% NXDOMAIN, so feeding it here dispatched
         # thousands of jobs that could never return a URL. Consume the live
         # probe output instead, exactly like crawl does.
-        _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
-        _node("wayback", "waybackurls", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100),
+        # waymore replaces gau here: all four gau lanes exit 0 with zero rows
+        # on this target (its CDX page loop stops at the first 429 and still
+        # reports success), while waymore pages the same API, retries the 429
+        # and prints each provider failure.
+        _node("passive", "waymore", _from("probe", kind="endpoint", transform="host"),
+              output="endpoint", max_targets=100,
+              options={"timeout": 900, "stall_timeout": 600}),
         _node("urlfinder", "urlfinder", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+        # No rate override: the crawler keeps Warden's 1 req/s adapter default.
+        # That flag does not bound the stage. With a 300-URL cap and a
+        # 1-minute runtime bound, rate=1/concurrency=5 finished in 72 s and
+        # rate=15/concurrency=5 in 70 s, both emitting the same 300 records:
+        # the time goes on emitting what passive discovery already found, not
+        # on request pacing. Higher concurrency is worse, not faster: at
+        # rate=15 with 20 threads the crawler ignored its 3-minute runtime
+        # bound, burned CPU for over half an hour and wrote no artifact.
+        # The deep crawl starts from a probed URL rather than the bare target,
+        # so it cannot spend its runtime crawling a host that answered nothing.
+        _node("deepjs", "deep-crawler",
+              _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=1,
               options={"max_urls": 2000, "max_runtime": 10}),
+        # JavaScript and secret extraction run on whatever the earlier stages
+        # managed to produce: three stalled katana jobs out of 190 made crawl
+        # partial, and a skip-on-any-upstream-failure gate then discarded the
+        # 9,256 endpoints it had already crawled.
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("jslinks", "linkfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
+              output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", "scripts", "jslinks",
                     kind="endpoint", transform="url"),
               output="endpoint", max_targets=50),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip",
+              options={"timeout": 180, "stall_timeout": 120}),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+              output="endpoint", max_targets=10, on_upstream_failure="skip",
+              options={"timeout": 600, "stall_timeout": 300}),
+        # 4.9x on a measured job: the 419-entry @quick-hits list took 454 s at
+        # the adapter's 1 req/s default and 92 s at rate 5 with four threads,
+        # same target and the same one hit. The daemon's per-host cap still
+        # bounds every job, so the stage stays inside the reviewed limit.
         _node("dirs", "dirsearch", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "threads": 2}),
+              options={"wordlist": "@quick-hits", "threads": 4, "rate": 5,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("endpoints", "url-triage",
-              _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
+              _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
               output="endpoint", max_targets=200, options={"unique": "endpoint"}),
-        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20),
+        # Filtered and spread across hosts in warden.params_inputs: the old
+        # 50-target budget went to the apex's assets and redirects only.
+        # The status pre-probe runs first. Endpoints arrive from archives and
+        # crawls, where no HTTP probe ever stamped a status, and arjun aborts
+        # with an upstream traceback on a base URL that answers 4xx/5xx. It is
+        # capped above the params cap so the 4xx filter can still fill the
+        # stage after dropping what would only have crashed.
+        _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=400,
+              options={"haddix_preset": True, "rank_params": True,
+                       "timeout": 900, "stall_timeout": 300}),
+        # The stage ranks the whole endpoint pool, not just what was probed:
+        # re-ranking the probe's own rewritten output shifted the 300 slots
+        # towards generated static chunks and away from application routes
+        # (measured: 83 static paths and 14 query routes, 7 parameters, against
+        # 54/19 and 18 before).  Both sources feed the same ranking, so the
+        # probed 400 still cover the first 300 slots and every one of them
+        # arrives with a status this run observed.
+        _node("params", "arjun",
+              _from("preparams", "endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=300),
         _node("triage", "url-triage",
-              _from("passive", "wayback", "urlfinder", "crawl", "deepjs", "tech",
+              _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),
               output="endpoint", max_targets=200,
               options={"unique": "param", "params_only": True}),
     ]
-    return _unbounded(nodes + _handoff_nodes(), keep={"permutations", "dns"})
+    # Archive and parameter stages keep their caps too: both launch one job
+    # per input and were spending the run on the seed's own URLs. The status
+    # pre-probe in front of params keeps its cap for the same reason. So does
+    # the deep crawl: it now reads the probe's live endpoints instead of the
+    # bare target, and an uncapped stage would run one 10-minute crawl per
+    # live host.
+    # The per-host stages keep their caps for the same reason: read from the
+    # probe's live endpoints (210 measured) each of them launched one job per
+    # endpoint. The written caps bound that fan-out instead: TLS 50, crawl
+    # 100, WAF 10, GraphQL 10, urlfinder 100, port scan 20, dirsearch 20 and
+    # the deep crawl 1.
+    return _unbounded(nodes + _handoff_nodes(),
+                      keep={"permutations", "dns", "passive", "preparams", "params",
+                            "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
+                            "urlfinder", "ports"})
 
 
 def _quick_nodes():
@@ -223,7 +309,12 @@ def _quick_nodes():
               output="endpoint", max_targets=30),
         _node("endpoints", "url-triage", _from("gau", "katana", "deepjs", "tech", kind="endpoint"),
               output="endpoint", max_targets=100, options={"unique": "endpoint"}),
-        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+        # arjun aborts on a base URL that answers 4xx/5xx and crawled URLs
+        # carry no status, so a bounded probe stamps every input first.
+        _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=40,
+              options={"rank_params": True, "timeout": 900, "stall_timeout": 300}),
+        _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20),
         _node("triage", "url-triage",
               _from("gau", "katana", "deepjs", "tech", "params", kind="endpoint"),
@@ -236,38 +327,67 @@ def _quick_nodes():
 def _app_deep_nodes():
     """One application, not a whole apex: map the app, then validate it."""
     nodes = [
+        # Same alive gate as the apex workflow: an application that answers
+        # outside 200-500 gets no technology, crawl, JavaScript, content or
+        # parameter stage at all.
         _node("probe", "httpx", output="endpoint", max_targets=5,
-              options={"haddix_preset": True, "body_hash": True}),
+              options={"haddix_preset": True, "body_hash": True,
+                       "match_codes": ALIVE_STATUS_CODES,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=5, on_upstream_failure="skip"),
         _node("tech", "whatweb", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=10, on_upstream_failure="skip"),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=5, on_upstream_failure="skip"),
+              output="endpoint", max_targets=5, on_upstream_failure="skip",
+              options={"timeout": 180, "stall_timeout": 120}),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=5, on_upstream_failure="skip"),
+              output="endpoint", max_targets=5, on_upstream_failure="skip",
+              options={"timeout": 600, "stall_timeout": 300}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+        # No rate override: the crawler keeps Warden's 1 req/s adapter default.
+        # That flag does not bound the stage. With a 300-URL cap and a
+        # 1-minute runtime bound, rate=1/concurrency=5 finished in 72 s and
+        # rate=15/concurrency=5 in 70 s, both emitting the same 300 records:
+        # the time goes on emitting what passive discovery already found, not
+        # on request pacing. Higher concurrency is worse, not faster: at
+        # rate=15 with 20 threads the crawler ignored its 3-minute runtime
+        # bound, burned CPU for over half an hour and wrote no artifact.
+        # The deep crawl starts from a probed URL rather than the bare target,
+        # so it cannot spend its runtime crawling a host that answered nothing.
+        _node("deepjs", "deep-crawler",
+              _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=1,
               options={"max_urls": 2000, "max_runtime": 10}),
+        # JavaScript and secret extraction run on whatever the earlier stages
+        # managed to produce: three stalled katana jobs out of 190 made crawl
+        # partial, and a skip-on-any-upstream-failure gate then discarded the
+        # 9,256 endpoints it had already crawled.
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("jslinks", "linkfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="skip"),
+              output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", kind="endpoint", transform="url"),
-              output="finding_candidate", max_targets=10, on_upstream_failure="skip"),
+              output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
         _node("dirs", "dirsearch", _from("probe", "crawl", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "threads": 2}),
+              options={"wordlist": "@quick-hits", "threads": 2,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("endpoints", "url-triage",
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs",
                     "scripts", "jslinks", "dirs", kind="endpoint"),
               output="endpoint", max_targets=200, options={"unique": "endpoint"}),
-        _node("params", "arjun", _from("endpoints", kind="endpoint", transform="url"),
+        # arjun aborts on a base URL that answers 4xx/5xx and crawled URLs
+        # carry no status, so a bounded probe stamps every input first.
+        _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=40,
+              options={"rank_params": True, "timeout": 900, "stall_timeout": 300}),
+        _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20),
         _node("triage", "url-triage",
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs", "scripts",
@@ -286,14 +406,23 @@ def _continuous_nodes():
         _node("dns", "dnsx", _from("subdomains", kind="asset"), output="asset"),
         # The seed is always probed: a single-host target has no subdomains,
         # so a dns-only handoff used to leave probe, katana and tech empty.
+        # Same 200-500 alive gate as the other templates: a scheduled tick must
+        # not spend its crawl and archive stages on a name that answered
+        # nothing.
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
               output="endpoint", max_targets=100,
-              options={"haddix_preset": True, "body_hash": True}),
+              options={"haddix_preset": True, "body_hash": True,
+                       "match_codes": ALIVE_STATUS_CODES,
+                       "timeout": 900, "stall_timeout": 300}),
         _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100),
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
+        # The deep crawl starts from the probe's live endpoint, not the raw
+        # target: started on the seed it crawled a host that answered nothing.
+        _node("deepjs", "deep-crawler",
+              _from("probe", kind="endpoint", transform="url"),
+              output="endpoint", max_targets=1,
               options={"max_urls": 1500, "max_runtime": 5}),
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", kind="endpoint", transform="url"),
@@ -304,7 +433,11 @@ def _continuous_nodes():
               options={"unique": "param", "params_only": True}),
         _bucket_node("bucket-idor", "idor", "triage", max_targets=50),
     ]
-    return _unbounded(nodes)
+    # The per-host stages keep the caps written on them, the way the deep recon
+    # template does: each launches one job per live endpoint, so a scheduled
+    # tick would otherwise fan out one archive query, one 1500-URL crawl, one
+    # technology scan and one deep crawl per live host, every interval.
+    return _unbounded(nodes, keep={"passive", "crawl", "tech", "deepjs"})
 
 
 _ARCHETYPES = (
@@ -324,8 +457,9 @@ _ARCHETYPES = (
             {"id": "surface", "name": "Ports, HTTP, technology and edge", "nodes": (
                 "ports", "probe", "tls", "tech", "waf", "graphql")},
             {"id": "urls", "name": "Archive, crawl, JavaScript and secrets", "nodes": (
-                "passive", "wayback", "urlfinder", "crawl", "deepjs", "scripts", "jslinks", "secrets")},
-            {"id": "content", "name": "Directory and parameter discovery", "nodes": ("dirs", "endpoints", "params")},
+                "passive", "urlfinder", "crawl", "deepjs", "scripts", "jslinks", "secrets")},
+            {"id": "content", "name": "Directory and parameter discovery", "nodes": (
+                "dirs", "endpoints", "preparams", "params")},
             {"id": "triage", "name": "Normalise, deduplicate and classify", "nodes": ("triage",)},
             {"id": "review", "name": "Manual review queues", "nodes": (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
@@ -351,11 +485,18 @@ _ARCHETYPES = (
             ("Archive, crawl, JavaScript, technology, WAF and GraphQL stages are separate so an "
              "operator can remove any source that is not authorized or not installed before preview."),
             "dirsearch uses the bundled @quick-hits wordlist; replace it with @common in the builder if desired.",
+            ("Only endpoints that answer with a 200-500 status are used after the HTTP probe: "
+             "the port scan, archives, crawl, JavaScript, content and parameter stages never "
+             "launch against a host that answered nothing."),
             "Every finding remains a candidate until manual verification.",
         ),
         # 0 means unlimited: no total job budget and no stage target truncation.
+        # The job budget still has to fit the per-host fan-out: a 105-endpoint
+        # probe spends ~900 jobs on the independent per-host stages (TLS,
+        # archives, crawl, WAF, GraphQL, content) before JavaScript, technology
+        # and validation get a turn, so 1000 left the exploit half unlaunched.
         "pipeline": {"version": 1, "name": "haddix-deep-recon", "max_targets": 0,
-                     "max_jobs": 1000, "timeout": 0, "nodes": _deep_recon_nodes()},
+                     "max_jobs": 4000, "timeout": 0, "nodes": _deep_recon_nodes()},
     },
     {
         "id": "haddix-app-deep-dive",
@@ -373,7 +514,7 @@ _ARCHETYPES = (
             {"id": "routes", "name": "Crawl, JavaScript and secrets", "nodes": (
                 "crawl", "deepjs", "scripts", "jslinks", "secrets")},
             {"id": "content", "name": "Content and parameter discovery", "nodes": (
-                "dirs", "endpoints", "params")},
+                "dirs", "endpoints", "preparams", "params")},
             {"id": "triage", "name": "Normalise and classify", "nodes": ("triage",)},
             {"id": "review", "name": "Manual application-review queues", "nodes": (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
@@ -418,7 +559,7 @@ _ARCHETYPES = (
         "phases": (
             {"id": "urls", "name": "Archive and crawl", "nodes": ("gau", "katana", "deepjs", "tech")},
             {"id": "sort", "name": "Sort endpoints and parameters", "nodes": (
-                "endpoints", "params", "triage", "bucket-idor", "bucket-traversal",
+                "endpoints", "preparams", "params", "triage", "bucket-idor", "bucket-traversal",
                 "bucket-xxe", "bucket-nosql", "bucket-ssrf", "bucket-redirect", "bucket-generic")},
             {"id": "inject", "name": "Bucket-matched injection checks", "nodes": (
                 "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",

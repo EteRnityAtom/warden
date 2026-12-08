@@ -21,12 +21,20 @@ def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
     # Every other stage stays uncapped for the builder to bound. Expansion and
     # DNS keep a cap: 127 seeds became ~74k permutations and every one of them
     # became a DNS job, which exhausted the candidate buffer and the run budget.
+    # Deep recon carries a larger budget because its per-host stages alone cost
+    # ~900 jobs on a 105-endpoint probe, which starved every validator at 1000.
     for archetype in list_archetypes():
         pipeline = archetype["pipeline"]
-        assert pipeline["max_jobs"] == 1000 and pipeline["max_targets"] == 0
+        expected = 4000 if archetype["id"] == "haddix-deep-recon" else 1000
+        assert pipeline["max_jobs"] == expected and pipeline["max_targets"] == 0
         capped = {node["id"] for node in _validated(archetype)["nodes"]
                   if "max_targets" in node}
-        assert capped <= {"permutations", "dns"}, archetype["id"]
+        # Archive, parameter and every per-host stage ship capped: each
+        # launches one job per input, and they now read the probe's live
+        # endpoints rather than a handful of seeds.
+        assert capped <= {"permutations", "dns", "preparams", "params", "passive",
+                          "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
+                          "urlfinder", "ports", "tech"}, archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -42,19 +50,24 @@ def test_archetype_catalog_has_the_four_profile_workflow_shapes():
     assert list_archetypes()[0]["pipeline"]["nodes"]
 
 
-def test_every_archetype_gau_stage_uses_the_bounded_provider_set():
-    gau_nodes = [node for archetype in list_archetypes()
-                 for node in _validated(archetype)["nodes"] if node["tool"] == "gau"]
-    assert len(gau_nodes) >= 3
+def test_every_archetype_archive_stage_has_a_bounded_configuration():
+    nodes = [node for archetype in list_archetypes()
+             for node in _validated(archetype)["nodes"]]
+    gau_nodes = [node for node in nodes if node["tool"] == "gau"]
+    assert gau_nodes
     assert all(node["options"].get("providers") == "wayback,commoncrawl,otx,urlscan"
                for node in gau_nodes)
+    # Deep recon uses waymore: gau's four lanes exit 0 with zero rows on a live
+    # target, so its archive stage would stay empty there.
+    waymore_nodes = [node for node in nodes if node["tool"] == "waymore"]
+    assert len(waymore_nodes) == 1
 
 
 def test_archive_stages_consume_live_endpoints_instead_of_raw_seeds():
-    # gau/waybackurls/urlfinder were wired to the seed nodes, so the ~99%
-    # NXDOMAIN permutation set became thousands of archive jobs for dead hosts.
+    # gau/urlfinder were wired to the seed nodes, so the ~99% NXDOMAIN
+    # permutation set became thousands of archive jobs for dead hosts.
     checked = _validated(list_archetypes()[0])
-    for identity in ("passive", "wayback", "urlfinder"):
+    for identity in ("passive", "urlfinder"):
         node = next(item for item in checked["nodes"] if item["id"] == identity)
         assert node["input"]["from"] == ["probe"], identity
         assert node["input"]["kind"] == "endpoint", identity
@@ -76,10 +89,18 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     archetype = list_archetypes()[0]
     checked = _validated(archetype)
     tools = {node["tool"] for node in checked["nodes"]}
-    assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "gau",
-            "waybackurls", "katana", "deep-crawler", "subjs", "linkfinder",
+    assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "waymore",
+            "katana", "deep-crawler", "subjs", "linkfinder",
             "secretfinder", "whatweb", "dirsearch", "crlfuzz",
             "arjun", "url-triage", "sqlmap", "dalfox", "sstimap", "commix"} <= tools
+    # The separate waybackurls stage was retired: its v0.1.0 build never checks
+    # the HTTP status or a truncated body, so archive.org's 429 returns an empty
+    # result and exit 0, and gau already queries Wayback.
+    assert "waybackurls" not in tools
+    # gau's lanes all exit 0 with zero rows; the archive stage uses waymore.
+    passive = next(node for node in checked["nodes"] if node["id"] == "passive")
+    assert passive["tool"] == "waymore"
+    assert "gau" not in tools
     triage_nodes = {node["id"]: node for node in checked["nodes"] if node["tool"] == "url-triage"}
     assert triage_nodes["endpoints"]["options"] == {"unique": "endpoint"}
     assert triage_nodes["triage"]["options"] == {"unique": "param", "params_only": True}
@@ -97,6 +118,41 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert probe["options"]["body_hash"] is True
     tls = next(node for node in checked["nodes"] if node["id"] == "tls")
     assert tls["output"] == "asset"
+    # arjun aborts on a base URL that answers 4xx/5xx, and archive/crawl URLs
+    # carry no status, so a bounded HTTP probe stamps one for every input the
+    # params stage can draw: it ranks like the params stage and is capped wider
+    # so dropping the 4xx answers still fills the 300-target stage.
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    preparams = nodes["preparams"]
+    assert preparams["tool"] == "httpx"
+    assert preparams["input"] == {"from": ["endpoints"], "kind": "endpoint",
+                                  "transform": "url"}
+    assert preparams["max_targets"] == 400
+    assert preparams["options"]["rank_params"] is True
+    assert nodes["params"]["input"] == {"from": ["preparams", "endpoints"],
+                                        "kind": "endpoint", "transform": "url"}
+    assert nodes["params"]["max_targets"] == 300
+
+
+def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
+    checked = _validated(list_archetypes()[0])
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["probe"]["options"]["match_codes"] == "200-500"
+    # The port scan and the deep crawl sit behind the probe gate: an
+    # unresolvable host now costs one probe and launches nothing else.
+    assert nodes["ports"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                       "transform": "host"}
+    assert nodes["deepjs"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                        "transform": "url"}
+    for identity in ("tls", "passive", "urlfinder", "crawl", "waf", "graphql", "dirs"):
+        assert nodes[identity]["input"]["from"] == ["probe"], identity
+    # Each of these launches one job per input, so their written caps must
+    # survive into the shipped preset instead of being stripped.
+    assert {identity: nodes[identity]["max_targets"] for identity in
+            ("tls", "crawl", "waf", "graphql", "urlfinder", "ports",
+             "dirs", "deepjs")} == {
+                "tls": 50, "crawl": 100, "waf": 10, "graphql": 10,
+                "urlfinder": 100, "ports": 20, "dirs": 20, "deepjs": 1}
 
 
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
@@ -115,6 +171,12 @@ def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queue
         assert node["options"]["params_only"] is True
     assert any(node["tool"] == "secretfinder" and node["output"] == "finding_candidate"
                for node in checked["nodes"])
+    # Every params stage reads a probed input, never a raw crawl result.
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["params"]["input"]["from"] == ["preparams"]
+    # The application workflow applies the same 200-500 alive gate.
+    assert nodes["probe"]["options"]["match_codes"] == "200-500"
+    assert nodes["preparams"]["tool"] == "httpx"
     phase_ids = {node_id for phase in archetype["phases"] for node_id in phase["nodes"]}
     assert phase_ids == {node["id"] for node in checked["nodes"]}
 
@@ -136,6 +198,8 @@ def test_quick_archetype_is_a_small_url_and_injection_chain():
     assert "asnmap" not in tools
     assert {"gau", "katana", "deep-crawler", "arjun", "url-triage", "sqlmap",
             "dalfox", "sstimap", "commix"} <= set(tools)
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["params"]["input"]["from"] == ["preparams"]
 
 
 def test_continuous_archetype_is_recon_only_and_has_a_scheduleable_shape():
@@ -144,6 +208,28 @@ def test_continuous_archetype_is_recon_only_and_has_a_scheduleable_shape():
     assert {"asnmap", "subfinder", "dnsx", "httpx", "gau", "katana", "deep-crawler", "url-triage"} <= tools
     assert not ({"sqlmap", "dalfox", "sstimap", "commix"} & tools)
     assert checked["nodes"][-1]["options"]["params_only"] is True
+
+
+def test_continuous_probe_applies_the_same_200_to_500_alive_gate():
+    checked = _validated(list_archetypes()[3])
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["probe"]["tool"] == "httpx"
+    assert nodes["probe"]["options"]["match_codes"] == "200-500"
+    # The stages that launch work per observed endpoint read the gated probe,
+    # so a scheduled tick on a host that answered nothing launches no crawl
+    # and no archive query.
+    for identity in ("passive", "crawl"):
+        assert nodes[identity]["input"]["from"] == ["probe"], identity
+    assert nodes["tech"]["input"]["from"] == ["passive", "crawl", "deepjs"]
+    # The deep crawl is fed by the gated probe too, and its cap survives the
+    # preset's uncapping pass so a tick launches one crawl, not one per host.
+    assert nodes["deepjs"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                        "transform": "url"}
+    # The per-host stages keep the caps written on them, as the deep recon
+    # template does, so one tick cannot launch one job per live endpoint.
+    assert {identity: nodes[identity]["max_targets"] for identity in
+            ("passive", "crawl", "tech", "deepjs")} == {
+                "passive": 100, "crawl": 100, "tech": 30, "deepjs": 1}
 
 
 def test_scheduled_workflow_diff_reports_new_and_removed_candidate_values():
@@ -215,3 +301,31 @@ def test_bucket_filter_keeps_only_parameter_urls_with_matching_signals():
         "https://lab.test/item?id=42",
     ]
     assert triage(values, unique="param", params_only=True, bucket="all")["output"] == 5
+
+
+def test_slow_stages_ship_with_a_bounded_process_deadline():
+    # A web fingerprint, a GraphQL probe, a directory brute force, an HTTP probe
+    # and a command injector used to run on the job default with no bound, so
+    # one hung target held the stage and the run with it. A live commix job sat
+    # silent for 666 s and left an otherwise finished run partial, and a live
+    # probe straggler kept 30 downstream stages waiting.
+    bounded = {"probe", "dirs", "waf", "graphql", "cmdi"}
+    for archetype in list_archetypes():
+        for node in _validated(archetype)["nodes"]:
+            if node["id"] not in bounded:
+                continue
+            options = node.get("options") or {}
+            assert options.get("timeout", 0) > 0, (archetype["id"], node["id"])
+            assert 0 < options.get("stall_timeout", 0) < options["timeout"], (
+                archetype["id"], node["id"])
+    nodes = _validated(list_archetypes()[0])["nodes"]
+    assert next(node for node in nodes if node["id"] == "probe")["options"]["timeout"] == 900
+    # A live graphw00f job was still emitting output when its 300 s cap hit, so
+    # the GraphQL probe gets twice the deadline; commix stays tighter because a
+    # hung job produced no output at all.
+    assert next(node for node in nodes if node["id"] == "graphql")["options"]["timeout"] == 600
+    assert next(node for node in nodes if node["id"] == "cmdi")["options"]["timeout"] == 600
+    # The JavaScript chain consumes what subjs discovers, so a subjs stage that
+    # yields nothing leaves both parsers without a single target.
+    for identity in ("jslinks", "secrets"):
+        assert next(node for node in nodes if node["id"] == identity)["input"]["from"] == ["scripts"]

@@ -72,6 +72,9 @@ def test_whatweb_form_native_concurrency_and_shared_rate_agree_with_controller()
         effective, command = controller._prepare('whatweb', 'https://example.com', values)
     assert effective['rate'] == 2
     assert '--max-threads=11' in command
+    # A page that cannot be opened must stay distinguishable from a page with no
+    # fingerprints; --no-errors erases the only line that says which happened.
+    assert '--no-errors' not in command
     with pytest.raises(Rejected):
         parse_form('whatweb', tool_schema('whatweb', rate_cap=5), {'rate': '6'})
 

@@ -41,7 +41,7 @@ from .findings import (TRIAGE_NOTE_REQUIRED, TRIAGE_STATES, canonical_finding_id
                        semantic_finding_identity)
 from .health import remediate
 from .health.supervisor import Supervisor
-from .health.taxonomy import REMEDIATIONS, classify, diagnose
+from .health.taxonomy import REMEDIATIONS, classify, diagnose, tolerated_crash
 from .store.model import SCHEMA, TOOL_COVERAGE_SCHEMA
 from .store.candidates import (BoundedSet, CandidateIndex, CandidateSelection,
                                CandidateStore, CandidateView, SurfaceSet)
@@ -229,6 +229,10 @@ def _surface_endpoint_probe(candidate: dict) -> tuple[int | None, int | None]:
 
 def _surface_host_of(value: str) -> str | None:
     """Lower-case host a candidate value belongs to, or ``None`` without one."""
+    if network_of(value) is not None:
+        # A network has no host-level surface to group, and reading its first
+        # octet as a hostname would invent a host that was never observed.
+        return None
     try:
         if "://" in value:
             host = urlsplit(value).hostname
@@ -306,6 +310,64 @@ def is_bare_host(value: str, host: str) -> bool:
         return value.rstrip(".").lower() == host
 
 
+PDCP_KEY_LINE = re.compile(r"^(?:pdcp_)?api[_-]?key\s*:\s*(.+)$", re.IGNORECASE)
+
+
+def pdcp_key_source(store=None) -> str:
+    """Where a PDCP key is reachable from, or ``""`` when there is none.
+
+    asnmap authenticates from ``PDCP_API_KEY`` or from its own provider config,
+    so a host that is already set up outside Warden must not be refused here.
+    Only the source name is returned: the key itself never enters a log, an
+    event or a job record.
+    """
+    try:
+        if store is not None and store.get("PDCP_API_KEY"):
+            return "store"
+    except (KeyError, OSError, ValueError):
+        pass
+    if os.environ.get("PDCP_API_KEY", "").strip():
+        return "environment"
+    root = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    for relative in (os.path.join("asnmap", "config.yaml"),
+                     os.path.join("pdcp", "credentials.yaml")):
+        path = os.path.join(root, relative)
+        try:
+            if os.path.getsize(path) > 65536:
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    text = line.strip()
+                    if not text or text.startswith("#"):
+                        continue
+                    match = PDCP_KEY_LINE.match(text)
+                    if match and match.group(1).strip():
+                        return "config"
+        except OSError:
+            continue
+    return ""
+
+
+def network_of(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """The network a value is, or ``None`` when it is not one.
+
+    asnmap answers with network ranges. A range is a discovered network, not a
+    hostname, so it is retained as its own canonical asset value instead of
+    being dropped as a malformed host. A bare address is not a range: it stays
+    on the host path, including the /32 form a caller may write. The parsed
+    network is returned so callers can compare rules without reparsing it.
+    """
+    if not isinstance(value, str) or "/" not in value:
+        return None
+    text = value.strip()
+    if not text or any(character.isspace() for character in text):
+        return None
+    try:
+        return ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None
+
+
 class Scope:
     def __init__(self, lines: list[str], *, enforce: bool = True):
         self.enforce = enforce
@@ -344,6 +406,16 @@ class Scope:
     def allows(self, target: str) -> bool:
         if not self.enforce:
             return isinstance(target, str) and bool(target) and '\x00' not in target
+        network = network_of(target)
+        if network is not None:
+            # A range is authorised only when an authorised CIDR rule covers all
+            # of it: a domain rule never authorises a network, and a wider
+            # reported range is not silently narrowed to the authorised part.
+            # Matching the rule's class keeps the families apart: subnet_of()
+            # raises rather than answering when the versions differ, so a scope
+            # file mixing IPv4 and IPv6 rules must not be compared across them.
+            return any(isinstance(rule, type(network)) and network.subnet_of(rule)
+                       for rule in self.rules)
         host = host_of(target)
         try:
             ip = ipaddress.ip_address(host)
@@ -373,6 +445,13 @@ SENSITIVE = re.compile(rf"(?:^|[/_.-])(?:{SENSITIVE_TOKENS})(?:$|[/_.-])", re.IG
 KATANA_EXCLUDE = (rf"(?i)^https?://[^/?#]+(?:.*[/_.?&=;-](?:{SENSITIVE_TOKENS})"
                   r"(?:$|[/_.?&#=;-])|.*%[0-9a-f]{2})")
 HTTP_TOOLS = {"httpx", "ffuf", "nuclei", "katana", "whatweb"}
+# Tools that must reach the network through the job's meter even in native mode.
+# None of them takes a proxy flag: subjs is a static Go binary whose only
+# verified route is mediated-fetch, and the two JavaScript parsers read the
+# proxy from the environment. Native mode ran all three direct, so they fetched
+# pages and bundles outside the scope-gated meter and returned nothing behind
+# Cloudflare.
+ALWAYS_METERED_TOOLS = frozenset({"subjs", "linkfinder", "secretfinder"})
 SENSITIVE_OVERRIDABLE = {"ffuf", "nuclei", "katana", "httpx", "whatweb"}
 TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx", "ffuf", "nuclei", "katana", "whatweb", "naabu"}
 TOOL_OPTIONS = {
@@ -437,8 +516,12 @@ def _body_waf(record) -> str:
     """A WAF/CDN name is display metadata, not a vulnerability claim."""
     if not isinstance(record, dict):
         return ""
+    # httpx-waf answers "App" when it matches no known WAF signature: that is
+    # its fallback bucket, not a product, so a real cdn_name is what an
+    # operator can act on. A matched WAF name still wins over the CDN.
     value = next((record.get(key) for key in ("waf", "waf_name", "cdn_name")
-                  if isinstance(record.get(key), str) and record[key].strip()), "")
+                  if isinstance(record.get(key), str) and record[key].strip()
+                  and record[key].strip().lower() != "app"), "")
     return value.strip()[:120] if value else ""
 
 
@@ -877,7 +960,13 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             raise Rejected("whatweb requires an HTTP(S) URL")
         if rate != 1:
             raise Rejected("whatweb has no native rate flag; use the shared HTTP meter limit")
-        command = ["whatweb", "--color=never", "--no-errors", "--aggression=1",
+        # No --no-errors: WhatWeb's own "ERROR Opening: <url> - <cause>" line is
+        # the only diagnostic a zero-result scan can carry. Suppressing it made a
+        # page that could not be opened indistinguishable from a page with no
+        # fingerprints, so the stage reported "empty" with no cause. The line is
+        # not a URL, so the parser drops it as a candidate and the drop event
+        # keeps the text.
+        command = ["whatweb", "--color=never", "--aggression=1",
                    f"--max-threads={threads}", "--follow-redirect=never", target]
         if proxy:
             address = urlsplit(proxy)
@@ -977,6 +1066,9 @@ class Job:
     template_bundle: object | None = field(default=None, repr=False)
     tool_workspace: object | None = field(default=None, repr=False)
     local_document: object | None = field(default=None, repr=False)
+    # The targets a batched stage handed this job, kept because a retry must
+    # re-fetch the same pages after stdin_data became the local document URLs.
+    stdin_targets: list[str] | None = field(default=None, repr=False)
     staged_templates: str | None = field(default=None, repr=False)
     # HTTP status per observed URL, so a crawl stage only spends a slot on a
     # host that actually served a page instead of a 403 wildcard/error page.
@@ -1477,7 +1569,8 @@ class Controller:
                     added += 1
             if not added:
                 for candidate in self.candidates[-2_000:]:
-                    if candidate.get("kind") in {"asset", "endpoint"}:
+                    if (candidate.get("kind") in {"asset", "endpoint"}
+                            and network_of(str(candidate.get("value", ""))) is None):
                         if self.osint.add_target(str(candidate.get("value", ""))):
                             added += 1
         self.osint.start()
@@ -1824,9 +1917,24 @@ class Controller:
         spec = getattr(adapter, 'spec', None)
         if spec is not None and spec.blocked_reason and not self.native_mode:
             raise Rejected(spec.blocked_reason)
-        # asnmap runs unauthenticated by default (its own -auth=false): a stored
-        # PDCP_API_KEY is forwarded when present, and never demanded here, so
-        # readiness and launch agree on what the installed build will do.
+        # asnmap's -auth flag configures credentials interactively, so the
+        # adapter always passes -auth=false and no launch may open a terminal
+        # prompt. It still needs a PDCP key in the environment: without one the
+        # provider answers unauthorized and asnmap's own error path opens
+        # /dev/tty, which a headless daemon can never answer. Refuse the launch
+        # and name the fix instead of letting it fail as a stage error.
+        #
+        # This holds in native mode too. Restricting it to the metered mode let
+        # a native run launch an unauthenticated asnmap, which printed its
+        # banner, answered nothing and left the stage "empty" with no cause.
+        if (tool == "asnmap"
+                and not (isinstance(options, dict) and options.get("exact_args"))
+                and not pdcp_key_source(self.secrets)):
+            raise Rejected(
+                "asnmap requires a PDCP API key: without one the provider rejects "
+                "the lookup and asnmap tries to prompt on a terminal the daemon "
+                "does not have. Store one with 'warden key-set PDCP_API_KEY', "
+                "export PDCP_API_KEY, or configure asnmap's own provider config")
         if tool in {"puredns", "shuffledns"} and shutil.which("massdns") is None:
             raise Rejected(f"{tool} requires massdns; run setup to install the dependency")
         if tool == "testssl":
@@ -2017,6 +2125,36 @@ class Controller:
         spec = getattr(adapter_for(tool), "spec", None)
         return 1 if spec is not None and spec.rate_unit == "packets" else options["rate"]
 
+    async def _resolve_host(self, tool: str, host: str) -> frozenset[str]:
+        """Resolve one scanning target, retrying a lookup that timed out.
+
+        A burst of lookups can time out for hosts that answer in a fraction of
+        a second on their own: 27 of 115 ports inputs timed out during a full
+        recon. ``wait_for`` raises a bare ``TimeoutError``, so the failure was
+        reported as ``cannot resolve naabu target: `` -- an empty error that
+        reads like an empty target. The lookup is retried once, and every
+        failure names the host and its reason so a genuine resolution failure
+        cannot be mistaken for a missing target.
+        """
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                answers = await asyncio.wait_for(asyncio.to_thread(
+                    socket.getaddrinfo, host, None, type=socket.SOCK_STREAM), 10)
+            except TimeoutError:
+                if attempt >= 2:
+                    raise Rejected(f"cannot resolve {tool} target {host}: "
+                                   "no answer within 10 s") from None
+                continue
+            except OSError as exc:
+                detail = getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
+                raise Rejected(f"cannot resolve {tool} target {host}: {detail}") from exc
+            resolved = frozenset(str(ipaddress.ip_address(answer[4][0])) for answer in answers)
+            if not resolved:
+                raise Rejected(f"{tool} target {host} resolved to no addresses")
+            return resolved
+
     async def _prepare_target(self, tool: str, target: str, options: dict):
         from .adapters.registry import get as adapter_for
 
@@ -2036,14 +2174,7 @@ class Controller:
             try:
                 resolved_ips = frozenset({str(ipaddress.ip_address(host))})
             except ValueError:
-                try:
-                    answers = await asyncio.wait_for(asyncio.to_thread(
-                        socket.getaddrinfo, host, None, type=socket.SOCK_STREAM), 10)
-                except (OSError, TimeoutError) as exc:
-                    raise Rejected(f"cannot resolve {tool} target: {exc}") from exc
-                resolved_ips = frozenset(str(ipaddress.ip_address(answer[4][0])) for answer in answers)
-            if not resolved_ips:
-                raise Rejected(f"{tool} target resolved to no addresses")
+                resolved_ips = await self._resolve_host(tool, host)
             if tool in {"masscan", "nmap", "naabu"}:
                 command_target = min(resolved_ips, key=lambda value: (ipaddress.ip_address(value).version, value))
         options, command = self._prepare(tool, target, options, command_target)
@@ -2053,7 +2184,8 @@ class Controller:
                      checkpoint_run_id: str | None = None,
                      checkpoint_node_id: str | None = None,
                      checkpoint_input_id: str | None = None,
-                     run_id: str | None = None) -> dict:
+                     run_id: str | None = None,
+                     stdin_values: list[str] | None = None) -> dict:
         from .adapters.registry import get as adapter_for
 
         # The budget starts at submission, not at process spawn: resolver lookups,
@@ -2097,6 +2229,24 @@ class Controller:
         if (adapter is not None and hasattr(adapter, 'definition') and
                 adapter.definition['input']['kind'] == 'path' and adapter.definition['input']['mode'] == 'stdin'):
             job.stdin_data = None
+        if stdin_values is not None:
+            # A batched stage hands one job several targets. Only a tool whose
+            # stdin contract is one independent target per line can batch, and
+            # every extra target passes the same scope gate as the first.
+            if job.stdin_data is None:
+                raise Rejected(f"{tool} does not read a target list on stdin")
+            values = [str(value) for value in stdin_values]
+            if not 1 <= len(values) <= 1000:
+                raise Rejected("a batched job needs 1 to 1000 stdin targets")
+            url_stdin = tool in {"hakrawler", "subjs"} or getattr(adapter, "stdin_kind", "host") == "url"
+            lines = []
+            for value in values:
+                if not self.scope.allows(value):
+                    self.event("scope_block", target=value)
+                    raise Rejected("target is out of scope")
+                lines.append(value if url_stdin else host_of(value))
+            job.stdin_data = "\n".join(dict.fromkeys(lines)) + "\n"
+            job.stdin_targets = list(dict.fromkeys(values))
         from .routing import route_for
 
         spec = getattr(adapter_for(tool), "spec", None)
@@ -2281,6 +2431,21 @@ class Controller:
                         "succeeded", job.reason, "", "")
                     break
                 tolerated = job.adapter.spec.nonzero_ok if hasattr(job.adapter, 'definition') else _tolerated_exits(job.tool)
+                # A tool that died in its own pre-flight tested nothing on this
+                # target, so its crash is an empty result rather than a stage
+                # failure.  Only a measured signature counts (arjun on a base
+                # URL that answers 4xx/5xx), and the event keeps it visible.
+                upstream = tolerated_crash(list(job.stderr), job.tool)
+                if upstream and job.returncode != 0:
+                    job.state, job.reason, job.cause, job.remediation = (
+                        "succeeded", "", "", "")
+                    self.event("tolerated_crash", job=job.id, tool=job.tool,
+                               code=job.returncode, note=upstream)
+                    self._learn(job, host, 1)
+                    for key in list(self.failures):
+                        if key[:2] == (job.tool, host):
+                            self.failures.pop(key)
+                    break
                 # A tolerated code still fails when the tool is rejecting its
                 # own argv (dalfox exits 2 for both outcomes).
                 if (job.returncode == 0 or job.returncode in tolerated and not _usage_error(job)
@@ -2289,6 +2454,15 @@ class Controller:
                         self.event("tolerated_exit", job=job.id, tool=job.tool,
                                    code=job.returncode)
                     job.state, job.reason, job.cause, job.remediation = "succeeded", "", "", ""
+                    if job.lines == 0:
+                        # A clean exit with no record is a valid negative, but a
+                        # stage built on this job then reports "empty" with no
+                        # cause. Name the tool that produced nothing, so a binary
+                        # that quietly stopped working (a retired endpoint, a
+                        # budget shorter than the origin needs) is distinguishable
+                        # from a scan that genuinely found nothing.
+                        self.event("job_note", job=job.id, tool=job.tool,
+                                   produced="nothing", exit=job.returncode)
                     self._learn(job, host, 1)
                     for key in list(self.failures):
                         if key[:2] == (job.tool, host):
@@ -2464,8 +2638,9 @@ class Controller:
             if self.checkpoints is not None:
                 env["WARDEN_RESUME_OWNER"] = self.checkpoints.owner_id
         if job.tool == 'asnmap':
-            # Optional: the adapter passes -auth=false, so a stored key only
-            # lifts the provider's rate limits.
+            # The argv is never rewritten here: the adapter always passes
+            # -auth=false, and the key only ever travels in the environment,
+            # never in the plan, the options or a checkpoint.
             token = self.secrets.get('PDCP_API_KEY')
             if token:
                 env['PDCP_API_KEY'] = token
@@ -2566,19 +2741,34 @@ class Controller:
                 command = wrap(command, job.proxy_file)
             job.proxy_route = "metered/" + mode
             if mode == "mediated-fetch":
-                from .local_fetch import subjs_document
+                from .local_fetch import subjs_documents
 
                 if job.local_document is not None:
                     await job.local_document.close()
+                # A batched stage hands one job several URLs; each page is
+                # fetched through this job's meter and served privately, so the
+                # parser never reaches the network itself.
+                targets = list(job.stdin_targets or [job.target])
                 try:
-                    job.local_document = await subjs_document(job.meter, job.meter_url, job.target,
-                                                               job.options.get('native_timeout', 15))
+                    # The fetch ceiling is the meter's own request allowance.
+                    # The parser's native_timeout (-t) must never shorten it: a
+                    # page that answers between that budget and the meter's
+                    # allowance used to ReadTimeout on every target, and the
+                    # retried batch then died at the job deadline.
+                    job.local_document = await subjs_documents(
+                        job.meter, job.meter_url, targets)
                 except ValueError as exc:
                     if job.rate_limit_hits:
                         job.returncode = 1
                         return
                     raise Rejected(str(exc)) from exc
-                job.stdin_data = await job.local_document.start() + "\n"
+                if job.local_document.skipped:
+                    # One unreachable page in a batch is reported, not fatal.
+                    self.event('job_note', job=job.id, tool=job.tool,
+                               skipped=len(job.local_document.skipped),
+                               reason="; ".join(f"{target}: {why}" for target, why
+                                                in job.local_document.skipped)[:500])
+                job.stdin_data = "\n".join(await job.local_document.start()) + "\n"
             for key in list(env):
                 if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
                     env.pop(key)
@@ -2766,6 +2956,17 @@ class Controller:
             await asyncio.wait_for(asyncio.gather(job.process.wait(), *readers, watcher),
                                    None if (adapter.spec.long_running if hasattr(adapter, 'definition') else self._long_running(job.tool)) else timeout)
             job.returncode = job.process.returncode
+            if (job.tool == 'asnmap' and job.returncode != 0
+                    and any('Could not read input from terminal' in text
+                            or 'Enter PDCP API Key' in text or '/dev/tty' in text
+                            for text in job.stderr)):
+                # A rejected or missing key sends asnmap into its interactive
+                # credential prompt. Name the cause here; without it the stage
+                # only reports a fatal /dev/tty error from a tool that looks
+                # like it was configured not to ask.
+                job.stderr.append(
+                    "asnmap could not authenticate with PDCP; store a working key "
+                    "with 'warden key-set PDCP_API_KEY'")
             if (job.tool == 'asnmap' and job.returncode == 1
                     and not job.stderr and not job.candidates):
                 # asnmap exits 1 when a lookup returns no mapping rows, and also
@@ -2976,6 +3177,12 @@ class Controller:
         options = options or {}
         if options.get('exact_args'):
             return False
+        if tool in ALWAYS_METERED_TOOLS:
+            # subjs fetches every page through the job's meter and serves the
+            # parser a local document; linkfinder and secretfinder take the
+            # meter as http_proxy from the environment. Native mode skipped
+            # that, so they fetched outside the scope gate.
+            return True
         from .adapters.registry import get
 
         adapter = get(tool)
@@ -3445,10 +3652,14 @@ class Controller:
                         value = (f"[{expected_host}]:{service.port}" if ":" in expected_host
                                  else f"{expected_host}:{service.port}")
             else:
-                asset_host = host_of(value)
-                if not is_bare_host(value, asset_host):
-                    raise Rejected("asset is not a bare hostname or IP address")
-                value = asset_host
+                network = network_of(value)
+                if network is None:
+                    asset_host = host_of(value)
+                    if not is_bare_host(value, asset_host):
+                        raise Rejected("asset is not a bare hostname or IP address")
+                    value = asset_host
+                else:
+                    value = str(network)
         except (ValueError, Rejected):
             self._drop(job, "invalid candidate shape", value)
             return
@@ -5300,6 +5511,7 @@ class Controller:
             if recipe.probe:
                 hosts = [run["target"], *sorted(host for host in seed.observed
                                                 if host != run["target"]
+                                                and network_of(host) is None
                                                 and self.scope.allows(host))]
                 if run["max_hosts"] and len(hosts) > run["max_hosts"]:
                     self.event("recipe_truncated", run=run["id"], stage="hosts",

@@ -10,7 +10,8 @@ boundary test and ``test_daemon_command_reports_an_unbindable_socket_on_one_line
 start nothing, so the host gate covers them.
 ``test_status_names_the_socket_and_data_root_that_answered`` runs the daemon
 in-process, which needs no Kali platform either, so it also stays in the host
-gate.
+gate, and ``test_connection_refused_names_the_dead_daemon_and_stale_socket``
+starts no daemon at all.
 ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
 drives the real entry point with no ``--socket`` at all, so it needs a Kali
 daemon and is the entry listed in ``tests/kali_only.txt``.
@@ -18,6 +19,7 @@ daemon and is the entry listed in ``tests/kali_only.txt``.
 import asyncio
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -59,6 +61,23 @@ def test_cli_socket_default_is_the_data_root_socket(tmp_path, monkeypatch):
 
     chosen = tmp_path / 'explicit.sock'
     assert parser().parse_args(['--socket', str(chosen), 'status']).socket == chosen
+
+
+def test_connection_refused_names_the_dead_daemon_and_stale_socket(tmp_path):
+    stale = tmp_path / 'run' / 'warden.sock'
+    stale.parent.mkdir()
+    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    held.bind(str(stale))
+    held.close()  # the file stays behind once its listener is gone
+    assert stat.S_ISSOCK(stale.stat().st_mode)
+
+    failed = _cli(tmp_path, '--socket', str(stale), 'status')
+
+    assert failed.returncode != 0, 'a stale socket must not look like a working daemon'
+    assert 'daemon unavailable' in failed.stderr
+    assert 'daemon is dead' in failed.stderr
+    assert 'stale socket' in failed.stderr
+    assert str(stale) in failed.stderr, 'the operator needs the path to remove'
 
 
 def test_example_profiles_name_the_default_socket_of_their_data_roots(tmp_path, monkeypatch):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import getpass
 import json
 import sys
@@ -26,6 +27,21 @@ def default_socket() -> Path:
     and the CLI resolve this one path.
     """
     return data_root() / "run" / "warden.sock"
+
+
+def daemon_unavailable(socket: Path, error: BaseException) -> str:
+    """The CLI's explanation for a daemon it could not reach.
+
+    A refused UNIX-socket connection is not a slow or gated daemon: the path
+    exists and nothing is listening on it, which is exactly what a daemon that
+    died without unlinking its socket leaves behind. Name that instead of the
+    bare errno, so the operator knows to start the daemon or remove the file.
+    """
+    if isinstance(error, ConnectionRefusedError) or getattr(error, "errno", None) == errno.ECONNREFUSED:
+        return (f"the daemon is dead and {socket} is a stale socket "
+                f"(the file exists but nothing is listening on it); "
+                f"start the daemon or remove the file")
+    return str(error)
 
 
 def scope_enforcement(scope, enforce_scope: bool, authorized: bool = False) -> bool:
@@ -70,7 +86,8 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
         try:
             snapshot = asyncio.run(request(socket, {"cmd": "run-get", "run": run_id}))
         except (ConnectionError, OSError) as exc:
-            result["result"]["wait_error"] = f"daemon unavailable while following the run: {exc}"
+            result["result"]["wait_error"] = ("daemon unavailable while following the run: "
+                                               f"{daemon_unavailable(socket, exc)}")
             break
         if not snapshot.get("ok"):
             result["result"]["wait_error"] = snapshot.get("error", "run-get failed")
@@ -96,7 +113,8 @@ def client_path(value: str, base: Path | None = None) -> str:
 
 
 def resolve_tool_files(options: dict, base: Path | None = None) -> dict:
-    for name in ("wordlist", "templates", "resolvers", "trusted_resolvers", "upstream_ca", "rotation", "fingerprints"):
+    for name in ("wordlist", "templates", "resolvers", "trusted_resolvers", "upstream_ca", "rotation",
+                 "fingerprints", "dmarc_db", "openintel_db"):
         value = options.get(name)
         if isinstance(value, str) and not value.startswith("@"):
             options[name] = client_path(value, base)
@@ -197,6 +215,10 @@ def parser():
     r.add_argument('--native-args', help='quoted native flags; alternatively append -- followed by native flags')
     r.add_argument('--exact-args', help='complete native argv after the executable; supports {target}, {host}, {url}')
     r.add_argument("--wordlist")
+    r.add_argument('--dmarc-db', dest='dmarc_db',
+                   help='dmarc-recon: operator-supplied reverse-lookup SQLite file')
+    r.add_argument('--openintel-db', dest='openintel_db',
+                   help="openintel-subs: operator-supplied OpenINTEL subs.db snapshot")
     r.add_argument('--fuzz-url', help='FFUF HTTP(S) template with uppercase FUZZ in path, query or hostname')
     r.add_argument('--request-body', help='FFUF body template; native equivalent -d')
     r.add_argument('--headers', help='FFUF JSON array of headers; native -H may be repeated')
@@ -404,6 +426,8 @@ def parser():
     smoke.add_argument("--expected", default="asset",
                        choices=("asset", "endpoint", "service", "finding_candidate"))
     smoke.add_argument("--wordlist")
+    smoke.add_argument('--dmarc-db', dest='dmarc_db')
+    smoke.add_argument('--openintel-db', dest='openintel_db')
     smoke.add_argument("--resolvers")
     smoke.add_argument('--fingerprints')
     smoke.add_argument('--scheme', choices=('http', 'https'))
@@ -876,7 +900,7 @@ def main():
             options["attempt_timeout"] = args.attempt_timeout
         if args.native_args is not None:
             options['native_args'] = args.native_args
-        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "proxy", "upstream_ca", "rotation", "profile", "verb", "threads", "rate", "fingerprints", "scheme", 'fuzz_url', 'request_body', 'headers', 'exact_args'):
+        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "proxy", "upstream_ca", "rotation", "profile", "verb", "threads", "rate", "fingerprints", "scheme", 'fuzz_url', 'request_body', 'headers', 'exact_args', 'dmarc_db', 'openintel_db'):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
@@ -936,7 +960,7 @@ def main():
         options = {"timeout": args.timeout}
         if args.native_args is not None:
             options['native_args'] = args.native_args
-        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "rate", "threads", "proxy", "upstream_ca", "fingerprints", "scheme"):
+        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "rate", "threads", "proxy", "upstream_ca", "fingerprints", "scheme", "dmarc_db", "openintel_db"):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
@@ -1112,7 +1136,7 @@ def main():
     try:
         result = asyncio.run(request(args.socket, data))
     except (ConnectionError, OSError) as exc:
-        raise SystemExit(f"daemon unavailable: {exc}") from exc
+        raise SystemExit(f"daemon unavailable: {daemon_unavailable(args.socket, exc)}") from exc
     if (args.cmd == "run-recipe" and result.get("ok") and not args.no_wait
             and isinstance(result.get("result"), dict)
             and isinstance(result["result"].get("id"), str)):

@@ -1,19 +1,17 @@
 """Required toolkit inventory. Inventory is separate from verified adapters."""
 from __future__ import annotations
 
-import shutil
-
 from .core import TOOLS
 
 MVP_REQUIRED = {"subfinder", "httpx", "ffuf", "nuclei", "katana", "bbot"}
 # Tools whose required input Warden cannot supply itself: readiness reports
 # them unready until the operator names the file, and the inventory/doctor rows
 # name the same input so "installed" is never read as "ready to launch".
-OPERATOR_INPUTS = {"dmarc-recon": ("dmarc_db",)}
+OPERATOR_INPUTS = {"dmarc-recon": ("dmarc_db",), "openintel-subs": ("openintel_db",)}
 RUNTIME_REQUIRED = TOOLS | {"bbot", "trickest-cli", "notify"}
 
 GROUPS = {
-    "asset-discovery": "subfinder assetfinder amass bbot puredns massdns dnsgen gotator alterx shuffledns dnsx httpx naabu masscan nmap rustscan gowitness subzy subjack subdominator gau waybackurls waymore urlfinder katana deep-crawler gospider hakrawler gitleaks trufflehog github-subdomains metabigor asnmap shosubgo cero tlsx certstream ctfr mapcidr cdncheck dnsvalidator vhostscan git-dumper githack dmarc-recon".split(),  # noqa: SIM905
+    "asset-discovery": "subfinder assetfinder amass bbot puredns massdns dnsgen gotator alterx shuffledns dnsx httpx naabu masscan nmap rustscan gowitness subzy subjack subdominator gau waybackurls waymore urlfinder katana deep-crawler gospider hakrawler gitleaks trufflehog github-subdomains metabigor asnmap shosubgo cero tlsx certstream ctfr mapcidr cdncheck dnsvalidator vhostscan git-dumper githack dmarc-recon openintel-subs httpx-waf".split(),  # noqa: SIM905
     "cloud": "aws az gcloud prowler scout pacu cloud_enum cloudlist trickest-cli".split(),  # noqa: SIM905
     "enumeration": "whatweb ffuf feroxbuster dirsearch gobuster wfuzz kiterunner jsluice linkfinder secretfinder subjs arjun x8 paramspider nomore403 400ok byp4xx tracking-relations".split(),  # noqa: SIM905
     "candidate-testing": "dalfox kxss Gxss sqlmap ghauri nosqlmap commix sstimap jwt_tool graphql-cop clairvoyance graphw00f graphqlmap tplmap crlfuzz interactsh-client gopherus testssl sslyze sslscan wafw00f nuclei phpggc ysoserial".split(),  # noqa: SIM905
@@ -23,7 +21,7 @@ GROUPS = {
 
 def inventory(*, native_mode=False) -> list[dict]:
     from .adapters.registry import SPEC_BY_NAME, compatibility, custom_report
-    from .environment import data_root
+    from .environment import data_root, installed_binary
     from .install import BY_DESIGN, shipped_tools
     from .source_jobs import TOOLS as source_tools
 
@@ -42,7 +40,7 @@ def inventory(*, native_mode=False) -> list[dict]:
                                        and (native_mode or not getattr(SPEC_BY_NAME.get(name), 'blocked_reason', '')),
                          'blocked_reason': '' if native_mode else getattr(SPEC_BY_NAME.get(name), 'blocked_reason', ''),
                          'by_design': name in BY_DESIGN,
-                         "present": shutil.which(executable) is not None,
+                         "present": installed_binary(executable) is not None,
                          "mvp_required": name in MVP_REQUIRED,
                          "runtime_required": name in RUNTIME_REQUIRED,
                          "adapter": "implemented" if name in TOOLS | source_tools or name in {"bbot", "trickest-cli"} else "pending",
@@ -66,7 +64,7 @@ def inventory(*, native_mode=False) -> list[dict]:
                      'launchable': not blocked, 'blocked_reason': blocked,
                      'verify_with': 'smoke', 'required_inputs': list(OPERATOR_INPUTS.get(name, ())),
                      'by_design': name in BY_DESIGN,
-                     'present': shutil.which(executable) is not None, 'mvp_required': name in MVP_REQUIRED,
+                     'present': installed_binary(executable) is not None, 'mvp_required': name in MVP_REQUIRED,
                      'runtime_required': True, 'adapter': 'implemented', 'job_kind': 'target',
                      'smoke': evidence.get(name, 'unverified')})
     return rows

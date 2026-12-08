@@ -44,6 +44,15 @@ def test_haddix_httpx_preset_adds_the_wide_probe_without_duplicating_threads():
     assert command.count('-t') == 1
 
 
+def test_httpx_spells_out_a_status_range_because_its_parser_rejects_one():
+    # "-mc 200-500" is a fatal strconv error in the installed httpx build, so
+    # the reviewed status grammar's range is expanded before it reaches argv.
+    command = command_for('httpx', 'https://lab.test', {'match_codes': '200-500'}, 5)
+    codes = command[command.index('-mc') + 1].split(',')
+    assert (codes[0], codes[-1], len(codes)) == ('200', '500', 301)
+    assert '200-500' not in command
+
+
 def test_haddix_preset_is_opt_in():
     command = command_for('httpx', 'https://lab.test', {'rate': 2}, 5)
     assert '-pa' not in command and '-sc' not in command

@@ -43,8 +43,8 @@ def sample_target(controller, spec, node):
 
 
 async def preview(controller, specification):
-    from .pipelines import (repair_archive_inputs, repair_stage_budgets, validate,
-                           with_tool_defaults)
+    from .pipelines import (launch_options, repair_archive_inputs,
+                           repair_stage_budgets, validate, with_tool_defaults)
     from .planning import prepare
 
     try:
@@ -74,7 +74,8 @@ async def preview(controller, specification):
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
                     target = sample_target(controller, spec, node)
-                    plan = await prepare(controller, node['tool'], target, node['options'])
+                    plan = await prepare(controller, node['tool'], target,
+                                         launch_options(node['options']))
             except (ValueError, OSError, TypeError, KeyError) as error:
                 plan = {'valid': False, 'errors': [str(error) or 'pipeline preview budget exhausted']}
         source = node['input']

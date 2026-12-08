@@ -13,7 +13,11 @@ import json
 import re
 
 from .base import ParsedLine
-from .spec import ToolSpec, bare_host, dmarc_db, http_url, rate
+from .spec import ToolSpec, bare_host, dmarc_db, http_url, json_line, openintel_db, rate
+
+# httpx-waf tunes exactly the same probe as httpx, so its adapter option set and
+# the argv filter below read one definition instead of drifting apart.
+HTTPX_WAF_OPTIONS = frozenset({"rate", "threads", "proxy", "haddix_preset", "body_hash"})
 
 # v1.4.0 prints live status/length/payload rows, followed by a pretty JSON array.
 # Its JSON payload is sometimes a header, rather than a URL. Bind those rows to
@@ -159,6 +163,26 @@ def ctfr_line(line: str) -> ParsedLine | None:
     return host_line(value[3:].strip() if value.startswith("[-]") else value)
 
 
+def httpx_waf_command(target: str, options: dict, cap: int) -> list[str]:
+    """The reviewed HTTPX argv, run against the patched build.
+
+    httpx-waf is httpx with one added field, so its probe must stay identical
+    to the one Warden already reviews instead of forking a second argv that
+    would slowly diverge (tech detection, rate/thread flags, proxy handling).
+    """
+    from warden.core import command_for
+
+    shared = {key: value for key, value in options.items() if key in HTTPX_WAF_OPTIONS}
+    command = command_for("httpx", target, shared, cap)
+    command[0] = "httpx-waf"
+    # The patched build only computes waf_name when it is printing titles
+    # (`if scanopts.OutputTitle` in runner.go), and the base probe can omit
+    # -title. Without this one extra flag the build is plain httpx.
+    if "-title" not in command:
+        command.append("-title")
+    return command
+
+
 SPECS = (
     ToolSpec("kxss", "warden-kxss",
              lambda target, options, cap: ["warden-kxss"] if http_url(target, "kxss") else [],
@@ -239,6 +263,34 @@ SPECS = (
         http=False,
         notes="reverse-DMARC sibling-domain discovery via a shared RUA/RUF report "
               "address; the operator supplies their own reverse-lookup database",
+    ),
+    # openintel-subs is a local snapshot lookup: OpenINTEL publishes one SQLite
+    # file of `domains(domain, sub)` rows and Warden reads it read-only. Nothing
+    # leaves the host, so http=False and no meter route: this is asset input.
+    ToolSpec(
+        "openintel-subs", "warden-openintel-subs",
+        lambda t, o, r: ["warden-openintel-subs", bare_host(t, "openintel-subs"),
+                         "--db", openintel_db(o, "openintel-subs")],
+        host_line,
+        options=frozenset({"openintel_db"}),
+        http=False,
+        notes="offline passive subdomains from the operator's OpenINTEL subs.db "
+              "snapshot (five years of Umbrella-toplist forward DNS); each in-scope "
+              "name is an asset candidate",
+    ),
+    # httpx-waf is the same executable as httpx plus one addition: on a 403 page
+    # it fingerprints the WAF and emits waf_name, which Warden already keeps as
+    # host metadata (core._body_waf). Its argv is built by the reviewed HTTPX
+    # builder and only the program name changes, so the probe cannot drift from
+    # httpx's. The builder only adds -title in its wide preset, and -title is
+    # what triggers the fingerprint in the patched build, so it is forced on.
+    ToolSpec(
+        "httpx-waf", "httpx-waf", httpx_waf_command,
+        json_line,
+        options=HTTPX_WAF_OPTIONS,
+        http=True,
+        notes="HTTPX drop-in build that names the WAF behind a 403 response "
+              "(waf_name); stored as host WAF metadata, never as a finding",
     ),
 )
 

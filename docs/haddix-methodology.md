@@ -81,8 +81,11 @@ Continuous monitors and scheduled workflows now compare:
 
 The body hash is produced by the HTTPX job. Warden does not fetch JavaScript or
 HTML outside the job to compute a diff. ASN labels come from HTTPX's `-asn`
-output (included in the Haddix preset) or an ASNMap row. This catches a changed
-JavaScript body at the same URL and a changed network owner, not just a new URL.
+output, included in the Haddix preset. `asnmap` answers with network ranges, so
+its rows are retained as canonical CIDR assets and only inside a CIDR scope
+rule that covers the whole range; a range is never treated as a host. This
+catches a changed JavaScript body at the same URL and a changed network owner,
+not just a new URL.
 
 The existing notifier receives `monitor_diff` and `pipeline_schedule_diff` on
 its explicit opt-in channel; query values are stripped.
@@ -90,10 +93,30 @@ its explicit opt-in channel; query values are stripped.
 ### 5. WAF/CDN tagging
 
 HTTPX's `cdn_name` and WAF tool records are retained as display metadata on a
-candidate and in the host surface view. This is **tagging**, not a definitive
-WAF-403 versus application-403 classifier. Warden does not claim to reproduce
-the Haddix `httpx-waf` fork; a future reviewed comparator would need to vary a
-request and compare responses.
+candidate and in the host surface view. The reviewed `httpx-waf` adapter runs
+the same probe as `httpx` against the TBHM build of that fork, which names the
+WAF behind a 403; Warden keeps that label as host metadata and never as a
+finding. This is **tagging**, not a definitive WAF-403 versus application-403
+classifier: the fork answers `App` when no signature matched, and that
+fallback is discarded in favour of `cdn_name`.
+
+### 6. TBHM 2026 Core snapshot and toolkit sources
+
+Three tools from that toolkit are reviewed adapters. Each reads a local data
+set the operator supplies, or reads its own build's behaviour; none bundles or
+fetches a database.
+
+- `openintel-subs` reads the operator's OpenINTEL `subs.db` snapshot through a
+  bundled read-only reader (`domains(domain, sub)`); every in-scope name is an
+  asset candidate, and the file is opened read-only and never written.
+- `dmarc-recon` resolves `_dmarc.<domain>`, then reverse-looks the report
+  addresses up in a local SQLite file. Both shapes are read: Warden's own
+  `domains(domain, rua)` builder output and the toolkit's
+  `dmarc_records(..., rua, ruf, ...)` with `mailto:` address lists; a table is
+  detected when it is not named.
+- `httpx-waf` is the TBHM fork of HTTPX, driven by the reviewed `httpx` argv
+  plus `-title`, which is what enables its 403 WAF fingerprint. Its rows are
+  ordinary endpoint candidates with a WAF label, never findings.
 
 ## Existing coverage confirmed
 
@@ -117,8 +140,11 @@ The Haddix deep archetype opts the probe into the preset and body hash, adds
 the multi-source/permutation and JavaScript discovery stages, exposes manual
 review buckets for IDOR/SSRF/redirect/generic/traversal/XXE/NoSQL, adds the
 CRLF validator, and keeps the existing scope/rate/manual-verification gates.
-`gau`, `waybackurls` and `urlfinder` consume the live probe output, never the
-raw permutation seeds, so archive queries are not spent on NXDOMAIN hosts.
+`gau` and `urlfinder` consume the live probe output, never the raw permutation
+seeds, so archive queries are not spent on NXDOMAIN hosts. The separate
+`waybackurls` stage was retired: its v0.1.0 build checks neither the HTTP
+status nor the JSON decode, so archive.org's 429 returns an empty result with
+exit 0, and `gau` already queries Wayback.
 The permutation stage expands at most 10 seeds and DNS validates at most 1000
 names: the full seed set expanded into ~74k permutations on a 127-host target,
 which filled the candidate buffer before the probe stage and queued hours of
@@ -135,13 +161,14 @@ These need an external API, a separate data set, a browser/runtime dependency,
 or a reviewed template collection:
 
 - M365 tenant interrogation, reverse WHOIS/Whoxy, Shodan/shosubgo,
-  credential-leak providers, ad/analytics relationships, OpenINTEL and
-  `ip.thc.org` offline data.
-- Reverse-DMARC over the 564 MB database, Crunchbase/Aleph acquisitions, and
-  mobile APK analysis.
-- DMARC, reverse-WHOIS or other provider plugins. The custom-tool mechanism can
-  host a local executable, but no key-bearing provider is enabled by default.
-- A definitive WAF-403 comparator or a fork of `httpx-waf`.
+  credential-leak providers, ad/analytics relationships, and `ip.thc.org`
+  offline data.
+- Crunchbase/Aleph acquisitions and mobile APK analysis.
+- Hosted DMARC-report providers, reverse-WHOIS and other key-bearing provider
+  plugins. `dmarc-recon` makes its own `_dmarc.<domain>` query and reverse-
+  looks the report address in the operator's local database; the custom-tool
+  mechanism can host a local executable, but no provider is enabled by
+  default.
 - Child/related-ASN expansion beyond what the selected source returns, and
   cert-SAN harvesting over arbitrary CIDRs. Those are separate seed-expansion
   changes, not a preset flag.

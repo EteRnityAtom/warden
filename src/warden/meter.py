@@ -28,6 +28,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+
+# One upstream request's allowance. A caller that fetches on a tool's behalf and
+# hands the page to a parser must not cap that fetch below this: the parser's own
+# start-up timeout says how long the parser may run, not how long the origin may
+# take to answer, and a shorter ceiling fails pages the meter would have fetched.
+REQUEST_TIMEOUT = 30
 HOP_HEADERS = {b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive",
                b"transfer-encoding", b"te", b"trailer", b"upgrade", b"content-length"}
 
@@ -215,7 +221,7 @@ class RequestMeter:
             def client(proxy, transport=None):
                 return httpx.AsyncClient(proxy=proxy, transport=transport,
                                          verify=self.upstream_tls, trust_env=False,
-                                         follow_redirects=False, timeout=30,
+                                         follow_redirects=False, timeout=REQUEST_TIMEOUT,
                                          limits=httpx.Limits(max_connections=16))
 
             if self.fuzzing:

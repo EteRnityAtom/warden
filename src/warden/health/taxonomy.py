@@ -52,6 +52,24 @@ CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                 "answers did arrive and the crash was still inside dalfox"),),
 }
 
+# A crash that produces no work at all, measured on a real target: arjun 2.2.7
+# dies inside its own stability probe when the base URL answers an error, before
+# it tests a single parameter, so the job has discovered exactly nothing. That is
+# an empty result, not a stage failure: the tool never reached the target.
+# The whole probe frame chain is required, in order: the ``initialize`` frame,
+# then the print of the bad status, then the AttributeError it dies on. A crash
+# that merely quotes one of those lines, or fails somewhere else in arjun, does
+# not match and stays a failure.
+TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "arjun": ((re.compile(
+        r"in initialize\s*\n"
+        r"(?=[\s\S]*target returned http[\s\S]*"
+        r"'dict' object has no attribute 'status_code')",
+        re.IGNORECASE), "arjun crashed in its own stability probe on a base URL "
+        "that answered an error, before testing a parameter; there was nothing "
+        "to discover"),),
+}
+
 REMEDIATIONS = {
     "missing": "Install or repair the executable, then run fix",
     "rate_limit": "Lower the rate and retry after backoff",
@@ -79,6 +97,23 @@ def has(tail: str, words) -> bool:
     return any(word in tail for word in words)
 
 
+def first_message(stderr, limit: int = 160) -> str:
+    """The tool's own first line, without the log prefix Go tools prepend.
+
+    A recognised cause wins over this text; it is the fallback for a failure the
+    vocabulary does not name, where "tool exited with code 1" alone leaves the
+    operator with no idea whether the target, the argv or the tool is at fault.
+    """
+    for raw in stderr or ():
+        text = " ".join(str(raw).split())
+        if not text:
+            continue
+        text = re.sub(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\s+", "", text)
+        if text:
+            return text[:limit]
+    return ""
+
+
 def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     """Human-readable diagnosis recorded on the job and printed by ``why``."""
     tail = tail_of(stderr)
@@ -102,6 +137,9 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
         return "authentication or API key failure"
     if has(tail, NETWORK_WORDS):
         return "network failure"
+    message = first_message(stderr)
+    if message:
+        return f"tool exited with code {returncode}: {message}"
     return f"tool exited with code {returncode}"
 
 
@@ -110,6 +148,19 @@ def signature(tail: str, tool: str | None) -> str:
     for pattern, cause in SIGNATURES.get(tool or "", ()):
         if pattern.search(tail):
             return cause
+    return ""
+
+
+def tolerated_crash(stderr, tool: str | None) -> str:
+    """The note for a crash that leaves nothing to test, or an empty string.
+
+    Only the measured signature counts, and only for the tool it was measured
+    on: the same words in another tool's output are that tool's own failure.
+    """
+    tail = tail_of(stderr)
+    for pattern, note in TOLERATED_CRASHES.get(tool or "", ()):
+        if pattern.search(tail):
+            return note
     return ""
 
 
@@ -154,5 +205,5 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "classify", "crash_note",
-           "diagnose", "signature", "statuses", "tail_of"]
+__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "TOLERATED_CRASHES", "classify",
+           "crash_note", "diagnose", "signature", "statuses", "tail_of", "tolerated_crash"]

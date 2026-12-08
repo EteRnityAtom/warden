@@ -33,6 +33,11 @@ def _stale_deep_recon_spec():
 
     spec = list_archetypes()[0]["pipeline"]
     spec["target"] = "https://lab.test/"
+    # A preset saved before the waybackurls stage was retired still carries it.
+    spec["nodes"].append({"id": "wayback", "tool": "waybackurls", "output": "endpoint",
+                          "input": {"from": ["subdomains", "amass", "assetfinder",
+                                             "permutations"],
+                                    "kind": "asset", "transform": "host"}})
     for node in spec["nodes"]:
         # The pre-0.2.9 wiring: archive providers read the raw seed nodes.
         if node["id"] in {"passive", "wayback", "urlfinder"}:
@@ -506,6 +511,28 @@ def test_uncapped_expansion_and_dns_stages_get_a_run_time_budget():
     assert second == []
 
 
+def test_crawl_fed_and_validation_stages_get_a_run_time_budget():
+    # A crawl of a large site emits thousands of endpoints; without a cap on
+    # the stages that consume them the whole job budget went to JavaScript
+    # preparation and no validator ever launched.
+    from warden.pipelines import repair_stage_budgets
+
+    spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
+        {"id": "scripts", "tool": "subjs", "input": "target", "output": "endpoint"},
+        {"id": "jslinks", "tool": "linkfinder", "input": "target", "output": "endpoint"},
+        {"id": "tech", "tool": "whatweb", "input": "target", "output": "endpoint"},
+        {"id": "xss", "tool": "dalfox", "input": "target", "output": "finding_candidate"},
+    ]}
+    checked, repairs = repair_stage_budgets(spec)
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["scripts"]["max_targets"] == 300
+    assert nodes["jslinks"]["max_targets"] == 100
+    assert nodes["tech"]["max_targets"] == 100
+    assert nodes["xss"]["max_targets"] == 20
+    assert {row["node"] for row in repairs} == {"scripts", "jslinks", "tech", "xss"}
+    assert all("candidate budget" in row["reason"] for row in repairs)
+
+
 def test_pipeline_wide_target_cap_leaves_stage_budgets_alone():
     from warden.pipelines import repair_stage_budgets
 
@@ -538,6 +565,17 @@ def test_metered_httpx_drops_probe_all_ips():
     direct = Controller(Scope(["example.com"]), True, native_mode=True)
     _options, command = direct._prepare("httpx", "example.com", {"haddix_preset": True})
     assert "-pa" in command
+
+
+def test_deep_recon_runs_javascript_and_secrets_on_partial_upstream_stages():
+    from warden.workflow_archetypes import get_archetype
+
+    for identity in ('haddix-deep-recon', 'haddix-app-deep-dive'):
+        nodes = {node['id']: node for node in get_archetype(identity)['pipeline']['nodes']}
+        # A crawl that stalled a few jobs still produced thousands of
+        # endpoints; the JavaScript and secret stages must run on them.
+        for stage in ('scripts', 'jslinks', 'secrets'):
+            assert nodes[stage]['on_upstream_failure'] == 'continue', (identity, stage)
 
 
 def test_deep_recon_bounds_expansion_and_marks_asn_optional():

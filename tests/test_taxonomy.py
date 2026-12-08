@@ -2,7 +2,7 @@
 
 import unittest
 
-from warden.health.taxonomy import classify, diagnose, statuses
+from warden.health.taxonomy import classify, diagnose, statuses, tolerated_crash
 
 # The tail measured from dalfox v2.13.0 behind a metered dead target in CI.
 CHROMEDP_PANIC = [
@@ -43,6 +43,55 @@ class ClassificationTests(unittest.TestCase):
         self.assertIn("authentication", diagnose(1, ["invalid token supplied"]))
 
 
+# The tail measured from arjun 2.2.7 against a target whose base URL answers
+# 4xx: its own stability probe crashes before it tests a parameter.
+ARJUN_PROBE_CRASH = [
+    "[*] Scanning 0/1: https://sst.test/",
+    "[*] Probing the target for stability",
+    "Traceback (most recent call last):",
+    "  File \"/usr/lib/python3/dist-packages/arjun/__main__.py\", line 135, in initialize",
+    "    print('%s Target returned HTTP %i, this may cause problems.' % (bad, request.status_code))",
+    "AttributeError: 'dict' object has no attribute 'status_code'",
+]
+
+
+class ToleratedCrashTests(unittest.TestCase):
+    def test_arjun_probe_crash_leaves_nothing_to_test(self):
+        note = tolerated_crash(ARJUN_PROBE_CRASH, "arjun")
+        self.assertIn("stability probe", note)
+        self.assertIn("nothing to discover", note)
+
+    def test_the_signature_does_not_travel_to_another_tool(self):
+        # Another tool printing these words is failing for its own reason and
+        # must still be reported as a failure.
+        self.assertEqual(tolerated_crash(ARJUN_PROBE_CRASH, "x8"), "")
+        self.assertEqual(tolerated_crash(ARJUN_PROBE_CRASH, None), "")
+
+    def test_a_traceback_that_only_quotes_the_probe_line_still_fails(self):
+        # The same words in another frame are an arjun failure somewhere else,
+        # so the job must still be reported as failed.
+        elsewhere = [
+            "Traceback (most recent call last):",
+            '  File "/usr/lib/python3/dist-packages/arjun/core/anomaly.py", line 42, in scan',
+            "    bad = '%s Target returned HTTP %i' % (url, request.status_code)",
+            "AttributeError: 'dict' object has no attribute 'status_code'",
+        ]
+        self.assertEqual(tolerated_crash(elsewhere, "arjun"), "")
+
+    def test_the_probe_frames_must_come_in_order(self):
+        reordered = [
+            "AttributeError: 'dict' object has no attribute 'status_code'",
+            "Target returned HTTP 403",
+            '  File ".../arjun/__main__.py", line 135, in initialize',
+            "",
+        ]
+        self.assertEqual(tolerated_crash(reordered, "arjun"), "")
+
+    def test_a_different_arjun_failure_is_not_tolerated(self):
+        self.assertEqual(tolerated_crash(["[!] Wordlist not found"], "arjun"), "")
+        self.assertEqual(tolerated_crash([], "arjun"), "")
+
+
 class CrashNoteTests(unittest.TestCase):
     def test_a_measured_crash_says_what_the_tool_was_doing(self):
         self.assertEqual(classify(2, CHROMEDP_PANIC, "dalfox"), "crash")
@@ -53,9 +102,14 @@ class CrashNoteTests(unittest.TestCase):
         self.assertIn("proxy errors", note)
 
     def test_a_crash_note_only_applies_to_the_tool_it_was_measured_on(self):
-        self.assertEqual(diagnose(2, CHROMEDP_PANIC, "whatweb"),
-                         "tool exited with code 2")
-        self.assertEqual(diagnose(2, CHROMEDP_PANIC), "tool exited with code 2")
+        # The dalfox note never travels to another tool; that tool still reports
+        # its own captured panic instead of a bare exit code.
+        verdict = diagnose(2, CHROMEDP_PANIC, "whatweb")
+        self.assertTrue(verdict.startswith("tool exited with code 2"))
+        self.assertIn("panic", verdict)
+        self.assertNotIn("headless browser", verdict)
+        self.assertTrue(diagnose(2, CHROMEDP_PANIC).startswith(
+            "tool exited with code 2: panic: runtime error"))
 
 
 if __name__ == "__main__":

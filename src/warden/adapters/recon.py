@@ -36,6 +36,19 @@ NMAP = re.compile(r"Host:\s+(\S+)\s+\([^)]*\)\s+Ports:\s+(.+?)(?:\s+Ignored Stat
 RUSTSCAN = re.compile(r"^(\S+)\s*->\s*\[([^\]]*)\]")
 
 
+def waymore_line(line: str) -> ParsedLine | None:
+    """Keep the URL lines waymore writes to its -oU stream.
+
+    Provider status lines ("Wayback - [ ERR ] ...") normally go to stderr, but
+    a build that mixes them into stdout must not turn them into endpoint
+    candidates, so only a line that starts with a URL is accepted.
+    """
+    value = line.strip()
+    if not value.startswith(("http://", "https://")):
+        return None
+    return url_line(value)
+
+
 def masscan_line(line: str) -> ParsedLine | None:
     match = MASSCAN.search(line)
     if not match:
@@ -202,8 +215,8 @@ def amass_preflight() -> str | None:
         stamp = (info.st_mtime, info.st_size)
         cached = _AMASS_VERSION.get(binary)
         if cached is None or cached[0] != stamp:
-            done = subprocess.run([binary, "-version"], capture_output=True,
-                                  text=True, timeout=10)
+            done = subprocess.run([binary, "-version"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=10)
             cached = (stamp, (done.stdout + done.stderr).strip())
             _AMASS_VERSION[binary] = cached
     except (OSError, subprocess.SubprocessError):
@@ -263,10 +276,15 @@ SPECS = (
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,
              options=frozenset(),
-             notes="domain-to-network mapping; unauthenticated by default (-auth=false), "
-                   "a stored PDCP_API_KEY is forwarded when present"),
+             notes="domain-to-network mapping; -auth is never passed because it is the "
+                   "interactive credential configurator, and -auth=false only skips that "
+                   "prompt: the API still needs PDCP_API_KEY in the environment, so a "
+                   "missing key makes the launch unready instead of prompting"),
     ToolSpec("tlsx", "tlsx",
-             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '5', '-retry', '1'],
+             # -timeout 5 is tlsx's own default and too tight for a CDN edge:
+             # a measured host finished inside 15 s and returned nothing at 5,
+             # so the stage reported "empty" for a certificate that exists.
+             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '15', '-retry', '1'],
              json_line,
              options=frozenset(),
              http=True,
@@ -277,12 +295,17 @@ SPECS = (
              plain_line,
              options=frozenset({"rate"}),
              notes="passive URL archive query; no packets reach the target"),
+    # waymore consumes stdin whenever it is not a TTY, so the target is fed on
+    # stdin and -i is only a fallback. -ow is mandatory: without it waymore
+    # continues a previous run's output file and replays its URLs.
     ToolSpec("waymore", "waymore",
              lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
-                              "-oU", "/dev/stdout"],
-             plain_line,
+                              "-oU", "/dev/stdout", "-ow", "-r", "2"],
+             waymore_line,
              options=frozenset(),
-             notes="passive archive query; this build has no -silent, URL output goes to -oU"),
+             stdin=True,
+             notes="passive archive query; URLs go to stdout, provider status to stderr, "
+                   "and the process exits 0 even when every provider failed"),
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
                               "-t", "1", "-c", str(threads(o)), "-d", "1",

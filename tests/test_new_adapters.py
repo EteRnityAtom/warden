@@ -195,5 +195,32 @@ class NonInteractiveSpecTests(unittest.TestCase):
         self.assertEqual(parsed.record["parameters"], ["q"])
 
 
+class ArjunLaunchTests(unittest.TestCase):
+    def test_arjun_runs_through_the_probe_fix_under_its_own_interpreter(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.enum import launch_prefix
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            wrapper = root / "arjun_compat.py"
+            wrapper.write_text("", encoding="utf-8")
+            binary = root / "arjun"
+            binary.write_text("#!/usr/bin/python3\nimport sys\n", encoding="utf-8")
+            # arjun's package lives under the interpreter in its own shebang, and
+            # -I keeps the wrapper's directory (which holds an ``enum`` module)
+            # off sys.path.
+            self.assertEqual(launch_prefix(str(binary), wrapper),
+                             ["/usr/bin/python3", "-I", str(wrapper)])
+            # A compiled binary, a missing wrapper and a missing tool all keep
+            # arjun exactly as it is.
+            native = root / "arjun-native"
+            native.write_bytes(b"\x7fELF")
+            self.assertEqual(launch_prefix(str(native), wrapper), ["arjun"])
+            self.assertEqual(launch_prefix(None, wrapper), ["arjun"])
+            self.assertEqual(launch_prefix(str(binary), root / "gone.py"), ["arjun"])
+
+
 if __name__ == "__main__":
     unittest.main()
