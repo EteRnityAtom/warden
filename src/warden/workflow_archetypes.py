@@ -406,9 +406,13 @@ def _continuous_nodes():
         _node("dns", "dnsx", _from("subdomains", kind="asset"), output="asset"),
         # The seed is always probed: a single-host target has no subdomains,
         # so a dns-only handoff used to leave probe, katana and tech empty.
+        # Same 200-500 alive gate as the other templates: a scheduled tick must
+        # not spend its crawl and archive stages on a name that answered
+        # nothing.
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
               output="endpoint", max_targets=100,
               options={"haddix_preset": True, "body_hash": True,
+                       "match_codes": ALIVE_STATUS_CODES,
                        "timeout": 900, "stall_timeout": 300}),
         _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),

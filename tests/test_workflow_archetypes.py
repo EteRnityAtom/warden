@@ -210,6 +210,19 @@ def test_continuous_archetype_is_recon_only_and_has_a_scheduleable_shape():
     assert checked["nodes"][-1]["options"]["params_only"] is True
 
 
+def test_continuous_probe_applies_the_same_200_to_500_alive_gate():
+    checked = _validated(list_archetypes()[3])
+    nodes = {node["id"]: node for node in checked["nodes"]}
+    assert nodes["probe"]["tool"] == "httpx"
+    assert nodes["probe"]["options"]["match_codes"] == "200-500"
+    # The stages that launch work per observed endpoint read the gated probe,
+    # so a scheduled tick on a host that answered nothing launches no crawl
+    # and no archive query.
+    for identity in ("passive", "crawl"):
+        assert nodes[identity]["input"]["from"] == ["probe"], identity
+    assert nodes["tech"]["input"]["from"] == ["passive", "crawl", "deepjs"]
+
+
 def test_scheduled_workflow_diff_reports_new_and_removed_candidate_values():
     controller = Controller(Scope(["lab.invalid"]), True, native_mode=True)
     try:
