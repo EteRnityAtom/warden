@@ -69,6 +69,14 @@ def test_alive_gate_probe_drops_the_per_ip_dialing_but_keeps_the_ports():
     assert command[command.index('-t') + 1] == '15'
 
 
+def test_wide_preset_and_gate_probe_are_mutually_exclusive():
+    # gate_probe is the wide preset minus -pa, so both together would silently
+    # drop the flag haddix_preset documents; the builder refuses instead.
+    with pytest.raises(Rejected, match="mutually exclusive"):
+        command_for('httpx', 'https://lab.test',
+                    {'haddix_preset': True, 'gate_probe': True}, 5)
+
+
 def test_haddix_preset_is_opt_in():
     command = command_for('httpx', 'https://lab.test', {'rate': 2}, 5)
     assert '-pa' not in command and '-sc' not in command

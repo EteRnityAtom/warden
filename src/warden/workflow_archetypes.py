@@ -264,14 +264,15 @@ def _deep_recon_nodes():
         # with an upstream traceback on a base URL that answers 4xx/5xx. It is
         # capped above the params cap so the 4xx filter can still fill the
         # stage after dropping what would only have crashed.
-        # Same gate probe as the alive gate: this stage launches one job per
-        # endpoint, so -pa charged every one of them to dial every resolved
-        # address for rows that collapse to the URL it already had (measured
-        # 239 s vs 122 s over five hosts). It only needs the status code and
-        # the identity fields to rank and fill the params stage.
+        # The status pre-probe keeps the full wide preset. Dropping -pa here
+        # measured no saving at all: 781.5 s for the 400-job stage against
+        # 542.9 s and 798.5 s on earlier ticks that still had it, because each
+        # job is dominated by process start, redirects and slow hosts rather
+        # than by its per-IP request count. The alive gate above is where -pa
+        # actually costs minutes, so only it runs the gate probe.
         _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
               output="endpoint", max_targets=400,
-              options={"gate_probe": True, "rank_params": True,
+              options={"haddix_preset": True, "rank_params": True,
                        "timeout": 900, "stall_timeout": 300}),
         # The stage ranks the whole endpoint pool, not just what was probed:
         # re-ranking the probe's own rewritten output shifted the 300 slots

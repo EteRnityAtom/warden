@@ -937,6 +937,12 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # can still disable it with the structured tech_detect=false control.
         wide = bool(opts.get("haddix_preset"))
         gate = bool(opts.get("gate_probe"))
+        if wide and gate:
+            # gate_probe is the wide preset without -pa, so asking for both is
+            # contradictory: one option promises the all-IP dialing the other
+            # removes. Refuse instead of silently dropping the flag one of
+            # them documents.
+            raise Rejected("httpx options haddix_preset and gate_probe are mutually exclusive")
         command = ["httpx", "-u", target, "-silent", "-duc", "-rl", str(rate),
                    "-t", "15" if (wide or gate) else str(threads),
                    "-td", "-json"]

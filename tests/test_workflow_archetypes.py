@@ -160,20 +160,23 @@ def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
                 "urlfinder": 100, "ports": 20, "dirs": 20, "deepjs": 1}
 
 
-def test_no_archetype_stage_dials_every_resolved_address():
-    # -pa emitted only per-IP duplicates of URLs the probe already had, at 2x
-    # the wall clock (measured 239 s vs 122 s over five hosts). The alive gates
-    # and the parameter pre-probe run the gate probe instead; no shipped stage
-    # asks for the all-IP dialing.
-    nodes = {node["id"]: node for node in _validated(list_archetypes()[0])["nodes"]}
-    assert nodes["preparams"]["options"]["gate_probe"] is True
-    assert "haddix_preset" not in nodes["preparams"]["options"]
+def test_alive_gates_run_the_gate_probe_and_preparams_keeps_the_wide_preset():
+    # -pa emitted only per-IP duplicates of URLs the probe already had, and on
+    # the alive gate it provoked the stall retries that cost minutes (627.5 s
+    # against 87.8 s on the same host set). The parameter pre-probe keeps the
+    # wide preset: dropping -pa there measured no saving at all (781.5 s for
+    # its 400 jobs against 542.9 s and 798.5 s on earlier ticks).
+    gates = {"haddix-deep-recon", "haddix-app-deep-dive", "continuous-asset-monitor"}
     for archetype in list_archetypes():
-        for node in _validated(archetype)["nodes"]:
-            if node["tool"] != "httpx":
-                continue
-            assert not (node.get("options") or {}).get("haddix_preset"), (
-                archetype["id"], node["id"])
+        nodes = {node["id"]: node for node in _validated(archetype)["nodes"]}
+        if archetype["id"] in gates:
+            options = nodes["probe"]["options"]
+            assert options.get("gate_probe") is True, archetype["id"]
+            assert "haddix_preset" not in options, archetype["id"]
+    preparams = {node["id"]: node
+                 for node in _validated(list_archetypes()[0])["nodes"]}["preparams"]
+    assert preparams["options"]["haddix_preset"] is True
+    assert "gate_probe" not in preparams["options"]
 
 
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
