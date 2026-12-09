@@ -142,10 +142,13 @@ async def _scripts_document(meter, proxy: str, target: str, timeout: int) -> byt
 # The origin answered a status other than 200. That is a refusal of the page,
 # not a broken fetch: coderabbit.ai answers 403 to every page subjs asks for.
 _HTTP_REFUSAL = re.compile(r"returned HTTP \d{3}$")
+# A site that loops its own redirects never serves the page, so the batch learnt
+# nothing about it; coderabbit.ai served such a loop to one 600-target batch.
+_REDIRECT_LOOP = re.compile(r"redirect limit exceeded", re.IGNORECASE)
 
 
 def _refused(reason: str) -> bool:
-    return bool(_HTTP_REFUSAL.search(reason))
+    return bool(_HTTP_REFUSAL.search(reason) or _REDIRECT_LOOP.search(reason))
 
 
 async def subjs_document(meter, proxy: str, target: str, timeout: int = REQUEST_TIMEOUT):
@@ -158,20 +161,35 @@ async def subjs_documents(meter, proxy: str, targets, timeout: int = REQUEST_TIM
     A batch is worth one refused URL: a 404 or a redirect loop on one page must
     not cost the other targets in the same job. ``skipped`` carries every
     refusal so the job can report it instead of hiding the gap.
+
+    A batch whose every page was refused, or whose every fetch failed at the
+    HTTP client, is an empty result: no page was parseable and nothing about the
+    batch is broken. Failing it instead marked the stage and the whole run
+    partial on a host that refuses every page. A document this module rejected
+    itself -- a non-HTTP Location, a body over 1 MB -- still fails the batch.
+    A page whose redirects never end is a refusal too: it serves nothing.
     """
-    documents, skipped = [], []
+    documents, skipped, rejected = [], [], []
     for target in targets:
         try:
             documents.append(await _scripts_document(meter, proxy, target, timeout))
         except (ValueError, httpx.HTTPError) as exc:
-            skipped.append((str(target), str(exc) or type(exc).__name__))
+            why = str(exc) or type(exc).__name__
+            skipped.append((str(target), why))
+            # The module rejecting a document itself (a non-HTTP Location, a
+            # body over 1 MB) is a fetch problem. A failed fetch at the HTTP
+            # client is not: nothing was parseable, and nothing is broken.
+            if isinstance(exc, ValueError) and not _refused(why):
+                rejected.append(why)
     if not documents:
-        reason = skipped[0][1] if skipped else "no target was supplied"
-        if skipped and all(_refused(why) for _target, why in skipped):
-            # A host that refuses every page is an empty result, not a broken
-            # tool: every batched job used to fail with the edge's 403 and mark
-            # the whole run partial. The refusals stay in ``skipped`` so the
-            # job note still reports them.
+        reason = rejected[0] if rejected else (skipped[0][1] if skipped
+                                               else "no target was supplied")
+        if skipped and not rejected:
+            # A host that refuses every page, or whose every fetch failed at
+            # the HTTP client, is an empty result, not a broken tool: every
+            # batched job used to fail with the edge's 403 and mark the whole
+            # run partial. The skips stay in ``skipped`` so the job note still
+            # reports them.
             document = LocalDocument(b"")
             document.skipped = skipped
             return document

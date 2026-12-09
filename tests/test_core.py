@@ -524,6 +524,28 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                              [("sqlmap", "finding_candidate"),
                               ("crlfuzz", "finding_candidate")])
 
+    async def test_sqlmap_on_a_page_that_is_gone_is_an_empty_result(self):
+        """A stale bucket URL answers 404, and sqlmap quits with code 1 before it
+        tests a parameter. Failing that job marked the stage and the whole deep
+        recon run partial, though there was nothing left to inject into."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sqlmap"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "echo '[11:30:14] [INFO] testing connection to the target URL'\n"
+                "echo '[11:30:16] [CRITICAL] page not found (404)'\n"
+                "exit 1\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["127.0.0.1/32"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("sqlmap", "http://127.0.0.1:8080/mock?id=1", {})
+                job = ctrl.jobs[submitted["id"]]
+                await job.task
+        self.assertEqual(job.state, "succeeded")
+        self.assertIn("page gone", job.reason)
+        self.assertEqual(job.cause, "")
+        self.assertEqual(ctrl.candidates, [])
+
     async def test_long_running_collector_is_not_stalled_out(self):
         """interactsh-client never exits on its own, so the stall watchdog would
         quarantine a healthy listener; it runs until the operator stops it."""

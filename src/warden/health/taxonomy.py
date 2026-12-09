@@ -68,7 +68,62 @@ TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
         re.IGNORECASE), "arjun crashed in its own stability probe on a base URL "
         "that answered an error, before testing a parameter; there was nothing "
         "to discover"),),
+    # Measured on sqlmap 1.10.11.88: www.coderabbit.ai/change-stack/mock?view=overview
+    # answers 404, so sqlmap quits during its connection test with code 1. The
+    # [CRITICAL] line is printed only for that pre-flight, not for a 404 met while
+    # injecting, and the HTTP error summary alone stays a failure.
+    "sqlmap": ((re.compile(r"\[CRITICAL\]\s+page not found\s*\((?:404|410)\)",
+                           re.IGNORECASE), "sqlmap found the target page gone (404/410) "
+                "when it tested the connection, before it tested a parameter; there "
+                "was no input to inject into"),),
 }
+
+# Both markers below are written by Warden itself when it bounds a job: the
+# stall watchdog and the job's own wall-clock allowance. Neither is the tool
+# reporting trouble.
+STALL_MARKER = "stalled: no output within configured interval"
+TIMEOUT_MARKER = "wall clock timeout"
+
+# A findings-only scanner reports what it finds and nothing else: arjun writes
+# output when it discovers a parameter, sstimap when it confirms an injected
+# template. Reaching either bound without a line therefore means no finding on
+# that target, and the job has nothing left to retry for. Letting such a job
+# fail marked the stage and an otherwise complete deep recon run partial on a
+# target that simply had nothing to find. Every other tool keeps its bound as a
+# failure: a discovery tool that streams progress is hung or over budget.
+BOUNDED_NEGATIVES: dict[str, str] = {
+    "arjun": "no parameter to report on this target",
+    # commix prints a confirmed command injection and nothing else, so a job
+    # that spends its whole 600 s budget on a target with no injectable
+    # parameter has a finished negative. Without this entry the job retried
+    # until its deadline, and 39 of 40 cmdi jobs marked the stage and the run
+    # partial.
+    "commix": "no command injection to report on this target",
+    "sstimap": "no injected template to report on this target",
+}
+
+
+def bounded_negative(stderr, tool: str | None) -> str:
+    """The note for a bounded job that leaves nothing to report, or ``""``.
+
+    Only a marker Warden appends itself counts, and only as the last thing the
+    job wrote: an earlier attempt's stall followed by another failure is that
+    failure, not a completed negative. Tools outside BOUNDED_NEGATIVES keep
+    their bound as a failure.
+    """
+    subject = BOUNDED_NEGATIVES.get(tool or "")
+    if not subject:
+        return ""
+    lines = list(stderr or ())
+    if not lines:
+        return ""
+    last = lines[-1].strip()
+    if last == STALL_MARKER:
+        return f"{tool} printed nothing for the whole no-output window; there was {subject}"
+    if last == TIMEOUT_MARKER:
+        return f"{tool} used its whole configured budget without a finding; there was {subject}"
+    return ""
+
 
 REMEDIATIONS = {
     "missing": "Install or repair the executable, then run fix",
@@ -205,5 +260,6 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "TOLERATED_CRASHES", "classify",
+__all__ = ["BOUNDED_NEGATIVES", "CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "STALL_MARKER",
+           "TIMEOUT_MARKER", "TOLERATED_CRASHES", "bounded_negative", "classify",
            "crash_note", "diagnose", "signature", "statuses", "tail_of", "tolerated_crash"]

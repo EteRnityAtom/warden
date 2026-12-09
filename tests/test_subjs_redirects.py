@@ -7,6 +7,9 @@ import pytest
 
 from warden.adapters.registry import get as adapter_for
 from warden.core import Controller, Scope
+import httpx
+
+import warden.local_fetch as local_fetch
 from warden.local_fetch import subjs_document
 from warden.meter import RequestMeter, SharedGovernor
 from warden.routing import route_for
@@ -49,6 +52,23 @@ def test_subjs_redirects_use_meter_and_final_url_base(mode):
             await meter.close()
             server.close()
             await server.wait_closed()
+    asyncio.run(scenario())
+
+
+def test_a_batch_whose_pages_all_loop_their_redirects_is_an_empty_result():
+    """coderabbit.ai answered one 600-target batch with a redirect loop on every
+    page, and the batch then failed the whole scripts stage for learning nothing."""
+    async def looping(meter, proxy, target, timeout=0):
+        raise ValueError('SubJS redirect limit exceeded (5)')
+
+    async def scenario():
+        with patch.object(local_fetch, '_scripts_document', looping):
+            document = await local_fetch.subjs_documents(
+                None, None, ['http://a.example/x', 'http://a.example/y'])
+            assert document.document == b''
+            assert [why for _target, why in document.skipped] == [
+                'SubJS redirect limit exceeded (5)'] * 2
+
     asyncio.run(scenario())
 
 
@@ -172,6 +192,48 @@ def test_a_host_that_refuses_every_page_is_an_empty_result(tmp_path):
     refusal_notes = [note for note in notes if 'skipped' in note]
     assert len(refusal_notes) == 1 and refusal_notes[0]['skipped'] == 2
     assert '403' in refusal_notes[0]['reason']
+
+
+def test_a_refusal_and_a_failed_fetch_in_one_batch_are_both_an_empty_result(monkeypatch):
+    """An edge 403 plus a timed-out page is no scripts, not a failed batch.
+
+    A batched deep recon job mixes pages the edge refuses with pages the fetch
+    fails on; tolerating only an all-refusal batch failed those jobs and marked
+    the whole run partial with an otherwise healthy JavaScript chain.
+    """
+    async def fetch(meter, proxy, target, timeout):
+        if target.endswith('/refused'):
+            raise ValueError('SubJS document fetch returned HTTP 403')
+        raise httpx.ConnectError('All connection attempts failed')
+
+    monkeypatch.setattr(local_fetch, '_scripts_document', fetch)
+
+    document = asyncio.run(local_fetch.subjs_documents(
+        None, 'http://127.0.0.1:1',
+        ['https://lab.test/refused', 'https://lab.test/unreachable']))
+
+    assert document.document == b''
+    assert [why for _target, why in document.skipped] == [
+        'SubJS document fetch returned HTTP 403', 'All connection attempts failed']
+
+
+def test_a_document_warden_rejected_still_fails_the_batch(monkeypatch):
+    """A body over the ceiling is a fetch problem, not an unreadable origin.
+
+    Widening the tolerated set must not swallow the limits this module enforces
+    or a redirect loop of its own.
+    """
+    async def fetch(meter, proxy, target, timeout):
+        if target.endswith('/refused'):
+            raise ValueError('SubJS document fetch returned HTTP 403')
+        raise ValueError('SubJS document exceeds 1 MB')
+
+    monkeypatch.setattr(local_fetch, '_scripts_document', fetch)
+
+    with pytest.raises(ValueError, match='1 MB'):
+        asyncio.run(local_fetch.subjs_documents(
+            None, 'http://127.0.0.1:1',
+            ['https://lab.test/refused', 'https://lab.test/huge']))
 
 
 def test_batched_subjs_is_mediated_even_in_native_mode(tmp_path):

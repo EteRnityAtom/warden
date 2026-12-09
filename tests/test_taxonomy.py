@@ -2,7 +2,8 @@
 
 import unittest
 
-from warden.health.taxonomy import classify, diagnose, statuses, tolerated_crash
+from warden.health.taxonomy import (STALL_MARKER, TIMEOUT_MARKER, bounded_negative,
+                                   classify, diagnose, statuses, tolerated_crash)
 
 # The tail measured from dalfox v2.13.0 behind a metered dead target in CI.
 CHROMEDP_PANIC = [
@@ -55,7 +56,40 @@ ARJUN_PROBE_CRASH = [
 ]
 
 
+# Measured from sqlmap 1.10.11.88 on a stale coderabbit.ai bucket URL that
+# answers 404: it stops during the connection test and exits 1.
+SQLMAP_PAGE_GONE = [
+    "[11:30:14] [INFO] testing connection to the target URL",
+    "[11:30:16] [ERROR] detected invalid data for declared content encoding 'br' "
+    "('BrotliError: truncated Brotli stream')",
+    "[11:30:16] [WARNING] turning off page compression",
+    "[11:30:16] [CRITICAL] page not found (404)",
+    "it is not recommended to continue in this kind of cases. Do you want to quit "
+    "and make sure that everything is set up properly? [Y/n] Y",
+    "[11:30:16] [WARNING] HTTP error codes detected during run:",
+    "404 (Not Found) - 1 times",
+]
+
+
 class ToleratedCrashTests(unittest.TestCase):
+    def test_sqlmap_on_a_page_that_is_gone_tested_nothing(self):
+        note = tolerated_crash(SQLMAP_PAGE_GONE, "sqlmap")
+        self.assertIn("page gone", note)
+        self.assertIn("no input to inject into", note)
+
+    def test_a_404_met_while_injecting_is_not_a_tolerated_crash(self):
+        # sqlmap lists statuses it saw in the HTTP summary for ordinary scans too;
+        # only its pre-flight [CRITICAL] line means the target itself was gone.
+        summary_only = [
+            "[12:00:00] [WARNING] HTTP error codes detected during run:",
+            "404 (Not Found) - 3 times",
+        ]
+        self.assertEqual(tolerated_crash(summary_only, "sqlmap"), "")
+
+    def test_the_sqlmap_signature_does_not_travel_to_another_tool(self):
+        self.assertEqual(tolerated_crash(SQLMAP_PAGE_GONE, "ghauri"), "")
+        self.assertEqual(tolerated_crash(SQLMAP_PAGE_GONE, None), "")
+
     def test_arjun_probe_crash_leaves_nothing_to_test(self):
         note = tolerated_crash(ARJUN_PROBE_CRASH, "arjun")
         self.assertIn("stability probe", note)
@@ -90,6 +124,35 @@ class ToleratedCrashTests(unittest.TestCase):
     def test_a_different_arjun_failure_is_not_tolerated(self):
         self.assertEqual(tolerated_crash(["[!] Wordlist not found"], "arjun"), "")
         self.assertEqual(tolerated_crash([], "arjun"), "")
+
+
+class BoundedNegativeTests(unittest.TestCase):
+    def test_a_findings_only_scanner_that_says_nothing_is_a_negative(self):
+        # arjun and sstimap print only what they find, so a full window of
+        # silence is a complete negative, not a broken run.
+        for tool in ("arjun", "sstimap"):
+            self.assertIn("no-output window", bounded_negative([STALL_MARKER], tool))
+
+    def test_an_exhausted_budget_is_a_bounded_negative_too(self):
+        # sstimap ran to its configured 600 s on one parameter URL without a
+        # finding; the bound belongs to the job, so the outcome is the same.
+        self.assertIn("configured budget", bounded_negative([TIMEOUT_MARKER], "sstimap"))
+        self.assertIn("no parameter", bounded_negative([TIMEOUT_MARKER], "arjun"))
+        # commix ran its 600 s on 39 targets without a finding, retried, and
+        # failed the cmdi stage on the job deadline even though it was healthy.
+        self.assertIn("no command injection",
+                      bounded_negative([TIMEOUT_MARKER], "commix"))
+
+    def test_another_tool_keeps_its_bound_as_a_failure(self):
+        # A discovery tool that streams progress is hung or over budget.
+        self.assertEqual(bounded_negative([STALL_MARKER], "dalfox"), "")
+        self.assertEqual(bounded_negative([TIMEOUT_MARKER], "dalfox"), "")
+        self.assertEqual(bounded_negative([STALL_MARKER], None), "")
+
+    def test_a_bound_followed_by_another_failure_is_that_failure(self):
+        self.assertEqual(bounded_negative([STALL_MARKER, "HTTP status: 429"],
+                                         "arjun"), "")
+        self.assertEqual(bounded_negative([], "arjun"), "")
 
 
 class CrashNoteTests(unittest.TestCase):

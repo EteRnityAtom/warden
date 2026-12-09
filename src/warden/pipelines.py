@@ -1005,8 +1005,14 @@ async def execute(controller, run, spec, *, resume=None):
                     active.discard(job.id)
             if job.state != "succeeded":
                 raise Rejected(f"{tool}: {job.reason or job.state}")
+            if job.bounded_negative:
+                negatives.append(job.id)
+            if job.bounded_timeout:
+                partials.append(job.id)
             return job.id
 
+        negatives: list[str] = []
+        partials: list[str] = []
         timed_out = False
         try:
             async with (asyncio.timeout(max(0, boundary - time.monotonic()))
@@ -1108,6 +1114,21 @@ async def execute(controller, run, spec, *, resume=None):
                 controller.event("pipeline_stage_empty", run=run["id"], node=identity,
                                  tool=node["tool"],
                                  reason="every input job exited without usable output")
+        # A bound Warden set itself is not a stage error: a findings-only scanner
+        # that printed nothing found nothing, and a job that printed until its
+        # budget ran out keeps what it printed. Both are still named in the
+        # stage reason and in an event, so the gap stays visible in the run view.
+        for jobs, kind, note in (
+                (negatives, "bounded_negative",
+                 f"{len(negatives)} job(s) stalled or timed out with no findings"),
+                (partials, "bounded_timeout",
+                 f"{len(partials)} job(s) kept the output they printed before "
+                 "their configured budget ran out")):
+            if not jobs:
+                continue
+            view["reason"] = "; ".join(filter(None, [view.get("reason"), note]))
+            controller.event(f"pipeline_stage_{kind}", run=run["id"], node=identity,
+                             jobs=len(jobs), note=note)
         await controller._checkpoint_node_finished_async(
             run['id'], identity, view['state'], collected,
             producer_job=view['jobs'][0] if view['jobs'] else 'stage',

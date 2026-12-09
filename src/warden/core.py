@@ -41,7 +41,8 @@ from .findings import (TRIAGE_NOTE_REQUIRED, TRIAGE_STATES, canonical_finding_id
                        semantic_finding_identity)
 from .health import remediate
 from .health.supervisor import Supervisor
-from .health.taxonomy import REMEDIATIONS, classify, diagnose, tolerated_crash
+from .health.taxonomy import (REMEDIATIONS, STALL_MARKER, TIMEOUT_MARKER, bounded_negative,
+                              classify, diagnose, tolerated_crash)
 from .store.model import SCHEMA, TOOL_COVERAGE_SCHEMA
 from .store.candidates import (BoundedSet, CandidateIndex, CandidateSelection,
                                CandidateStore, CandidateView, SurfaceSet)
@@ -1096,6 +1097,13 @@ class Job:
     last_output: float | None = None
     returncode: int | None = None
     clean_negative: bool = False
+    # Set when a stall or an exhausted budget is a completed negative for a
+    # findings-only scanner (see BOUNDED_NEGATIVES), so a stage reports the
+    # outcome from the job instead of re-reading its stderr.
+    bounded_negative: str = field(default="", repr=False)
+    # Set when a job streamed results and was then stopped by its own wall-clock
+    # budget: the output stands, so the job is a shortened scan, not a failure.
+    bounded_timeout: str = field(default="", repr=False)
     lines: int = 0
     output_capped: bool = False
     candidates: int = 0
@@ -2432,10 +2440,10 @@ class Controller:
                                 job, attempt_cap if collector else min(attempt_cap, remaining))
                     except StallError:
                         job.returncode = -1
-                        job.stderr.append("stalled: no output within configured interval")
+                        job.stderr.append(STALL_MARKER)
                     except TimeoutError:
                         job.returncode = -1
-                        job.stderr.append("wall clock timeout")
+                        job.stderr.append(TIMEOUT_MARKER)
                 finally:
                     await admission.aclose()
                 if job.output_capped:
@@ -2452,14 +2460,49 @@ class Controller:
                 # URL that answers 4xx/5xx), and the event keeps it visible.
                 upstream = tolerated_crash(list(job.stderr), job.tool)
                 if upstream and job.returncode != 0:
+                    # The job counts as an empty result, and its reason keeps the
+                    # measured note so ``why`` and the job card still say why the
+                    # tool quit instead of showing a bare success.
                     job.state, job.reason, job.cause, job.remediation = (
-                        "succeeded", "", "", "")
+                        "succeeded", upstream, "", "")
                     self.event("tolerated_crash", job=job.id, tool=job.tool,
                                code=job.returncode, note=upstream)
-                    self._learn(job, host, 1)
-                    for key in list(self.failures):
-                        if key[:2] == (job.tool, host):
-                            self.failures.pop(key)
+                    self._cleared(job, host)
+                    break
+                # A findings-only scanner that reaches its no-output window or
+                # its own wall-clock budget without a line has a complete
+                # negative, not a broken run: arjun reports discovered
+                # parameters and sstimap reports a confirmed injection, so
+                # nothing printed is nothing found. Retrying spends the stage
+                # budget to learn the same thing, and failing the job marked the
+                # stage and the whole run partial. The job is an empty success;
+                # its note and the stage note keep the outcome visible.
+                bounded = bounded_negative(list(job.stderr), job.tool)
+                if bounded and job.returncode == -1:
+                    job.bounded_negative = bounded
+                    job.state, job.reason, job.cause, job.remediation = (
+                        "succeeded", "", "", "")
+                    self.event("bounded_negative", job=job.id, tool=job.tool,
+                               note=bounded)
+                    self._cleared(job, host)
+                    break
+                # A job stopped by its own wall-clock budget is a shortened scan,
+                # not a broken tool: it was alive and reporting until the budget
+                # ran out, and every record it printed was kept. One dirsearch job
+                # that used its 900 s on a slow endpoint marked the dirs stage and
+                # the whole deep recon run partial. A hang is still a failure, and
+                # the stall watchdog is what detects it: a job that goes silent
+                # gets the stall marker instead of this one.
+                if (job.returncode == -1 and job.lines
+                        and list(job.stderr)[-1:] == [TIMEOUT_MARKER]):
+                    budget_note = (f"{job.tool} used its whole configured budget; the "
+                                   f"{job.lines} line(s) it printed are kept")
+                    job.bounded_timeout = budget_note
+                    job.state, job.reason, job.cause, job.remediation = (
+                        "succeeded", budget_note, "", "")
+                    self.event("bounded_timeout", job=job.id, tool=job.tool,
+                               lines=job.lines)
+                    self._cleared(job, host)
                     break
                 # A tolerated code still fails when the tool is rejecting its
                 # own argv (dalfox exits 2 for both outcomes).
@@ -2478,10 +2521,7 @@ class Controller:
                         # from a scan that genuinely found nothing.
                         self.event("job_note", job=job.id, tool=job.tool,
                                    produced="nothing", exit=job.returncode)
-                    self._learn(job, host, 1)
-                    for key in list(self.failures):
-                        if key[:2] == (job.tool, host):
-                            self.failures.pop(key)
+                    self._cleared(job, host)
                     break
                 if collector:
                     job.reason = self._diagnose(job)
@@ -2922,9 +2962,12 @@ class Controller:
                 if progress is not None:
                     job.progress_current, job.progress_total = progress.current, progress.total
                 if not is_error:
-                    from .health.taxonomy import signature
+                    from .health.taxonomy import signature, tolerated_crash
 
-                    if signature(value.lower(), job.tool):
+                    # Keep the line that proves an upstream failure. sqlmap
+                    # prints "[CRITICAL] page not found (404)" on stdout, and
+                    # the exit check can only classify what the tail holds.
+                    if signature(value.lower(), job.tool) or tolerated_crash([value], job.tool):
                         job.stderr.append(value[:20000])
                 if is_error:
                     if job.tool == "secretfinder":
@@ -3149,6 +3192,13 @@ class Controller:
         else:
             self.event("http_evidence", job=job.id, evidence_id=record["id"], method=record["method"],
                        status=record["status"])
+
+    def _cleared(self, job: Job, host: str) -> None:
+        """Book a success on this host and forget the tool's failure streak."""
+        self._learn(job, host, 1)
+        for key in list(self.failures):
+            if key[:2] == (job.tool, host):
+                self.failures.pop(key)
 
     def _learn(self, job: Job, host: str, direction: int) -> None:
         """Additive increase on clean runs, multiplicative decrease on pushback.

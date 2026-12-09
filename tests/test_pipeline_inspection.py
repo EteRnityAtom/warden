@@ -15,9 +15,10 @@ from warden.planning import schema_id
 from warden.tui import WardenApp
 
 
-def adapter(tmp_path, name, *, fail=False, sleep=False):
+def adapter(tmp_path, name, *, fail=False, sleep=False, silent=False):
     script = tmp_path / (name + '.py')
-    script.write_text('import sys,time\nprint(sys.argv[1]+"/' + name + '",flush=True)\n' +
+    printed = '' if silent else 'print(sys.argv[1]+"/' + name + '",flush=True)\n'
+    script.write_text('import sys,time\n' + printed +
         ('time.sleep(30)\n' if sleep else '') + ('raise SystemExit(2)\n' if fail else ''))
     return CustomAdapter(validate({'name': name, 'executable': sys.executable, 'args': [str(script), '{target}'],
         'input': {'kind': 'url'}, 'output': {'format': 'lines', 'kind': 'endpoint'}}))
@@ -176,8 +177,10 @@ def test_deadline_marks_unstarted_stages_blocked_and_running_stages_killed(tmp_p
 
 
 def test_pipeline_caps_a_hung_job_before_the_total_deadline(tmp_path):
+    # A hung job is the one that says nothing: its silence is what the stall
+    # watchdog reports, and a job with no output stays a failure at its budget.
     async def scenario():
-        tools = [adapter(tmp_path, 'seed-fixture', sleep=True)]
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True, silent=True)]
         with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
             controller = Controller(Scope([], enforce=False), True, native_mode=True)
             try:
@@ -198,6 +201,75 @@ def test_pipeline_caps_a_hung_job_before_the_total_deadline(tmp_path):
                 assert report['stages'][0]['state'] == 'partial'
             finally:
                 await controller.close()
+    asyncio.run(scenario())
+
+
+def test_a_job_stopped_by_its_own_budget_is_a_shortened_scan_not_a_partial_run(tmp_path):
+    """One dirsearch job streamed endpoints until its 900 s budget ran out, and
+    that alone marked the dirs stage and the whole deep recon run partial."""
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True)]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                specification = spec()
+                specification['nodes'] = specification['nodes'][:1]
+                specification['nodes'][0]['options'] = {'timeout': 2}
+                specification['timeout'] = 30
+                result = await controller.run_pipeline(specification)
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                job = next(iter(controller.jobs.values()))
+                assert job.state == 'succeeded' and job.bounded_timeout
+                assert 'configured budget' in job.reason
+                assert report['job_states'] == {'succeeded': 1}
+                stage = next(row for row in report['stages'] if row['id'] == 'discover')
+                assert 'configured budget ran out' in stage['reason']
+                assert run['state'] == 'succeeded'
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
+def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_path):
+    """A silent arjun job is no parameters, not a broken run.
+
+    The deep recon's params stage ran 289 jobs fine and 11 arjun jobs said
+    nothing for the whole no-output window; failing those marked the stage and
+    the run partial on a target that simply had nothing to find.
+    """
+    async def scenario():
+        silent = tmp_path / 'arjun-silent.py'
+        silent.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        tool = CustomAdapter(validate({'name': 'arjun', 'executable': sys.executable,
+            'args': [str(silent), '{target}'], 'input': {'kind': 'url'},
+            'output': {'format': 'lines', 'kind': 'endpoint'}}))
+        tools = [adapter(tmp_path, 'seed-fixture'), tool]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                specification = spec()
+                specification['nodes'][1]['tool'] = 'arjun'
+                specification['nodes'][1]['options'] = {'timeout': 10, 'stall_timeout': 1}
+                result = await controller.run_pipeline(specification)
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                events = {event['kind'] for event in controller.events}
+                job = next(item for item in controller.jobs.values() if item.tool == 'arjun')
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+        assert run['state'] == 'succeeded', run['reason']
+        stage = report['stages'][1]
+        assert stage['state'] == 'empty'
+        assert 'stalled or timed out with no findings' in stage['reason']
+        assert 'bounded_negative' in events and 'pipeline_stage_bounded_negative' in events
+        # The stage reads the outcome from the job itself, not from its stderr.
+        assert job.bounded_negative
+        # One attempt: a completed negative is not retried at a doubled window.
+        assert job.state == 'succeeded' and job.attempts == 1
     asyncio.run(scenario())
 
 
