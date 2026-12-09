@@ -1118,12 +1118,29 @@ async def execute(controller, run, spec, *, resume=None):
         # that printed nothing found nothing, and a job that printed until its
         # budget ran out keeps what it printed. Both are still named in the
         # stage reason and in an event, so the gap stays visible in the run view.
+        def bounded_notes(job_ids, attribute, fallback):
+            """Say what each bounded job did, not only how many were bounded."""
+            notes = []
+            for job_id in job_ids:
+                job = controller.jobs.get(job_id)
+                note = getattr(job, attribute, "") if job is not None else ""
+                if note and note not in notes:
+                    notes.append(note)
+            if not notes:
+                return fallback
+            if len(job_ids) == 1:
+                return notes[0]
+            return f"{len(job_ids)} job(s): " + "; ".join(notes)
+
         for jobs, kind, note in (
                 (negatives, "bounded_negative",
-                 f"{len(negatives)} job(s) stalled or timed out with no findings"),
+                 bounded_notes(negatives, "bounded_negative",
+                               f"{len(negatives)} job(s) stopped at a bound "
+                               "with no findings")),
                 (partials, "bounded_timeout",
                  f"{len(partials)} job(s) kept the output they printed before "
-                 "their configured budget ran out")):
+                 "their configured budget ran out"),
+        ):
             if not jobs:
                 continue
             view["reason"] = "; ".join(filter(None, [view.get("reason"), note]))

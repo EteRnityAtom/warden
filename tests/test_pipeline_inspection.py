@@ -264,7 +264,10 @@ def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_pat
         assert run['state'] == 'succeeded', run['reason']
         stage = report['stages'][1]
         assert stage['state'] == 'empty'
-        assert 'stalled or timed out with no findings' in stage['reason']
+        # The stage reason repeats the job's own note, so it says which bound
+        # the job reached instead of a generic "stalled or timed out".
+        assert 'printed nothing for the whole no-output window' in stage['reason']
+        assert 'no parameter to report' in stage['reason']
         assert 'bounded_negative' in events and 'pipeline_stage_bounded_negative' in events
         # The stage reads the outcome from the job itself, not from its stderr.
         assert job.bounded_negative
