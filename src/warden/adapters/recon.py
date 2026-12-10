@@ -233,6 +233,28 @@ def amass_preflight() -> str | None:
             "for passive subdomains.")
 
 
+def amass_command(target: str, _options, _rate) -> list[str]:
+    """Read the resolver pool from a file instead of harvesting it live.
+
+    amass v4 builds its pool of untrusted resolvers by fetching public lists
+    when a job starts. One deep recon job failed 18 s in with "the system was
+    unable to build the pool of untrusted resolvers", which marked its stage
+    and the whole run partial, while the same binary printed host lines in
+    other runs. ``-rf`` names a file of untrusted resolvers, so the pool is
+    read rather than harvested. The host's own nameservers come first because
+    public resolvers are filtered on some networks, and Warden's reviewed
+    resolver list is the fallback.
+    """
+    command = ["amass", "enum", "-d", bare_host(target, "amass"),
+               "-norecursive", "-timeout", "5"]
+    from warden.inputs import default_resolvers, system_resolvers
+
+    resolvers = system_resolvers() or default_resolvers()
+    if resolvers:
+        command += ["-rf", resolvers]
+    return command
+
+
 SPECS = (
     # amass passive is the executable's default: its own help says -passive is
     # "Deprecated since passive is the default setting", while -active (zone
@@ -245,15 +267,16 @@ SPECS = (
     # per-domain collection in minutes: amass defaults to no limit, which
     # outlives the stall check on a domain with many sources.
     ToolSpec("amass", "amass",
-             lambda t, o, r: ["amass", "enum", "-d", bare_host(t, "amass"),
-                              "-norecursive", "-timeout", "5"],
+             amass_command,
              amass_line,
              options=frozenset(),
              references=amass_reference,
              preflight=amass_preflight,
              notes="passive by the tool's own default; -active/-brute never passed, "
-                   "-norecursive pinned, collection bounded to 5 minutes; amass 5.x is "
-                   "refused because its engine-based CLI streams no findings"),
+                   "-norecursive pinned, collection bounded to 5 minutes; the resolver "
+                   "pool is read from a local file so a failed harvest cannot fail the "
+                   "job; amass 5.x is refused because its engine-based CLI streams no "
+                   "findings"),
     ToolSpec("puredns", "puredns",
              puredns_command,
              plain_line,

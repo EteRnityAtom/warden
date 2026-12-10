@@ -25,6 +25,22 @@ class AmassPassiveTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             adapter.build_cmd("example.com", {"rate": 1, "active": True}, 5)
 
+    def test_the_resolver_pool_is_read_from_a_file(self):
+        # amass fetched its pool of untrusted resolvers at job start and failed
+        # when that fetch did; -rf makes the pool a file.
+        from warden.adapters import recon
+
+        with patch("warden.inputs.system_resolvers", return_value="/tmp/resolvers.txt"):
+            command = recon.amass_command("example.com", {}, 5)
+        self.assertEqual(command[command.index("-rf") + 1], "/tmp/resolvers.txt")
+
+    def test_no_resolver_file_leaves_the_command_launchable(self):
+        from warden.adapters import recon
+
+        with (patch("warden.inputs.system_resolvers", return_value=None),
+              patch("warden.inputs.default_resolvers", return_value=None)):
+            self.assertNotIn("-rf", recon.amass_command("example.com", {}, 5))
+
 
 class MasscanAddressTests(unittest.TestCase):
     def test_hostname_is_resolved_to_a_literal_ip(self):
