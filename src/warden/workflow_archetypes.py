@@ -258,10 +258,18 @@ def _deep_recon_nodes():
         # the adapter's 1 req/s default and 92 s at rate 5 with four threads,
         # same target and the same one hit. The daemon's per-host cap still
         # bounds every job, so the stage stays inside the reviewed limit.
+        # dirsearch prints the banner, one "Scanning:" line and then nothing
+        # until "Task Completed"; a measured local scan of 12 words showed no
+        # line in between. A target on a port that never answers spends the
+        # scan in connect timeouts, so 300 s of silence was a healthy scan, and
+        # 3 of 28 jobs were killed by it and made the stage partial. The same
+        # jobs passed at 600 s when a retry doubled the window, and the slowest
+        # finished scan took 481 s, so the window is 600 s and the 900 s budget
+        # still bounds each job.
         _node("dirs", "dirsearch", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
               options={"wordlist": "@quick-hits", "threads": 4, "rate": 5,
-                       "timeout": 900, "stall_timeout": 300}),
+                       "timeout": 900, "stall_timeout": 600}),
         _node("endpoints", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
