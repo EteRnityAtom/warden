@@ -119,7 +119,7 @@ def bounded_negative(stderr, tool: str | None) -> str:
         return ""
     last = lines[-1].strip()
     if last == STALL_MARKER:
-        return f"{tool} printed nothing for the whole no-output window; there was {subject}"
+        return f"{tool} went quiet without a finding; there was {subject}"
     if last == TIMEOUT_MARKER:
         return f"{tool} used its whole configured budget without a finding; there was {subject}"
     return ""

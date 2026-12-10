@@ -131,7 +131,10 @@ class BoundedNegativeTests(unittest.TestCase):
         # arjun and sstimap print only what they find, so a full window of
         # silence is a complete negative, not a broken run.
         for tool in ("arjun", "sstimap"):
-            self.assertIn("no-output window", bounded_negative([STALL_MARKER], tool))
+            # A job can print lines and then fall silent, so the note says it
+            # went quiet and does not claim it printed nothing.
+            self.assertIn("went quiet without a finding",
+                          bounded_negative([STALL_MARKER], tool))
 
     def test_an_exhausted_budget_is_a_bounded_negative_too(self):
         # sstimap ran to its configured 600 s on one parameter URL without a

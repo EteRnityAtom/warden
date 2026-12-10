@@ -235,8 +235,8 @@ def test_a_job_stopped_by_its_own_budget_is_a_shortened_scan_not_a_partial_run(t
 def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_path):
     """A silent arjun job is no parameters, not a broken run.
 
-    The deep recon's params stage ran 289 jobs fine and 11 arjun jobs said
-    nothing for the whole no-output window; failing those marked the stage and
+    The deep recon's params stage ran 289 jobs fine and 11 arjun jobs went
+    quiet for the whole no-output window; failing those marked the stage and
     the run partial on a target that simply had nothing to find.
     """
     async def scenario():
@@ -266,7 +266,7 @@ def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_pat
         assert stage['state'] == 'empty'
         # The stage reason repeats the job's own note, so it says which bound
         # the job reached instead of a generic "stalled or timed out".
-        assert 'printed nothing for the whole no-output window' in stage['reason']
+        assert 'went quiet without a finding' in stage['reason']
         assert 'no parameter to report' in stage['reason']
         assert 'bounded_negative' in events and 'pipeline_stage_bounded_negative' in events
         # The stage reads the outcome from the job itself, not from its stderr.
