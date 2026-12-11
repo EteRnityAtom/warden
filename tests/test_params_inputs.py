@@ -50,6 +50,21 @@ def test_urls_seen_to_answer_4xx_are_not_arjun_inputs():
     assert summary["eligible"] == 2
 
 
+def test_a_4xx_status_stored_with_the_default_port_still_drops_the_input():
+    # The status probe runs httpx with -ports, so Warden stores the status under
+    # ``http://lab.test:80/gone`` while the params input is normalised to
+    # ``http://lab.test/gone``. One live run kept all 668 inputs for this reason.
+    values = ["http://lab.test/gone", "http://lab.test/live",
+              "https://lab.test/dead"]
+    statuses = {"http://lab.test:80/gone": 404,
+                "http://lab.test:80/live": 200,
+                "https://lab.test:443/dead": 503}
+    ordered, summary = select(values, statuses=statuses)
+    assert ordered == ["http://lab.test/live"]
+    assert summary["unanswered"] == 2
+    assert summary["eligible"] == 1
+
+
 def test_a_non_standard_port_is_still_judged_by_its_status():
     # The params stages now probe their inputs, so a port is no longer an
     # inference: the URL is kept or dropped by the status it answered.

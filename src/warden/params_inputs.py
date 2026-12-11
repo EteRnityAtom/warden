@@ -104,7 +104,18 @@ def select(urls, limit: int | None = None, statuses=None) -> tuple[list[str], di
     summary = {"input": len(normalized), "static_asset": 0, "escaped": 0,
                "redirect_only": 0, "unanswered": 0, "duplicate_route": 0,
                "eligible": 0, "hosts": 0}
-    known = statuses if isinstance(statuses, dict) else {}
+    # The status probe runs httpx with -ports, so httpx reports, and Warden
+    # stores, ``http://host:80/path`` for an input it also holds as
+    # ``http://host/path``. Normalise the keys here so a 4xx/5xx status found by
+    # that probe still drops the URL: a live run kept all 668 inputs because
+    # every stored key carried :80 or :443 and no input did.
+    known: dict[str, int] = {}
+    for key, code in (statuses.items() if isinstance(statuses, dict) else ()):
+        if not isinstance(code, int):
+            continue
+        normalized_key = normalize(key)
+        if normalized_key is not None:
+            known[normalized_key] = code
     kept: list[str] = []
     for item in normalized:
         parts = urlsplit(item)
