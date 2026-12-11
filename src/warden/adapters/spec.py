@@ -356,6 +356,16 @@ class SpecAdapter(Adapter):
                     f"{self.name} does not accept {', '.join(rejected)}: the installed "
                     "binary's help does not list it, so this adapter's argv is out of "
                     "date with the build that would run it")
+        # A Python tool started from its shebang buffers stdout when the pipe is
+        # not a terminal, so its progress can stay invisible until it exits.  Run
+        # it under its own interpreter with -u; compiled tools and shell/Ruby
+        # wrappers are left exactly as written.  Applied after help verification,
+        # which must still read the tool's own binary.
+        from .launch import python_launch
+
+        prefix = python_launch(final[0])
+        if prefix is not None:
+            final = [*prefix, *final[1:]]
         return final
 
     def parse_line(self, line: str) -> ParsedLine | None:

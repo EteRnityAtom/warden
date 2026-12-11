@@ -100,7 +100,8 @@ def launch_prefix(binary: str | None, wrapper) -> list[str]:
     """The command prefix for arjun: itself, or its interpreter and the wrapper.
 
     arjun's own stability probe crashes on a target that answers an error, so it
-    runs through a wrapper that keeps its output and exit code.  The wrapper must
+    runs through a wrapper that keeps its output and exit code.  The wrapper runs
+    unbuffered (``-u``) so Warden sees its progress.  The wrapper must
     run under the interpreter from arjun's shebang: that is where its package is
     installed, and the daemon's virtualenv cannot import it.
     """
@@ -116,10 +117,13 @@ def launch_prefix(binary: str | None, wrapper) -> list[str]:
     parts = shebang[2:].split()
     if not parts or not Path(parts[0]).name.startswith("python"):
         return ["arjun"]
+    # ``-u`` makes arjun's banner and chunk progress reach the pipe as they are
+    # written: without it a long scan buffers everything, looks silent to the
+    # stall watchdog and is killed at its bound with no report.
     # ``-I`` keeps the wrapper's own directory off sys.path: it lives beside a
     # module called ``enum``, which would otherwise shadow the stdlib one while
     # Python imports ``re``.  It also leaves arjun's system dist-packages intact.
-    return [parts[0], "-I", str(wrapper)]
+    return [parts[0], "-u", "-I", str(wrapper)]
 
 
 def arjun_launch() -> list[str]:

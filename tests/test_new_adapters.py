@@ -211,8 +211,10 @@ class ArjunLaunchTests(unittest.TestCase):
             # arjun's package lives under the interpreter in its own shebang, and
             # -I keeps the wrapper's directory (which holds an ``enum`` module)
             # off sys.path.
+            # -u keeps arjun's progress visible to the stall watchdog: without
+            # it a long scan buffers everything and is killed as silent.
             self.assertEqual(launch_prefix(str(binary), wrapper),
-                             ["/usr/bin/python3", "-I", str(wrapper)])
+                             ["/usr/bin/python3", "-u", "-I", str(wrapper)])
             # A compiled binary, a missing wrapper and a missing tool all keep
             # arjun exactly as it is.
             native = root / "arjun-native"
@@ -220,6 +222,73 @@ class ArjunLaunchTests(unittest.TestCase):
             self.assertEqual(launch_prefix(str(native), wrapper), ["arjun"])
             self.assertEqual(launch_prefix(None, wrapper), ["arjun"])
             self.assertEqual(launch_prefix(str(binary), root / "gone.py"), ["arjun"])
+
+
+class PythonLaunchTests(unittest.TestCase):
+    """A Python tool without -u can hide its progress until it exits."""
+
+    def test_a_pipx_launcher_keeps_its_interpreter_flags_and_adds_unbuffered(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            script = root / "tool"
+            script.write_text("#!/opt/venv/bin/python -E\nprint('hi')\n", encoding="utf-8")
+            script.chmod(0o755)
+            self.assertEqual(python_launch(str(script)),
+                             ("/opt/venv/bin/python", "-u", "-E", str(script)))
+
+    def test_env_python_is_resolved_to_the_interpreter_on_path(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "tool"
+            script.write_text("#!/usr/bin/env python3\nprint('hi')\n", encoding="utf-8")
+            script.chmod(0o755)
+            self.assertEqual(python_launch(str(script)),
+                             (shutil.which("python3"), "-u", str(script)))
+
+    def test_a_warden_shell_launcher_is_followed_to_its_python_script(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            script = root / "dirsearch.py"
+            script.write_text("print('hi')\n", encoding="utf-8")
+            launcher = root / "dirsearch"
+            launcher.write_text(
+                "#!/bin/sh\nexec /usr/bin/python3 " + str(script) + ' "$@"\n',
+                encoding="utf-8")
+            launcher.chmod(0o755)
+            self.assertEqual(python_launch(str(launcher)),
+                             ("/usr/bin/python3", "-u", str(script)))
+
+    def test_a_shell_wrapper_or_binary_is_not_prefixed(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            shell = root / "wrapper"
+            shell.write_text("#!/bin/bash\nexec tool \"$@\"\n", encoding="utf-8")
+            shell.chmod(0o755)
+            binary = root / "native"
+            binary.write_bytes(b"\x7fELF")
+            self.assertIsNone(python_launch(str(shell)))
+            self.assertIsNone(python_launch(str(binary)))
+            self.assertIsNone(python_launch(str(root / "gone")))
 
 
 if __name__ == "__main__":

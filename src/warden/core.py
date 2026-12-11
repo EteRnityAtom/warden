@@ -838,7 +838,7 @@ def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int
     if base_command and base_command[-1] == target:
         base_command = base_command[:-1]
     base_args = base_command[1:] if base_command and base_command[0] == "gau" else base_command
-    return [sys.executable, "-m", "warden.gau_bridge",
+    return [sys.executable, "-u", "-m", "warden.gau_bridge",
             "--target", target,
             "--providers", ",".join(providers),
             "--concurrency", str(concurrency),

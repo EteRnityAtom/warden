@@ -17,6 +17,7 @@ from .spec import ToolSpec, http_url, json_line, rate, threads
 def deep_crawler_argv(target: str, options: dict, rate_cap: int) -> list[str]:
     command = [
         sys.executable,
+        "-u",
         "-m",
         "warden.deep_crawler_bridge",
         "--target",
