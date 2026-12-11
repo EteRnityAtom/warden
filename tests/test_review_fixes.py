@@ -87,6 +87,45 @@ class PacketRateBandTests(unittest.TestCase):
         self.assertEqual(options["rate"], 250)
         self.assertEqual(command[command.index("--rate") + 1], "250")
 
+    def test_a_native_tool_the_meter_does_not_carry_keeps_its_rate(self):
+        # Native mode removed every rate switch as if the meter were pacing the
+        # requests. Arjun is not metered, so the switch was its only throttle:
+        # a live run handed it an argv with no --rate-limit, the scan stopped
+        # after 54 s with zero parameters, and the same page answered the
+        # probe and gave two parameters at rate 1.
+        from warden.execution import compose
+
+        class _Stub:
+            native_mode = True
+            default_meter_http = False
+
+            def _metered(self, tool, options=None):
+                return False
+
+        keeps = Controller._keeps_native_rate(_Stub(), "arjun", {"rate": 1}, False)
+        self.assertTrue(keeps)
+        command = compose("arjun", ["arjun", "-u", "https://lab.test/",
+                                    "--rate-limit", "1"], [],
+                          "https://lab.test/", keep_rate=keeps)
+        self.assertIn("--rate-limit", command)
+        self.assertEqual(command[command.index("--rate-limit") + 1], "1")
+
+    def test_a_metered_native_tool_still_drops_its_own_rate(self):
+        from warden.execution import compose
+
+        class _Stub:
+            native_mode = True
+            default_meter_http = False
+
+            def _metered(self, tool, options=None):
+                return True
+
+        keeps = Controller._keeps_native_rate(_Stub(), "ffuf", {"rate": 3}, False)
+        self.assertFalse(keeps)
+        command = compose("ffuf", ["ffuf", "--rate", "3", "-u", "https://lab.test/FUZZ"],
+                          [], "https://lab.test/FUZZ", keep_rate=keeps)
+        self.assertNotIn("--rate", command)
+
 
 if __name__ == "__main__":
     unittest.main()

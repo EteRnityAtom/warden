@@ -298,9 +298,16 @@ def _deep_recon_nodes():
         # 54/19 and 18 before).  Both sources feed the same ranking, so the
         # probed 400 still cover the first 300 slots and every one of them
         # arrives with a status this run observed.
+        # One request per second: arjun's stability probe sends its first few
+        # requests back to back, and on the reviewed target an unthrottled
+        # probe was answered with an error, which arjun reports as "no
+        # parameters" after 54 s. The same page answered the same probe at
+        # rate 1 and arjun found two parameters there. Arjun has no native
+        # thread-safe rate above one worker, so threads stay at 1.
         _node("params", "arjun",
               _from("preparams", "endpoints", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=300),
+              output="endpoint", max_targets=300,
+              options={"rate": 1, "threads": 1}),
         _node("triage", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),

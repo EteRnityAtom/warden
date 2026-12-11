@@ -2120,7 +2120,7 @@ class Controller:
                 from .execution import compose
 
                 command = compose(tool, command, native_extra, command_target or target,
-                                  keep_rate=supplied_native_rate or not self.native_mode or self._metered(tool, options))
+                                  keep_rate=self._keeps_native_rate(tool, options, supplied_native_rate))
         if self._metered(tool, options) and tool == "httpx" and "-pa" in command:
             # httpx -pa resolves every address and dials each one itself, which
             # bypasses the loopback proxy entirely: the probe then emits nothing
@@ -3257,6 +3257,20 @@ class Controller:
             or options.get('meter_http') is True or options.get('capture_evidence') is True
             or options.get('rotation') is not None or options.get('upstream_ca') is not None
             or options.get('profile', 'unauth') != 'unauth')
+
+    def _keeps_native_rate(self, tool, options=None, supplied_native_rate=False):
+        """Keep a native tool's own rate switch unless the shared meter paces it.
+
+        Native mode removed every rate switch as if the meter were pacing the
+        requests. For a tool the meter does not carry, nothing else paces them:
+        a live deep recon handed arjun an argv without --rate-limit, so the
+        scan probed the target unthrottled, stopped 54 s in with zero
+        parameters, and the same binary found two parameters on the same page
+        when the flag was present at rate 1.
+        """
+        if supplied_native_rate or not self.native_mode:
+            return True
+        return not self._metered(tool, options)
 
     def _rate_controlled(self, tool: str) -> bool:
         from .adapters.registry import get as adapter_for
