@@ -48,18 +48,25 @@ def _shell_launcher(line: bytes) -> tuple[str, ...] | None:
     return (interpreter, "-u", *args)
 
 
-@lru_cache(maxsize=256)
 def python_launch(binary: str | None) -> tuple[str, ...] | None:
     """The interpreter prefix for a Python launcher, or ``None`` for anything else.
 
-    Returned as a tuple so the result can be cached.  ``None`` means the command
-    runs exactly as written: a compiled tool, a shell wrapper or a missing file.
+    ``None`` means the command runs exactly as written: a compiled tool, a shell
+    wrapper or a missing file.  The cache is keyed on the resolved path, not on
+    the name: a name cached before a PATH change kept the old launcher, so a
+    later test or install that put a different ``ctfr`` first still ran the
+    earlier one.
     """
     if not binary:
         return None
     found = shutil.which(binary)
     if not found:
         return None
+    return _prefix_for(found)
+
+
+@lru_cache(maxsize=256)
+def _prefix_for(found: str) -> tuple[str, ...] | None:
     try:
         with open(found, "rb") as stream:
             first = stream.readline(512)

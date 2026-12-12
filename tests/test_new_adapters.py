@@ -96,9 +96,14 @@ class RegistryWiringTests(unittest.TestCase):
         for name in ("cero", "ctfr"):
             self.assertIn(name, ADAPTERS)
             self.assertFalse(ADAPTERS[name].http)
-            self.assertEqual(
-                ADAPTERS[name].build_cmd("example.com", {"rate": 1, "timeout": 30}, 5),
-                [name, '-c', '1', '-t', '5', '-d', 'example.com'] if name == 'cero' else [name, '-d', 'example.com'])
+            argv = ADAPTERS[name].build_cmd("example.com", {"rate": 1, "timeout": 30}, 5)
+            # A managed install is a Python launcher, so build_cmd prefixes its
+            # interpreter. The reviewed part is the tool's own arguments.
+            tail = (['-c', '1', '-t', '5', '-d', 'example.com'] if name == 'cero'
+                    else ['-d', 'example.com'])
+            self.assertEqual(argv[-len(tail):], tail)
+            self.assertTrue(argv[0] == name
+                            or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
 
     def test_extra_band_adapters_are_registered(self):
         for name in ("subzy", "nomore403", "smuggler"):
@@ -133,9 +138,12 @@ class DmarcReconTests(unittest.TestCase):
         try:
             argv = ADAPTERS["dmarc-recon"].build_cmd(
                 "example.com", {"rate": 1, "timeout": 30, "dmarc_db": db_path}, 5)
-            self.assertEqual(argv[:2], ["warden-dmarc-recon", "example.com"])
-            self.assertEqual(argv[2], "--db")
-            self.assertEqual(Path(argv[3]), Path(db_path).resolve())
+            # A managed install adds its interpreter prefix; the host and the
+            # resolved database path are the reviewed part.
+            self.assertEqual(argv[-3:-1], ["example.com", "--db"])
+            self.assertEqual(Path(argv[-1]), Path(db_path).resolve())
+            self.assertTrue(argv[0] == "warden-dmarc-recon"
+                            or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
         finally:
             Path(db_path).unlink(missing_ok=True)
 
@@ -168,7 +176,9 @@ class TrackingRelationsTests(unittest.TestCase):
     def test_build_cmd_shape(self):
         argv = ADAPTERS["tracking-relations"].build_cmd(
             "https://example.com/", {"rate": 1, "timeout": 30}, 5)
-        self.assertEqual(argv, ["warden-tracking-relations", "-u", "https://example.com/"])
+        self.assertEqual(argv[-2:], ["-u", "https://example.com/"])
+        self.assertTrue(argv[0] == "warden-tracking-relations"
+                        or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
 
     def test_output_lines_parse_as_plain_candidates(self):
         parsed = ADAPTERS["tracking-relations"].parse_line("google_tag_manager:GTM-ABC123")
@@ -272,6 +282,33 @@ class PythonLaunchTests(unittest.TestCase):
             launcher.chmod(0o755)
             self.assertEqual(python_launch(str(launcher)),
                              ("/usr/bin/python3", "-u", str(script)))
+
+    def test_a_path_change_is_not_hidden_by_the_launcher_cache(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            first, second = root / "first", root / "second"
+            for directory in (first, second):
+                directory.mkdir()
+            python_tool = first / "tool"
+            python_tool.write_text("#!/usr/bin/python3\nprint('hi')\n", encoding="utf-8")
+            python_tool.chmod(0o755)
+            shell_tool = second / "tool"
+            shell_tool.write_text("#!/bin/sh\nexec other \"$@\"\n", encoding="utf-8")
+            shell_tool.chmod(0o755)
+            # The cache used to be keyed on the name, so the second lookup
+            # returned the first launcher even though PATH now named another.
+            with patch.dict(os.environ, {"PATH": str(first)}):
+                self.assertEqual(python_launch("tool"),
+                                 ("/usr/bin/python3", "-u", str(python_tool)))
+            with patch.dict(os.environ, {"PATH": str(second)}):
+                self.assertIsNone(python_launch("tool"))
 
     def test_a_shell_wrapper_or_binary_is_not_prefixed(self):
         import tempfile

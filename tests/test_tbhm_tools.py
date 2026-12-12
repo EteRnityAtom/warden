@@ -94,8 +94,12 @@ class OpenIntelSnapshot(unittest.TestCase):
             path = Path(directory) / "subs.db"
             path.write_bytes(b"")
             argv = adapter.build_cmd("example.com", {"rate": 1, "openintel_db": str(path)}, 5)
-            self.assertEqual(argv[:2], ["warden-openintel-subs", "example.com"])
-            self.assertEqual(argv[argv.index("--db") + 1], str(path))
+            # A managed install adds its interpreter prefix; the host and the
+            # snapshot path are the reviewed part.
+            self.assertEqual(argv[-3:-1], ["example.com", "--db"])
+            self.assertEqual(argv[-1], str(path))
+            self.assertTrue(argv[0] == "warden-openintel-subs"
+                            or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
 
 
 class BundledScriptStaging(unittest.TestCase):

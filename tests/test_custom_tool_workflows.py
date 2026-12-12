@@ -212,7 +212,12 @@ def test_native_ffuf_admin_and_post_without_approval_or_forced_meter(tmp_path):
             assert len(received) == 3 and all(line.startswith('POST /admin/') for line in received)
             assert job.view()['traffic']['http_requests_measured'] is False
             assert job.requests_held == 0 and len(controller.candidates) == 3
-            assert not job.meter and '-rate' not in job.command
+            # The shared meter does not carry this run, so the tool's own pacing
+            # switch must stay: dropping it made native scans unthrottled (see
+            # _keeps_native_rate). -t is still the operator's native value.
+            assert not job.meter
+            assert job.command[job.command.index('-rate') + 1] == str(job.rate)
+            assert job.command[job.command.index('-t') + 1] == '2'
         finally:
             await controller.close()
             server.close()
