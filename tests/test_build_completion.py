@@ -498,6 +498,25 @@ def test_readiness_requires_a_trickest_binding_even_in_native_mode():
     assert any(reason.startswith('runtime input required: binding') for reason in result['reasons'])
 
 
+def test_a_missing_trickest_token_rejects_the_launch_the_card_calls_unready():
+    from warden.planning import readiness
+
+    controller = Controller(Scope(['127.0.0.1']), True)  # metered, not native
+    with patch('warden.planning.shutil.which', return_value='/fixture/trickest-cli'), \
+         patch('warden.core.shutil.which', return_value='/fixture/trickest-cli'), \
+         patch.object(controller.secrets, 'get', return_value=None):
+        card = readiness(controller, 'trickest')
+        # The card and the launcher must agree in the mode a daemon normally
+        # runs: the missing token is the reason the launch is refused.
+        with pytest.raises(Rejected, match='TRICKEST_TOKEN'):
+            asyncio.run(controller.launch_trickest('/fixture/binding.yaml',
+                                                   ['127.0.0.1'], True, 'client-42'))
+    assert card['ready'] is False
+    assert card['missing_keys'] == ['TRICKEST_TOKEN']
+    assert card['required_options'] == ['binding']
+    assert any('TRICKEST_TOKEN' in reason for reason in card['reasons'])
+
+
 def test_readiness_roster_includes_source_scanners_and_separate_integrations():
     from warden.planning import readiness, readiness_tools
 

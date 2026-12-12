@@ -17,6 +17,10 @@ API_VERSION = 2
 # still requires a key: without one the lookup is rejected and asnmap opens a
 # terminal prompt no headless run can answer, so it is not launchable.
 REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",), "asnmap": ("PDCP_API_KEY",)}
+# Native mode skips the key check because a native run uses no hosted API. These
+# tools still refuse every launch without their key, so the gap has to stay
+# visible in both modes.
+KEYED_IN_NATIVE = {"trickest", "asnmap"}
 DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
                 "testssl": ("warden-testssl-openssl",)}
 INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),
@@ -130,12 +134,7 @@ def readiness(controller, tool: str, options: dict | None = None):
         from .core import pdcp_key_source
 
         missing_keys = [] if pdcp_key_source(controller.secrets) else ["PDCP_API_KEY"]
-    elif canonical == "trickest":
-        # The hosted runner needs its token in every mode; a native launch does
-        # not supply one, so the readiness card must not hide the gap.
-        missing_keys = [key for key in REQUIRED_KEYS["trickest"]
-                        if not controller.secrets.get(key)]
-    elif controller.native_mode:
+    elif controller.native_mode and canonical not in KEYED_IN_NATIVE:
         missing_keys = []
     else:
         missing_keys = [key for key in REQUIRED_KEYS.get(canonical, ())
@@ -159,8 +158,8 @@ def readiness(controller, tool: str, options: dict | None = None):
             unsatisfied.append(key)
     required = unsatisfied
     if canonical == "trickest" and "binding" not in required:
-        # run-trickest always takes --binding; Warden has no default binding to
-        # fill in, so a card that says ready would promise a launch it cannot do.
+        # run-trickest always needs a reviewed --binding file and Warden has no
+        # default to fill in, so a ready card would promise a launch that fails.
         required.append("binding")
     reasons = ([blocked] if blocked else [])
     if not controller.authorized:
