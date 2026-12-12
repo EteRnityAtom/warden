@@ -39,16 +39,6 @@ def new_token() -> str:
     return "WX" + secrets.token_hex(4).upper()
 
 
-def _probe_chromium() -> str:
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as playwright:
-        path = playwright.chromium.executable_path
-    if not path or not Path(path).is_file():
-        return "Chromium is not installed; run playwright install chromium"
-    return ""
-
-
 def browser_status() -> str:
     """Empty when Playwright and a Chromium build are both present.
 
@@ -62,9 +52,17 @@ def browser_status() -> str:
 
     def run():
         try:
-            answer.append(_probe_chromium())
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as playwright:
+                path = playwright.chromium.executable_path
         except Exception as exc:  # noqa: BLE001 - any launch gap is the same answer
             answer.append(f"Chromium check failed: {type(exc).__name__}")
+            return
+        if not path or not Path(path).is_file():
+            answer.append("Chromium is not installed; run playwright install chromium")
+        else:
+            answer.append("")
 
     thread = threading.Thread(target=run, name="xss-browser-check", daemon=True)
     thread.start()

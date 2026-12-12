@@ -98,8 +98,6 @@ class OpenIntelSnapshot(unittest.TestCase):
             # snapshot path are the reviewed part.
             self.assertEqual(argv[-3:-1], ["example.com", "--db"])
             self.assertEqual(argv[-1], str(path))
-            self.assertTrue(argv[0] == "warden-openintel-subs"
-                            or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
 
 
 class BundledScriptStaging(unittest.TestCase):

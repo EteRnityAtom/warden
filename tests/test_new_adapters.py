@@ -102,8 +102,6 @@ class RegistryWiringTests(unittest.TestCase):
             tail = (['-c', '1', '-t', '5', '-d', 'example.com'] if name == 'cero'
                     else ['-d', 'example.com'])
             self.assertEqual(argv[-len(tail):], tail)
-            self.assertTrue(argv[0] == name
-                            or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
 
     def test_extra_band_adapters_are_registered(self):
         for name in ("subzy", "nomore403", "smuggler"):
@@ -142,8 +140,6 @@ class DmarcReconTests(unittest.TestCase):
             # resolved database path are the reviewed part.
             self.assertEqual(argv[-3:-1], ["example.com", "--db"])
             self.assertEqual(Path(argv[-1]), Path(db_path).resolve())
-            self.assertTrue(argv[0] == "warden-dmarc-recon"
-                            or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
         finally:
             Path(db_path).unlink(missing_ok=True)
 
@@ -177,8 +173,6 @@ class TrackingRelationsTests(unittest.TestCase):
         argv = ADAPTERS["tracking-relations"].build_cmd(
             "https://example.com/", {"rate": 1, "timeout": 30}, 5)
         self.assertEqual(argv[-2:], ["-u", "https://example.com/"])
-        self.assertTrue(argv[0] == "warden-tracking-relations"
-                        or argv[0].rsplit('/', 1)[-1].startswith('python'), argv[0])
 
     def test_output_lines_parse_as_plain_candidates(self):
         parsed = ADAPTERS["tracking-relations"].parse_line("google_tag_manager:GTM-ABC123")

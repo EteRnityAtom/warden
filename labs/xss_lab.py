@@ -52,7 +52,6 @@ class Handler(BaseHTTPRequestHandler):
         name = parts.path.strip("/") or "index"
         query = parse_qs(parts.query, keep_blank_values=True)
         value = (query.get("q") or [""])[0]
-        self.server.seen.append((name, value))
         if name == "index":
             links = "".join(f'<li><a href="/{page}?q=1">{page}</a></li>' for page in PAGES)
             body = f"<!doctype html><html><body><ul>{links}</ul></body></html>".encode()
@@ -77,7 +76,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8899)
     args = parser.parse_args(argv)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.seen = []
     print(f"xss-lab: http://{args.host}:{server.server_port}/", flush=True)
     for page in PAGES:
         print(f"xss-lab:   /{page}?q=1", flush=True)
