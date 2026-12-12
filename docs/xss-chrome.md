@@ -37,6 +37,15 @@ through Warden's shared HTTP meter, so requests stay measured. Behind the
 meter the browser runs with `--ignore-certificate-errors`, because the meter
 re-signs each HTTPS origin with its own ephemeral CA.
 
+## Lab site
+
+`labs/xss_lab.py` serves one page per context on `127.0.0.1:8899`. Every page
+is a real sink; `/escaped` is the control page and encodes the value. Run it
+with `python labs/xss_lab.py`, then point Warden at a page, for example
+`warden run xss-chrome "http://127.0.0.1:8899/attr-dq?q=1"`. All ten in-scope
+contexts confirm a dialog; `/escaped` reports nothing. Keep the lab on loopback
+and add `127.0.0.1` to the daemon scope file for the test.
+
 ## How it fits Warden
 
 - Adapter: `ToolSpec("xss-chrome", ...)` in `src/warden/adapters/attack.py`
