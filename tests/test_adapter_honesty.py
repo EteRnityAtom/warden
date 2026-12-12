@@ -117,6 +117,31 @@ def test_wildcard_lengths_are_constant_for_a_wildcard_host():
     assert lengths == [len(Wildcard.body)] * 2
 
 
+def test_gobuster_wildcard_abort_names_the_length_to_exclude():
+    from warden.core import _gobuster_wildcard_size
+
+    stderr = ["2026/12/12 08:05:02 the server returns a status code that matches the "
+              "provided options for non existing urls. "
+              "https://app.coderabbit.ai/e0841073-763f-4969-844d-2a09e8362a1f => 200 "
+              "(Length: 41322). Please exclude the response length or the status code"]
+    assert _gobuster_wildcard_size('gobuster', stderr) == 41322
+    assert _gobuster_wildcard_size('ffuf', stderr) is None
+    assert _gobuster_wildcard_size('gobuster', ['Progress: 1 / 2']) is None
+
+
+def test_wildcard_retry_rebuild_keeps_the_meter_proxy(tmp_path):
+    wordlist = tmp_path / "words.txt"
+    wordlist.write_text("admin\nlogin\n")
+    controller = Controller(Scope(["app.coderabbit.ai"]), True,
+                            native_mode=True, meter_http=True)
+    _options, command = controller._prepare(
+        "gobuster", "https://app.coderabbit.ai",
+        {"wordlist": str(wordlist), "filter_size": "41322"},
+        meter_proxy="http://127.0.0.1:9")
+    assert command[command.index("--exclude-length") + 1] == "41322"
+    assert command[command.index("--proxy") + 1] == "http://127.0.0.1:9"
+
+
 def test_wildcard_lengths_are_empty_when_each_path_differs():
     from warden.local_fetch import wildcard_lengths
 

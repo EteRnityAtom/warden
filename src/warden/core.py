@@ -596,6 +596,30 @@ def _usage_error(job) -> bool:
     return any(line and pattern.search(str(line)) for line in (job.stderr or ()))
 
 
+_GOBUSTER_WILDCARD = re.compile(
+    r"matches the provided options for non existing urls.*?\(Length:\s*(\d+)\)",
+    re.IGNORECASE | re.DOTALL)
+
+
+def _gobuster_wildcard_size(tool: str, stderr) -> int | None:
+    """The response size gobuster measured on its own random path.
+
+    gobuster refuses to scan a host that answers every unknown path alike: it
+    exits 1 before printing a result and names the response length it measured.
+    app.coderabbit.ai answers every path with the same 200 shell, so the gobuster
+    job failed in 1 s while dirsearch on the same host kept scanning. The abort
+    carries the exact length, so excluding that measured size lets the scan run
+    without guessing at a wildcard page.
+    """
+    if tool != 'gobuster':
+        return None
+    for line in stderr or ():
+        match = _GOBUSTER_WILDCARD.search(str(line))
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def _tolerated_exits(tool: str) -> frozenset[int]:
     """Exit codes an adapter declares as a completed scan, not a failure.
 
@@ -2504,6 +2528,31 @@ class Controller:
                                lines=job.lines)
                     self._cleared(job, host)
                     break
+                # A content scanner that aborts on a wildcard host has not
+                # broken: the abort names the response length it measured, and
+                # excluding that length is how gobuster documents the fix. The
+                # options change, so the retry rebuilds the argv instead of
+                # reusing the argv that just aborted.
+                wildcard_size = _gobuster_wildcard_size(job.tool, list(job.stderr))
+                excluded = str(job.options.get('filter_size') or '').split(',')
+                if wildcard_size is not None and str(wildcard_size) not in excluded:
+                    job.options['filter_size'] = str(wildcard_size)
+                    # Rebuild with the same metering wrapper the aborted attempt
+                    # used. A bare _prepare() would drop the shared meter proxy,
+                    # and the retried scan would leave the meter or the proxy
+                    # route behind.
+                    meter_proxy = getattr(job, 'meter_url', None)
+                    job.command = self._prepare(job.tool, job.target, job.options,
+                                                meter_proxy=meter_proxy)[1]
+                    if meter_proxy and (job.proxy_route or '').endswith('proxychains'):
+                        from .routing import wrap, write_proxy_config
+
+                        if job.proxy_file is None:
+                            job.proxy_file = write_proxy_config(meter_proxy)
+                        job.command = wrap(job.command, job.proxy_file)
+                    self.event('wildcard_filter', job=job.id,
+                               exclude_length=str(wildcard_size))
+                    continue
                 # A tolerated code still fails when the tool is rejecting its
                 # own argv (dalfox exits 2 for both outcomes).
                 if (job.returncode == 0 or job.returncode in tolerated and not _usage_error(job)
