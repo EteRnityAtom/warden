@@ -1041,7 +1041,13 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if tool in {"nuclei", "katana"} and urlsplit(target).scheme not in {"http", "https"}:
         raise Rejected(f"{tool} requires an HTTP(S) URL")
     if tool == "nuclei":
-        command = ["nuclei", "-u", target, "-jsonl", "-omit-raw", "-ni", "-dr", "-duc", "-rl", str(rate), "-c", str(threads), "-silent"]
+        # -stats keeps a finding-only scan audible: a curated ~1.2k template
+        # set at one request per second can match nothing for many minutes, and
+        # a silent job was killed as stalled at 600 s. The stats line goes to
+        # stderr every 10 s, so a live scan keeps resetting the watchdog and a
+        # real hang still goes quiet and is bounded.
+        command = ["nuclei", "-u", target, "-jsonl", "-omit-raw", "-ni", "-dr", "-duc",
+                   "-stats", "-si", "10", "-rl", str(rate), "-c", str(threads), "-silent"]
         templates = opts.get("templates")
         if templates is None or templates == "":
             # Setup provisions a pinned local set; an explicit path still wins

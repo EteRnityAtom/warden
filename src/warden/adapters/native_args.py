@@ -43,7 +43,7 @@ BASE = {
 PINNED = {
     'nmap': {'-Pn', '-n'}, 'rustscan': {'--greppable', '-g', '--no-config', '-n'},
     'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-json', '-j', '-duc'},
-    'ffuf': {'-json', '-s'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc'},
+    'ffuf': {'-json', '-s'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc', '-stats'},
     'katana': {'-jsonl', '-omit-raw', '-omit-body', '-dr', '-duc'},
     'dnsx': {'-silent', '-duc', '-j', '-json'}, 'naabu': {'-j', '-json', '-silent', '-duc', '-no-stdin'},
     'gau': {'--json'}, 'whatweb': {'--no-errors'}, 'amass': {'-norecursive', '-silent'},

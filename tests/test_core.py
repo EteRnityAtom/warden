@@ -60,9 +60,14 @@ class ScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             template = Path(directory) / "safe.yaml"
             template.write_text("id: local-template\n")
-            self.assertIn("-ni", command_for("nuclei", "https://example.com",
-                                              {"templates": str(template),
-                                               "templates_approved": True}, 5))
+            nuclei = command_for("nuclei", "https://example.com",
+                                 {"templates": str(template),
+                                  "templates_approved": True}, 5)
+            self.assertIn("-ni", nuclei)
+            # A finding-only scan prints nothing for minutes: the stats line
+            # keeps the stall watchdog fed while the scan is alive.
+            self.assertIn("-stats", nuclei)
+            self.assertEqual(nuclei[nuclei.index("-si") + 1], "10")
             wordlist = Path(directory) / "words.txt"
             wordlist.write_text("public\nreset-password\n")
             self.assertEqual(scan_wordlist(str(wordlist)), 2)
