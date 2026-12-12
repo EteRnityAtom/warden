@@ -344,6 +344,10 @@ class RequestMeter:
             return
         self.tasks.add(task)
         sent_headers = False
+        # Which side the request was working on when it failed. A reset from
+        # the tool and a reset from the origin look the same in the error type
+        # alone, so the event names the stage.
+        stage = "client-request"
         try:
             async with asyncio.timeout(90):
                 first, headers = await self.headers(reader)
@@ -447,7 +451,9 @@ class RequestMeter:
                     return
                 self.requests += 1
                 self.event("request_admitted", host=parts.hostname, requests=self.requests, uri_id=request_identity(url))
+                stage = "upstream-request"
                 async with self.stream(method, routed_url, forwarded, body) as response:
+                    stage = "upstream-response"
                     if response.status_code == 429:
                         self.rate_limited = True
                         try:
@@ -456,6 +462,7 @@ class RequestMeter:
                             cooldown = 1
                         self.governor.defer(host_key, cooldown)
                         self.event("response_rate_limited", host=parts.hostname, cooldown=cooldown)
+                    stage = "client-write"
                     writer.write(f"HTTP/1.1 {response.status_code} Response\r\n".encode())
                     response_tokens = {item.strip().lower() for key, value in response.headers.raw
                                        if key.lower() == b"connection" for item in value.split(b",")}
@@ -467,6 +474,7 @@ class RequestMeter:
                     size = 0
                     captured = bytearray()
                     digest = hashlib.sha256()
+                    stage = "upstream-body"
                     async for chunk in response.aiter_raw():
                         size += len(chunk)
                         if size > 67_108_864:
@@ -476,8 +484,10 @@ class RequestMeter:
                             # Keep enough lookahead to redact a protected key that
                             # crosses the final 16-KiB evidence boundary.
                             captured.extend(chunk[:max(0, 65536 - len(captured))])
+                        stage = "client-write"
                         writer.write(chunk)
                         await writer.drain()
+                        stage = "upstream-body"
                     if self.capture is not None:
                         capture_headers = [(key, value) for key, value in response.request.headers.raw
                                            if key.lower() not in {b"host", b"x-target-url"}]
@@ -490,7 +500,7 @@ class RequestMeter:
             raise
         except (ValueError, OSError, UnicodeError, TimeoutError, asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError, httpx.HTTPError, httpx.StreamError) as exc:
-            self.event("request_meter_error", error=type(exc).__name__)
+            self.event("request_meter_error", error=type(exc).__name__, stage=stage)
             if not sent_headers:
                 try:
                     await self.error(writer, 502 if isinstance(exc, httpx.HTTPError) else 400)

@@ -44,6 +44,27 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.servers.append(server)
         return server.sockets[0].getsockname()[1]
 
+    async def truncated_origin(self):
+        async def handle(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 5000\r\n"
+                         b"Connection: close\r\n\r\n" + b"x" * 10)
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        return server.sockets[0].getsockname()[1]
+
+    async def test_a_short_upstream_body_records_the_stage_it_failed_in(self):
+        port = await self.truncated_origin()
+        _meter, url = await self.meter(SharedGovernor(10, 10))
+        async with httpx.AsyncClient(proxy=url, trust_env=False) as client:
+            with self.assertRaises(httpx.HTTPError):
+                await client.get(f"http://127.0.0.1:{port}/short")
+        errors = [data for kind, data in self.events if kind == "request_meter_error"]
+        self.assertTrue(errors)
+        self.assertEqual(errors[-1]["stage"], "upstream-body")
+
     async def meter(self, governor, **kwargs):
         meter = RequestMeter(governor, Scope(["127.0.0.1/32"]), 20,
                              lambda kind, **data: self.events.append((kind, {**data, "at": time.monotonic()})),
