@@ -273,6 +273,17 @@ def test_the_browser_reaches_the_page_through_the_warden_meter(echo_server, caps
     assert admitted >= 2, admitted
 
 
+def test_the_readiness_probe_answers_inside_a_running_loop():
+    # Readiness runs in the daemon's event loop, where Playwright's sync API
+    # raises "using Playwright Sync API inside the asyncio loop".
+    async def ask():
+        return xss_chrome.browser_status()
+
+    status = asyncio.run(ask())
+    assert isinstance(status, str)
+    assert "asyncio loop" not in status
+
+
 def test_a_url_without_parameters_is_rejected(capsys):
     with pytest.raises(SystemExit) as exit_info:
         xss_chrome.main(["--url", "http://127.0.0.1/echo"])

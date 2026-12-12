@@ -14,6 +14,7 @@ NO_NATIVE_CONTROLS = {
     'openintel-subs': 'Reads a local SQLite snapshot only, with no native tunable flags and no target traffic. Use the job timeout.',
     'httpx-waf': 'Warden maps rate and concurrency (-rl/-t) plus the shared proxy and preset controls; the WAF label comes from the patched build itself, not from a shown switch.',
     'tracking-relations': 'This script exposes only the fetched URL and the shared meter proxy. Use the job timeout and shared HTTP meter.',
+    'xss-chrome': 'Parameter, payload and page-timeout bounds are Warden options mapped by the adapter; the browser requests pass through the shared meter. No extra native flags are exposed.',
 }
 LIMIT_FIELDS = frozenset({'threads', 'ports', 'depth', 'retries', 'native_timeout', 'native_timeout_ms',
     'read_timeout', 'connect_timeout', 'max_time', 'native_max_time', 'crawl_duration', 'delay_ms', 'receive_wait',

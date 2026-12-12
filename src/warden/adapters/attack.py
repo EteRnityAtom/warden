@@ -441,16 +441,17 @@ SPECS = (
     # Dalfox and other scanners infer XSS from a reflected payload. This tool
     # drives headless Chromium instead and reports only a parameter where a
     # dialog carried this run's token, so a row is execution, not a guess.
-    # The argv runs the module with this interpreter, so that interpreter is
-    # what readiness must find. The browser gap is reported separately.
-    ToolSpec("xss-chrome", Path(sys.executable).name,
+    # The argv runs the module with this interpreter, so readiness must check
+    # this exact path. A bare "python" made the card report PATH's interpreter,
+    # which is not the one that imports playwright and launches Chromium.
+    ToolSpec("xss-chrome", sys.executable,
              xss_chrome_argv,
              xss_chrome_line,
              options=frozenset({"params", "max_params", "max_payloads",
                                 "request_timeout", "stop_after_first", "insecure"}),
              option_meta={
                  "params": OptionMeta(
-                     "text", "Extra parameter names to test",
+                     "str", "Extra parameter names to test",
                      help="Comma separated. Names already in the URL are tested too; a name "
                           "that is not present is added to the query string."),
                  "max_params": OptionMeta(

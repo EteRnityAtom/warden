@@ -66,10 +66,11 @@ FLAGS = {
     # Structured options only: these adapters reject any native flag text, so an
     # empty plan is the reviewed answer rather than a missing entry.
     'deep-crawler': '', 'dmarc-recon': '', 'openintel-subs': '', 'sstimap': '',
-    'tracking-relations': '',
+    'tracking-relations': '', 'xss-chrome': '',
 }
 WEB = 'https://www.example.com'
-PARAM_TOOLS = {'sqlmap', 'ghauri', 'commix', 'dalfox', 'arjun', 'x8', 'kxss', 'crlfuzz'}
+PARAM_TOOLS = {'sqlmap', 'ghauri', 'commix', 'dalfox', 'arjun', 'x8', 'kxss', 'crlfuzz',
+               'xss-chrome'}
 WORDLIST_TOOLS = {'ffuf', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz'}
 DNS_TOOLS = {'puredns', 'shuffledns'}
 TEMPLATE = '''id: warden-authorized-robots-check

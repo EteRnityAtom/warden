@@ -21,7 +21,9 @@ import json
 import re
 import secrets
 import sys
+import threading
 import time
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
@@ -37,25 +39,37 @@ def new_token() -> str:
     return "WX" + secrets.token_hex(4).upper()
 
 
-def browser_status() -> str:
-    """Empty when Playwright and a Chromium build are both present.
+def _probe_chromium() -> str:
+    from playwright.sync_api import sync_playwright
 
-    Readiness calls this so a card never says ready when a launch could only
-    fail with a missing browser.
-    """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return ("playwright is not installed; pip install playwright and run "
-                "playwright install chromium")
-    try:
-        with sync_playwright() as playwright:
-            path = playwright.chromium.executable_path
-    except Exception as exc:  # noqa: BLE001 - any launch gap is the same answer
-        return f"Chromium check failed: {type(exc).__name__}"
+    with sync_playwright() as playwright:
+        path = playwright.chromium.executable_path
     if not path or not Path(path).is_file():
         return "Chromium is not installed; run playwright install chromium"
     return ""
+
+
+def browser_status() -> str:
+    """Empty when Playwright and a Chromium build are both present.
+
+    Readiness calls this from inside the daemon's event loop, and Playwright's
+    sync API refuses to start there, so the probe runs in its own thread.
+    """
+    if find_spec("playwright.sync_api") is None:
+        return ("playwright is not installed; pip install playwright and run "
+                "playwright install chromium")
+    answer: list[str] = []
+
+    def run():
+        try:
+            answer.append(_probe_chromium())
+        except Exception as exc:  # noqa: BLE001 - any launch gap is the same answer
+            answer.append(f"Chromium check failed: {type(exc).__name__}")
+
+    thread = threading.Thread(target=run, name="xss-browser-check", daemon=True)
+    thread.start()
+    thread.join(120)
+    return answer[0] if answer else "Chromium check timed out"
 
 
 def load_payloads(path: str | None = None) -> dict[str, list[dict]]:
