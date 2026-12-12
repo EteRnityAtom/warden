@@ -2537,19 +2537,11 @@ class Controller:
                 excluded = str(job.options.get('filter_size') or '').split(',')
                 if wildcard_size is not None and str(wildcard_size) not in excluded:
                     job.options['filter_size'] = str(wildcard_size)
-                    # Rebuild with the same metering wrapper the aborted attempt
-                    # used. A bare _prepare() would drop the shared meter proxy,
-                    # and the retried scan would leave the meter or the proxy
-                    # route behind.
-                    meter_proxy = getattr(job, 'meter_url', None)
-                    job.command = self._prepare(job.tool, job.target, job.options,
-                                                meter_proxy=meter_proxy)[1]
-                    if meter_proxy and (job.proxy_route or '').endswith('proxychains'):
-                        from .routing import wrap, write_proxy_config
-
-                        if job.proxy_file is None:
-                            job.proxy_file = write_proxy_config(meter_proxy)
-                        job.command = wrap(job.command, job.proxy_file)
+                    # A metered job gets its argv rebuilt by _run_once with the
+                    # meter proxy and its proxy route; only an unmetered job
+                    # keeps the argv it was submitted with.
+                    if not getattr(job, 'meter_url', None):
+                        job.command = self._prepare(job.tool, job.target, job.options)[1]
                     self.event('wildcard_filter', job=job.id,
                                exclude_length=str(wildcard_size))
                     continue
