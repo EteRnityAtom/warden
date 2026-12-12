@@ -80,7 +80,7 @@ def test_gobuster_wildcard_abort_names_the_length_to_exclude():
     assert _gobuster_wildcard_size('gobuster', ['Progress: 1 / 2']) is None
 
 
-def test_wildcard_retry_rebuild_keeps_the_meter_proxy(tmp_path):
+def test_metered_rebuild_keeps_the_meter_proxy(tmp_path):
     wordlist = tmp_path / "words.txt"
     wordlist.write_text("admin\nlogin\n")
     controller = Controller(Scope(["app.coderabbit.ai"]), True,

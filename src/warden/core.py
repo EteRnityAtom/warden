@@ -2537,16 +2537,17 @@ class Controller:
                 # A content scanner that aborts on a wildcard host has not
                 # broken: the abort names the response length it measured, and
                 # excluding that length is how gobuster documents the fix. The
-                # options change, so the retry rebuilds the argv instead of
-                # reusing the argv that just aborted.
+                # length comes from gobuster itself; a separate probe answered
+                # 40961 where gobuster measured 41322 on app.coderabbit.ai, so
+                # a probe-set filter cannot stop the abort. An operator-set
+                # filter is left alone and the abort is reported.
                 wildcard_size = _gobuster_wildcard_size(job.tool, list(job.stderr))
-                excluded = str(job.options.get('filter_size') or '').split(',')
-                if wildcard_size is not None and str(wildcard_size) not in excluded:
+                if wildcard_size is not None and not job.options.get('filter_size'):
                     job.options['filter_size'] = str(wildcard_size)
                     # A metered job gets its argv rebuilt by _run_once with the
                     # meter proxy and its proxy route; only an unmetered job
                     # keeps the argv it was submitted with.
-                    if not getattr(job, 'meter_url', None):
+                    if not job.meter_url:
                         job.command = self._prepare(job.tool, job.target, job.options)[1]
                     self.event('wildcard_filter', job=job.id,
                                exclude_length=str(wildcard_size))
@@ -2820,11 +2821,6 @@ class Controller:
                                          upstream_tls=await asyncio.to_thread(
                                              upstream_context, job.options.get("upstream_ca")))
                 job.meter_url = await job.meter.start()
-                # A wildcard host makes gobuster abort on its own random path,
-                # and the retry excludes the length gobuster measured there.
-                # Probing first cost an extra attempt and could install a
-                # length from a different probe (40961 against gobuster's own
-                # 41322 on app.coderabbit.ai), so it is not done.
             job.meter.job_bucket.rate = job.rate
             job.meter.rate_limited = False
             command = (custom.command(job.target, {**runtime, 'proxy': job.meter_url}) if custom is not None else
