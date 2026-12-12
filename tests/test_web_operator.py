@@ -280,6 +280,21 @@ def test_readiness_reports_effective_native_or_explicit_meter_mode():
     assert exact['traffic']['mode'] == 'native' and not exact['traffic']['http_requests_measured']
 
 
+def test_readiness_keeps_a_route_blocker_when_the_meter_is_selected():
+    # smuggler has no proxy flag and its own socket transport, so it cannot use
+    # the shared meter. Its card must not say ready and measured when a run
+    # with --meter-http is rejected for having no verified proxy route.
+    controller = Controller(Scope([], enforce=False), True, native_mode=True)
+    metered = readiness(controller, 'smuggler', {'meter_http': True})
+    assert metered['ready'] is False
+    assert metered['blocked_reason']
+    assert metered['blocked_reason'] in metered['reasons']
+    assert metered['traffic']['mode'] == 'blocked'
+    assert metered['traffic']['http_requests_measured'] is False
+    direct = readiness(controller, 'smuggler')
+    assert direct['ready'] is True and direct['traffic']['mode'] == 'native'
+
+
 def test_cookie_reload_bootstraps_the_authenticated_page_token(tmp_path):
     dashboard = isolated_dashboard(tmp_path)
     try:

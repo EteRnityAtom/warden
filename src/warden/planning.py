@@ -114,8 +114,14 @@ def readiness(controller, tool: str, options: dict | None = None):
     integration = INTEGRATIONS.get(canonical)
     binary = integration[0] if integration else getattr(spec, "binary", tool)
     executable = tool_path(binary)
+    effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
+    metered = controller._metered(tool, effective)
     blocked = getattr(spec, "blocked_reason", "")
-    if controller.native_mode:
+    if controller.native_mode and not metered:
+        # A native run without the shared meter sends its own traffic, so a
+        # guarded adapter can still launch directly. With the meter on, the
+        # proxy route check applies at launch, and the reason has to stay
+        # visible instead of a ready card that a run then rejects.
         blocked = ''
     if canonical == "asnmap":
         # A launch is refused without a reachable key in native mode too, so
@@ -131,7 +137,6 @@ def readiness(controller, tool: str, options: dict | None = None):
                         if not controller.secrets.get(key)]
     missing_dependencies = [name for name in DEPENDENCIES.get(tool, ()) if tool_path(name) is None]
     signature_error = _binary_signature_check(canonical, executable)
-    effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
     required = [key for key, meta in tool_schema(tool).items()
                 if meta.required and (effective.get(key) is None or effective.get(key) == ""
                                      or meta.kind == "bool" and effective.get(key) is not True)] if adapter and not options.get('exact_args') else []
@@ -171,8 +176,8 @@ def readiness(controller, tool: str, options: dict | None = None):
     if adapter is None and tool not in source_tools and integration is None:
         reasons.append("no launch adapter is implemented")
     traffic = contract(tool) if adapter else {'mode': 'source' if tool in source_tools else 'integration'}
-    if adapter:
-        if controller._metered(tool, effective):
+    if adapter and not blocked:
+        if metered:
             traffic = {**traffic, 'mode': 'shared-http-meter', 'http_requests_measured': True,
                        'note': 'HTTP requests pass through the selected shared request meter.'}
         elif controller.native_mode or traffic.get('http_requests_measured'):
