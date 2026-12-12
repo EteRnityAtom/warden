@@ -301,4 +301,8 @@ async def run_source(controller, job, snapshot, timeout):
         except OSError as exc:
             job.state, job.reason = "failed", "source snapshot cleanup failed: " + type(exc).__name__
         job.ended = time.time()
+        # A source scan is a real run of the tool, so the coverage view must
+        # list it against the operator's source root, not the snapshot that is
+        # about to be deleted.
+        controller.record_tool_coverage(job, job.options.get("source_root"))
         controller.event(job.state, job=job.id, reason=job.reason)

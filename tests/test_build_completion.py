@@ -483,6 +483,21 @@ def test_readiness_rejects_a_python_httpx_binary(tmp_path):
             assert any('ProjectDiscovery httpx' in reason for reason in result['reasons'])
 
 
+def test_readiness_requires_a_trickest_binding_even_in_native_mode():
+    from warden.planning import readiness
+
+    with patch('warden.secrets._keyring', return_value=None):
+        controller = Controller(Scope(['127.0.0.1']), True, native_mode=True)
+    with patch('warden.planning.shutil.which', return_value='/fixture/trickest-cli'):
+        result = readiness(controller, 'trickest')
+    # Native mode used to hide both gaps, so the card said ready while
+    # run-trickest refused every launch.
+    assert result['ready'] is False
+    assert result['missing_keys'] == ['TRICKEST_TOKEN']
+    assert result['required_options'] == ['binding']
+    assert any(reason.startswith('runtime input required: binding') for reason in result['reasons'])
+
+
 def test_readiness_roster_includes_source_scanners_and_separate_integrations():
     from warden.planning import readiness, readiness_tools
 

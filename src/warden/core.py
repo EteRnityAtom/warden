@@ -1767,7 +1767,9 @@ class Controller:
         return self.notifier.status()
 
     def record_tool_coverage(self, job: Job, target: str | None = None):
-        local_input = bool(job.options.get('exact_args')) or hasattr(job.adapter, 'definition') and job.adapter.definition['input']['kind'] in {'path', 'text'}
+        local_input = (bool(job.options.get('exact_args')) or bool(job.options.get('source_job'))
+                       or hasattr(job.adapter, 'definition')
+                       and job.adapter.definition['input']['kind'] in {'path', 'text'})
         target = (target or job.target) if local_input else host_of(target or job.target)
         mode = job.options.get("profile", "") if job.tool == "bbot" else (
             "hosted" if job.tool == "trickest" else "")

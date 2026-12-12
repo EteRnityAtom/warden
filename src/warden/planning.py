@@ -130,6 +130,11 @@ def readiness(controller, tool: str, options: dict | None = None):
         from .core import pdcp_key_source
 
         missing_keys = [] if pdcp_key_source(controller.secrets) else ["PDCP_API_KEY"]
+    elif canonical == "trickest":
+        # The hosted runner needs its token in every mode; a native launch does
+        # not supply one, so the readiness card must not hide the gap.
+        missing_keys = [key for key in REQUIRED_KEYS["trickest"]
+                        if not controller.secrets.get(key)]
     elif controller.native_mode:
         missing_keys = []
     else:
@@ -153,6 +158,10 @@ def readiness(controller, tool: str, options: dict | None = None):
         else:
             unsatisfied.append(key)
     required = unsatisfied
+    if canonical == "trickest" and "binding" not in required:
+        # run-trickest always takes --binding; Warden has no default binding to
+        # fill in, so a card that says ready would promise a launch it cannot do.
+        required.append("binding")
     reasons = ([blocked] if blocked else [])
     if not controller.authorized:
         reasons.append('authorization gate is closed')
