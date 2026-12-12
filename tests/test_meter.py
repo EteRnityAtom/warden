@@ -1,5 +1,7 @@
 import asyncio
+import socket
 import ssl
+import struct
 import time
 import unittest
 
@@ -64,6 +66,49 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         errors = [data for kind, data in self.events if kind == "request_meter_error"]
         self.assertTrue(errors)
         self.assertEqual(errors[-1]["stage"], "upstream-body")
+
+    async def large_origin(self):
+        async def handle(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 4194304\r\n"
+                         b"Connection: close\r\n\r\n")
+            chunk = b"x" * 65536
+            for _ in range(64):
+                writer.write(chunk)
+                await writer.drain()
+                # Slow enough that the client can close while the meter is
+                # still relaying the body.
+                await asyncio.sleep(0.05)
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        return server.sockets[0].getsockname()[1]
+
+    async def test_a_client_that_closes_early_records_the_client_write_stage(self):
+        port = await self.large_origin()
+        _meter, url = await self.meter(SharedGovernor(10, 10))
+        host, _, meter_port = url.partition("://")[2].partition(":")
+        _reader, writer = await asyncio.open_connection(host, int(meter_port))
+        self.addCleanup(writer.close)
+        writer.write(f"GET http://127.0.0.1:{port}/big HTTP/1.1\r\n"
+                     f"Host: 127.0.0.1:{port}\r\n\r\n".encode())
+        await writer.drain()
+        # Wait until the meter is relaying the response body, then close with an
+        # RST so its next write fails at once instead of the write sitting in a
+        # buffer of a socket that closed with FIN.
+        await asyncio.wait_for(_reader.read(1024), 5)
+        await asyncio.sleep(0.1)
+        sock = writer.get_extra_info("socket")
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+        errors = []
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            errors = [data for kind, data in self.events if kind == "request_meter_error"]
+            if errors:
+                break
+        self.assertTrue(errors, "the meter never recorded the closed client socket")
+        self.assertEqual(errors[-1]["stage"], "client-write")
 
     async def meter(self, governor, **kwargs):
         meter = RequestMeter(governor, Scope(["127.0.0.1/32"]), 20,
