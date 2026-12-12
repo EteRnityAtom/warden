@@ -21,7 +21,8 @@ from .adapters.options import probe_preset_conflict
 # These scanners place a payload into a named query parameter. Warden still
 # rejects a bare endpoint at the adapter boundary; this keeps a hand-written
 # graph from silently handing them non-parameter URLs in the first place.
-PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstimap"})
+PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstimap",
+                                 "xss-chrome"})
 # HTTP-facing stages must still see the operator's seed when a passive upstream
 # (for example subfinder on an exact-host scope) returns nothing. Otherwise a
 # single-host engagement silently starts probe, crawl and tech with zero inputs.

@@ -31,7 +31,7 @@ ASSET_OUTPUT = frozenset({
 })
 FINDING_OUTPUT = frozenset({
     "commix", "crlfuzz", "dalfox", "ghauri", "kxss", "nomore403", "nuclei",
-    "secretfinder", "smuggler", "sqlmap", "sstimap", "subzy",
+    "secretfinder", "smuggler", "sqlmap", "sstimap", "subzy", "xss-chrome",
 })
 # A few HTTP=True adapters take a bare host, not a URL, despite the broad flag.
 HOST_INPUT_SPECIAL = frozenset({"subzy"})

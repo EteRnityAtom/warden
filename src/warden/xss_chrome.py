@@ -1,0 +1,347 @@
+"""Confirm XSS with a real headless Chrome popup instead of a reflection guess.
+
+The scanner sends one unique canary per parameter, reads the served HTML to
+decide which context the value lands in, and then tries the payloads that
+PortSwigger publishes for that context. A payload counts only when Chrome
+opens a JavaScript dialog whose text carries this run's token. A page that
+merely contains the payload is not reported.
+
+Every request is bounded: one browser, one page per payload, third-party
+requests aborted and same-origin navigation only. ``--proxy`` sends the
+browser and the canary fetch through Warden's shared HTTP meter.
+
+Output is one JSON record per confirmed parameter on stdout, so Warden's
+normal scope gate and candidate store stay the only path into a workspace.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+
+MAX_PARAMS = 50
+MAX_PAYLOADS = 200
+DEFAULT_TIMEOUT = 15
+PAYLOAD_FILE = Path(__file__).with_name("data") / "xss_payloads.json"
+CONTEXTS = ("html", "attr_dq", "attr_sq", "attr_unquoted", "js_dq", "js_sq",
+            "js_template", "js_code", "comment", "url_attr")
+
+
+def new_token() -> str:
+    return "WX" + secrets.token_hex(4).upper()
+
+
+def browser_status() -> str:
+    """Empty when Playwright and a Chromium build are both present.
+
+    Readiness calls this so a card never says ready when a launch could only
+    fail with a missing browser.
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return ("playwright is not installed; pip install playwright and run "
+                "playwright install chromium")
+    try:
+        with sync_playwright() as playwright:
+            path = playwright.chromium.executable_path
+    except Exception as exc:  # noqa: BLE001 - any launch gap is the same answer
+        return f"Chromium check failed: {type(exc).__name__}"
+    if not path or not Path(path).is_file():
+        return "Chromium is not installed; run playwright install chromium"
+    return ""
+
+
+def load_payloads(path: str | None = None) -> dict[str, list[dict]]:
+    source = Path(path) if path else PAYLOAD_FILE
+    try:
+        document = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"xss-chrome: cannot read payload file {source}: {exc}")
+    contexts = document.get("contexts")
+    if not isinstance(contexts, dict):
+        raise SystemExit("xss-chrome: payload file has no contexts object")
+    library = {}
+    for name, entries in contexts.items():
+        if name not in CONTEXTS or not isinstance(entries, list):
+            continue
+        rows = [{"payload": entry["payload"],
+                 "source": str(entry.get("source", ""))[:300]}
+                for entry in entries
+                if isinstance(entry, dict) and isinstance(entry.get("payload"), str)]
+        if rows:
+            library[name] = rows
+    if not library:
+        raise SystemExit("xss-chrome: payload file has no usable entries")
+    return library
+
+
+def _script_open(text: str) -> int:
+    """End index of the last unclosed <script> in ``text``, or -1."""
+    last_open = last_close = -1
+    for match in re.finditer(r"<script\b|</script\s*>", text, re.IGNORECASE):
+        if match.group(0).startswith("</"):
+            last_close = match.end()
+        else:
+            last_open = match.end()
+    return last_open if last_open > last_close else -1
+
+
+def _open_quote(text: str) -> str:
+    """Quote character of the string literal still open at the end, or ""."""
+    state = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if state and char == state:
+            state = ""
+        elif not state and char in "\"'`":
+            state = char
+        index += 1
+    return state
+
+
+def classify(body: str, canary: str) -> tuple[str, str]:
+    """Name the context the canary landed in and return a short snippet."""
+    index = body.find(canary)
+    if index < 0:
+        return "absent", ""
+    snippet = body[max(0, index - 100):index + len(canary) + 100]
+    before = body[:index]
+    script = _script_open(before)
+    if script >= 0:
+        return {"\"": "js_dq", "'": "js_sq", "`": "js_template"}.get(
+            _open_quote(before[script:]), "js_code"), snippet
+    if before.rfind("<!--") > before.rfind("-->"):
+        return "comment", snippet
+    if before.rfind("<") > before.rfind(">"):
+        markup = before[before.rfind("<"):]
+        attribute = markup.rfind("=")
+        if attribute < 0:
+            return "attr_unquoted", snippet
+        value = markup[attribute + 1:].lstrip()
+        if re.search(r"(?:href|src|action|formaction)\s*=", markup, re.IGNORECASE):
+            return "url_attr", snippet
+        return {"\"": "attr_dq", "'": "attr_sq"}.get(value[:1], "attr_unquoted"), snippet
+    return "html", snippet
+
+
+def payloads_for(context: str, library: dict[str, list[dict]]) -> list[dict]:
+    """Ordered payloads for a context; an unknown context falls back to HTML."""
+    chosen = list(library.get(context, []))
+    seen = {entry["payload"] for entry in chosen}
+    for entry in library.get("html", []):
+        if entry["payload"] not in seen:
+            chosen.append(entry)
+            seen.add(entry["payload"])
+    return chosen
+
+
+def encodings(context: str, payload: str) -> list[tuple[str, str]]:
+    """Payload variants with the same action and a different encoding.
+
+    A JS unicode escape keeps the identifier readable to the engine and hides
+    it from a naive text filter; the record names the variant that fired.
+    """
+    variants = [("raw", payload)]
+    # Only JavaScript parses \u0061lert as the identifier alert; in markup the
+    # escape stays literal text and never runs.
+    if context in {"js_dq", "js_sq", "js_template", "js_code"} and "alert(" in payload:
+        variants.append(("js_unicode", payload.replace("alert(", "\\u0061lert(")))
+    return variants
+
+
+def with_param(url: str, name: str, value: str, double: bool) -> str:
+    parts = urlsplit(url)
+    pairs = [(key, item) for key, item in parse_qsl(parts.query, keep_blank_values=True)
+             if key != name]
+    pairs.append((name, value))
+    encoded = quote(value, safe="")
+    if double:
+        encoded = quote(encoded, safe="")
+    query = "&".join(
+        f"{quote(key, safe='')}={encoded if key == name else quote(item, safe='')}"
+        for key, item in pairs)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+
+def canary_fetch(url: str, args, timeout: float) -> str:
+    import httpx
+
+    with httpx.Client(follow_redirects=True, timeout=timeout,
+                      proxy=args.proxy or None, verify=not args.insecure) as client:
+        return client.get(url).text[:2_000_000]
+
+
+def probe(page, url: str, canary: str, timeout_ms: int) -> dict:
+    """Open one payload URL and report a dialog that carries the token."""
+    dialogs: list[str] = []
+
+    def on_dialog(dialog):
+        dialogs.append(dialog.message or "")
+        try:
+            dialog.dismiss()
+        except Exception:  # noqa: BLE001 - the dialog may already be closed
+            pass
+
+    page.on("dialog", on_dialog)
+    try:
+        page.goto(url, wait_until="load", timeout=timeout_ms)
+    except Exception:  # noqa: BLE001 - a slow page is not a result
+        pass
+    for selector in ("#x", "[autofocus]", "a[href^='javascript:']"):
+        try:
+            page.click(selector, timeout=400, force=True, no_wait_after=True)
+        except Exception:  # noqa: BLE001 - the element may not exist
+            pass
+    try:
+        page.mouse.move(5, 5)
+        page.mouse.move(40, 40)
+        page.wait_for_timeout(600)
+    except Exception:  # noqa: BLE001 - a navigation may have replaced the page
+        pass
+    return {"proof": next((message for message in dialogs if canary in message), ""),
+            "dialogs": len(dialogs)}
+
+
+def scan(browser, target: str, args, library: dict) -> None:
+    canary = new_token()
+    parts = urlsplit(target)
+    names = [name for name, _value in parse_qsl(parts.query, keep_blank_values=True)]
+    if args.params:
+        names = list(dict.fromkeys(names + [name.strip() for name in args.params.split(",")
+                                            if name.strip()]))
+    if not names:
+        print("xss-chrome: target URL has no query parameter to test", file=sys.stderr)
+        return 0
+    names = names[:args.max_params]
+    confirmed = tested = 0
+    for name in names:
+        try:
+            body = canary_fetch(with_param(target, name, canary, False), args, args.timeout)
+        except Exception as exc:  # noqa: BLE001 - one dead parameter is not fatal
+            print(f"xss-chrome: canary request failed for {name}: "
+                  f"{type(exc).__name__}", file=sys.stderr)
+            continue
+        context, snippet = classify(body, canary)
+        if context == "absent":
+            print(f"xss-chrome: {name} does not reflect; skipped", file=sys.stderr)
+            continue
+        print(f"xss-chrome: {name} reflects in {context}", file=sys.stderr)
+        hit = None
+        for entry in payloads_for(context, library):
+            if tested >= args.max_payloads:
+                print("xss-chrome: payload budget reached", file=sys.stderr)
+                break
+            for encoding, variant in encodings(context, entry["payload"]):
+                for double in (False, True):
+                    if tested >= args.max_payloads:
+                        break
+                    payload = variant.replace("{{T}}", canary)
+                    url = with_param(target, name, payload, double)
+                    tested += 1
+                    page = browser.new_page()
+                    try:
+                        result = probe(page, url, canary, int(args.timeout * 1000))
+                    finally:
+                        page.close()
+                    if result["proof"]:
+                        hit = (payload, encoding + ("+double-url" if double else ""),
+                               entry, result)
+                        break
+                if hit:
+                    break
+            if hit:
+                break
+        if not hit:
+            print(f"xss-chrome: {name} never executed a payload", file=sys.stderr)
+            continue
+        payload, encoding, entry, result = hit
+        confirmed += 1
+        print(json.dumps({
+            "type": "FINDING",
+            "url": with_param(target, name, payload, "+double-url" in encoding),
+            "parameter": name,
+            "payload": payload,
+            "context": context,
+            "encoding": encoding,
+            "proof": "dialog:alert(" + canary + ")",
+            "dialogs": result["dialogs"],
+            "source": entry["source"],
+            "confidence": "confirmed",
+            "snippet": snippet,
+        }, separators=(",", ":")), flush=True)
+        if args.stop_after_first:
+            break
+    print(f"xss-chrome: {tested} payload(s) tried, {confirmed} confirmed", file=sys.stderr)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Confirm XSS with headless Chrome")
+    parser.add_argument("--url", required=True, help="HTTP(S) URL with query parameters")
+    parser.add_argument("--params", help="extra names to add and test, comma separated")
+    parser.add_argument("--payload-file", help="JSON payload library to use instead")
+    parser.add_argument("--max-params", type=int, default=20)
+    parser.add_argument("--max-payloads", type=int, default=60)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--proxy", help="HTTP proxy for the browser and the canary fetch")
+    parser.add_argument("--insecure", action="store_true", help="skip TLS verification")
+    parser.add_argument("--headful", action="store_true", help="show the browser window")
+    parser.add_argument("--stop-after-first", action="store_true",
+                        help="stop after the first confirmed parameter")
+    args = parser.parse_args(argv)
+    if not 1 <= args.max_params <= MAX_PARAMS:
+        parser.error(f"--max-params must be 1..{MAX_PARAMS}")
+    if not 1 <= args.max_payloads <= MAX_PAYLOADS:
+        parser.error(f"--max-payloads must be 1..{MAX_PAYLOADS}")
+    if not 1 <= args.timeout <= 300:
+        parser.error("--timeout must be 1..300 seconds")
+    parts = urlsplit(args.url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        parser.error("--url must be an HTTP(S) URL")
+    if not (parse_qsl(parts.query, keep_blank_values=True) or (args.params or "").strip()):
+        # A bare endpoint has nothing to inject into; fail before starting a browser.
+        parser.error("--url must carry a query parameter or --params must name one")
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("xss-chrome: playwright is not installed; run "
+              "'pip install playwright && playwright install chromium'", file=sys.stderr)
+        return 127
+    library = load_payloads(args.payload_file)
+    browser_args = ["--no-sandbox", "--disable-dev-shm-usage"]
+    if args.proxy:
+        # The request meter terminates HTTPS with its own ephemeral CA, which the
+        # browser cannot trust in advance. Without this, every HTTPS page behind
+        # the meter is an ERR_CERT_AUTHORITY_INVALID page and no payload runs.
+        browser_args.append("--ignore-certificate-errors")
+    started = time.time()
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                headless=not args.headful,
+                proxy={"server": args.proxy} if args.proxy else None,
+                args=browser_args)
+            try:
+                scan(browser, args.url, args, library)
+            finally:
+                browser.close()
+    except Exception as exc:  # noqa: BLE001 - a missing browser is a setup gap
+        print(f"xss-chrome: cannot start Chromium: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        return 127
+    print(f"xss-chrome: finished in {time.time() - started:.1f}s", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

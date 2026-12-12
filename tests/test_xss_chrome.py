@@ -1,0 +1,290 @@
+import asyncio
+import html
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from warden import xss_chrome
+
+
+def test_classify_names_each_reflection_context():
+    assert xss_chrome.classify("<p>WX1</p>", "WX1")[0] == "html"
+    assert xss_chrome.classify('<input value="WX1">', "WX1")[0] == "attr_dq"
+    assert xss_chrome.classify("<input value='WX1'>", "WX1")[0] == "attr_sq"
+    assert xss_chrome.classify("<input value=WX1>", "WX1")[0] == "attr_unquoted"
+    assert xss_chrome.classify('<a href="WX1">x</a>', "WX1")[0] == "url_attr"
+    assert xss_chrome.classify('<script>var a = "WX1";</script>', "WX1")[0] == "js_dq"
+    assert xss_chrome.classify("<script>var a = 'WX1';</script>", "WX1")[0] == "js_sq"
+    assert xss_chrome.classify("<script>var a = `WX1`;</script>", "WX1")[0] == "js_template"
+    assert xss_chrome.classify("<script>var a = WX1;</script>", "WX1")[0] == "js_code"
+    assert xss_chrome.classify("<!-- WX1 -->", "WX1")[0] == "comment"
+    assert xss_chrome.classify("<p>nothing</p>", "WX1")[0] == "absent"
+
+
+def test_classify_ignores_a_closed_script_block():
+    body = "<script>run()</script><p>WX1</p>"
+    assert xss_chrome.classify(body, "WX1")[0] == "html"
+
+
+def test_every_context_has_a_payload_with_a_token_and_a_source():
+    library = xss_chrome.load_payloads()
+    for context in xss_chrome.CONTEXTS:
+        assert library[context], context
+        for entry in library[context]:
+            assert "{{T}}" in entry["payload"], entry
+            assert entry["source"].startswith("https://portswigger.net/"), entry
+
+
+def test_encoding_variants_keep_the_action_and_name_the_variant():
+    variants = dict(xss_chrome.encodings("js_dq", '";alert({{T}})//'))
+    assert variants["raw"] == '";alert({{T}})//'
+    assert "\\u0061lert(" in variants["js_unicode"]
+    # Markup does not decode a JS escape, so HTML contexts get no variants.
+    assert [name for name, _value in xss_chrome.encodings("html", "<b>x</b>")] == ["raw"]
+    assert [name for name, _value in xss_chrome.encodings("html", "<svg onload=alert(1)>")] == ["raw"]
+
+
+def test_a_payload_family_starts_with_its_own_context():
+    library = xss_chrome.load_payloads()
+    assert xss_chrome.payloads_for("js_code", library)[0]["payload"] == "alert('{{T}}')"
+    # A context with no family of its own must still get HTML attempts.
+    library.pop("attr_dq")
+    assert xss_chrome.payloads_for("attr_dq", library)[0]["payload"].startswith("<script>")
+
+
+def _browser_available() -> bool:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(args=["--no-sandbox"])
+            browser.close()
+        return True
+    except Exception:  # noqa: BLE001 - any launch failure means "no browser here"
+        return False
+
+
+@pytest.fixture()
+def echo_server():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - the server calls this name
+            value = (parse_qs(urlsplit(self.path).query).get("q") or [""])[0]
+            self.server.seen.append(value)
+            if self.server.escape:
+                value = html.escape(value, quote=True)
+            body = self.server.template.format(value=value).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.seen = []
+    server.escape = False
+    server.template = '<html><body><p>{value}</p></body></html>'
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture()
+def tls_echo_server(tmp_path):
+    """The same echo page behind HTTPS with a certificate no client trusts."""
+    import ssl
+    import subprocess
+
+    certificate, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-days", "1", "-keyout", str(key), "-out", str(certificate),
+                    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+                   check=True, capture_output=True)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - the server calls this name
+            value = (parse_qs(urlsplit(self.path).query).get("q") or [""])[0]
+            body = f"<html><body><p>{value}</p></body></html>".encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_the_browser_accepts_the_meter_authority_on_https(tls_echo_server, capsys):
+    from warden.core import Scope
+    from warden.meter import RequestMeter, SharedGovernor
+
+    async def scenario():
+        meter = RequestMeter(SharedGovernor(50, 50), Scope(["127.0.0.1"]), 50,
+                             lambda kind, **data: None, upstream_tls=False)
+        proxy = await meter.start()
+        try:
+            code = await asyncio.to_thread(
+                xss_chrome.main,
+                ["--url", f"https://127.0.0.1:{tls_echo_server.server_port}/echo?q=1",
+                 "--max-payloads", "4", "--timeout", "10", "--proxy", proxy,
+                 "--insecure"])
+        finally:
+            await meter.close()
+        return code, meter.requests
+
+    code, admitted = asyncio.run(scenario())
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    assert admitted >= 2, admitted
+
+
+def _records(output: str) -> list[dict]:
+    return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_a_raw_reflection_gives_one_confirmed_dialog(echo_server, capsys):
+    url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
+    code = xss_chrome.main(["--url", url, "--max-payloads", "4", "--timeout", "10"])
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    record = records[0]
+    assert record["type"] == "FINDING"
+    assert record["parameter"] == "q"
+    assert record["context"] == "html"
+    assert record["confidence"] == "confirmed"
+    assert record["proof"].startswith("dialog:alert(WX")
+    assert record["payload"].startswith("<script>alert(")
+
+
+@pytest.mark.parametrize("context,quote", (("attr_dq", '"'), ("attr_sq", "'")))
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_an_attribute_context_confirms(echo_server, capsys, context, quote):
+    echo_server.template = (f'<html><body><input name="q" value={quote}{{value}}{quote}>'
+                            "</body></html>")
+    url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
+    code = xss_chrome.main(["--url", url, "--max-payloads", "8", "--timeout", "10"])
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    record = records[0]
+    assert record["context"] == context, record
+    assert record["confidence"] == "confirmed"
+    assert record["proof"].startswith("dialog:alert(WX")
+    assert record["parameter"] == "q"
+    assert record["payload"].startswith(quote), record
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_a_double_quoted_javascript_string_context_confirms(echo_server, capsys):
+    echo_server.template = '<html><body><script>var q = "{value}";</script></body></html>'
+    url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
+    code = xss_chrome.main(["--url", url, "--max-payloads", "8", "--timeout", "10"])
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    record = records[0]
+    assert record["context"] == "js_dq", record
+    assert record["confidence"] == "confirmed"
+    assert record["proof"].startswith("dialog:alert(WX")
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_a_single_quoted_javascript_string_context_confirms(echo_server, capsys):
+    echo_server.template = "<html><body><script>var q = '{value}';</script></body></html>"
+    url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
+    code = xss_chrome.main(["--url", url, "--max-payloads", "8", "--timeout", "10"])
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    record = records[0]
+    assert record["context"] == "js_sq", record
+    assert record["confidence"] == "confirmed"
+    assert record["proof"].startswith("dialog:alert(WX")
+    assert record["payload"].startswith("';"), record
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_an_escaped_reflection_is_never_reported(echo_server, capsys):
+    # The parameter is reflected, so the scanner tests it; the page encodes it,
+    # so the browser must never open a dialog.
+    echo_server.escape = True
+    url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
+    code = xss_chrome.main(["--url", url, "--max-payloads", "4", "--timeout", "10"])
+    assert code == 0
+    assert _records(capsys.readouterr().out) == []
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_the_browser_reaches_the_page_through_the_warden_meter(echo_server, capsys):
+    from warden.core import Scope
+    from warden.meter import RequestMeter, SharedGovernor
+
+    events = []
+
+    async def scenario():
+        meter = RequestMeter(SharedGovernor(50, 50), Scope(["127.0.0.1"]), 50,
+                             lambda kind, **data: events.append(kind))
+        proxy = await meter.start()
+        try:
+            code = await asyncio.to_thread(
+                xss_chrome.main,
+                ["--url", f"http://127.0.0.1:{echo_server.server_port}/echo?q=1",
+                 "--max-payloads", "4", "--timeout", "10", "--proxy", proxy])
+        finally:
+            await meter.close()
+        return code, meter.requests
+
+    code, admitted = asyncio.run(scenario())
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    # The canary fetch and every browser navigation must pass the meter; a
+    # loopback bypass would confirm on traffic the daemon never counted.
+    assert "request_admitted" in events
+    assert admitted >= 2, admitted
+
+
+def test_a_url_without_parameters_is_rejected(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        xss_chrome.main(["--url", "http://127.0.0.1/echo"])
+    assert exit_info.value.code == 2
+    assert "must carry a query parameter" in capsys.readouterr().err
+
+
+def test_the_spec_launches_the_module_with_the_scoped_url():
+    from warden.adapters.registry import get
+
+    command = get("xss-chrome").build_cmd("https://lab.test/?q=1", {"rate": 1}, 100)
+    assert command[:4] == [sys.executable, "-u", "-m", "warden.xss_chrome"]
+    assert command[command.index("--url") + 1] == "https://lab.test/?q=1"
+    with pytest.raises(Exception):
+        get("xss-chrome").build_cmd("https://lab.test/", {"rate": 1}, 100)

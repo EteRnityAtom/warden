@@ -170,6 +170,14 @@ def readiness(controller, tool: str, options: dict | None = None):
         reasons.append(f"{binary} is not installed on the daemon PATH; run setup")
     if signature_error:
         reasons.append(signature_error)
+    if canonical == "xss-chrome":
+        # The scanner is the browser: Playwright and a Chromium build both have
+        # to exist, or every launch exits with 127.
+        from .xss_chrome import browser_status
+
+        browser_gap = browser_status()
+        if browser_gap:
+            reasons.append(browser_gap)
     if missing_keys:
         reasons.append("missing keys: " + ", ".join(missing_keys))
     if missing_dependencies:

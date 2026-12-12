@@ -9,13 +9,16 @@ guard in :mod:`warden.core` applies before launch.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import shutil
 import subprocess
+import sys
 from functools import lru_cache
 from pathlib import Path
 
 from .base import ParsedLine
+from .options import OptionMeta
 from .spec import (
     ToolSpec,
     host_port,
@@ -242,6 +245,54 @@ def dalfox_ok_codes() -> frozenset[int]:
     return frozenset({0, 1}) if dalfox_major_version() >= 3 else frozenset({0})
 
 
+def _bounded(options: dict, key: str, default: int, ceiling: int) -> int:
+    from warden.core import positive_int
+
+    return positive_int(options.get(key, default), key, ceiling)
+
+
+def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
+    command = [
+        sys.executable,
+        "-u",
+        "-m",
+        "warden.xss_chrome",
+        "--url",
+        parameterized_url(target, "xss-chrome"),
+        "--max-params",
+        str(_bounded(options, "max_params", 20, 50)),
+        "--max-payloads",
+        str(_bounded(options, "max_payloads", 60, 200)),
+        "--timeout",
+        str(_bounded(options, "request_timeout", 15, 300)),
+    ]
+    extra = options.get("params")
+    if isinstance(extra, str) and extra.strip():
+        command += ["--params", extra.strip()[:500]]
+    for key, flag in (("stop_after_first", "--stop-after-first"),
+                      ("insecure", "--insecure")):
+        if options.get(key):
+            command.append(flag)
+    return command
+
+
+def xss_chrome_line(line: str) -> ParsedLine | None:
+    """A confirmed popup record; a reflection-only line never reaches Warden."""
+    try:
+        record = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(record, dict) or record.get("type") != "FINDING":
+        return None
+    url = record.get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return None
+    kept = {key: record[key] for key in
+            ("parameter", "payload", "context", "encoding", "proof", "source", "confidence")
+            if key in record}
+    return ParsedLine(url, {"url": url, **kept}, "FINDING")
+
+
 SPECS = (
     # dalfox renamed its single-target subcommand between majors and flipped its
     # exit codes: v2 (Go) takes `dalfox url <target>`, exits 0 whether or not it
@@ -387,6 +438,40 @@ SPECS = (
              long_running=True,
              notes="out-of-band collector; it registers a callback host rather than scanning, "
                    "and runs until the operator stops it"),
+    # Dalfox and other scanners infer XSS from a reflected payload. This tool
+    # drives headless Chromium instead and reports only a parameter where a
+    # dialog carried this run's token, so a row is execution, not a guess.
+    # The argv runs the module with this interpreter, so that interpreter is
+    # what readiness must find. The browser gap is reported separately.
+    ToolSpec("xss-chrome", Path(sys.executable).name,
+             xss_chrome_argv,
+             xss_chrome_line,
+             options=frozenset({"params", "max_params", "max_payloads",
+                                "request_timeout", "stop_after_first", "insecure"}),
+             option_meta={
+                 "params": OptionMeta(
+                     "text", "Extra parameter names to test",
+                     help="Comma separated. Names already in the URL are tested too; a name "
+                          "that is not present is added to the query string."),
+                 "max_params": OptionMeta(
+                     "int", "Maximum parameters tested", maximum=50,
+                     help="Each parameter costs one canary request, then one browser page per payload."),
+                 "max_payloads": OptionMeta(
+                     "int", "Maximum payload attempts in total", maximum=200,
+                     help="Hard cap on navigations. A confirmed parameter stops its own payload loop."),
+                 "request_timeout": OptionMeta(
+                     "int", "Page load timeout (seconds)", maximum=300),
+                 "stop_after_first": OptionMeta(
+                     "bool", "Stop after the first confirmed parameter"),
+                 "insecure": OptionMeta(
+                     "bool", "Skip TLS verification for the canary fetch",
+                     help="The browser still validates certificates; this only affects the "
+                          "reflection probe used to pick a payload context."),
+             },
+             http=True,
+             proxy_flag="--proxy",
+             notes="headless Chrome proof: a finding needs a real dialog that carries the run "
+                   "token; payloads and encodings come from the PortSwigger XSS material"),
 )
 
 __all__ = ["SPECS"]
