@@ -1,50 +1,12 @@
 """argv drift and readiness honesty measured against the installed binaries."""
 
 import asyncio
-import http.server
-import socketserver
-import threading
 
 import pytest
 
 from warden.adapters import attack
 from warden.catalog import inventory
 from warden.core import Controller, Rejected, Scope
-
-
-class Wildcard(http.server.BaseHTTPRequestHandler):
-    """Answers every path with one fixed redirect body."""
-
-    body = b'<html><body>moved to the www host</body></html>'
-
-    def do_GET(self):
-        self.send_response(301)
-        self.send_header("Content-Length", str(len(self.body)))
-        self.end_headers()
-        self.wfile.write(self.body)
-
-    def log_message(self, *args):
-        pass
-
-
-class PerPath(http.server.BaseHTTPRequestHandler):
-    """Answers every path with a different length, as a real site would."""
-
-    def do_GET(self):
-        body = self.path.encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):
-        pass
-
-
-def serve(handler):
-    server = socketserver.TCPServer(("127.0.0.1", 0), handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, server.server_address[1]
 
 
 @pytest.fixture(autouse=True)
@@ -106,17 +68,6 @@ def test_testssl_native_timeout_is_omitted_when_the_build_lacks_it(tmp_path, mon
     assert "--socket-timeout" not in command
 
 
-def test_wildcard_lengths_are_constant_for_a_wildcard_host():
-    from warden.local_fetch import wildcard_lengths
-
-    server, port = serve(Wildcard)
-    try:
-        lengths = asyncio.run(wildcard_lengths(None, None, f"http://127.0.0.1:{port}"))
-    finally:
-        server.shutdown()
-    assert lengths == [len(Wildcard.body)] * 2
-
-
 def test_gobuster_wildcard_abort_names_the_length_to_exclude():
     from warden.core import _gobuster_wildcard_size
 
@@ -140,17 +91,6 @@ def test_wildcard_retry_rebuild_keeps_the_meter_proxy(tmp_path):
         meter_proxy="http://127.0.0.1:9")
     assert command[command.index("--exclude-length") + 1] == "41322"
     assert command[command.index("--proxy") + 1] == "http://127.0.0.1:9"
-
-
-def test_wildcard_lengths_are_empty_when_each_path_differs():
-    from warden.local_fetch import wildcard_lengths
-
-    server, port = serve(PerPath)
-    try:
-        lengths = asyncio.run(wildcard_lengths(None, None, f"http://127.0.0.1:{port}"))
-    finally:
-        server.shutdown()
-    assert lengths == []
 
 
 def test_smoke_names_the_launch_path_for_tools_without_a_spec_adapter():

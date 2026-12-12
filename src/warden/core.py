@@ -2820,15 +2820,11 @@ class Controller:
                                          upstream_tls=await asyncio.to_thread(
                                              upstream_context, job.options.get("upstream_ca")))
                 job.meter_url = await job.meter.start()
-                if job.tool == 'gobuster' and not job.options.get('filter_size'):
-                    # A wildcard host answers every path, and gobuster aborts on
-                    # it with exit 1 and no results; measure the answer through
-                    # this same meter and exclude it instead.
-                    lengths = await self._wildcard_lengths(job)
-                    if lengths:
-                        job.options['filter_size'] = ','.join(sorted({str(value) for value in lengths}))
-                        self.event('wildcard_filter', job=job.id,
-                                   exclude_length=job.options['filter_size'])
+                # A wildcard host makes gobuster abort on its own random path,
+                # and the retry excludes the length gobuster measured there.
+                # Probing first cost an extra attempt and could install a
+                # length from a different probe (40961 against gobuster's own
+                # 41322 on app.coderabbit.ai), so it is not done.
             job.meter.job_bucket.rate = job.rate
             job.meter.rate_limited = False
             command = (custom.command(job.target, {**runtime, 'proxy': job.meter_url}) if custom is not None else
@@ -3273,17 +3269,6 @@ class Controller:
         # meter, including mediated-fetch tools whose native client has no proxy.
         return tool in HTTP_TOOLS and tool not in (
             SERVICE_TOOLS | {"tlsx", "testssl", "sslyze", "sslscan"})
-
-    async def _wildcard_lengths(self, job) -> list[int]:
-        """Constant answer length to a random path, or [] when there is none."""
-        base = job.target.rstrip('/')
-        if not self.scope.allows(base + '/warden-wildcard-probe'):
-            return []
-        from .local_fetch import wildcard_lengths
-
-        authority = getattr(getattr(job, 'meter', None), 'authority', None)
-        bundle = getattr(authority, 'bundle', None)
-        return await wildcard_lengths(job.meter_url, bundle, base)
 
     def _metered(self, tool, options=None):
         options = options or {}
