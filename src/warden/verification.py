@@ -203,11 +203,12 @@ def path_label(path: Path, package: Path) -> str:
         return 'external:' + str(path)
 
 
-def digest_paths(paths, package: Path) -> str:
+def digest_paths(paths, package: Path, hashes: dict | None = None) -> str:
+    """Digest paths, using already-loaded hashes when the caller has them."""
     digest = hashlib.sha256()
     for path in sorted(paths, key=lambda value: path_label(value, package)):
         digest.update(path_label(path, package).encode())
-        digest.update(file_hash(path).encode())
+        digest.update((file_hash(path) if hashes is None else hashes[path]).encode())
     return digest.hexdigest()
 
 

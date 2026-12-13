@@ -135,6 +135,50 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual({row["name"]: row for row in registry.compatibility(path)}["amass"]["compatibility"],
                                  "unverified")
 
+    def test_an_adapter_edit_unverifies_only_the_tools_that_use_it(self):
+        """Editing one adapter must not unverify every other tool's card."""
+        from warden.verification import digest_paths, file_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(registry.__file__).resolve().parents[1]
+            first, second = Path(directory) / "first.py", Path(directory) / "second.py"
+            first.write_bytes(b"one")
+            second.write_bytes(b"two")
+            groups = {"alpha": {"build": {first}}, "beta": {"build": {second}}}
+            loaded = {first: file_hash(first), second: file_hash(second)}
+
+            def recorded(name):
+                return {"fingerprint": {"capabilities": {
+                    "build": digest_paths(groups[name]["build"], package)}}}
+
+            alpha, beta = recorded("alpha"), recorded("beta")
+            with (patch.object(registry, "_capability_groups", return_value=groups),
+                  patch.object(registry, "_LOADED_SOURCE_HASHES", loaded)):
+                self.assertTrue(registry._tool_code_matches("alpha", alpha))
+                first.write_bytes(b"one plus a new line")
+                loaded[first] = file_hash(first)
+                self.assertFalse(registry._tool_code_matches("alpha", alpha))
+                self.assertTrue(registry._tool_code_matches("beta", beta))
+                self.assertFalse(registry._tool_code_matches("alpha", {"fingerprint": {}}))
+                loaded.pop(second)
+                self.assertFalse(registry._tool_code_matches("beta", beta))
+
+    def test_a_card_checks_its_own_code_not_the_whole_package(self):
+        from warden.verification import file_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "tool"
+            binary.write_bytes(b"fixture executable")
+            result = {"fingerprint": {"binary": str(binary),
+                                      "binary_sha256": file_hash(binary),
+                                      "capabilities": {"build": "recorded"}}}
+            with (patch.object(registry.shutil, "which", return_value=str(binary)),
+                  patch.object(registry, "_LOADED_PACKAGE_SHA256", "a-different-build"),
+                  patch.object(registry, "_tool_code_matches", return_value=True)):
+                self.assertTrue(registry._build_matches("amass", result))
+            with patch.object(registry, "_tool_code_matches", return_value=False):
+                self.assertFalse(registry._build_matches("amass", result))
+
     def test_readiness_takes_execution_from_the_smoke_evidence(self):
         import os
 

@@ -50,6 +50,19 @@ _FINGERPRINT_CACHE: dict[tuple, dict] = {}
 
 
 @lru_cache(maxsize=1)
+def _capability_groups() -> dict[str, dict[str, set[Path]]]:
+    """Each adapter's capability inputs, resolved once for this process."""
+    from ..verification import capability_paths
+
+    package = Path(__file__).resolve().parents[1]
+    # Reuse shared path checks within this inventory only. /mnt/c stat/resolve
+    # calls are costly; a process-wide existence cache would hide later edits.
+    existing_cache = {}
+    return {name: capability_paths(package, name, ADAPTERS.get(name), existing_cache)
+            for name in set(ADAPTERS) | SOURCE_TOOLS}
+
+
+@lru_cache(maxsize=1)
 def _code_paths() -> frozenset[Path]:
     """Files that can change an adapter's command or its parsed output.
 
@@ -58,15 +71,8 @@ def _code_paths() -> frozenset[Path]:
     tool/native catalogs, the shipped native-flag data) or interprets output
     (core) is included, so a real behaviour change still invalidates the pass.
     """
-    from ..verification import capability_paths
-
-    package = Path(__file__).resolve().parents[1]
-    # Reuse shared path checks within this inventory only. /mnt/c stat/resolve
-    # calls are costly; a process-wide existence cache would hide later edits.
-    existing_cache = {}
-    paths = set().union(*(paths for name in set(ADAPTERS) | SOURCE_TOOLS
-                         for paths in capability_paths(package, name, ADAPTERS.get(name), existing_cache).values()))
-    return frozenset(paths)
+    return frozenset(path for groups in _capability_groups().values()
+                     for paths in groups.values() for path in paths)
 
 
 _FINGERPRINT_PATHS = _code_paths()
@@ -189,6 +195,7 @@ def register(spec: ToolSpec) -> None:
     core.TOOLS.add(spec.name)
     if spec.http:
         core.HTTP_TOOLS.add(spec.name)
+    _capability_groups.cache_clear()
     _code_paths.cache_clear()
     for path in _code_paths():
         if path not in _LOADED_SOURCE_HASHES:
@@ -233,6 +240,7 @@ def reload_custom(loaded=None):
         if adapter.http:
             core.HTTP_TOOLS.add(adapter.name)
     definitions = {adapter.definition_path for adapter in incoming}
+    _capability_groups.cache_clear()
     _code_paths.cache_clear()
     for path in _code_paths():
         if path not in _LOADED_SOURCE_HASHES or path in definitions:
@@ -299,13 +307,34 @@ def _smoke_passed(name: str, result: dict | None, blocked: str) -> bool:
     return current is not None and result.get("fingerprint") == current
 
 
+def _tool_code_matches(name: str, result: dict) -> bool:
+    """Whether the recorded code digests describe this tool on this build.
+
+    Each tool is compared with its own capability files, so an edit to one
+    adapter leaves the other tools' cards alone. Hashes come from the code this
+    process loaded at startup, so a card costs no disk reads.
+    """
+    groups = _capability_groups().get(name)
+    recorded = (result.get("fingerprint") or {}).get("capabilities")
+    if not groups or not isinstance(recorded, dict):
+        return False
+    from ..verification import digest_paths
+
+    package = Path(__file__).resolve().parents[1]
+    for kind, paths in groups.items():
+        loaded = {path: _LOADED_SOURCE_HASHES.get(path) for path in paths}
+        if None in loaded.values() or recorded.get(kind) != digest_paths(paths, package, loaded):
+            return False
+    return True
+
+
 def _build_matches(name: str, result: dict) -> bool:
     """The cheap build check a card can afford to run.
 
     Compares the recorded executable bytes with the installed ones, and the
-    recorded package digest with the one this process loaded at startup. The
-    full adapter-code fingerprint is left to :func:`compatibility`, which a
-    card cannot pay for once per tool.
+    recorded capability digests for this tool's own files. The full adapter
+    fingerprint is left to :func:`compatibility`, which a card cannot pay for
+    once per tool.
     """
     recorded = result.get("fingerprint") or {}
     binary = recorded.get("binary")
@@ -322,7 +351,7 @@ def _build_matches(name: str, result: dict) -> bool:
         return False
     return (recorded_path == installed
             and _file_hash(installed) == recorded.get("binary_sha256")
-            and result.get("package_sha256") == _LOADED_PACKAGE_SHA256)
+            and _tool_code_matches(name, result))
 
 
 def execution_state(name: str, path: Path | str | None = None, *, native_mode=False) -> str:
