@@ -163,6 +163,20 @@ class RegistryTests(unittest.TestCase):
                 loaded.pop(second)
                 self.assertFalse(registry._tool_code_matches("beta", beta))
 
+    def test_the_xss_engine_is_an_input_to_its_own_card(self):
+        """Editing the xss-chrome engine must unverify the xss-chrome card."""
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        engine = package / "xss_chrome.py"
+        groups = capability_paths(package, "xss-chrome", registry.ADAPTERS["xss-chrome"])
+        self.assertIn(engine, groups["build"])
+        for name in set(registry.ADAPTERS) | registry.SOURCE_TOOLS:
+            if name == "xss-chrome":
+                continue
+            other = capability_paths(package, name, registry.ADAPTERS.get(name))
+            self.assertNotIn(engine, set().union(*other.values()), name)
+
     def test_a_card_checks_its_own_code_not_the_whole_package(self):
         from warden.verification import file_hash
 

@@ -153,6 +153,9 @@ def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> 
         build.add('config/templates.py')
     if name == 'subzy':
         build.add('config/subzy.py')
+    if name == 'xss-chrome':
+        # The engine, not just the spec that calls it, decides what is confirmed.
+        build.add('xss_chrome.py')
     if name == 'masscan':
         build.update({'config/masscan.py', 'install.py', 'bootstrap.py'})
     if name == 'x8':
