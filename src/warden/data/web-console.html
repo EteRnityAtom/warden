@@ -681,6 +681,7 @@ dialog.launch{width:min(900px,95vw)}
       <div class="nav-group">
         <div class="nav-label">OSINT</div>
         <button class="nav-item" data-nav="osint"><svg class="icon"><use href="#i-search"/></svg><span class="label">OSINT crawler</span><span class="nav-count zero" id="nav-osint">0</span></button>
+        <button class="nav-item" data-nav="tracking"><svg class="icon"><use href="#i-flag"/></svg><span class="label">Tracking IDs</span><span class="nav-count zero" id="nav-tracking">0</span></button>
       </div>
       <div class="nav-group">
         <div class="nav-label">Surface</div>
@@ -886,6 +887,14 @@ dialog.launch{width:min(900px,95vw)}
           </div>
         </div>
         <p class="notice section" id="osint-footnote"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span id="osint-footnote-text">OSINT extraction is heuristic and observational. It does not prove identity, ownership or authorization, and sensitive-looking pages are skipped.</span></p>
+      </section>
+
+      <!-- TRACKING IDS -->
+      <section class="page" id="page-tracking" data-page-panel="tracking">
+        <div class="page-head"><div class="copy"><div class="eyebrow">INTELLIGENCE / TRACKING IDs</div><h1>Tracking IDs</h1><p>Analytics, tag-manager and pixel IDs found on pages Warden already discovered. Hosts that share an ID are likely run by the same organisation. This page reads local candidate data only and makes no request.</p></div><div class="page-actions"><button class="btn" id="tracking-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh</button></div></div>
+        <div class="metrics-strip section" id="tracking-summary"></div>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Tracking IDs and their hosts</b><span id="tracking-note">Loading…</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="tracking-search" type="search" autocomplete="off" placeholder="Filter an ID or a host…" aria-label="Filter tracking IDs"></label><label class="check"><input id="tracking-shared" type="checkbox"> Shared only</label></div><div class="table-wrap"><table class="data"><thead><tr><th>Tracking ID</th><th>Hosts</th><th>Pages</th><th></th></tr></thead><tbody id="tracking-rows"></tbody></table></div></div></section>
+        <p class="notice section"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>A shared ID is a correlation hint, not proof of common ownership. No request leaves this machine.</span></p>
       </section>
 
       <!-- IP ROTATOR -->

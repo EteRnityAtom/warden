@@ -393,6 +393,11 @@ def parser():
     groups = sub.add_parser("finding-groups", help="show canonical finding groups and triage")
     groups.add_argument("--state", choices=TRIAGE_STATES)
     groups.add_argument("--limit", type=int, default=200)
+    tracking = sub.add_parser("tracking", help="show already-discovered hosts that share a "
+                              "GA/GTM/Pixel tracking ID")
+    tracking.add_argument("--limit", type=int, default=200)
+    tracking.add_argument("--shared-only", action="store_true",
+                          help="only IDs seen on more than one host")
     save = sub.add_parser("save")
     save.add_argument("path")
     save.add_argument("--force", action="store_true")
@@ -1131,6 +1136,8 @@ def main():
                     reviewer=args.reviewer)
     elif args.cmd == "finding-groups":
         data.update(state=args.state, limit=args.limit)
+    elif args.cmd == "tracking":
+        data.update(limit=args.limit, shared_only=args.shared_only)
     elif args.cmd == "coverage":
         data["target"] = args.target
     elif args.cmd == "coverage-mark":

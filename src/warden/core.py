@@ -4887,6 +4887,16 @@ class Controller:
         return {"total": total, "matched": matched, "states": counts,
                 "groups": groups, "truncated": matched > len(groups)}
 
+    def tracking_view(self, limit: int = 200, shared_only: bool = False) -> dict:
+        """Hosts that share a tracking ID, read from the local candidate log."""
+        from .tracking import shared_tracking_ids
+
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise Rejected("tracking limit must be from 1 to 1000")
+        if type(shared_only) is not bool:
+            raise Rejected("shared_only must be true or false")
+        return shared_tracking_ids(self.candidates, limit=limit, shared_only=shared_only)
+
     async def monitor_start(self, tool: str, target: str, options: dict, interval: int = 3600) -> dict:
         positive_int(interval, "monitor interval", 86400)
         if tool not in (TOOLS if self.native_mode else MONITOR_TOOLS):

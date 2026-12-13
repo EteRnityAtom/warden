@@ -589,6 +589,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("invalid triage state")
                 payload["state"] = state
             reply = self._fetch(payload)
+        elif path == "/api/tracking":
+            payload = {"cmd": "tracking", "limit": _int(query, "limit", 200, 1, 1000)}
+            if _bool(query, "shared_only"):
+                payload["shared_only"] = True
+            reply = self._fetch(payload)
         elif path == "/api/job-output":
             job = _text(query, "job")
             if not job:
@@ -1505,7 +1510,7 @@ LOCAL_ACTIONS = frozenset({'workspace-new', 'workspace-switch', 'workspace-inspe
 ACTIONS = frozenset(ACTION_COMMANDS) | LOCAL_ACTIONS
 GET_COMMANDS = {path: frozenset({command}) for path, command in {
     '/api/status': 'status', '/api/jobs': 'jobs', '/api/candidates': 'candidates', '/api/surface': 'surface', '/api/candidate': 'candidate-get',
-    '/api/finding-groups': 'finding-groups',
+    '/api/finding-groups': 'finding-groups', '/api/tracking': 'tracking',
     '/api/job-output': 'tool-output', '/api/events': 'events', '/api/runs': 'runs', '/api/monitors': 'monitors',
     '/api/recipes': 'recipes', '/api/wordlists': 'wordlists', '/api/tool-schema': 'tool-schema',
     '/api/coverage': 'coverage', '/api/evidence': 'evidence-list', '/api/evidence-item': 'evidence-get',

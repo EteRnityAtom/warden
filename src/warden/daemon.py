@@ -43,6 +43,7 @@ COMMANDS = frozenset({
     'run-trickest', 'run-urls', 'runs', 'save', 'smoke', 'status', 'stop-jobs', 'surface',
     'tool-install',
     'tool-list', 'tool-output', 'tool-reload', 'tool-remove', 'tool-save', 'tool-schema',
+    'tracking',
     'trickest-inspect', 'why', 'wordlists', 'workflow-import', 'workflow-inspect',
     'workflow-run', 'workspace-prepare-stop',
 })
@@ -376,7 +377,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             if controller.closing and cmd not in {
                     'status', 'jobs', 'why', 'events', 'candidates', 'surface', 'candidate-get', 'candidate-handoff',
                     'evidence-list', 'evidence-get', 'tool-output', 'tool-list', 'tool-schema', 'save', 'export', 'workspace-prepare-stop', 'key-list',
-                    'profile-list', 'coverage', 'health', 'monitors', 'pipeline-schedules', 'runs', 'run-get', 'run-results', 'readiness', 'pipeline-preview', 'run-progress', 'resume-plan', 'checkpoint-runs', 'diff', 'finding-groups'}:
+                    'profile-list', 'coverage', 'health', 'monitors', 'pipeline-schedules', 'runs', 'run-get', 'run-results', 'readiness', 'pipeline-preview', 'run-progress', 'resume-plan', 'checkpoint-runs', 'diff', 'finding-groups', 'tracking'}:
                 raise Rejected('workspace is stopping; only inspection and saving are available')
             if cmd == 'tool-reload':
                 from .adapters.registry import read_custom, reload_custom
@@ -657,6 +658,10 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             elif cmd == "finding-groups":
                 result = controller.finding_groups_view(request.get("state"),
                                                         request.get("limit", 200))
+            elif cmd == "tracking":
+                result = await asyncio.to_thread(
+                    controller.tracking_view, request.get("limit", 200),
+                    request.get("shared_only", False))
             elif cmd == "evidence-list":
                 result = controller.evidence.summaries(request.get("job"))
             elif cmd == "evidence-get":

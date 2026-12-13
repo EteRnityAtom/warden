@@ -8,7 +8,7 @@ if (TOKEN) history.replaceState(null, '', location.pathname + location.hash);
 
 const PAGE_TITLES = {
   mission: 'Mission control', scope: 'Scope & readiness', activity: 'Activity', assets: 'Assets & services',
-  domains: 'Domains', subdomains: 'Subdomains', osint: 'OSINT crawler',
+  domains: 'Domains', subdomains: 'Subdomains', osint: 'OSINT crawler', tracking: 'Tracking IDs',
   technologies: 'Technologies', screenshots: 'Screenshots', endpoints: 'Endpoints & parameters',
   parameters: 'Parameters', javascript: 'JavaScript & secrets', content: 'Content discovery',
   workflows: 'Workflow library', builder: 'Workflow builder', runs: 'Workflow runs', 'run-detail': 'Run detail',
@@ -24,6 +24,7 @@ const PAGE_INDEX = [
   ['domains', 'Domains', 'Registrable domains with separate child subdomains and technology rollup'],
   ['subdomains', 'Subdomains', 'Strict child hosts grouped under their parent domain'],
   ['osint', 'OSINT crawler', 'Emails, phones, addresses, socials, documents and buckets'],
+  ['tracking', 'Tracking IDs', 'Hosts that share an analytics, tag-manager or pixel ID'],
   ['technologies', 'Technologies', 'Fingerprints and version-aware lookup hints'],
   ['screenshots', 'Screenshots', 'Visual triage of captured pages'],
   ['endpoints', 'Endpoints', 'Split workbench with parameters, provenance and evidence'],
@@ -117,7 +118,7 @@ const state = {
   schedules: [], surface: null, activeProgress: null, runProgress: null, selectedRunId: null,
   resumePlan: null, resumePlanError: '', checkpointRuns: [],
   coverage: null, coverageLoaded: false, evidence: [], evidenceLoaded: false, readiness: [], deckGroups: [],
-  osint: null, rotator: null, db: null,
+  osint: null, tracking: null, rotator: null, db: null,
   customTools: [], archetypes: [], recipes: [], presets: [], attacks: [], paramCatalog: null,
   bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointFilter: 'all', endpointTab: 'overview',
   reviewBucket: 'all', parameterQuery: '', parameterBucket: '', review: { rows: [], counts: {}, total: 0 },
@@ -590,6 +591,7 @@ function clearWorkspaceState() {
   state.surface = null;
   state.readiness = [];
   state.osint = null;
+  state.tracking = null;
   state.rotator = null;
   state.activeProgress = null;
   state.runProgress = null;
@@ -916,6 +918,7 @@ function renderShell() {
     'nav-domains': state.surface?.domains_total || 0,
     'nav-subdomains': state.surface?.subdomains_total || 0,
     'nav-osint': state.osint?.records_total || 0,
+    'nav-tracking': state.tracking?.shared || 0,
     'nav-rotator': state.rotator?.pool_size || 0,
     'nav-runs': state.runs.length,
     'nav-jobs': state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length,
@@ -973,6 +976,8 @@ async function refresh() {
     const subdomainQuery = state.page === 'subdomains' ? text($('subdomain-search')?.value).trim() : '';
     const surfacePath = '/api/surface?limit=1000'
       + (subdomainQuery ? '&search=' + encodeURIComponent(subdomainQuery) : '');
+    const trackingShared = state.page === 'tracking' && Boolean($('tracking-shared')?.checked);
+    const trackingPath = '/api/tracking?limit=500' + (trackingShared ? '&shared_only=1' : '');
     const osintPath = '/api/osint?limit=500'
       + (osintKind ? '&kind=' + encodeURIComponent(osintKind) : '')
       + (osintQuery ? '&search=' + encodeURIComponent(osintQuery) : '');
@@ -982,7 +987,7 @@ async function refresh() {
       'javascript', 'content', 'review', 'validators', 'findings', 'reports'].includes(state.page);
     const loadCandidates = needsCandidates || !state.candidatesLoaded;
     const optional = promise => promise.catch(() => null);
-    const [status, jobs, candidates, findings, scripts, surface, runs, monitors, events, audit, schedules, osint, rotator, progress, db] = await Promise.all([
+    const [status, jobs, candidates, findings, scripts, surface, runs, monitors, events, audit, schedules, osint, rotator, progress, db, tracking] = await Promise.all([
       get('/api/status'),
       optional(get('/api/jobs?limit=200')),
       loadCandidates ? optional(get('/api/candidates?limit=200')) : Promise.resolve(null),
@@ -997,7 +1002,8 @@ async function refresh() {
       optional(get(osintPath)),
       optional(get('/api/iprotator?limit=200')),
       selectedLive ? get('/api/run-progress?run=' + encodeURIComponent(state.selectedRunId)).catch(() => null) : Promise.resolve(null),
-      state.page === 'database' ? optional(get('/api/db')) : Promise.resolve(null)
+      state.page === 'database' ? optional(get('/api/db')) : Promise.resolve(null),
+      state.page === 'tracking' ? optional(get(trackingPath)) : Promise.resolve(null)
     ]);
     if (epoch !== viewEpoch) return;
     state.status = status;
@@ -1012,6 +1018,7 @@ async function refresh() {
     if (audit) state.audit = Array.isArray(audit) ? audit : [];
     if (schedules) state.schedules = asRows(schedules);
     if (osint) state.osint = osint;
+    if (tracking) state.tracking = tracking;
     if (rotator) state.rotator = rotator;
     if (db) state.db = db;
     if (state.selectedRunId && progress) state.runProgress = progress;
@@ -1064,6 +1071,7 @@ function renderPage() {
     case 'domains': renderDomains(); break;
     case 'subdomains': renderSubdomains(); break;
     case 'osint': renderOsint(); break;
+    case 'tracking': renderTracking(); break;
     case 'technologies': renderTechnologies(); break;
     case 'screenshots': renderGallery(state.candidates); break;
     case 'endpoints': renderEndpoints(); break;
@@ -1969,6 +1977,27 @@ function renderOsint() {
     cell(row, [...item.kinds].sort().join(', '), 'muted');
   }, 'No host-level details yet.');
   if (data?.warning && $('osint-footnote-text')) setText('osint-footnote-text', data.warning);
+}
+function renderTracking() {
+  const data = state.tracking;
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
+  const query = text($('tracking-search')?.value).trim().toLowerCase();
+  const rows = groups.filter(row => !query || text(row.id).toLowerCase().includes(query)
+    || (row.hosts || []).some(host => text(host).toLowerCase().includes(query)));
+  metrics('tracking-summary', [
+    { label: 'Tracking IDs', value: data?.total ?? 0, foot: (data?.shared ?? 0) + ' seen on more than one host' },
+    { label: 'Hosts', value: data?.hosts ?? 0, foot: 'with a known ID' },
+    { label: 'Shown', value: rows.length, foot: data?.truncated ? 'view truncated' : 'of ' + (data?.total ?? 0) }
+  ]);
+  setText('tracking-note', data
+    ? (data.shared ?? 0) + ' ID(s) appear on more than one host · ' + (data.total ?? 0) + ' ID(s) in total'
+    : 'Load the workspace to read tracking IDs.');
+  fill('tracking-rows', rows, (row, item) => {
+    cell(row, item.id, 'mono wrap');
+    cell(row, (item.hosts || []).join(' · ') || '—', 'muted');
+    cell(row, item.pages || 0);
+    button(row, 'Copy', () => copyText(item.id));
+  }, data ? (groups.length ? 'No tracking ID matches this filter.' : 'No page has a known tracking ID yet. Run tracking-relations on discovered pages.') : 'Tracking IDs have not loaded.');
 }
 async function startRotator() {
   const result = await perform(null, 'iprotator-start');
@@ -4051,6 +4080,9 @@ function bindStaticEvents() {
     }
   });
   bind('osint-search', renderOsint, 'input');
+  bind('tracking-search', renderTracking, 'input');
+  bind('tracking-shared', () => { renderTracking(); return refresh(); }, 'change');
+  bind('tracking-refresh', refresh);
   // The daemon returns a bounded page, so filters must reach it to see rows
   // beyond the first page (for example the email samples).
   bind('osint-search', () => refresh(), 'change');
