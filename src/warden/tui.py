@@ -1852,7 +1852,7 @@ class WardenApp(App):
             options = WardenApp._parse_tool_options(args[0], args[2:])
             return {"cmd": 'prepare-run' if cmd == 'preview' else cmd, "tool": args[0], "target": args[1],
                     "options": resolve_tool_files(options)}
-        if cmd == "xss" and len(args) >= 1:
+        if cmd == "xss" and args:
             # One page URL is enough: GET parameters and POST form fields are found by the tool.
             options = WardenApp._parse_tool_options("xss-chrome", args[1:])
             return {"cmd": "run", "tool": "xss-chrome", "target": args[0],

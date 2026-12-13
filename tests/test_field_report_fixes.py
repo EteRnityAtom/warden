@@ -399,8 +399,7 @@ def test_follow_job_waits_for_the_final_state(monkeypatch, tmp_path):
     import io
 
     stream = io.StringIO()
-    result = cli.follow_job(tmp_path / "s.sock", "j1", 60, poll=0,
-                            report_interval=10 ** 9, stream=stream)
+    result = cli.follow_job(tmp_path / "s.sock", "j1", 60, poll=0, stream=stream)
     assert result["state"] == "succeeded"
     assert "requests=1" in stream.getvalue()
 

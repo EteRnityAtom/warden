@@ -108,7 +108,7 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
 
 
 def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
-               report_interval: float = 15.0, stream=None) -> dict | None:
+               stream=None) -> dict | None:
     """Wait for one submitted job and return its final state view.
 
     ``jobs`` is the only IPC call that names a single job, so this polls the
@@ -118,7 +118,6 @@ def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
     stream = stream or sys.stderr
     deadline = time.monotonic() + max(60, int(timeout) + 60)
     seen = None
-    last_report = 0.0
     while True:
         try:
             reply = asyncio.run(request(socket, {"cmd": "jobs", "limit": 200}))
@@ -137,13 +136,12 @@ def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
         state = job.get("state")
         if state not in {"running", "queued"}:
             return job
-        now = time.monotonic()
-        stamp = (state, job.get("requests_sent", 0), int(job.get("elapsed_seconds") or 0) // 15)
-        if stamp != seen or now - last_report >= report_interval:
+        stamp = (state, job.get("requests_sent", 0))
+        if stamp != seen:
             print(f"warden: job {job_id} {state}; requests={job.get('requests_sent', 0)} "
                   f"elapsed={int(job.get('elapsed_seconds') or 0)}s", file=stream, flush=True)
-            seen, last_report = stamp, now
-        if now >= deadline:
+            seen = stamp
+        if time.monotonic() >= deadline:
             print(f"warden: stopped waiting for {job_id} after {timeout}s; "
                   "the job keeps running in the daemon", file=stream, flush=True)
             return job
@@ -303,11 +301,11 @@ def parser():
                                     "and POST form fields")
     xss.add_argument("target")
     xss.add_argument("--params", help="extra parameter names to test, comma separated")
-    xss.add_argument("--max-params", type=int, dest="max_params")
-    xss.add_argument("--max-payloads", type=int, dest="max_payloads")
-    xss.add_argument("--request-timeout", type=int, dest="request_timeout")
-    xss.add_argument("--stop-after-first", action="store_true", dest="stop_after_first")
-    xss.add_argument("--skip-forms", action="store_true", dest="skip_forms")
+    xss.add_argument("--max-params", type=int)
+    xss.add_argument("--max-payloads", type=int)
+    xss.add_argument("--request-timeout", type=int)
+    xss.add_argument("--stop-after-first", action="store_true")
+    xss.add_argument("--skip-forms", action="store_true")
     xss.add_argument("--insecure", action="store_true")
     xss.add_argument("--proxy")
     xss.add_argument("--rate", type=int)

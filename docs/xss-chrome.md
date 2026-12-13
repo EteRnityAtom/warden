@@ -57,7 +57,7 @@ count go to stderr.
 `labs/xss_lab.py` serves one page per context on `127.0.0.1:8899`. Every page
 is a real sink; `/escaped` is the control page and encodes the value. Run it
 with `python labs/xss_lab.py`, then point Warden at a page, for example
-  `warden run xss-chrome "http://127.0.0.1:8899/attr-dq?q=1"`. All ten in-scope
+`warden run xss-chrome "http://127.0.0.1:8899/attr-dq?q=1"`. All ten in-scope
 contexts confirm a dialog; `/escaped` reports nothing. `/post` serves a GET page
 with a POST form, and a POST of `q` is written back unencoded:
 `warden xss "http://127.0.0.1:8899/post"`. Keep the lab on loopback
