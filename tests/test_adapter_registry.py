@@ -173,94 +173,31 @@ class RegistryTests(unittest.TestCase):
             self.assertIn(package / "adapters/launch.py", build, name)
             self.assertIn(package / "adapters/preflight.py", build, name)
 
-    def test_the_arjun_compat_script_is_an_input_to_its_own_card(self):
+    def test_each_tool_script_is_an_input_to_only_its_own_card(self):
+        """A bridge, staged script or engine must unverify one card, not all."""
         from warden.verification import capability_paths
 
         package = Path(registry.__file__).resolve().parents[1]
-        script = package / "adapters/arjun_compat.py"
-        self.assertIn(script, capability_paths(package, "arjun", registry.ADAPTERS["arjun"])["build"])
-        for name, adapter in registry.ADAPTERS.items():
-            if name != "arjun":
-                groups = capability_paths(package, name, adapter)
-                self.assertNotIn(script, set().union(*groups.values()), name)
-
-    def test_the_xss_payload_set_is_an_input_to_its_own_card(self):
-        from warden.verification import capability_paths
-
-        package = Path(registry.__file__).resolve().parents[1]
-        payloads = package / "data/xss_payloads.json"
-        groups = capability_paths(package, "xss-chrome", registry.ADAPTERS["xss-chrome"])
-        self.assertIn(payloads, groups["build"])
-        for name, adapter in registry.ADAPTERS.items():
-            if name != "xss-chrome":
-                other = capability_paths(package, name, adapter)
-                self.assertNotIn(payloads, set().union(*other.values()), name)
-
-    def test_the_deep_crawler_bridge_is_an_input_to_its_own_card(self):
-        from warden.verification import capability_paths
-
-        package = Path(registry.__file__).resolve().parents[1]
-        bridge = package / "deep_crawler_bridge.py"
-        groups = capability_paths(package, "deep-crawler", registry.ADAPTERS["deep-crawler"])
-        self.assertIn(bridge, groups["build"])
-        for name, adapter in registry.ADAPTERS.items():
-            if name != "deep-crawler":
-                other = capability_paths(package, name, adapter)
-                self.assertNotIn(bridge, set().union(*other.values()), name)
-
-    def test_the_gau_bridge_is_an_input_to_its_own_card(self):
-        from warden.verification import capability_paths
-
-        package = Path(registry.__file__).resolve().parents[1]
-        bridge = package / "gau_bridge.py"
-        groups = capability_paths(package, "gau", registry.ADAPTERS["gau"])
-        self.assertIn(bridge, groups["build"])
-        for name, adapter in registry.ADAPTERS.items():
-            if name != "gau":
-                other = capability_paths(package, name, adapter)
-                self.assertNotIn(bridge, set().union(*other.values()), name)
-
-    def test_the_staged_data_scripts_are_inputs_to_their_own_cards(self):
-        from warden.verification import capability_paths
-
-        package = Path(registry.__file__).resolve().parents[1]
-        owners = {"dmarc-recon": "dmarc_recon.py", "openintel-subs": "openintel_subs.py",
-                  "tracking-relations": "tracking_relations.py"}
-        for owner, filename in owners.items():
-            script = package / "data" / filename
-            groups = capability_paths(package, owner, registry.ADAPTERS[owner])
-            self.assertIn(script, groups["build"], owner)
-            for name, adapter in registry.ADAPTERS.items():
+        owners = {
+            "adapters/arjun_compat.py": "arjun",
+            "data/xss_payloads.json": "xss-chrome",
+            "xss_chrome.py": "xss-chrome",
+            "deep_crawler_bridge.py": "deep-crawler",
+            "gau_bridge.py": "gau",
+            "data/dmarc_recon.py": "dmarc-recon",
+            "data/openintel_subs.py": "openintel-subs",
+            "data/tracking_relations.py": "tracking-relations",
+            "trickest_hosted.py": "trickest",
+            "trickest_sources.py": "trickest",
+        }
+        names = set(registry.ADAPTERS) | registry.SOURCE_TOOLS | set(owners.values())
+        groups = {name: capability_paths(package, name, registry.ADAPTERS.get(name)) for name in names}
+        for relative, owner in owners.items():
+            path = package / relative
+            self.assertIn(path, groups[owner]["build"], owner)
+            for name, other in groups.items():
                 if name != owner:
-                    other = capability_paths(package, name, adapter)
-                    self.assertNotIn(script, set().union(*other.values()), name)
-
-    def test_the_trickest_modules_are_inputs_to_its_own_card(self):
-        from warden.verification import capability_paths
-
-        package = Path(registry.__file__).resolve().parents[1]
-        modules = {package / "trickest_hosted.py", package / "trickest_sources.py"}
-        groups = capability_paths(package, "trickest", registry.ADAPTERS.get("trickest"))
-        self.assertTrue(modules <= groups["build"])
-        for name in set(registry.ADAPTERS) | registry.SOURCE_TOOLS:
-            if name == "trickest":
-                continue
-            other = capability_paths(package, name, registry.ADAPTERS.get(name))
-            self.assertFalse(modules & set().union(*other.values()), name)
-
-    def test_the_xss_engine_is_an_input_to_its_own_card(self):
-        """Editing the xss-chrome engine must unverify the xss-chrome card."""
-        from warden.verification import capability_paths
-
-        package = Path(registry.__file__).resolve().parents[1]
-        engine = package / "xss_chrome.py"
-        groups = capability_paths(package, "xss-chrome", registry.ADAPTERS["xss-chrome"])
-        self.assertIn(engine, groups["build"])
-        for name in set(registry.ADAPTERS) | registry.SOURCE_TOOLS:
-            if name == "xss-chrome":
-                continue
-            other = capability_paths(package, name, registry.ADAPTERS.get(name))
-            self.assertNotIn(engine, set().union(*other.values()), name)
+                    self.assertNotIn(path, set().union(*other.values()), name)
 
     def test_a_card_checks_its_own_code_not_the_whole_package(self):
         from warden.verification import file_hash

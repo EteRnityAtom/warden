@@ -133,6 +133,19 @@ def _source_path(callback) -> Path | None:
     return resolved
 
 
+# Extra build inputs for one tool: the files that decide what that tool runs.
+_TOOL_BUILD_INPUTS = {
+    'arjun': {'adapters/arjun_compat.py'},
+    'deep-crawler': {'deep_crawler_bridge.py'},
+    'dmarc-recon': {'data/dmarc_recon.py'},
+    'gau': {'gau_bridge.py'},
+    'openintel-subs': {'data/openintel_subs.py'},
+    'tracking-relations': {'data/tracking_relations.py'},
+    'trickest': {'trickest_hosted.py', 'trickest_sources.py'},
+    'xss-chrome': {'xss_chrome.py', 'data/xss_payloads.json'},
+}
+
+
 def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> dict[str, set[Path]]:
     shared = {'core.py', 'errors.py', 'verification.py', 'adapters/registry.py', 'adapters/base.py',
               'environment.py', 'capacity.py', 'tool_reports.py', 'health/streams.py', 'health/supervisor.py', 'health/processes.py',
@@ -154,24 +167,7 @@ def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> 
         build.add('config/templates.py')
     if name == 'subzy':
         build.add('config/subzy.py')
-    if name == 'deep-crawler':
-        # The adapter runs this bridge instead of the crawler binary directly.
-        build.add('deep_crawler_bridge.py')
-    if name == 'gau':
-        # core.py runs every gau provider through this bridge.
-        build.add('gau_bridge.py')
-    if name in {'dmarc-recon', 'openintel-subs', 'tracking-relations'}:
-        # install.py stages these bundled scripts as the tool binaries.
-        build.add(f'data/{name.replace("-", "_")}.py')
-    if name == 'trickest':
-        # The hosted binding and the source sync decide what trickest submits.
-        build.update({'trickest_hosted.py', 'trickest_sources.py'})
-    if name == 'arjun':
-        # The adapter runs this script to keep arjun's output parseable.
-        build.add('adapters/arjun_compat.py')
-    if name == 'xss-chrome':
-        # The engine, not just the spec that calls it, decides what is confirmed.
-        build.update({'xss_chrome.py', 'data/xss_payloads.json'})
+    build.update(_TOOL_BUILD_INPUTS.get(name, ()))
     if name == 'masscan':
         build.update({'config/masscan.py', 'install.py', 'bootstrap.py'})
     if name == 'x8':
