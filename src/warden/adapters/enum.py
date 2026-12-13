@@ -19,6 +19,26 @@ from .spec import (
     wordlist,
 )
 
+# The exact labels tracking_relations.py prints before each ID.
+TRACKING_KINDS = frozenset({"google_analytics", "google_analytics4",
+                            "google_tag_manager", "facebook_pixel"})
+
+
+def tracking_relation_line(line: str, target: str):
+    """Bind one tracking ID to the page it was read from.
+
+    The tool prints only ``kind:value``, and that value is not a host, so a raw
+    line is dropped by the scope check. The fetched page is the scoped
+    candidate and the ID travels in the record for the operator to read.
+    """
+    from .base import ParsedLine
+
+    kind, separator, value = line.strip().partition(":")
+    if not separator or kind not in TRACKING_KINDS or not value.strip():
+        return None
+    return ParsedLine(target, {"tracking_id": value.strip(), "kind": kind})
+
+
 DIRSEARCH_URL = re.compile(r"https?://[^\s\"'<>\\]+")
 GOBUSTER_HIT = re.compile(r"^\s*(/\S+|[A-Za-z0-9._~-][^\s]*)\s+\(Status:\s*\d{3}\)")
 
@@ -264,6 +284,7 @@ SPECS = (
     ToolSpec("tracking-relations", "warden-tracking-relations",
              lambda t, o, r: ["warden-tracking-relations", "-u", http_url(t, "tracking-relations")],
              plain_line,
+             parse_target=tracking_relation_line,
              options=frozenset(),
              proxy_flag="-x",
              http=True,

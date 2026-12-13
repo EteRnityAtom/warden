@@ -92,5 +92,24 @@ class TrackingRelationsScriptTests(unittest.TestCase):
         self.assertEqual(ids.count("google_analytics:UA-12345678-1"), 1)
 
 
+class TrackingRelationsAdapterTests(unittest.TestCase):
+    def test_id_line_becomes_a_candidate_for_the_fetched_page(self):
+        from warden.adapters.enum import tracking_relation_line
+
+        page = "http://127.0.0.1:8000/"
+        parsed = tracking_relation_line("google_analytics:UA-123456-1", page)
+        self.assertEqual(parsed.value, page)
+        self.assertEqual(parsed.record, {"tracking_id": "UA-123456-1",
+                                          "kind": "google_analytics"})
+
+    def test_unlabelled_noise_is_not_a_tracking_id(self):
+        from warden.adapters.enum import tracking_relation_line
+
+        page = "http://127.0.0.1:8000/"
+        self.assertIsNone(tracking_relation_line("noise:value", page))
+        self.assertIsNone(tracking_relation_line("google_analytics:", page))
+        self.assertIsNone(tracking_relation_line("no colon here", page))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -68,6 +68,8 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "alterx": (NAME, {}, "asset"),
     # A 403 page with Cloudflare headers is what httpx-waf fingerprints.
     "httpx-waf": (WAF, {}, "endpoint"),
+    # The fixture page carries GA, GTM and Pixel IDs for this tool to extract.
+    "tracking-relations": (HTTP, {}, "endpoint"),
     "hakrawler": (HTTP, {}, "endpoint"),
     "subjs": (HTTP, {}, "endpoint"),
     "linkfinder": (JS, {}, "endpoint"),
@@ -133,8 +135,11 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
                     b'const endpoint="/public";')
             ctype = "application/javascript"
         else:
+            # The tracking IDs give tracking-relations real values to extract.
             body = (b'<html><body><a href="/public">ok</a>'
                     b'<script src="/app.js"></script>'
+                    b'<script>var ua="UA-123456-1",gtm="GTM-LAB123";'
+                    b"fbq('init','123456789012345');</script>"
                     b'<form action="/search"></form></body></html>')
             ctype = "text/html"
         self.send_response(200)
