@@ -2819,7 +2819,7 @@ class Controller:
                                client_signoff=rotation.client_signoff, binding_sha256=rotation.fingerprint)
                 job.meter = RequestMeter(self.request_governor, self.scope, job.rate,
                                          lambda kind, **data: self._meter_event(job, kind, **data),
-                                         allow_sensitive=True,
+                                         allow_sensitive=bool(job.options.get("sensitive_approved")),
                                          upstream_proxy=job.options.get("proxy"),
                                          secure_upstream_proxy=job.options.get("secure_proxy"),
                                          seed_url=job.options.get('fuzz_url', job.target), rotation=rotation,

@@ -273,8 +273,28 @@ class RequestMeter:
 
     def allowed(self, url: str) -> bool:
         parts = urlsplit(url)
-        return bool(parts.scheme in {'http', 'https'} and parts.hostname and not parts.username
-                    and not parts.password and not parts.fragment and self.scope.allows(url))
+        if not (parts.scheme in {'http', 'https'} and parts.hostname and not parts.username
+                and not parts.password and not parts.fragment and self.scope.allows(url)):
+            return False
+        if self.allow_sensitive or self.fuzzing:
+            return True
+        if self._is_seed(parts):
+            return True
+        from .core import sensitive_url
+
+        # A redirect or a link into a state-changing workflow is held for
+        # review; only the URL the operator supplied is exempt.
+        return not sensitive_url(url)
+
+    def _is_seed(self, parts) -> bool:
+        seed = self.seed
+        if seed is None or parts.scheme != seed.scheme or parts.hostname != seed.hostname:
+            return False
+        port, seed_port = parts.port, seed.port
+        return ((port or (443 if parts.scheme == 'https' else 80))
+                == (seed_port or (443 if seed.scheme == 'https' else 80))
+                and (parts.path or '/') == (seed.path or '/')
+                and parts.query == seed.query)
 
     def held(self, url, **data):
         self.event('request_blocked', host=urlsplit(url).hostname or '',
