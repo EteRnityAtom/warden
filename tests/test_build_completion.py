@@ -50,6 +50,9 @@ def test_gau_fanout_passes_a_proxy_to_every_provider_lane():
                                            {"proxy": "http://127.0.0.1:8080"})
     base = json.loads(command[command.index("--base-json") + 1])
     assert base[base.index("--proxy") + 1] == "http://127.0.0.1:8080"
+    # The bridge adds the target per lane; a second copy in the base would
+    # give gau two positional arguments.
+    assert "lab.test" not in base
 
 
 def test_gau_fanout_rejects_empty_providers_and_malformed_threads():

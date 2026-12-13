@@ -926,9 +926,12 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             # providers and exceeded a wide run's job budget; a small pool
             # completes the same set of providers in well under a minute. The
             # per-request timeout stays bounded too.
-            command = ["gau", "--json", "--threads", str(threads),
-                       "--timeout", "20", host]
-            return [*command, "--proxy", proxy] if proxy else command
+            command = ["gau", "--json", "--threads", str(threads), "--timeout", "20"]
+            if proxy:
+                command += ["--proxy", proxy]
+            # The bridge appends the target, and the fanout strips a trailing
+            # target from the shared base, so the target stays last.
+            return [*command, host]
         raise Rejected("gau requires a DNS domain")
     if tool == "waybackurls":
         if not is_bare_host(target, host) or threads != 1 or rate != 1:

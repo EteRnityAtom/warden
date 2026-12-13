@@ -86,7 +86,7 @@ NEEDS_TARGET_REASON = {
     "dnsgen": "permutation generator; needs a seed domain",
     "alterx": "permutation generator; needs a seed domain",
     "asnmap": "ASN lookup; needs a real domain or ASN",
-    "gau": "archive query; no archive indexes loopback: scripts/smoke_gau_loopback.py runs the real gau against a local archive fixture",
+    "gau": "archive query; the loopback archive in scripts/smoke_gau_loopback.py records its card",
     "waybackurls": "archive query; needs an archive-indexed host",
     "waymore": "archive query; needs an archive-indexed host",
     "urlfinder": "archive query; needs an archive-indexed host",
@@ -195,9 +195,10 @@ def _options(tool: str, extra: dict, lab: Path, slow: bool) -> dict:
     if tool == "nuclei":
         options.update(templates=str(lab / "templates"), templates_approved=True)
     if tool == "deep-crawler":
-        # The bridge stays silent until the crawler exits, and the crawler's
-        # own runtime bound is one minute, so keep both budgets above that.
-        options.update(timeout=240, stall_timeout=700, max_runtime=1, max_urls=200,
+        # The bridge stays silent until the crawler exits, so the job budget
+        # must exceed the one-minute crawl. The stall default follows
+        # max_runtime (core.py), so it needs no override.
+        options.update(timeout=240, max_runtime=1, max_urls=200,
                        no_passive=True, no_subdomains=True, threads=1)
     return options
 
