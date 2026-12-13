@@ -219,6 +219,8 @@ table.data{width:100%;border-collapse:collapse;min-width:540px}
 .data td{text-align:left;padding:7px 10px;border-bottom:1px solid #182431;color:#a9b9c9;font-size:9.5px;white-space:nowrap;max-width:470px;overflow:hidden;text-overflow:ellipsis}
 .data tbody tr:last-child td{border-bottom:0}
 .data tbody tr:hover td{background:#111b25}
+.data tbody tr.pickable{cursor:pointer}
+.data tbody tr.picked td{background:#16222e}
 .data td.mono{font-family:var(--mono);font-size:9px;color:#9eb0c3}
 .data td.wrap{white-space:normal;overflow-wrap:anywhere;min-width:220px;max-width:620px}
 .data td.actions{text-align:right;padding-right:8px}
@@ -893,7 +895,8 @@ dialog.launch{width:min(900px,95vw)}
       <section class="page" id="page-tracking" data-page-panel="tracking">
         <div class="page-head"><div class="copy"><div class="eyebrow">INTELLIGENCE / TRACKING IDs</div><h1>Tracking IDs</h1><p>Analytics, tag-manager and pixel IDs found on pages Warden already discovered. Hosts that share an ID are likely run by the same organisation. This page reads local candidate data only and makes no request.</p></div><div class="page-actions"><button class="btn" id="tracking-refresh" type="button"><svg class="icon icon-sm"><use href="#i-refresh"/></svg>Refresh</button></div></div>
         <div class="metrics-strip section" id="tracking-summary"></div>
-        <section class="panel section"><div class="panel-head"><div class="t"><b>Tracking IDs and their hosts</b><span id="tracking-note">Loading…</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="tracking-search" type="search" autocomplete="off" placeholder="Filter an ID or a host…" aria-label="Filter tracking IDs"></label><label class="check"><input id="tracking-shared" type="checkbox"> Shared only</label></div><div class="table-wrap"><table class="data"><thead><tr><th>Tracking ID</th><th>Hosts</th><th>Pages</th><th></th></tr></thead><tbody id="tracking-rows"></tbody></table></div></div></section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Tracking IDs and their hosts</b><span id="tracking-note">Loading…</span></div></div><div class="panel-body"><div class="search-line"><label class="searchbox"><svg class="icon icon-sm"><use href="#i-search"/></svg><input id="tracking-search" type="search" autocomplete="off" placeholder="Filter an ID or a host…" aria-label="Filter tracking IDs"></label><label class="check"><input id="tracking-shared" type="checkbox"> Shared only</label></div><div class="table-wrap"><table class="data"><thead><tr><th>Tracking ID</th><th>Hosts</th><th>Pages</th><th></th></tr></thead><tbody id="tracking-rows"></tbody></table></div></div>        </section>
+        <section class="panel section"><div class="panel-head"><div class="t"><b>Pages that carried the ID</b><span id="tracking-detail-note">Select a row above to see its pages.</span></div></div><div class="table-wrap"><table class="data"><thead><tr><th>Page</th><th>Host</th><th></th></tr></thead><tbody id="tracking-pages"></tbody></table></div></section>
         <p class="notice section"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>A shared ID is a correlation hint, not proof of common ownership. No request leaves this machine.</span></p>
       </section>
 

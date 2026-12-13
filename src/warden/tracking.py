@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-# One ID can appear on many hosts; keep the payload bounded for the console.
+# One ID can appear on many hosts and pages; keep the payload bounded.
 MAX_HOSTS_PER_ID = 100
+MAX_PAGES_PER_ID = 50
 
 
 def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False) -> dict:
@@ -19,7 +20,7 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
     Only local candidate data is read: no lookup and no network request runs.
     """
     hosts: dict[str, set[str]] = {}
-    pages: dict[str, int] = {}
+    pages: dict[str, list[dict]] = {}
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
@@ -38,17 +39,22 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
             if not isinstance(identifier, str) or not identifier:
                 continue
             hosts.setdefault(identifier, set()).add(host.lower())
-            pages[identifier] = pages.get(identifier, 0) + 1
+            recorded = pages.setdefault(identifier, [])
+            if len(recorded) < MAX_PAGES_PER_ID and not any(
+                    page["url"] == value for page in recorded):
+                recorded.append({"url": value, "host": host.lower()})
     # Counts describe the returned view, so a filtered list cannot show a host
     # total that belongs to IDs the filter removed.
     selected = {identifier: names for identifier, names in hosts.items()
                 if names and (not shared_only or len(names) > 1)}
+    # A row opens the pages it came from, so each row carries those pages.
     rows = [{"id": identifier,
              "hosts": sorted(names)[:MAX_HOSTS_PER_ID],
              "host_count": len(names),
+             "page_count": len(pages[identifier]),
              "pages": pages[identifier]}
             for identifier, names in selected.items()]
-    rows.sort(key=lambda row: (-row["host_count"], -row["pages"], row["id"]))
+    rows.sort(key=lambda row: (-row["host_count"], -row["page_count"], row["id"]))
     return {"total": len(rows),
             "shared": sum(1 for row in rows if row["host_count"] > 1),
             "hosts": len({host for names in selected.values() for host in names}),

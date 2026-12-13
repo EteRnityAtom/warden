@@ -21,7 +21,18 @@ class SharedTrackingIdTests(unittest.TestCase):
         group = result["groups"][0]
         self.assertEqual(group["id"], "google_analytics:UA-1")
         self.assertEqual(group["hosts"], ["a.example", "b.example"])
-        self.assertEqual(group["pages"], 2)
+        self.assertEqual(group["page_count"], 2)
+        self.assertEqual([page["url"] for page in group["pages"]],
+                         ["https://a.example/", "https://b.example/x"])
+        self.assertEqual([page["host"] for page in group["pages"]],
+                         ["a.example", "b.example"])
+
+    def test_the_same_page_is_not_listed_twice(self):
+        result = shared_tracking_ids([
+            page("https://a.example/", ["google_analytics:UA-1"]),
+            page("https://a.example/", ["google_analytics:UA-1"]),
+        ])
+        self.assertEqual(result["groups"][0]["page_count"], 1)
 
     def test_ids_with_one_host_each_are_not_shared(self):
         result = shared_tracking_ids([

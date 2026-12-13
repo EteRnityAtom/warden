@@ -118,7 +118,7 @@ const state = {
   schedules: [], surface: null, activeProgress: null, runProgress: null, selectedRunId: null,
   resumePlan: null, resumePlanError: '', checkpointRuns: [],
   coverage: null, coverageLoaded: false, evidence: [], evidenceLoaded: false, readiness: [], deckGroups: [],
-  osint: null, tracking: null, rotator: null, db: null,
+  osint: null, tracking: null, trackingSelected: '', rotator: null, db: null,
   customTools: [], archetypes: [], recipes: [], presets: [], attacks: [], paramCatalog: null,
   bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointFilter: 'all', endpointTab: 'overview',
   reviewBucket: 'all', parameterQuery: '', parameterBucket: '', review: { rows: [], counts: {}, total: 0 },
@@ -592,6 +592,7 @@ function clearWorkspaceState() {
   state.readiness = [];
   state.osint = null;
   state.tracking = null;
+  state.trackingSelected = '';
   state.rotator = null;
   state.activeProgress = null;
   state.runProgress = null;
@@ -1993,11 +1994,35 @@ function renderTracking() {
     ? (data.truncated ? 'Showing the first 200 IDs.' : 'Grouped from local candidate records.')
     : 'Load the workspace to read tracking IDs.');
   fill('tracking-rows', rows, (row, item) => {
+    row.classList.add('pickable');
+    row.classList.toggle('picked', item.id === state.trackingSelected);
     cell(row, item.id, 'mono wrap');
     cell(row, (item.hosts || []).join(' · ') || '—', 'muted');
-    cell(row, item.pages || 0);
+    cell(row, item.page_count || 0);
     button(row, 'Copy', () => copyText(item.id));
+    row.addEventListener('click', safely(event => {
+      if (event.target.closest('button')) return;
+      state.trackingSelected = state.trackingSelected === item.id ? '' : item.id;
+      renderTracking();
+    }));
   }, data ? (groups.length ? 'No tracking ID matches this filter.' : 'No page has a known tracking ID yet. Run tracking-relations on discovered pages.') : 'Tracking IDs have not loaded.');
+  renderTrackingDetail(rows);
+}
+function renderTrackingDetail(rows) {
+  const selected = rows.find(row => row.id === state.trackingSelected);
+  if (!selected) {
+    state.trackingSelected = '';
+    setText('tracking-detail-note', 'Select a row above to see its pages.');
+    fill('tracking-pages', [], null, 'No ID selected.');
+    return;
+  }
+  setText('tracking-detail-note', selected.id + ' · ' + (selected.page_count || 0)
+    + ' page(s) on ' + (selected.host_count || 0) + ' host(s)');
+  fill('tracking-pages', selected.pages || [], (row, item) => {
+    cell(row, item.url, 'wrap mono');
+    cell(row, item.host || '—', 'muted');
+    button(row, 'Copy', () => copyText(item.url));
+  }, 'No page recorded for this ID.');
 }
 async function startRotator() {
   const result = await perform(null, 'iprotator-start');
