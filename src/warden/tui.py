@@ -52,12 +52,14 @@ KEY_HELP = (
     "E edits options (saved defaults prefill, Save as default stores them); F2 shows native flags; F3 previews and edits the exact argv/plan. U runs selected discovery plus optional dalfox/sqlmap/ghauri/commix/nuclei stages as a parameter-URL pipeline. "
     "N creates an engagement workspace; P switches workspaces; F6 opens pipeline presets. "
     "Enter on a process shows its detail/output. "
+    "To test one page for XSS, type: xss URL. It tries GET parameters and POST form fields. "
     "F1 or ?: help. F5: refresh. Ctrl+C: detach (daemon jobs continue)."
 )
 COMMAND_HELP = (
     "Command input (Enter submits the typed command):\n"
     "run TOOL TARGET [rate=N] [threads=N] [wordlist=PATH] [verb=GET]\n"
     "run nmap TARGET -- -Pn -sV -p22,443 (native syntax; exact_args supplies complete native arguments)\n"
+    "xss URL [params=a,b] [max_params=N] [max_payloads=N] (headless Chrome; GET parameters and POST form fields)\n"
     "run-source TOOL PATH SOURCE_ROOT | run-urls kxss FILE\n"
     "preview TOOL TARGET [options] | readiness [TOOL]\n"
     "jobs | status | events | candidates [OFFSET] [kind=endpoint] [params_only=true] [job=ID]\n"
@@ -1849,6 +1851,11 @@ class WardenApp(App):
         if cmd in {"run", 'preview'} and len(args) >= 2:
             options = WardenApp._parse_tool_options(args[0], args[2:])
             return {"cmd": 'prepare-run' if cmd == 'preview' else cmd, "tool": args[0], "target": args[1],
+                    "options": resolve_tool_files(options)}
+        if cmd == "xss" and len(args) >= 1:
+            # One page URL is enough: GET parameters and POST form fields are found by the tool.
+            options = WardenApp._parse_tool_options("xss-chrome", args[1:])
+            return {"cmd": "run", "tool": "xss-chrome", "target": args[0],
                     "options": resolve_tool_files(options)}
         if cmd == "run-source" and len(args) == 3:
             return {"cmd": cmd, "tool": args[0], "path": client_path(args[1]), "source_root": client_path(args[2])}

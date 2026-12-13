@@ -258,7 +258,9 @@ def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
         "-m",
         "warden.xss_chrome",
         "--url",
-        parameterized_url(target, "xss-chrome"),
+        # Forms on the page are a second injection surface, so a bare page URL
+        # is a valid target; the scanner needs a query parameter or a form.
+        http_url(target, "xss-chrome"),
         "--max-params",
         str(_bounded(options, "max_params", 20, 50)),
         "--max-payloads",
@@ -270,6 +272,7 @@ def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
     if isinstance(extra, str) and extra.strip():
         command += ["--params", extra.strip()[:500]]
     for key, flag in (("stop_after_first", "--stop-after-first"),
+                      ("skip_forms", "--skip-forms"),
                       ("insecure", "--insecure")):
         if options.get(key):
             command.append(flag)
@@ -288,7 +291,8 @@ def xss_chrome_line(line: str) -> ParsedLine | None:
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         return None
     kept = {key: record[key] for key in
-            ("parameter", "payload", "context", "encoding", "proof", "source", "confidence")
+            ("parameter", "payload", "context", "encoding", "proof", "source", "confidence",
+             "method", "form_action")
             if key in record}
     return ParsedLine(url, {"url": url, **kept}, "FINDING")
 
@@ -448,7 +452,7 @@ SPECS = (
              xss_chrome_argv,
              xss_chrome_line,
              options=frozenset({"params", "max_params", "max_payloads",
-                                "request_timeout", "stop_after_first", "insecure"}),
+                                "request_timeout", "stop_after_first", "skip_forms", "insecure"}),
              option_meta={
                  "params": OptionMeta(
                      "str", "Extra parameter names to test",
@@ -464,6 +468,10 @@ SPECS = (
                      "int", "Page load timeout (seconds)", maximum=300),
                  "stop_after_first": OptionMeta(
                      "bool", "Stop after the first confirmed parameter"),
+                 "skip_forms": OptionMeta(
+                     "bool", "Do not test POST forms on the page",
+                     help="By default the page is read once, and every POST form field is "
+                          "tested like a query parameter."),
                  "insecure": OptionMeta(
                      "bool", "Skip TLS verification for the canary fetch",
                      help="The browser still validates certificates; this only affects the "

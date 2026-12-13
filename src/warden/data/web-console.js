@@ -53,7 +53,7 @@ const GUIDED_GROUPS = [
   { label: 'Crawl and JavaScript recon', tools: ['katana', 'deep-crawler', 'gospider', 'hakrawler'] },
   { label: 'Page technology fingerprint', tools: ['whatweb'] },
   { label: 'Parameter discovery', tools: ['arjun', 'x8'] },
-  { label: 'Validation — parameter URLs only', tools: ['dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap'] }
+  { label: 'Validation — parameter URLs, or any page for XSS', tools: ['xss-chrome', 'dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap'] }
 ];
 const GUIDED_DEFAULTS = new Set(['subfinder', 'httpx', 'gau', 'katana', 'deep-crawler', 'whatweb']);
 const MANUAL_BUCKETS = ['idor', 'traversal', 'xxe', 'nosql', 'ssrf', 'redirect', 'generic'];
@@ -61,7 +61,7 @@ const BUCKET_FALLBACK = {
   idor: 'IDOR / object access', traversal: 'Path traversal', xxe: 'XXE', nosql: 'NoSQL injection',
   ssrf: 'SSRF', redirect: 'Open redirect', generic: 'Generic parameters'
 };
-const VALIDATOR_TOOLS = ['dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap', 'crlfuzz'];
+const VALIDATOR_TOOLS = ['xss-chrome', 'dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap', 'crlfuzz'];
 const TRIAGE_STATES = ['new', 'triaged', 'retest', 'accepted', 'rejected', 'duplicate'];
 const RECEIPT_ACTIONS = new Set(['prepare', 'pipeline-preview', 'preset-preview', 'export', 'save', 'diff', 'ingest']);
 const CONTENT_TOOLS = ['dirsearch', 'ffuf', 'gobuster', 'feroxbuster', 'ferox', 'kiterunner'];
@@ -1152,7 +1152,7 @@ function renderReadiness() {
     cell(row, (tool.reasons || []).join('; '), 'muted');
   }, 'No readiness rows.');
   setText('validator-note', state.readiness.length
-    ? state.readiness.filter(tool => VALIDATOR_TOOLS.includes(tool.tool) && tool.ready).length + ' of ' + VALIDATOR_TOOLS.length + ' validation adapters ready.'
+    ? state.readiness.filter(tool => VALIDATOR_TOOLS.includes(tool.tool) && tool.ready).length + ' of ' + VALIDATOR_TOOLS.length + ' validation adapters ready; xss-chrome proves a popup, it does not guess from a reflection.'
     : 'Readiness has not loaded.');
 }
 function renderGuidedTools() {
@@ -1190,7 +1190,7 @@ function updateGuidedNote() {
   setText('guided-note', chosen.length
     ? chosen.length + ' selected: ' + chosen.join(', ') +
       (tech.length ? ' — technology fingerprints will appear in Technologies.' : ' — add httpx or whatweb for fingerprints.') +
-      (validation.length ? ' Validation receives only parameter URLs.' : '')
+      (validation.length ? ' Validation receives parameter URLs; xss-chrome also tests POST forms on any page URL.' : '')
     : 'Select a discovery, crawl, technology or parameter tool. Nothing launches until you press Run.');
 }
 function renderValidatorTools() {

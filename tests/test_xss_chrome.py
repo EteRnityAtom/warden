@@ -121,25 +121,38 @@ def _browser_available() -> bool:
 @pytest.fixture()
 def echo_server():
     class Handler(BaseHTTPRequestHandler):
+        def _reply(self, body: str):
+            payload = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_GET(self):  # noqa: N802 - the server calls this name
             value = (parse_qs(urlsplit(self.path).query).get("q") or [""])[0]
             self.server.seen.append(value)
             if self.server.escape:
                 value = html.escape(value, quote=True)
-            body = self.server.template.format(value=value).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._reply(self.server.template.format(value=value))
+
+        def do_POST(self):  # noqa: N802 - the server calls this name
+            length = int(self.headers.get("Content-Length") or 0)
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"),
+                            keep_blank_values=True)
+            value = (form.get("q") or [""])[0]
+            self.server.posted.append(value)
+            self._reply(self.server.post_template.format(value=value))
 
         def log_message(self, *args):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.seen = []
+    server.posted = []
     server.escape = False
     server.template = '<html><body><p>{value}</p></body></html>'
+    server.post_template = '<html><body><p>{value}</p></body></html>'
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -332,11 +345,20 @@ def test_the_readiness_probe_answers_inside_a_running_loop():
     assert "asyncio loop" not in status
 
 
-def test_a_url_without_parameters_is_rejected(capsys):
+def test_a_bare_url_is_rejected_only_when_forms_are_skipped(capsys):
     with pytest.raises(SystemExit) as exit_info:
-        xss_chrome.main(["--url", "http://127.0.0.1/echo"])
+        xss_chrome.main(["--url", "http://127.0.0.1/echo", "--skip-forms"])
     assert exit_info.value.code == 2
     assert "must carry a query parameter" in capsys.readouterr().err
+
+
+def test_discover_forms_keeps_only_post_fields():
+    body = ('<form method="get" action="/search"><input name="s"></form>'
+            '<form method="POST" action="/save">'
+            '<input name="q" type="text"><textarea name="body"></textarea>'
+            '<input name="op" type="submit"><input type="hidden" name="id"></form>')
+    forms = xss_chrome.discover_forms(body, "http://lab.test/page")
+    assert forms == [{"action": "http://lab.test/save", "names": ["q", "body", "id"]}]
 
 
 def test_the_spec_launches_the_module_with_the_scoped_url():
@@ -345,5 +367,35 @@ def test_the_spec_launches_the_module_with_the_scoped_url():
     command = get("xss-chrome").build_cmd("https://lab.test/?q=1", {"rate": 1}, 100)
     assert command[:4] == [sys.executable, "-u", "-m", "warden.xss_chrome"]
     assert command[command.index("--url") + 1] == "https://lab.test/?q=1"
-    with pytest.raises(Exception):
-        get("xss-chrome").build_cmd("https://lab.test/", {"rate": 1}, 100)
+    # A page URL with no query string is valid now: POST forms are a surface too.
+    assert get("xss-chrome").build_cmd("https://lab.test/contact", {"rate": 1}, 100)
+
+
+def test_the_cli_and_tui_give_the_xss_tool_a_short_entry_point():
+    from warden.cli import parser
+    from warden.tui import WardenApp
+
+    args = parser().parse_args(["xss", "http://127.0.0.1:8899/post", "--max-payloads", "5"])
+    assert args.cmd == "xss" and args.target.endswith("/post") and args.max_payloads == 5
+    command = WardenApp._parse_command("xss http://127.0.0.1:8899/post max_payloads=5")
+    assert command == {"cmd": "run", "tool": "xss-chrome",
+                       "target": "http://127.0.0.1:8899/post",
+                       "options": {"max_payloads": 5}}
+
+
+@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+def test_a_post_form_field_confirms(echo_server, capsys):
+    echo_server.template = ('<html><body><form method="post" action="/save">'
+                            '<input name="q"></form></body></html>')
+    url = f"http://127.0.0.1:{echo_server.server_port}/form"
+    code = xss_chrome.main(["--url", url, "--max-payloads", "8", "--timeout", "10"])
+    records = _records(capsys.readouterr().out)
+    assert code == 0
+    assert len(records) == 1, records
+    record = records[0]
+    assert record["method"] == "POST"
+    assert record["parameter"] == "q"
+    assert record["form_action"].endswith("/save")
+    assert record["context"] == "html"
+    assert record["proof"].startswith("dialog:alert(WX")
+    assert echo_server.posted, "the form field must reach the server"

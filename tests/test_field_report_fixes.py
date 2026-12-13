@@ -383,6 +383,28 @@ def test_follow_run_reports_changing_progress(monkeypatch, tmp_path):
     assert "final_jobs=2" in lines[-1] and "live=1" in lines[0]
 
 
+def test_follow_job_waits_for_the_final_state(monkeypatch, tmp_path):
+    snapshots = iter([
+        {"ok": True, "result": [{"id": "j1", "state": "running", "requests_sent": 1,
+                                  "elapsed_seconds": 2}]},
+        {"ok": True, "result": [{"id": "j1", "state": "succeeded", "requests_sent": 3,
+                                  "elapsed_seconds": 4}]},
+    ])
+
+    async def fake_request(socket, data):
+        return next(snapshots)
+
+    monkeypatch.setattr(cli, "request", fake_request)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    import io
+
+    stream = io.StringIO()
+    result = cli.follow_job(tmp_path / "s.sock", "j1", 60, poll=0,
+                            report_interval=10 ** 9, stream=stream)
+    assert result["state"] == "succeeded"
+    assert "requests=1" in stream.getvalue()
+
+
 def test_follow_run_repeats_progress_on_a_long_stage(monkeypatch, tmp_path):
     same = {"ok": True, "result": {"id": "r1", "state": "running",
                                      "summary": {"hosts": 2, "live": 0, "final_jobs": 0}}}
@@ -404,6 +426,34 @@ def test_follow_run_repeats_progress_on_a_long_stage(monkeypatch, tmp_path):
     cli.follow_run(tmp_path / "s.sock", submitted, 10 ** 6, poll=0,
                    report_interval=30, stream=stream)
     assert len(stream.getvalue().splitlines()) >= 2
+
+
+def test_xss_command_waits_and_prints_confirmed_findings(monkeypatch, capsys):
+    record = {"parameter": "q", "method": "POST", "proof": "dialog:alert(WX1)",
+              "confidence": "confirmed", "payload": "<script>alert('WX1')</script>"}
+    replies = iter([
+        {"ok": True, "result": {"id": "j1", "state": "running"}},
+        {"ok": True, "result": [{"id": "j1", "state": "succeeded", "requests_sent": 3}]},
+        {"ok": True, "result": {"rows": [{"raw": json.dumps(record)}]}},
+    ])
+    calls = []
+
+    async def fake_request(socket, data):
+        calls.append(data)
+        return next(replies)
+
+    monkeypatch.setattr(cli, "request", fake_request)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cli.sys, "argv", ["warden", "xss", "http://127.0.0.1/post"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    assert exit_info.value.code == 0
+    captured = capsys.readouterr()
+    lines = [line for line in captured.out.splitlines() if line.startswith("{")]
+    assert len(lines) == 1
+    assert json.loads(lines[0])["proof"] == "dialog:alert(WX1)"
+    assert "1 confirmed finding(s)" in captured.err
+    assert calls[0]["cmd"] == "run" and calls[-1]["cmd"] == "candidates"
 
 
 def test_archived_jobs_can_read_a_rotated_archive(tmp_path, monkeypatch):

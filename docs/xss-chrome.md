@@ -37,13 +37,30 @@ through Warden's shared HTTP meter, so requests stay measured. Behind the
 meter the browser runs with `--ignore-certificate-errors`, because the meter
 re-signs each HTTPS origin with its own ephemeral CA.
 
+## POST forms
+
+One page URL is enough. The scanner reads the page once, and every `<form>`
+with `method="post"` contributes its action URL and its named input and
+textarea fields. Each field gets the same canary, context and payload loop as a
+query parameter. Chromium cannot navigate with a POST, so the browser builds a
+hidden form and submits it; the served response then runs its scripts normally.
+The record carries `method: POST` and `form_action`. `--skip-forms` disables
+this step. The parameter budget is shared between GET and POST.
+
+Use `warden xss URL` (CLI), `xss URL` (TUI) or the xss-chrome validator card
+(web console) to run this tool without other flags. `warden xss URL` waits for
+the job and prints one JSON line per confirmed finding; progress and the final
+count go to stderr.
+
 ## Lab site
 
 `labs/xss_lab.py` serves one page per context on `127.0.0.1:8899`. Every page
 is a real sink; `/escaped` is the control page and encodes the value. Run it
 with `python labs/xss_lab.py`, then point Warden at a page, for example
-`warden run xss-chrome "http://127.0.0.1:8899/attr-dq?q=1"`. All ten in-scope
-contexts confirm a dialog; `/escaped` reports nothing. Keep the lab on loopback
+  `warden run xss-chrome "http://127.0.0.1:8899/attr-dq?q=1"`. All ten in-scope
+contexts confirm a dialog; `/escaped` reports nothing. `/post` serves a GET page
+with a POST form, and a POST of `q` is written back unencoded:
+`warden xss "http://127.0.0.1:8899/post"`. Keep the lab on loopback
 and add `127.0.0.1` to the daemon scope file for the test.
 
 ## How it fits Warden
@@ -75,7 +92,7 @@ and add `127.0.0.1` to the daemon scope file for the test.
 
 ## Not done yet
 
-- Form fields, POST bodies, path segments and JSON bodies are not tested.
+- JSON bodies, path segments and multipart uploads are not tested.
 - Same-origin links on the page are not crawled; Warden's crawlers hand
   endpoints to this stage instead.
 - Dialog-based proof cannot see a cross-origin iframe (Chrome blocks those

@@ -107,6 +107,49 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
     return result
 
 
+def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
+               report_interval: float = 15.0, stream=None) -> dict | None:
+    """Wait for one submitted job and return its final state view.
+
+    ``jobs`` is the only IPC call that names a single job, so this polls the
+    recent list and matches the id. Progress goes to stderr; the caller keeps
+    stdout for the findings.
+    """
+    stream = stream or sys.stderr
+    deadline = time.monotonic() + max(60, int(timeout) + 60)
+    seen = None
+    last_report = 0.0
+    while True:
+        try:
+            reply = asyncio.run(request(socket, {"cmd": "jobs", "limit": 200}))
+        except (ConnectionError, OSError) as exc:
+            print(f"warden: daemon unavailable while waiting for job {job_id}: "
+                  f"{daemon_unavailable(socket, exc)}", file=stream, flush=True)
+            return None
+        if not reply.get("ok"):
+            print(f"warden: job wait failed: {reply.get('error', 'jobs failed')}",
+                  file=stream, flush=True)
+            return None
+        job = next((row for row in reply.get("result") or [] if row.get("id") == job_id), None)
+        if job is None:
+            print(f"warden: job {job_id} is no longer listed", file=stream, flush=True)
+            return None
+        state = job.get("state")
+        if state not in {"running", "queued"}:
+            return job
+        now = time.monotonic()
+        stamp = (state, job.get("requests_sent", 0), int(job.get("elapsed_seconds") or 0) // 15)
+        if stamp != seen or now - last_report >= report_interval:
+            print(f"warden: job {job_id} {state}; requests={job.get('requests_sent', 0)} "
+                  f"elapsed={int(job.get('elapsed_seconds') or 0)}s", file=stream, flush=True)
+            seen, last_report = stamp, now
+        if now >= deadline:
+            print(f"warden: stopped waiting for {job_id} after {timeout}s; "
+                  "the job keeps running in the daemon", file=stream, flush=True)
+            return job
+        time.sleep(poll)
+
+
 def client_path(value: str, base: Path | None = None) -> str:
     path = Path(value).expanduser()
     return str((base / path if base is not None and not path.is_absolute() else path).absolute())
@@ -256,6 +299,19 @@ def parser():
     flag_info = sub.add_parser('flags', help='show captured native help and selectable/managed flag dispositions')
     flag_info.add_argument('tool')
     flag_info.add_argument('--json', action='store_true')
+    xss = sub.add_parser("xss", help="test one URL for XSS with headless Chrome: GET parameters "
+                                    "and POST form fields")
+    xss.add_argument("target")
+    xss.add_argument("--params", help="extra parameter names to test, comma separated")
+    xss.add_argument("--max-params", type=int, dest="max_params")
+    xss.add_argument("--max-payloads", type=int, dest="max_payloads")
+    xss.add_argument("--request-timeout", type=int, dest="request_timeout")
+    xss.add_argument("--stop-after-first", action="store_true", dest="stop_after_first")
+    xss.add_argument("--skip-forms", action="store_true", dest="skip_forms")
+    xss.add_argument("--insecure", action="store_true")
+    xss.add_argument("--proxy")
+    xss.add_argument("--rate", type=int)
+    xss.add_argument("--timeout", type=int, default=1800)
     source = sub.add_parser("run-source", help="scan an explicitly authorized local source snapshot")
     source.add_argument("tool", choices=("gitleaks", "trufflehog"))
     source.add_argument("path")
@@ -888,6 +944,61 @@ def main():
             socket = next(iter(profiles.values()))
         WardenApp(socket, profiles).run()
         return
+    if args.cmd == "xss":
+        # A short entry point for the one question "is this page XSS-vulnerable?".
+        # The tool itself finds the GET parameters and the POST form fields.
+        options = {"timeout": args.timeout}
+        for key in ("params", "max_params", "max_payloads", "request_timeout", "proxy", "rate"):
+            value = getattr(args, key)
+            if value is not None:
+                options[key] = value
+        for key in ("stop_after_first", "skip_forms", "insecure"):
+            if getattr(args, key):
+                options[key] = True
+        submitted = asyncio.run(request(args.socket, {"cmd": "run", "tool": "xss-chrome",
+                                                    "target": args.target, "options": options}))
+        if not submitted.get("ok"):
+            print(json.dumps(submitted, indent=2))
+            raise SystemExit(1)
+        job_id = submitted["result"]["id"]
+        print(f"warden: job {job_id} submitted; waiting for the scan to finish",
+              file=sys.stderr, flush=True)
+        job = follow_job(args.socket, job_id, args.timeout)
+        if job is None:
+            print(json.dumps(submitted["result"], indent=2))
+            raise SystemExit(1)
+        confirmed = []
+        # A confirmed candidate can reach the store a moment after the job
+        # state flips to succeeded, so give the log a short grace period.
+        deadline = time.monotonic() + 5
+        while True:
+            reply = asyncio.run(request(args.socket, {"cmd": "candidates", "job": job_id,
+                                                      "limit": 200}))
+            if not reply.get("ok"):
+                print("warden: could not read candidates: "
+                      f"{reply.get('error', 'candidates failed')}", file=sys.stderr, flush=True)
+                break
+            rows = (reply.get("result") or {}).get("rows") or []
+            confirmed = []
+            for row in rows:
+                record = row.get("raw")
+                if isinstance(record, str):
+                    try:
+                        record = json.loads(record)
+                    except ValueError:
+                        record = None
+                if isinstance(record, dict) and record.get("confidence") == "confirmed":
+                    confirmed.append(record)
+            if confirmed or rows or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        for record in confirmed:
+            print(json.dumps(record, separators=(",", ":")), flush=True)
+        print(f"warden: job {job_id} {job.get('state')}; {len(confirmed)} confirmed finding(s)",
+              file=sys.stderr, flush=True)
+        if job.get("reason"):
+            print(f"warden: reason: {job['reason']}", file=sys.stderr, flush=True)
+        raise SystemExit(0 if job.get("state") == "succeeded" else 1)
     # The parser spells this one with a hyphen before the noun; the IPC command
     # has always been session-import. Sending the parser name made the daemon
     # answer "unknown command" for the documented escape hatch.

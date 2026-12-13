@@ -23,9 +23,10 @@ import secrets
 import sys
 import threading
 import time
+from html import escape as html_escape
 from importlib.util import find_spec
 from pathlib import Path
-from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
 
 MAX_PARAMS = 50
 MAX_PAYLOADS = 200
@@ -33,6 +34,8 @@ DEFAULT_TIMEOUT = 15
 PAYLOAD_FILE = Path(__file__).with_name("data") / "xss_payloads.json"
 CONTEXTS = ("html", "attr_dq", "attr_sq", "attr_unquoted", "js_dq", "js_sq",
             "js_template", "js_code", "comment", "url_attr")
+# A control that submits the form is not an injectable field.
+FORM_SKIP_TYPES = frozenset({"submit", "button", "image", "reset", "file"})
 
 
 def new_token() -> str:
@@ -194,8 +197,49 @@ def canary_fetch(url: str, args, timeout: float) -> str:
         return client.get(url).text[:2_000_000]
 
 
-def probe(page, url: str, canary: str, timeout_ms: int) -> dict:
-    """Open one payload URL and report a dialog that carries the token."""
+def form_fetch(action: str, fields: dict[str, str], args, timeout: float) -> str:
+    """POST one form field set and return the served HTML."""
+    import httpx
+
+    with httpx.Client(follow_redirects=True, timeout=timeout,
+                      proxy=args.proxy or None, verify=not args.insecure) as client:
+        return client.post(action, data=fields).text[:2_000_000]
+
+
+def _form_attribute(attributes: str, name: str) -> str:
+    match = re.search(rf"\b{name}\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))",
+                      attributes, re.IGNORECASE)
+    if match is None:
+        return ""
+    return next(group for group in match.groups() if group is not None)
+
+
+def discover_forms(body: str, page_url: str) -> list[dict]:
+    """POST forms on the page: the action URL and the fields worth testing."""
+    forms: list[dict] = []
+    for match in re.finditer(r"<form\b([^>]*)>(.*?)</form\s*>", body,
+                             re.IGNORECASE | re.DOTALL):
+        attributes, inner = match.group(1), match.group(2)
+        method = (_form_attribute(attributes, "method") or "get").lower()
+        if method != "post":
+            continue
+        names = []
+        for field in re.finditer(r"<(input|textarea)\b([^>]*)>", inner, re.IGNORECASE):
+            tag, field_attributes = field.group(1).lower(), field.group(2)
+            if tag == "input" and (_form_attribute(field_attributes, "type") or "text").lower() in FORM_SKIP_TYPES:
+                continue
+            name = _form_attribute(field_attributes, "name")
+            if name:
+                names.append(name)
+        if names:
+            action = _form_attribute(attributes, "action") or page_url
+            forms.append({"action": urljoin(page_url, action), "names": list(dict.fromkeys(names))})
+    return forms
+
+
+def probe(page, url: str, canary: str, timeout_ms: int, *, action: str | None = None,
+          fields: dict[str, str] | None = None) -> dict:
+    """Open one payload URL, or submit one POST form, and report our dialog."""
     dialogs: list[str] = []
 
     def on_dialog(dialog):
@@ -207,7 +251,17 @@ def probe(page, url: str, canary: str, timeout_ms: int) -> dict:
 
     page.on("dialog", on_dialog)
     try:
-        page.goto(url, wait_until="load", timeout=timeout_ms)
+        if action is not None:
+            # Chromium cannot navigate with a POST, so build a real form and
+            # submit it. The served response then runs its scripts normally.
+            inputs = "".join(
+                f'<input type="hidden" name="{html_escape(name)}" value="{html_escape(value)}">'
+                for name, value in (fields or {}).items())
+            markup = (f'<form method="post" action="{html_escape(action)}">{inputs}</form>'
+                      '<script>document.forms[0].submit()</script>')
+            page.set_content(markup, wait_until="load", timeout=timeout_ms)
+        else:
+            page.goto(url, wait_until="load", timeout=timeout_ms)
     except Exception:  # noqa: BLE001 - a slow page is not a result
         pass
     for selector in ("#x", "[autofocus]", "a[href^='javascript:']"):
@@ -225,6 +279,63 @@ def probe(page, url: str, canary: str, timeout_ms: int) -> dict:
             "dialogs": len(dialogs)}
 
 
+def confirm(browser, name: str, canary: str, args, library: dict, *, tested: int,
+            url: str = "", action: str = "") -> tuple[dict | None, int]:
+    """Try payloads for one parameter on the GET query or a POST form."""
+    try:
+        body = (form_fetch(action, {name: canary}, args, args.timeout) if action
+                else canary_fetch(with_param(url, name, canary, False), args, args.timeout))
+    except Exception as exc:  # noqa: BLE001 - one dead parameter is not fatal
+        print(f"xss-chrome: canary request failed for {name}: "
+              f"{type(exc).__name__}", file=sys.stderr)
+        return None, tested
+    context, snippet = classify(body, canary)
+    if context == "absent":
+        print(f"xss-chrome: {name} does not reflect; skipped", file=sys.stderr)
+        return None, tested
+    print(f"xss-chrome: {name} reflects in {context}" + (" (POST)" if action else ""),
+          file=sys.stderr)
+    for entry in payloads_for(context, library):
+        if tested >= args.max_payloads:
+            print("xss-chrome: payload budget reached", file=sys.stderr)
+            break
+        for encoding, variant in encodings(context, entry["payload"]):
+            # A form field is sent raw; double URL encoding describes a query value.
+            for double in ((False,) if action else (False, True)):
+                if tested >= args.max_payloads:
+                    break
+                payload = variant.replace("{{T}}", canary)
+                target = action if action else with_param(url, name, payload, double)
+                tested += 1
+                page = browser.new_page()
+                try:
+                    result = probe(page, target, canary, int(args.timeout * 1000),
+                                   action=action or None,
+                                   fields={name: payload} if action else None)
+                finally:
+                    page.close()
+                if result["proof"]:
+                    record = {
+                        "type": "FINDING",
+                        "url": target,
+                        "parameter": name,
+                        "payload": payload,
+                        "context": context,
+                        "encoding": encoding + ("+double-url" if double else ""),
+                        "proof": "dialog:alert(" + canary + ")",
+                        "dialogs": result["dialogs"],
+                        "source": entry["source"],
+                        "confidence": "confirmed",
+                        "snippet": snippet,
+                        "method": "POST" if action else "GET",
+                    }
+                    if action:
+                        record["form_action"] = action
+                    return record, tested
+    print(f"xss-chrome: {name} never executed a payload", file=sys.stderr)
+    return None, tested
+
+
 def scan(browser, target: str, args, library: dict) -> None:
     canary = new_token()
     parts = urlsplit(target)
@@ -232,67 +343,48 @@ def scan(browser, target: str, args, library: dict) -> None:
     if args.params:
         names = list(dict.fromkeys(names + [name.strip() for name in args.params.split(",")
                                             if name.strip()]))
-    if not names:
-        print("xss-chrome: target URL has no query parameter to test", file=sys.stderr)
-        return 0
     names = names[:args.max_params]
+    budget = args.max_params - len(names)
     confirmed = tested = 0
     for name in names:
-        try:
-            body = canary_fetch(with_param(target, name, canary, False), args, args.timeout)
-        except Exception as exc:  # noqa: BLE001 - one dead parameter is not fatal
-            print(f"xss-chrome: canary request failed for {name}: "
-                  f"{type(exc).__name__}", file=sys.stderr)
+        record, tested = confirm(browser, name, canary, args, library,
+                                 tested=tested, url=target)
+        if record is None:
             continue
-        context, snippet = classify(body, canary)
-        if context == "absent":
-            print(f"xss-chrome: {name} does not reflect; skipped", file=sys.stderr)
-            continue
-        print(f"xss-chrome: {name} reflects in {context}", file=sys.stderr)
-        hit = None
-        for entry in payloads_for(context, library):
-            if tested >= args.max_payloads:
-                print("xss-chrome: payload budget reached", file=sys.stderr)
-                break
-            for encoding, variant in encodings(context, entry["payload"]):
-                for double in (False, True):
-                    if tested >= args.max_payloads:
-                        break
-                    payload = variant.replace("{{T}}", canary)
-                    url = with_param(target, name, payload, double)
-                    tested += 1
-                    page = browser.new_page()
-                    try:
-                        result = probe(page, url, canary, int(args.timeout * 1000))
-                    finally:
-                        page.close()
-                    if result["proof"]:
-                        hit = (payload, encoding + ("+double-url" if double else ""),
-                               entry, result)
-                        break
-                if hit:
-                    break
-            if hit:
-                break
-        if not hit:
-            print(f"xss-chrome: {name} never executed a payload", file=sys.stderr)
-            continue
-        payload, encoding, entry, result = hit
         confirmed += 1
-        print(json.dumps({
-            "type": "FINDING",
-            "url": with_param(target, name, payload, "+double-url" in encoding),
-            "parameter": name,
-            "payload": payload,
-            "context": context,
-            "encoding": encoding,
-            "proof": "dialog:alert(" + canary + ")",
-            "dialogs": result["dialogs"],
-            "source": entry["source"],
-            "confidence": "confirmed",
-            "snippet": snippet,
-        }, separators=(",", ":")), flush=True)
+        print(json.dumps(record, separators=(",", ":")), flush=True)
         if args.stop_after_first:
+            print(f"xss-chrome: {tested} payload(s) tried, {confirmed} confirmed", file=sys.stderr)
+            return
+    forms = []
+    if not args.skip_forms:
+        try:
+            forms = discover_forms(canary_fetch(target, args, args.timeout), target)
+        except Exception as exc:  # noqa: BLE001 - a page that will not load has no forms
+            print(f"xss-chrome: form discovery failed: {type(exc).__name__}", file=sys.stderr)
+    if not names and not forms:
+        print("xss-chrome: target URL has no query parameter and no POST form to test",
+              file=sys.stderr)
+    seen = set()
+    for form in forms:
+        for name in form["names"]:
+            if budget <= 0:
+                print(f"xss-chrome: {args.max_params} parameter budget reached", file=sys.stderr)
+                break
+            key = (form["action"], name)
+            if key in seen:
+                continue
+            seen.add(key)
+            budget -= 1
+            record, tested = confirm(browser, name, canary, args, library, tested=tested,
+                                     action=form["action"])
+            if record is None:
+                continue
+            confirmed += 1
+            print(json.dumps(record, separators=(",", ":")), flush=True)
+            if args.stop_after_first:
+                break
+        if args.stop_after_first and confirmed:
             break
     print(f"xss-chrome: {tested} payload(s) tried, {confirmed} confirmed", file=sys.stderr)
 
@@ -310,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--headful", action="store_true", help="show the browser window")
     parser.add_argument("--stop-after-first", action="store_true",
                         help="stop after the first confirmed parameter")
+    parser.add_argument("--skip-forms", action="store_true",
+                        help="do not discover and test POST forms on the page")
     args = parser.parse_args(argv)
     if not 1 <= args.max_params <= MAX_PARAMS:
         parser.error(f"--max-params must be 1..{MAX_PARAMS}")
@@ -320,9 +414,11 @@ def main(argv: list[str] | None = None) -> int:
     parts = urlsplit(args.url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         parser.error("--url must be an HTTP(S) URL")
-    if not (parse_qsl(parts.query, keep_blank_values=True) or (args.params or "").strip()):
-        # A bare endpoint has nothing to inject into; fail before starting a browser.
-        parser.error("--url must carry a query parameter or --params must name one")
+    if (args.skip_forms and not (parse_qsl(parts.query, keep_blank_values=True)
+                                 or (args.params or "").strip())):
+        # With form discovery off, a bare endpoint has nothing to inject into.
+        parser.error("--url must carry a query parameter or --params must name one "
+                     "when --skip-forms is set")
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
