@@ -2016,8 +2016,10 @@ function renderTrackingDetail(rows) {
     fill('tracking-pages', [], null, 'No ID selected.');
     return;
   }
+  const listed = (selected.pages || []).length;
   setText('tracking-detail-note', selected.id + ' · ' + (selected.page_count || 0)
-    + ' page(s) on ' + (selected.host_count || 0) + ' host(s)');
+    + ' page(s) on ' + (selected.host_count || 0) + ' host(s)'
+    + (listed < (selected.page_count || 0) ? ' · first ' + listed + ' listed' : ''));
   fill('tracking-pages', selected.pages || [], (row, item) => {
     cell(row, item.url, 'wrap mono');
     cell(row, item.host || '—', 'muted');

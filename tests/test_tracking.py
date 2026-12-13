@@ -34,6 +34,21 @@ class SharedTrackingIdTests(unittest.TestCase):
         ])
         self.assertEqual(result["groups"][0]["page_count"], 1)
 
+    def test_page_count_survives_the_list_cap(self):
+        import warden.tracking as tracking
+
+        candidates = [page(f"https://a.example/{index}", ["google_analytics:UA-1"])
+                      for index in range(3)]
+        original = tracking.MAX_PAGES_PER_ID
+        tracking.MAX_PAGES_PER_ID = 2
+        try:
+            group = shared_tracking_ids(candidates)["groups"][0]
+        finally:
+            tracking.MAX_PAGES_PER_ID = original
+        self.assertEqual(group["page_count"], 3)
+        self.assertEqual([row["url"] for row in group["pages"]],
+                         ["https://a.example/0", "https://a.example/1"])
+
     def test_ids_with_one_host_each_are_not_shared(self):
         result = shared_tracking_ids([
             page("https://a.example/", ["google_tag_manager:GTM-1"]),

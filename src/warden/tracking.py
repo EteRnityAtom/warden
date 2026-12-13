@@ -21,6 +21,7 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
     """
     hosts: dict[str, set[str]] = {}
     pages: dict[str, list[dict]] = {}
+    page_urls: dict[str, set[str]] = {}
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
@@ -39,10 +40,14 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
             if not isinstance(identifier, str) or not identifier:
                 continue
             hosts.setdefault(identifier, set()).add(host.lower())
-            recorded = pages.setdefault(identifier, [])
-            if len(recorded) < MAX_PAGES_PER_ID and not any(
-                    page["url"] == value for page in recorded):
-                recorded.append({"url": value, "host": host.lower()})
+            urls = page_urls.setdefault(identifier, set())
+            if value not in urls:
+                urls.add(value)
+                recorded = pages.setdefault(identifier, [])
+                if len(recorded) < MAX_PAGES_PER_ID:
+                    recorded.append({"url": value, "host": host.lower()})
+    for recorded in pages.values():
+        recorded.sort(key=lambda page: page["url"])
     # Counts describe the returned view, so a filtered list cannot show a host
     # total that belongs to IDs the filter removed.
     selected = {identifier: names for identifier, names in hosts.items()
@@ -51,7 +56,7 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
     rows = [{"id": identifier,
              "hosts": sorted(names)[:MAX_HOSTS_PER_ID],
              "host_count": len(names),
-             "page_count": len(pages[identifier]),
+             "page_count": len(page_urls[identifier]),
              "pages": pages[identifier]}
             for identifier, names in selected.items()]
     rows.sort(key=lambda row: (-row["host_count"], -row["page_count"], row["id"]))
