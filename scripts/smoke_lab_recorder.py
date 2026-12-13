@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from lab_dns import DnsFixture
 from lab_vuln import make_cert, serve
 
 from warden.adapters.registry import _fingerprint, record_smoke
@@ -155,6 +156,55 @@ async def record_source(tool: str, fixture: str) -> int:
                       "produced": job.candidates > 0, "candidates": job.candidates,
                       "reason": job.reason, "fixture": str(source)}, indent=2))
     return 0 if passed else 1
+
+
+DNS_ZONE = "dns-lab.test"
+DNS_ADDRESSES = {DNS_ZONE: "192.0.2.11", "alpha.dns-lab.test": "192.0.2.10",
+                 "beta.dns-lab.test": "192.0.2.10"}
+
+
+async def record_dns(tool: str, options: dict | None = None) -> int:
+    """Resolve a lab zone through a loopback DNS server and record the card."""
+    configure_path()
+    directory = tempfile.TemporaryDirectory(prefix="warden-dns-lab-")
+    work = Path(directory.name)
+    fixture = DnsFixture(DNS_ADDRESSES)
+    try:
+        resolvers = work / "resolvers.txt"
+        resolvers.write_text(f"127.0.0.1:{fixture.port}\n", encoding="utf-8")
+        wordlist = work / "names.txt"
+        wordlist.write_text("alpha\nbeta\nmissing\n", encoding="utf-8")
+        settings = {"rate": 1 if tool == "shuffledns" else 2, "threads": 1,
+                    "resolvers": str(resolvers), **(options or {})}
+        if tool == "puredns":
+            # Validation uses trusted resolvers; point them at the fixture so
+            # puredns never waits on a public server.
+            settings["trusted_resolvers"] = str(resolvers)
+        if tool != "dnsx":
+            settings["wordlist"] = str(wordlist)
+        controller = Controller(Scope([DNS_ZONE, "*." + DNS_ZONE]), True, parallel=1,
+                                rate_cap=5, host_parallel=1)
+        try:
+            result = await controller.smoke(tool, DNS_ZONE, settings, "asset")
+        finally:
+            await controller.close()
+    finally:
+        fixture.close()
+        directory.cleanup()
+    print(json.dumps({"tool": result.get("tool"), "state": result.get("state"),
+                      "compatible": result.get("compatible"),
+                      "produced": result.get("produced_expected_output"),
+                      "requests_sent": result.get("requests_sent"),
+                      "reason": result.get("reason"),
+                      "output_tail": result.get("output_tail"),
+                      "stderr_tail": result.get("stderr_tail"),
+                      "dns_queries": fixture.queries, "zone": DNS_ZONE}, indent=2))
+    return 0 if result.get("compatible") else 1
+
+
+def main_dns(tool: str) -> None:
+    """Record one resolver tool's card from the loopback DNS zone."""
+    raise SystemExit(asyncio.run(record_dns(tool)))
 
 
 def main_source(tool: str, default_fixture: str) -> None:
