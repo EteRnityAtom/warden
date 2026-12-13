@@ -154,6 +154,18 @@ def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> 
         build.add('config/templates.py')
     if name == 'subzy':
         build.add('config/subzy.py')
+    if name == 'deep-crawler':
+        # The adapter runs this bridge instead of the crawler binary directly.
+        build.add('deep_crawler_bridge.py')
+    if name == 'gau':
+        # core.py runs every gau provider through this bridge.
+        build.add('gau_bridge.py')
+    if name in {'dmarc-recon', 'openintel-subs', 'tracking-relations'}:
+        # install.py stages these bundled scripts as the tool binaries.
+        build.add(f'data/{name.replace("-", "_")}.py')
+    if name == 'trickest':
+        # The hosted binding and the source sync decide what trickest submits.
+        build.update({'trickest_hosted.py', 'trickest_sources.py'})
     if name == 'arjun':
         # The adapter runs this script to keep arjun's output parseable.
         build.add('adapters/arjun_compat.py')

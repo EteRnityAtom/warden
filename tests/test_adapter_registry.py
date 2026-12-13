@@ -196,6 +196,58 @@ class RegistryTests(unittest.TestCase):
                 other = capability_paths(package, name, adapter)
                 self.assertNotIn(payloads, set().union(*other.values()), name)
 
+    def test_the_deep_crawler_bridge_is_an_input_to_its_own_card(self):
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        bridge = package / "deep_crawler_bridge.py"
+        groups = capability_paths(package, "deep-crawler", registry.ADAPTERS["deep-crawler"])
+        self.assertIn(bridge, groups["build"])
+        for name, adapter in registry.ADAPTERS.items():
+            if name != "deep-crawler":
+                other = capability_paths(package, name, adapter)
+                self.assertNotIn(bridge, set().union(*other.values()), name)
+
+    def test_the_gau_bridge_is_an_input_to_its_own_card(self):
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        bridge = package / "gau_bridge.py"
+        groups = capability_paths(package, "gau", registry.ADAPTERS["gau"])
+        self.assertIn(bridge, groups["build"])
+        for name, adapter in registry.ADAPTERS.items():
+            if name != "gau":
+                other = capability_paths(package, name, adapter)
+                self.assertNotIn(bridge, set().union(*other.values()), name)
+
+    def test_the_staged_data_scripts_are_inputs_to_their_own_cards(self):
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        owners = {"dmarc-recon": "dmarc_recon.py", "openintel-subs": "openintel_subs.py",
+                  "tracking-relations": "tracking_relations.py"}
+        for owner, filename in owners.items():
+            script = package / "data" / filename
+            groups = capability_paths(package, owner, registry.ADAPTERS[owner])
+            self.assertIn(script, groups["build"], owner)
+            for name, adapter in registry.ADAPTERS.items():
+                if name != owner:
+                    other = capability_paths(package, name, adapter)
+                    self.assertNotIn(script, set().union(*other.values()), name)
+
+    def test_the_trickest_modules_are_inputs_to_its_own_card(self):
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        modules = {package / "trickest_hosted.py", package / "trickest_sources.py"}
+        groups = capability_paths(package, "trickest", registry.ADAPTERS.get("trickest"))
+        self.assertTrue(modules <= groups["build"])
+        for name in set(registry.ADAPTERS) | registry.SOURCE_TOOLS:
+            if name == "trickest":
+                continue
+            other = capability_paths(package, name, registry.ADAPTERS.get(name))
+            self.assertFalse(modules & set().union(*other.values()), name)
+
     def test_the_xss_engine_is_an_input_to_its_own_card(self):
         """Editing the xss-chrome engine must unverify the xss-chrome card."""
         from warden.verification import capability_paths
