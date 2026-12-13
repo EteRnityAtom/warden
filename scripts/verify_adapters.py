@@ -68,7 +68,6 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "alterx": (NAME, {}, "asset"),
     # A 403 page with Cloudflare headers is what httpx-waf fingerprints.
     "httpx-waf": (WAF, {}, "endpoint"),
-    # The fixture page carries GA, GTM and Pixel IDs for this tool to extract.
     "tracking-relations": (HTTP, {}, "endpoint"),
     "hakrawler": (HTTP, {}, "endpoint"),
     "subjs": (HTTP, {}, "endpoint"),

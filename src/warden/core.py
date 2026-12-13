@@ -513,6 +513,23 @@ def _body_asn(record) -> str:
     return " | ".join(parts)[:200]
 
 
+def _merge_tracking_ids(candidate: dict, record: dict) -> None:
+    """Union the tracking IDs a page embeds into that page's one candidate."""
+    incoming = record.get("tracking_ids")
+    if not isinstance(incoming, list):
+        return
+    evidence = candidate.setdefault("evidence", {})
+    kept = evidence.get("record")
+    if not isinstance(kept, dict):
+        kept = evidence["record"] = {}
+    known = kept.get("tracking_ids")
+    merged = list(known) if isinstance(known, list) else []
+    for identifier in incoming:
+        if isinstance(identifier, str) and identifier not in merged:
+            merged.append(identifier)
+    kept["tracking_ids"] = merged[:100]
+
+
 def _body_waf(record) -> str:
     """A WAF/CDN name is display metadata, not a vulnerability claim."""
     if not isinstance(record, dict):
@@ -3873,6 +3890,9 @@ class Controller:
                 record = evidence.get("record")
                 if isinstance(record, dict):
                     record["tech"] = merged
+            if job.tool == "tracking-relations" and isinstance(parsed, dict):
+                # The page is the candidate, so the IDs it carries share it.
+                _merge_tracking_ids(existing, parsed)
             for name, value in (("body_hash", body_hash), ("asn", asn),
                                 ("waf", waf), ("screenshot", screenshot)):
                 if value:

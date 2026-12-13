@@ -29,14 +29,15 @@ def tracking_relation_line(line: str, target: str):
 
     The tool prints only ``kind:value``, and that value is not a host, so a raw
     line is dropped by the scope check. The fetched page is the scoped
-    candidate and the ID travels in the record for the operator to read.
+    candidate; core keeps the IDs from every line in that page's record.
     """
     from .base import ParsedLine
 
     kind, separator, value = line.strip().partition(":")
-    if not separator or kind not in TRACKING_KINDS or not value.strip():
+    identifier = value.strip()
+    if not separator or kind not in TRACKING_KINDS or not identifier:
         return None
-    return ParsedLine(target, {"tracking_id": value.strip(), "kind": kind})
+    return ParsedLine(target, {"tracking_ids": [f"{kind}:{identifier}"]})
 
 
 DIRSEARCH_URL = re.compile(r"https?://[^\s\"'<>\\]+")

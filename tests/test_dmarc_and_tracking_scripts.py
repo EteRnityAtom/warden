@@ -99,8 +99,19 @@ class TrackingRelationsAdapterTests(unittest.TestCase):
         page = "http://127.0.0.1:8000/"
         parsed = tracking_relation_line("google_analytics:UA-123456-1", page)
         self.assertEqual(parsed.value, page)
-        self.assertEqual(parsed.record, {"tracking_id": "UA-123456-1",
-                                          "kind": "google_analytics"})
+        self.assertEqual(parsed.record,
+                         {"tracking_ids": ["google_analytics:UA-123456-1"]})
+
+    def test_a_page_keeps_every_id_it_embedded(self):
+        from warden.core import _merge_tracking_ids
+
+        candidate = {"evidence": {"record": {"tracking_ids": ["google_analytics:UA-1"]}}}
+        for identifier in ("google_analytics:UA-1", "google_tag_manager:GTM-1",
+                           "facebook_pixel:1234"):
+            _merge_tracking_ids(candidate, {"tracking_ids": [identifier]})
+        self.assertEqual(candidate["evidence"]["record"]["tracking_ids"],
+                         ["google_analytics:UA-1", "google_tag_manager:GTM-1",
+                          "facebook_pixel:1234"])
 
     def test_unlabelled_noise_is_not_a_tracking_id(self):
         from warden.adapters.enum import tracking_relation_line
