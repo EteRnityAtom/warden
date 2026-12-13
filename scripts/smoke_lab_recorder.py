@@ -18,15 +18,18 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from lab_archive import ArchiveFixture
 from lab_dns import DnsFixture
 from lab_vuln import make_cert, serve
 
@@ -205,6 +208,49 @@ async def record_dns(tool: str, options: dict | None = None) -> int:
 def main_dns(tool: str) -> None:
     """Record one resolver tool's card from the loopback DNS zone."""
     raise SystemExit(asyncio.run(record_dns(tool)))
+
+
+ARCHIVE_DOMAIN = "coderabbit.ai"
+
+
+async def record_archive(tool: str, options: dict | None = None) -> int:
+    """Query the loopback archive proxy and record the tool's card."""
+    configure_path()
+    fixture = ArchiveFixture(ARCHIVE_DOMAIN)
+    try:
+        # waybackurls and waymore read the proxy from the environment; urlfinder
+        # ignores it and takes the fixture through its own -proxy option.
+        environment = {"HTTP_PROXY": fixture.url, "HTTPS_PROXY": fixture.url,
+                       "http_proxy": fixture.url, "https_proxy": fixture.url,
+                       "NO_PROXY": "", "no_proxy": "",
+                       "SSL_CERT_FILE": str(fixture.pem),
+                       "REQUESTS_CA_BUNDLE": str(fixture.pem)}
+        settings = {"timeout": 300, **(options or {})}
+        if tool == "urlfinder":
+            settings["proxy"] = fixture.url
+        controller = Controller(Scope([ARCHIVE_DOMAIN]), True, parallel=1,
+                                rate_cap=5, host_parallel=1)
+        try:
+            with patch.dict(os.environ, environment):
+                result = await controller.smoke(tool, ARCHIVE_DOMAIN, settings, "endpoint")
+        finally:
+            await controller.close()
+    finally:
+        fixture.close()
+    print(json.dumps({"tool": result.get("tool"), "state": result.get("state"),
+                      "compatible": result.get("compatible"),
+                      "produced": result.get("produced_expected_output"),
+                      "reason": result.get("reason"),
+                      "output_tail": result.get("output_tail"),
+                      "stderr_tail": result.get("stderr_tail"),
+                      "proxy_requests": len(fixture.requests),
+                      "target": ARCHIVE_DOMAIN}, indent=2))
+    return 0 if result.get("compatible") else 1
+
+
+def main_archive(tool: str, options: dict | None = None) -> None:
+    """Record one archive tool's card from the loopback proxy."""
+    raise SystemExit(asyncio.run(record_archive(tool, options)))
 
 
 def main_source(tool: str, default_fixture: str) -> None:

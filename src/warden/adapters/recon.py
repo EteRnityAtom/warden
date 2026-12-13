@@ -312,11 +312,14 @@ SPECS = (
              options=frozenset(),
              http=True,
              notes="certificate and TLS metadata; JSON output"),
+    # urlfinder takes a proxy only as its own -proxy flag: it ignores the proxy
+    # environment, so an operator-supplied proxy is passed here.
     ToolSpec("urlfinder", "urlfinder",
              lambda t, o, r: ["urlfinder", "-d", bare_host(t, "urlfinder"),
                               "-rl", str(rate(o, r)), "-duc", "-silent"],
              plain_line,
              options=frozenset({"rate"}),
+             proxy_flag="-proxy",
              notes="passive URL archive query; no packets reach the target"),
     # waymore consumes stdin whenever it is not a TTY, so the target is fed on
     # stdin and -i is only a fallback. -ow is mandatory: without it waymore
