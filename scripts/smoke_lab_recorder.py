@@ -19,6 +19,7 @@ import argparse
 import asyncio
 import json
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from lab_vuln import serve
+from lab_vuln import make_cert, serve
 
 from warden.adapters.registry import _fingerprint, record_smoke
 from warden.core import Controller, Scope
@@ -66,15 +67,43 @@ async def _start_vuln_lab() -> tuple[str, Stop]:
     return f"http://127.0.0.1:{port}", stop
 
 
-LABS = {"xss": _start_xss_lab, "vuln": _start_vuln_lab}
+# The SAN names the cero fixture certificate carries. Scope must authorise
+# them, because the controller drops candidates outside the scope.
+CERO_SANS = ("alpha.cero-lab.test", "beta.cero-lab.test")
+
+
+async def _start_cero_lab() -> tuple[str, Stop]:
+    """Serve TLS on port 443 with a certificate that lists SAN names."""
+    directory = tempfile.TemporaryDirectory(prefix="warden-cero-lab-")
+    work = Path(directory.name)
+    certs = make_cert(work, CERO_SANS)
+    if certs is None:
+        directory.cleanup()
+        raise SystemExit("the cero fixture needs openssl to make its certificate")
+    try:
+        server, _port = serve(tls_dir=certs, port=443)
+    except OSError as exc:
+        directory.cleanup()
+        raise SystemExit(f"the cero fixture needs 127.0.0.1:443 free: {exc}")
+
+    async def stop() -> None:
+        server.shutdown()
+        server.server_close()
+        directory.cleanup()
+
+    return "127.0.0.1", stop
+
+
+LABS = {"xss": _start_xss_lab, "vuln": _start_vuln_lab, "cero": _start_cero_lab}
 
 
 async def record(tool: str, page: str, expected_kind: str,
-                 options: dict | None = None, lab: str = "vuln") -> int:
+                 options: dict | None = None, lab: str = "vuln",
+                 scope: list[str] | None = None) -> int:
     configure_path()
     base, stop = await LABS[lab]()
-    target = base + (page if page.startswith("/") else "/" + page)
-    controller = Controller(Scope(["127.0.0.1"]), True, parallel=1,
+    target = base if not page else base + (page if page.startswith("/") else "/" + page)
+    controller = Controller(Scope(scope or ["127.0.0.1"]), True, parallel=1,
                             rate_cap=5, host_parallel=1)
     try:
         result = await controller.smoke(tool, target, options or {}, expected_kind)
@@ -93,14 +122,15 @@ async def record(tool: str, page: str, expected_kind: str,
 
 
 def main(tool: str, default_page: str, expected_kind: str,
-         options: dict | None = None, lab: str = "vuln") -> None:
+         options: dict | None = None, lab: str = "vuln",
+         scope: list[str] | None = None) -> None:
     """Parse ``--page`` and record one tool's card."""
     parser = argparse.ArgumentParser(
         description=f"Record {tool}'s smoke card from the loopback lab.")
     parser.add_argument("--page", default=default_page,
-                        help=f"lab page to test (default: {default_page})")
+                        help=f"lab page to test (default: {default_page or 'none'})")
     args = parser.parse_args()
-    raise SystemExit(asyncio.run(record(tool, args.page, expected_kind, options, lab)))
+    raise SystemExit(asyncio.run(record(tool, args.page, expected_kind, options, lab, scope)))
 
 
 async def record_source(tool: str, fixture: str) -> int:

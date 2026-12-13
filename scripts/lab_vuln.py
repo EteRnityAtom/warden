@@ -240,8 +240,9 @@ class Threaded(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
 
-def serve(tls_dir: Path | None = None, waf: bool = False) -> tuple[Threaded, int]:
-    server = Threaded(("127.0.0.1", 0), LabWaf if waf else Lab)
+def serve(tls_dir: Path | None = None, waf: bool = False,
+          port: int = 0) -> tuple[Threaded, int]:
+    server = Threaded(("127.0.0.1", port), LabWaf if waf else Lab)
     if tls_dir is not None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(tls_dir / "cert.pem"), str(tls_dir / "key.pem"))
@@ -250,14 +251,16 @@ def serve(tls_dir: Path | None = None, waf: bool = False) -> tuple[Threaded, int
     return server, server.server_address[1]
 
 
-def make_cert(directory: Path) -> Path | None:
+def make_cert(directory: Path, sans: tuple[str, ...] = ()) -> Path | None:
+    """Self-signed certificate for 127.0.0.1, with optional DNS SAN names."""
     if shutil.which("openssl") is None:
         return None
     cert, key = directory / "cert.pem", directory / "key.pem"
-    done = subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=127.0.0.1", "-keyout", str(key), "-out", str(cert)],
-        capture_output=True, text=True, timeout=120, check=False)
+    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+               "-subj", "/CN=127.0.0.1", "-keyout", str(key), "-out", str(cert)]
+    if sans:
+        command += ["-addext", "subjectAltName=" + ",".join("DNS:" + name for name in sans)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
     return directory if done.returncode == 0 and cert.is_file() else None
 
 
