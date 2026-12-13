@@ -12,7 +12,10 @@ never on "it has an adapter".
 
 No third-party host is ever contacted by the built-in plan: the only servers are
 a plain-HTTP and a self-signed-HTTPS fixture this process starts on 127.0.0.1 and
-tears down afterwards, scoped to ``127.0.0.1/32`` with the gate affirmed.
+tears down afterwards, scoped to ``127.0.0.1/32`` with the gate affirmed. The
+permutation generators (dnsgen, alterx) only read a seed host on stdin, so their
+fixture is a private name and no server or resolver is needed. One page answers
+403 with Cloudflare headers, so httpx-waf has a WAF to fingerprint.
 
 Tools that need a target a loopback fixture cannot be (a real DNS domain with
 subdomains, a dangling CNAME, an archive-indexed host, a genuinely 403-protected
@@ -48,7 +51,7 @@ from warden.environment import configure_path, data_root
 
 # Loopback plan: tool -> (where, options, expected_kind). "where" picks the
 # fixture target. Everything not listed here needs a real authorized target.
-HTTP, HTTPS, JS, PORT = "http", "https", "js", "port"
+HTTP, HTTPS, JS, PORT, NAME, WAF = "http", "https", "js", "port", "name", "waf"
 PLAN: dict[str, tuple[str, dict, str]] = {
     "httpx": (HTTP, {}, "endpoint"),
     "katana": (HTTP, {}, "endpoint"),
@@ -60,6 +63,11 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "wfuzz": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "gospider": (HTTP, {"threads": 1}, "endpoint"),
     "deep-crawler": (HTTP, {}, "endpoint"),
+    # Generators print permutations of the seed host; they contact nothing.
+    "dnsgen": (NAME, {}, "asset"),
+    "alterx": (NAME, {}, "asset"),
+    # A 403 page with Cloudflare headers is what httpx-waf fingerprints.
+    "httpx-waf": (WAF, {}, "endpoint"),
     "hakrawler": (HTTP, {}, "endpoint"),
     "subjs": (HTTP, {}, "endpoint"),
     "linkfinder": (JS, {}, "endpoint"),
@@ -83,8 +91,6 @@ NEEDS_TARGET_REASON = {
     "dnsx": "DNS resolution; needs a resolvable domain",
     "puredns": "DNS brute force; needs a real domain and resolvers",
     "shuffledns": "DNS brute force; needs a real domain and resolvers",
-    "dnsgen": "permutation generator; needs a seed domain",
-    "alterx": "permutation generator; needs a seed domain",
     "asnmap": "ASN lookup; needs a real domain or ASN",
     "gau": "archive query; the loopback archive in scripts/smoke_gau_loopback.py records its card",
     "waybackurls": "archive query; needs an archive-indexed host",
@@ -116,6 +122,9 @@ NEEDS_TARGET_REASON = {
 class _Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/waf":
+            self._blocked()
+            return
         if path not in {"/", "/public", "/search", "/app.js"}:
             self.send_error(404)
             return
@@ -130,6 +139,17 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
             ctype = "text/html"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _blocked(self):
+        """A 403 page shaped like a Cloudflare block, for httpx-waf."""
+        body = b"<html><head><title>Blocked</title></head><body>denied</body></html>"
+        self.send_response(403)
+        self.send_header("Server", "cloudflare")
+        self.send_header("cf-ray", "8a1b2c3d4e5f6a7b-LHR")
+        self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -232,7 +252,9 @@ async def run(record: bool, targets: dict, external_scope: Scope | None = None, 
         base = {HTTP: f"http://127.0.0.1:{http_port}",
                 JS: f"http://127.0.0.1:{http_port}/app.js",
                 HTTPS: f"https://127.0.0.1:{tls_port}" if tls_port else None,
-                PORT: "127.0.0.1"}
+                PORT: "127.0.0.1",
+                NAME: "lab.test",
+                WAF: f"http://127.0.0.1:{http_port}/waf"}
         try:
             for name in registry.names():
                 adapter = registry.get(name)
@@ -262,7 +284,12 @@ async def run(record: bool, targets: dict, external_scope: Scope | None = None, 
                         options["ports"] = str(http_port)
                 if supplied is not None and external_scope is None:
                     raise ValueError("external smoke targets require explicit scope and authorization")
-                scope = Scope(["127.0.0.1/32"]) if supplied is None else external_scope
+                rules = ["127.0.0.1/32"]
+                if supplied is None and where == NAME:
+                    # The generators write permutations of the seed, so the
+                    # wildcard keeps their subdomains in scope. No lookup runs.
+                    rules = ["lab.test", "*.lab.test"]
+                scope = Scope(rules) if supplied is None else external_scope
                 controller = Controller(scope, True, parallel=1, rate_cap=5, host_parallel=1, native_mode=native_mode)
                 try:
                     result = await adapter.smoke_test(controller, target, options, expected)
