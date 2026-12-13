@@ -1979,6 +1979,7 @@ function renderOsint() {
   }, 'No host-level details yet.');
   if (data?.warning && $('osint-footnote-text')) setText('osint-footnote-text', data.warning);
 }
+let trackingRowsKey = '';
 function renderTracking() {
   const data = state.tracking;
   const groups = Array.isArray(data?.groups) ? data.groups : [];
@@ -1993,19 +1994,26 @@ function renderTracking() {
   setText('tracking-note', data
     ? (data.truncated ? 'Showing the first 200 IDs.' : 'Grouped from local candidate records.')
     : 'Load the workspace to read tracking IDs.');
-  fill('tracking-rows', rows, (row, item) => {
-    row.classList.add('pickable');
-    row.classList.toggle('picked', item.id === state.trackingSelected);
-    cell(row, item.id, 'mono wrap');
-    cell(row, (item.hosts || []).join(' · ') || '—', 'muted');
-    cell(row, item.page_count || 0);
-    button(row, 'Copy', () => copyText(item.id));
-    row.addEventListener('click', safely(event => {
-      if (event.target.closest('button')) return;
-      state.trackingSelected = state.trackingSelected === item.id ? '' : item.id;
-      renderTracking();
-    }));
-  }, data ? (groups.length ? 'No tracking ID matches this filter.' : 'No page has a known tracking ID yet. Run tracking-relations on discovered pages.') : 'Tracking IDs have not loaded.');
+  const emptyText = data
+    ? (groups.length ? 'No tracking ID matches this filter.' : 'No page has a known tracking ID yet. Run tracking-relations on discovered pages.')
+    : 'Tracking IDs have not loaded.';
+  // The view refreshes on a timer. Rebuild only when the rows change, so a
+  // row stays in place under the pointer and keeps its selection.
+  const key = JSON.stringify([rows, emptyText]);
+  if (key !== trackingRowsKey) {
+    trackingRowsKey = key;
+    fill('tracking-rows', rows, (row, item) => {
+      row.classList.add('pickable');
+      row.dataset.id = item.id;
+      cell(row, item.id, 'mono wrap');
+      cell(row, (item.hosts || []).join(' · ') || '—', 'muted');
+      cell(row, item.page_count || 0);
+      button(row, 'Copy', () => copyText(item.id));
+    }, emptyText);
+  }
+  for (const row of $('tracking-rows').children) {
+    row.classList.toggle('picked', row.dataset.id === state.trackingSelected);
+  }
   renderTrackingDetail(rows);
 }
 function renderTrackingDetail(rows) {
@@ -4108,6 +4116,14 @@ function bindStaticEvents() {
   });
   bind('osint-search', renderOsint, 'input');
   bind('tracking-search', renderTracking, 'input');
+  // The table is rebuilt on every refresh, so listen on the body: a click on a
+  // replaced row still reaches the handler with the row that is on screen.
+  bind('tracking-rows', event => {
+    const row = event.target.closest('tr[data-id]');
+    if (!row || event.target.closest('button')) return;
+    state.trackingSelected = state.trackingSelected === row.dataset.id ? '' : row.dataset.id;
+    renderTracking();
+  }, 'click');
   bind('tracking-shared', () => { renderTracking(); return refresh(); }, 'change');
   bind('tracking-refresh', refresh);
   // The daemon returns a bounded page, so filters must reach it to see rows
