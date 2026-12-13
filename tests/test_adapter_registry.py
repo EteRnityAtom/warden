@@ -163,6 +163,39 @@ class RegistryTests(unittest.TestCase):
                 loaded.pop(second)
                 self.assertFalse(registry._tool_code_matches("beta", beta))
 
+    def test_the_shared_launcher_is_an_input_to_every_card(self):
+        """Every adapter starts through launch.py and preflight.py."""
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        for name, adapter in registry.ADAPTERS.items():
+            build = capability_paths(package, name, adapter)["build"]
+            self.assertIn(package / "adapters/launch.py", build, name)
+            self.assertIn(package / "adapters/preflight.py", build, name)
+
+    def test_the_arjun_compat_script_is_an_input_to_its_own_card(self):
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        script = package / "adapters/arjun_compat.py"
+        self.assertIn(script, capability_paths(package, "arjun", registry.ADAPTERS["arjun"])["build"])
+        for name, adapter in registry.ADAPTERS.items():
+            if name != "arjun":
+                groups = capability_paths(package, name, adapter)
+                self.assertNotIn(script, set().union(*groups.values()), name)
+
+    def test_the_xss_payload_set_is_an_input_to_its_own_card(self):
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        payloads = package / "data/xss_payloads.json"
+        groups = capability_paths(package, "xss-chrome", registry.ADAPTERS["xss-chrome"])
+        self.assertIn(payloads, groups["build"])
+        for name, adapter in registry.ADAPTERS.items():
+            if name != "xss-chrome":
+                other = capability_paths(package, name, adapter)
+                self.assertNotIn(payloads, set().union(*other.values()), name)
+
     def test_the_xss_engine_is_an_input_to_its_own_card(self):
         """Editing the xss-chrome engine must unverify the xss-chrome card."""
         from warden.verification import capability_paths

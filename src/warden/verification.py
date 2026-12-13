@@ -138,6 +138,7 @@ def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> 
               'environment.py', 'capacity.py', 'tool_reports.py', 'health/streams.py', 'health/supervisor.py', 'health/processes.py',
               'health/taxonomy.py', 'health/remediate.py', 'supervisor.py', 'taxonomy.py', 'anomalies.py'}
     build = {'execution.py', 'custom_tools.py', 'adapters/options.py', 'adapters/native_args.py', 'adapters/native_options.py',
+             'adapters/launch.py', 'adapters/preflight.py',
              'tool_options.py', 'native_catalog.py', 'data/native_flags.json', 'config/inputs.py',
              'wordlists.py', 'config/wordlists.py', 'config/trickest_assets.py'}
     traffic = {'meter.py', 'payload_transport.py', 'routing.py', 'rotation.py', 'profiles.py', 'secrets.py', 'traffic.py'}
@@ -153,9 +154,12 @@ def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> 
         build.add('config/templates.py')
     if name == 'subzy':
         build.add('config/subzy.py')
+    if name == 'arjun':
+        # The adapter runs this script to keep arjun's output parseable.
+        build.add('adapters/arjun_compat.py')
     if name == 'xss-chrome':
         # The engine, not just the spec that calls it, decides what is confirmed.
-        build.add('xss_chrome.py')
+        build.update({'xss_chrome.py', 'data/xss_payloads.json'})
     if name == 'masscan':
         build.update({'config/masscan.py', 'install.py', 'bootstrap.py'})
     if name == 'x8':
