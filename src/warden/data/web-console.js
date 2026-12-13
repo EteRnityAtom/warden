@@ -977,7 +977,7 @@ async function refresh() {
     const surfacePath = '/api/surface?limit=1000'
       + (subdomainQuery ? '&search=' + encodeURIComponent(subdomainQuery) : '');
     const trackingShared = state.page === 'tracking' && Boolean($('tracking-shared')?.checked);
-    const trackingPath = '/api/tracking?limit=500' + (trackingShared ? '&shared_only=1' : '');
+    const trackingPath = '/api/tracking?limit=200' + (trackingShared ? '&shared_only=1' : '');
     const osintPath = '/api/osint?limit=500'
       + (osintKind ? '&kind=' + encodeURIComponent(osintKind) : '')
       + (osintQuery ? '&search=' + encodeURIComponent(osintQuery) : '');
@@ -1985,12 +1985,12 @@ function renderTracking() {
   const rows = groups.filter(row => !query || text(row.id).toLowerCase().includes(query)
     || (row.hosts || []).some(host => text(host).toLowerCase().includes(query)));
   metrics('tracking-summary', [
-    { label: 'Tracking IDs', value: data?.total ?? 0, foot: (data?.shared ?? 0) + ' seen on more than one host' },
-    { label: 'Hosts', value: data?.hosts ?? 0, foot: 'with a known ID' },
-    { label: 'Shown', value: rows.length, foot: data?.truncated ? 'view truncated' : 'of ' + (data?.total ?? 0) }
+    { label: 'Tracking IDs', value: data?.total ?? 0, foot: 'matching this view' },
+    { label: 'Shared IDs', value: data?.shared ?? 0, foot: 'on more than one host' },
+    { label: 'Hosts', value: data?.hosts ?? 0, foot: 'with a known ID' }
   ]);
   setText('tracking-note', data
-    ? (data.shared ?? 0) + ' ID(s) appear on more than one host · ' + (data.total ?? 0) + ' ID(s) in total'
+    ? (data.truncated ? 'Showing the first 200 IDs.' : 'Grouped from local candidate records.')
     : 'Load the workspace to read tracking IDs.');
   fill('tracking-rows', rows, (row, item) => {
     cell(row, item.id, 'mono wrap');

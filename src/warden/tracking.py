@@ -18,8 +18,6 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
 
     Only local candidate data is read: no lookup and no network request runs.
     """
-    if type(limit) is not int or not 1 <= limit <= 1000:
-        raise ValueError("tracking limit must be from 1 to 1000")
     hosts: dict[str, set[str]] = {}
     pages: dict[str, int] = {}
     for candidate in candidates:
@@ -41,15 +39,18 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
                 continue
             hosts.setdefault(identifier, set()).add(host.lower())
             pages[identifier] = pages.get(identifier, 0) + 1
+    # Counts describe the returned view, so a filtered list cannot show a host
+    # total that belongs to IDs the filter removed.
+    selected = {identifier: names for identifier, names in hosts.items()
+                if names and (not shared_only or len(names) > 1)}
     rows = [{"id": identifier,
              "hosts": sorted(names)[:MAX_HOSTS_PER_ID],
              "host_count": len(names),
              "pages": pages[identifier]}
-            for identifier, names in hosts.items()
-            if names and (not shared_only or len(names) > 1)]
+            for identifier, names in selected.items()]
     rows.sort(key=lambda row: (-row["host_count"], -row["pages"], row["id"]))
     return {"total": len(rows),
             "shared": sum(1 for row in rows if row["host_count"] > 1),
-            "hosts": len({host for names in hosts.values() for host in names}),
+            "hosts": len({host for names in selected.values() for host in names}),
             "groups": rows[:limit],
             "truncated": len(rows) > limit}

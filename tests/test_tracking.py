@@ -37,6 +37,22 @@ class SharedTrackingIdTests(unittest.TestCase):
             page("https://b.example/", ["google_analytics:UA-1"]),
         ], shared_only=True)
         self.assertEqual([row["id"] for row in result["groups"]], ["google_analytics:UA-1"])
+        # The host total follows the filter, so it matches the rows shown.
+        self.assertEqual(result["hosts"], 2)
+
+    def test_host_total_counts_only_the_rows_returned(self):
+        full = shared_tracking_ids([
+            page("https://a.example/", ["google_analytics:UA-1", "facebook_pixel:1234"]),
+            page("https://b.example/", ["google_analytics:UA-1"]),
+            page("https://c.example/", ["google_tag_manager:GTM-1"]),
+        ])
+        shared = shared_tracking_ids([
+            page("https://a.example/", ["google_analytics:UA-1", "facebook_pixel:1234"]),
+            page("https://b.example/", ["google_analytics:UA-1"]),
+            page("https://c.example/", ["google_tag_manager:GTM-1"]),
+        ], shared_only=True)
+        self.assertEqual(full["hosts"], 3)
+        self.assertEqual(shared["hosts"], 2)
 
     def test_candidates_without_ids_are_ignored(self):
         result = shared_tracking_ids([
@@ -46,10 +62,6 @@ class SharedTrackingIdTests(unittest.TestCase):
         ])
         self.assertEqual(result["total"], 0)
         self.assertEqual(result["groups"], [])
-
-    def test_limit_is_bounded(self):
-        with self.assertRaises(ValueError):
-            shared_tracking_ids([], limit=0)
 
     def test_controller_rejects_a_bad_limit(self):
         from warden.core import Controller, Scope
