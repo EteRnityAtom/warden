@@ -15,7 +15,9 @@ a plain-HTTP and a self-signed-HTTPS fixture this process starts on 127.0.0.1 an
 tears down afterwards, scoped to ``127.0.0.1/32`` with the gate affirmed. The
 permutation generators (dnsgen, alterx) only read a seed host on stdin, so their
 fixture is a private name and no server or resolver is needed. One page answers
-403 with Cloudflare headers, so httpx-waf has a WAF to fingerprint.
+403 with Cloudflare headers, so httpx-waf and wafw00f have a WAF to fingerprint;
+another page changes shape for a known parameter, so arjun and x8 find one; a
+third reflects an injected ``Set-Cookie`` line, so crlfuzz confirms a CRLF hit.
 
 Tools that need a target a loopback fixture cannot be (a real DNS domain with
 subdomains, a dangling CNAME, an archive-indexed host, a genuinely 403-protected
@@ -52,6 +54,7 @@ from warden.environment import configure_path, data_root
 # Loopback plan: tool -> (where, options, expected_kind). "where" picks the
 # fixture target. Everything not listed here needs a real authorized target.
 HTTP, HTTPS, JS, PORT, NAME, WAF = "http", "https", "js", "port", "name", "waf"
+PARAM, CRLF = "param", "crlf"
 PLAN: dict[str, tuple[str, dict, str]] = {
     "httpx": (HTTP, {}, "endpoint"),
     "katana": (HTTP, {}, "endpoint"),
@@ -61,6 +64,12 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "dirsearch": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "gobuster": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "wfuzz": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
+    # Parameter discovery needs a page that changes only for a real parameter.
+    "arjun": (PARAM, {"wordlist": True, "threads": 1}, "endpoint"),
+    "x8": (PARAM, {"wordlist": True, "threads": 1}, "endpoint"),
+    # A page that echoes an injected Set-Cookie line confirms a CRLF hit.
+    "crlfuzz": (CRLF, {}, "finding_candidate"),
+    "wafw00f": (WAF, {}, "endpoint"),
     "gospider": (HTTP, {"threads": 1}, "endpoint"),
     "deep-crawler": (HTTP, {}, "endpoint"),
     # Generators print permutations of the seed host; they contact nothing.
@@ -103,12 +112,8 @@ NEEDS_TARGET_REASON = {
     "ghauri": "injection; needs an injectable lab parameter",
     "commix": "command injection; needs an injectable lab parameter",
     "dalfox": "reflected XSS; needs a reflecting lab parameter",
-    "crlfuzz": "CRLF injection; needs a vulnerable lab endpoint",
-    "arjun": "parameter discovery; needs a param-bearing endpoint",
-    "x8": "parameter discovery; needs a param-bearing endpoint",
     "paramspider": "archive param mining; needs an indexed host",
     "graphw00f": "GraphQL fingerprint; needs a GraphQL endpoint",
-    "wafw00f": "WAF fingerprint; needs a WAF-fronted host",
     "kiterunner": "API route brute; needs a .kite wordlist and API host",
     "interactsh-client": "OOB collector; registers a callback, nothing to assert on loopback",
     "nomore403": "403 bypass; needs a genuinely 403-protected lab path (a 200 fixture yields no bypass)",
@@ -125,6 +130,13 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/waf":
             self._blocked()
+            return
+        if path.startswith("/crlf"):
+            # crlfuzz appends its payload to the path, so this is a prefix match.
+            self._crlf()
+            return
+        if path == "/param":
+            self._param()
             return
         if path not in {"/", "/public", "/search", "/app.js"}:
             self.send_error(404)
@@ -143,6 +155,32 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
             ctype = "text/html"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _param(self):
+        """Change shape for a real parameter only, as arjun and x8 expect."""
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        names = {part.split("=", 1)[0] for part in query.split("&") if part}
+        known = names & {"public", "search"}
+        body = ((b"<html><body>" + b"<p>accepted parameter block</p>" * 80
+                 + ",".join(sorted(known)).encode() + b"</body></html>") if known
+                else b"<html><body>plain page</body></html>")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _crlf(self):
+        """Echo an injected Set-Cookie line, so crlfuzz sees a confirmed hit."""
+        injected = "set-cookie:param=crlfuzz" in self.path.lower()
+        body = b"<html>crlf</html>"
+        self.send_response(200)
+        if injected:
+            self.send_header("Set-Cookie", "param=crlfuzz")
+        self.send_header("Content-Type", "text/html")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -254,6 +292,8 @@ async def run(record: bool, targets: dict, external_scope: Scope | None = None, 
         tls = _start(_Fixture, pem) if pem is not None else (None, None)
         tls_server, tls_port = tls
         base = {HTTP: f"http://127.0.0.1:{http_port}",
+                PARAM: f"http://127.0.0.1:{http_port}/param",
+                CRLF: f"http://127.0.0.1:{http_port}/crlf",
                 JS: f"http://127.0.0.1:{http_port}/app.js",
                 HTTPS: f"https://127.0.0.1:{tls_port}" if tls_port else None,
                 PORT: "127.0.0.1",
