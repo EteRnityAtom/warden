@@ -65,7 +65,7 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "gobuster": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "wfuzz": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     # Parameter discovery needs a page that changes only for a real parameter.
-    "arjun": (PARAM, {"wordlist": True, "threads": 1}, "endpoint"),
+    "arjun": (PARAM, {"wordlist": True}, "endpoint"),
     "x8": (PARAM, {"wordlist": True, "threads": 1}, "endpoint"),
     # A page that echoes an injected Set-Cookie line confirms a CRLF hit.
     "crlfuzz": (CRLF, {}, "finding_candidate"),
@@ -153,7 +153,13 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
                     b"fbq('init','123456789012345');</script>"
                     b'<form action="/search"></form></body></html>')
             ctype = "text/html"
-        self.send_response(200)
+        self._reply(body, ctype=ctype)
+
+    def _reply(self, body: bytes, status: int = 200, ctype: str = "text/html",
+               headers: tuple[tuple[str, str], ...] = ()) -> None:
+        self.send_response(status)
+        for key, value in headers:
+            self.send_header(key, value)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -161,40 +167,20 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
 
     def _param(self):
         """Change shape for a real parameter only, as arjun and x8 expect."""
-        query = self.path.split("?", 1)[1] if "?" in self.path else ""
-        names = {part.split("=", 1)[0] for part in query.split("&") if part}
-        known = names & {"public", "search"}
-        body = ((b"<html><body>" + b"<p>accepted parameter block</p>" * 80
-                 + ",".join(sorted(known)).encode() + b"</body></html>") if known
-                else b"<html><body>plain page</body></html>")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        names = {part.split("=", 1)[0] for part in self.path.partition("?")[2].split("&")}
+        body = (b"<html><body>" + b"<p>accepted parameter block</p>" * 80 + b"</body></html>"
+                if names & {"public", "search"} else b"<html><body>plain page</body></html>")
+        self._reply(body)
 
     def _crlf(self):
         """Echo an injected Set-Cookie line, so crlfuzz sees a confirmed hit."""
-        injected = "set-cookie:param=crlfuzz" in self.path.lower()
-        body = b"<html>crlf</html>"
-        self.send_response(200)
-        if injected:
-            self.send_header("Set-Cookie", "param=crlfuzz")
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        echoed = (("Set-Cookie", "param=crlfuzz"),) if "set-cookie:param=crlfuzz" in self.path.lower() else ()
+        self._reply(b"<html>crlf</html>", headers=echoed)
 
     def _blocked(self):
-        """A 403 page shaped like a Cloudflare block, for httpx-waf."""
-        body = b"<html><head><title>Blocked</title></head><body>denied</body></html>"
-        self.send_response(403)
-        self.send_header("Server", "cloudflare")
-        self.send_header("cf-ray", "8a1b2c3d4e5f6a7b-LHR")
-        self.send_header("Content-Type", "text/html")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        """A 403 page shaped like a Cloudflare block, for the WAF probes."""
+        self._reply(b"<html><head><title>Blocked</title></head><body>denied</body></html>",
+                    status=403, headers=(("Server", "cloudflare"), ("cf-ray", "8a1b2c3d4e5f6a7b-LHR")))
 
     def log_message(self, *args):
         pass
