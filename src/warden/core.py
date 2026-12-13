@@ -458,7 +458,7 @@ TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx", "ffu
 TOOL_OPTIONS = {
     "subfinder": {"rate", "proxy"},
     "assetfinder": {"rate", "threads"},
-    "gau": {"rate", "threads"},
+    "gau": {"rate", "threads", "proxy"},
     "waybackurls": {"rate", "threads"},
     "dnsx": {"rate", "threads"},
     "httpx": {"rate", "threads", "proxy", "haddix_preset", "gate_probe", "body_hash", "screenshot"},
@@ -926,8 +926,9 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             # providers and exceeded a wide run's job budget; a small pool
             # completes the same set of providers in well under a minute. The
             # per-request timeout stays bounded too.
-            return ["gau", "--json", "--threads", str(threads),
-                    "--timeout", "20", host]
+            command = ["gau", "--json", "--threads", str(threads),
+                       "--timeout", "20", host]
+            return [*command, "--proxy", proxy] if proxy else command
         raise Rejected("gau requires a DNS domain")
     if tool == "waybackurls":
         if not is_bare_host(target, host) or threads != 1 or rate != 1:

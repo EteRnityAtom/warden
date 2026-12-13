@@ -59,6 +59,7 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "gobuster": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "wfuzz": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "gospider": (HTTP, {"threads": 1}, "endpoint"),
+    "deep-crawler": (HTTP, {}, "endpoint"),
     "hakrawler": (HTTP, {}, "endpoint"),
     "subjs": (HTTP, {}, "endpoint"),
     "linkfinder": (JS, {}, "endpoint"),
@@ -85,7 +86,7 @@ NEEDS_TARGET_REASON = {
     "dnsgen": "permutation generator; needs a seed domain",
     "alterx": "permutation generator; needs a seed domain",
     "asnmap": "ASN lookup; needs a real domain or ASN",
-    "gau": "archive query; needs an archive-indexed host",
+    "gau": "archive query; no archive indexes loopback: scripts/smoke_gau_loopback.py runs the real gau against a local archive fixture",
     "waybackurls": "archive query; needs an archive-indexed host",
     "waymore": "archive query; needs an archive-indexed host",
     "urlfinder": "archive query; needs an archive-indexed host",
@@ -193,6 +194,11 @@ def _options(tool: str, extra: dict, lab: Path, slow: bool) -> dict:
         options["wordlist"] = str(lab / "words.txt")
     if tool == "nuclei":
         options.update(templates=str(lab / "templates"), templates_approved=True)
+    if tool == "deep-crawler":
+        # The bridge stays silent until the crawler exits, and the crawler's
+        # own runtime bound is one minute, so keep both budgets above that.
+        options.update(timeout=240, stall_timeout=700, max_runtime=1, max_urls=200,
+                       no_passive=True, no_subdomains=True, threads=1)
     return options
 
 
