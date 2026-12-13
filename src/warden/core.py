@@ -2763,6 +2763,13 @@ class Controller:
         if not self.native_mode or (private_home and not job.options.get('exact_args')):
             env.update(HOME=workdir, XDG_DATA_HOME=workdir, XDG_CACHE_HOME=workdir,
                        XDG_CONFIG_HOME=workdir, TMPDIR=workdir)
+        if job.tool == 'xss-chrome':
+            # Playwright looks for its browsers under HOME, which the scratch
+            # home above just moved. Keep it pointed at the installed ones, or
+            # every metered run fails with "Executable doesn't exist".
+            env['PLAYWRIGHT_BROWSERS_PATH'] = (
+                os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+                or str(Path.home() / '.cache' / 'ms-playwright'))
         custom = job.adapter if hasattr(job.adapter, 'definition') else None
         input_stream = None
         if custom is not None:

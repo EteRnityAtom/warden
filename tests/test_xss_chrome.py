@@ -4,11 +4,59 @@ import json
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from warden import xss_chrome
+
+
+def _metered_xss_chrome_env(monkeypatch, browsers):
+    """The environment a metered xss-chrome job would launch with."""
+    from warden.adapters.attack import xss_chrome_argv
+    from warden.core import Controller, Job, Scope
+
+    if browsers is None:
+        monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    else:
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", browsers)
+    target = "http://127.0.0.1:8899/js-sq?q=1"
+    controller = Controller(Scope(["127.0.0.1"]), True)  # metered, not native
+    job = Job("browser-path", "xss-chrome", target, xss_chrome_argv(target, {}, 3))
+    job.meter = SimpleNamespace(job_bucket=SimpleNamespace(rate=1), rate_limited=False,
+                                environment=lambda: {}, close=AsyncMock())
+    job.meter_url = "http://127.0.0.1:9"
+    spawn = AsyncMock(side_effect=RuntimeError("stop before launch"))
+
+    async def scenario():
+        try:
+            with patch("warden.core.asyncio.create_subprocess_exec", spawn):
+                with pytest.raises(RuntimeError, match="stop before launch"):
+                    await controller._run_once(job, 1)
+        finally:
+            await controller.close()
+            if job.tool_workspace is not None:
+                job.tool_workspace.cleanup()
+
+    asyncio.run(scenario())
+    environment = spawn.call_args.kwargs["env"]
+    # The job is metered, so the scratch home replaced the operator's home.
+    assert environment["HOME"] == environment["XDG_DATA_HOME"] != str(Path.home())
+    return job, environment
+
+
+def test_a_metered_xss_chrome_job_keeps_playwright_on_the_installed_browsers(monkeypatch, tmp_path):
+    installed = str(tmp_path / "ms-playwright")
+    job, environment = _metered_xss_chrome_env(monkeypatch, installed)
+    assert environment["PLAYWRIGHT_BROWSERS_PATH"] == installed
+
+
+def test_a_metered_xss_chrome_job_defaults_to_the_operator_browser_folder(monkeypatch):
+    job, environment = _metered_xss_chrome_env(monkeypatch, None)
+    assert environment["PLAYWRIGHT_BROWSERS_PATH"] == str(Path.home() / ".cache" / "ms-playwright")
 
 
 def test_classify_names_each_reflection_context():

@@ -118,6 +118,42 @@ class RegistryTests(unittest.TestCase):
             rows = {row["name"]: row for row in registry.compatibility(path)}
             self.assertEqual(rows["sqlmap"]["compatibility"], "unverified")
 
+    def test_execution_state_reports_the_smoke_verdict_for_this_build(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v1"}),
+              patch("warden.adapters.registry._build_matches", return_value=True)):
+            path = Path(directory) / "smoke.json"
+            self.assertEqual(registry.execution_state("amass", path), "unverified")
+            recorded = registry.record_smoke(path, [{"tool": "amass", "compatible": True,
+                                                     "expected_kind": "asset", "state": "succeeded",
+                                                     "produced_expected_output": True}])
+            self.assertEqual(recorded["amass"]["package_sha256"], registry._LOADED_PACKAGE_SHA256)
+            self.assertEqual(registry.execution_state("amass", path), "verified")
+            with patch("warden.adapters.registry._build_matches", return_value=False):
+                self.assertEqual(registry.execution_state("amass", path), "unverified")
+            with patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v2"}):
+                self.assertEqual({row["name"]: row for row in registry.compatibility(path)}["amass"]["compatibility"],
+                                 "unverified")
+
+    def test_readiness_takes_execution_from_the_smoke_evidence(self):
+        import os
+
+        from warden.core import Controller, Scope
+        from warden.planning import readiness
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(os.environ, {"XDG_DATA_HOME": directory}),
+              patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v1"}),
+              patch("warden.adapters.registry._build_matches", return_value=True)):
+            evidence = Path(directory) / "warden" / "smoke.json"
+            evidence.parent.mkdir(mode=0o700)
+            controller = Controller(Scope(["example.com"]), True)
+            self.assertEqual(readiness(controller, "amass")["execution"], "unverified")
+            registry.record_smoke(evidence, [{"tool": "amass", "compatible": True, "expected_kind": "asset",
+                                              "state": "succeeded",
+                                              "produced_expected_output": True}])
+            self.assertEqual(readiness(controller, "amass")["execution"], "verified")
+
     def test_spec_catalogue_is_json_ready(self):
         rows = registry.specs()
         self.assertEqual(len(rows), len(registry.SPEC_BY_NAME))

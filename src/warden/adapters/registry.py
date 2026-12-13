@@ -277,6 +277,67 @@ def smoke_results(path: Path | str) -> dict:
     return {name: row for name, row in data.items() if isinstance(row, dict)} if isinstance(data, dict) else {}
 
 
+SMOKE_KINDS = frozenset({"asset", "endpoint", "service", "finding_candidate"})
+
+
+def _smoke_verdict(result: dict | None, blocked: str) -> bool:
+    """The recorded verdict itself, before asking which build it describes."""
+    if not result or blocked or result.get("schema") != 2:
+        return False
+    if result.get("state") != "succeeded" or result.get("produced_expected_output") is not True:
+        return False
+    if result.get("expected_kind") not in SMOKE_KINDS:
+        return False
+    return not result.get("meter_required") or bool(result.get("requests_sent", 0))
+
+
+def _smoke_passed(name: str, result: dict | None, blocked: str) -> bool:
+    """A recorded smoke counts only for the build installed right now."""
+    if not _smoke_verdict(result, blocked):
+        return False
+    current = _fingerprint(name)
+    return current is not None and result.get("fingerprint") == current
+
+
+def _build_matches(name: str, result: dict) -> bool:
+    """The cheap build check a card can afford to run.
+
+    Compares the recorded executable bytes with the installed ones, and the
+    recorded package digest with the one this process loaded at startup. The
+    full adapter-code fingerprint is left to :func:`compatibility`, which a
+    card cannot pay for once per tool.
+    """
+    recorded = result.get("fingerprint") or {}
+    binary = recorded.get("binary")
+    if not isinstance(binary, str) or not binary:
+        return False
+    spec = SPEC_BY_NAME.get(name)
+    executable = shutil.which(spec.binary if spec is not None else name)
+    if executable is None:
+        return False
+    try:
+        installed = Path(executable).resolve(strict=True)
+        recorded_path = Path(binary).resolve(strict=True)
+    except OSError:
+        return False
+    return (recorded_path == installed
+            and _file_hash(installed) == recorded.get("binary_sha256")
+            and result.get("package_sha256") == _LOADED_PACKAGE_SHA256)
+
+
+def execution_state(name: str, path: Path | str | None = None, *, native_mode=False) -> str:
+    """``verified`` only after a smoke run on this build passed.
+
+    ``path`` is the smoke evidence file; ``None`` means no evidence is
+    readable, so the answer is ``unverified``. A recorded smoke for another
+    build, or one without a recorded build identity, stays ``unverified``.
+    """
+    result = smoke_results(path).get(name) if path is not None else None
+    blocked = SPEC_BY_NAME[name].blocked_reason if name in SPEC_BY_NAME and not native_mode else ''
+    verified = _smoke_verdict(result, blocked) and _build_matches(name, result)
+    return "verified" if verified else "unverified"
+
+
 def compatibility(path: Path | None = None, *, native_mode=False) -> list[dict]:
     """Adapter coverage with the evidence behind each verdict."""
     recorded = smoke_results(path) if path is not None else {}
@@ -284,13 +345,7 @@ def compatibility(path: Path | None = None, *, native_mode=False) -> list[dict]:
     for name in sorted(set(names()) | SOURCE_TOOLS):
         result = recorded.get(name)
         reason = SPEC_BY_NAME[name].blocked_reason if name in SPEC_BY_NAME and not native_mode else ''
-        current = _fingerprint(name) if result and result.get("compatible") is True else None
-        compatible = bool(not reason and result and result.get("schema") == 2 and current is not None and
-                          result.get("fingerprint") == current and
-                          result.get("state") == "succeeded" and
-                          result.get("produced_expected_output") is True and
-                          (not result.get("meter_required") or result.get("requests_sent", 0) > 0) and
-                          result.get("expected_kind") in {"asset", "endpoint", "service", "finding_candidate"})
+        compatible = _smoke_passed(name, result, reason)
         rows.append({"name": name, "adapter": "implemented",
                      "job_kind": "source" if name in SOURCE_TOOLS else "target",
                      "compatibility": "verified" if compatible else "unverified",
@@ -348,7 +403,7 @@ def _record_smoke(path: Path, results: list[dict]) -> dict:
                 history.append({key: previous.get(key) for key in
                     ('recorded_at', 'compatible', 'expected_kind', 'progress_observed', 'requests_sent', 'state', 'scenario')})
             merged[name] = {"schema": 2, "compatible": passed, "recorded_at": time.time(),
-                            "fingerprint": fingerprint,
+                            "fingerprint": fingerprint, "package_sha256": _LOADED_PACKAGE_SHA256,
                             "expected_kind": result.get("expected_kind"),
                             "progress_observed": result.get("progress_observed", False),
                             "meter_required": result.get("meter_required", False),
@@ -377,6 +432,7 @@ __all__ = [
     "SPECS",
     "SPEC_BY_NAME",
     "compatibility",
+    "execution_state",
     "get",
     "http_tools",
     "names",

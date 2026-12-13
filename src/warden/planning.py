@@ -199,11 +199,17 @@ def readiness(controller, tool: str, options: dict | None = None):
         elif controller.native_mode or traffic.get('http_requests_measured'):
             traffic = {**traffic, 'mode': 'native', 'http_requests_measured': False,
                        'note': 'Native tool execution; shared HTTP request measurement is disabled.'}
+    # "verified" is a smoke verdict for this exact build, not a guess.
+    from .adapters.registry import execution_state
+    from .environment import data_root
+
+    execution = execution_state(canonical, data_root() / "smoke.json",
+                               native_mode=controller.native_mode)
     return {"tool": tool, "binary": binary, "path": executable, "installed": bool(executable),
             "ready": not reasons, "blocked_reason": blocked, "reasons": reasons,
             "missing_keys": missing_keys, "missing_dependencies": missing_dependencies,
             "required_options": required, "runtime_inputs": runtime_inputs,
-            "execution": "unverified",
+            "execution": execution,
             'launch_command': integration[1] if integration else 'run-source' if tool in source_tools else 'run',
             'requires_reviewed_binding': canonical == 'trickest',
             "traffic": traffic}
