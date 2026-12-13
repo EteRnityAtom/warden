@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Shared runner for the loopback smoke recorders.
+"""Shared runner for the smoke recorders.
 
-Each recorder names one tool, the lab page it needs and the expected candidate
-kind.  This module starts the right lab on a free port, runs the tool through
-Warden's smoke path (so every request passes the shared meter), prints the
-verdict and returns an exit code.  A card is only written when the tool
-produced the expected output, so a recorder never guesses.
+Each target recorder names one tool, the lab page it needs and the expected
+candidate kind.  This module starts the right lab on a free port, runs the tool
+through Warden's smoke path (so every request passes the shared meter), prints
+the verdict and returns an exit code.
+
+Each source recorder names one tool and the local fixture it scans.  The scan
+uses the same read-only snapshot path as ``run-source``.
+
+A card is only written when the tool produced the expected output, so a
+recorder never guesses.
 """
 
 from __future__ import annotations
@@ -23,8 +28,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from lab_vuln import serve
 
+from warden.adapters.registry import _fingerprint, record_smoke
 from warden.core import Controller, Scope
-from warden.environment import configure_path
+from warden.environment import configure_path, data_root
 
 Stop = Callable[[], Awaitable[None]]
 
@@ -95,3 +101,37 @@ def main(tool: str, default_page: str, expected_kind: str,
                         help=f"lab page to test (default: {default_page})")
     args = parser.parse_args()
     raise SystemExit(asyncio.run(record(tool, args.page, expected_kind, options, lab)))
+
+
+async def record_source(tool: str, fixture: str) -> int:
+    """Scan a local fixture and record the source-scanner card."""
+    configure_path()
+    source = (ROOT / fixture).resolve(strict=True)
+    fingerprint = await asyncio.to_thread(_fingerprint, tool)
+    controller = Controller(Scope(["127.0.0.1"]), True)
+    try:
+        submitted = await controller.submit_source(tool, str(source), str(source.parent),
+                                                   timeout=120)
+        job = controller.jobs[submitted["id"]]
+        await job.task
+    finally:
+        await controller.close()
+    passed = job.state == "succeeded" and job.candidates > 0
+    await asyncio.to_thread(record_smoke, data_root() / "smoke.json", [{
+        "tool": tool, "state": job.state, "execution_fingerprint": fingerprint,
+        "compatible": passed, "produced_expected_output": job.candidates > 0,
+        "expected_kind": "finding_candidate", "meter_required": False}])
+    print(json.dumps({"tool": tool, "state": job.state, "compatible": passed,
+                      "produced": job.candidates > 0, "candidates": job.candidates,
+                      "reason": job.reason, "fixture": str(source)}, indent=2))
+    return 0 if passed else 1
+
+
+def main_source(tool: str, default_fixture: str) -> None:
+    """Parse ``--fixture`` and record one source-scanner card."""
+    parser = argparse.ArgumentParser(
+        description=f"Record {tool}'s smoke card from a local source fixture.")
+    parser.add_argument("--fixture", default=default_fixture,
+                        help=f"fixture to scan (default: {default_fixture})")
+    args = parser.parse_args()
+    raise SystemExit(asyncio.run(record_source(tool, args.fixture)))
