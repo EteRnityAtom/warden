@@ -1158,8 +1158,13 @@ function renderReadiness() {
     cell(row, tool.installed ? 'installed' : 'absent', tool.installed ? 'ok' : 'bad');
     const access = tool.ready ? (tool.launch_command === 'run' ? 'yes' : tool.launch_command === 'run-source' ? 'source' : 'integration') : 'no';
     cell(row, access, tool.ready ? 'ok' : 'warn');
+    cell(row, tool.execution || 'unverified', tool.execution === 'verified' ? 'ok' : 'muted');
     cell(row, (tool.reasons || []).join('; '), 'muted');
   }, 'No readiness rows.');
+  const verified = state.readiness.filter(tool => tool.execution === 'verified').length;
+  setText('readiness-note', state.readiness.length
+    ? verified + ' of ' + state.readiness.length + ' tools have a smoke card for this build.'
+    : 'Exact reasons are shown before launch.');
   setText('validator-note', state.readiness.length
     ? state.readiness.filter(tool => VALIDATOR_TOOLS.includes(tool.tool) && tool.ready).length + ' of ' + VALIDATOR_TOOLS.length + ' validation adapters ready; xss-chrome proves a popup, it does not guess from a reflection.'
     : 'Readiness has not loaded.');
