@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .config.inputs import read_json
 from .core import TOOLS, Controller, Rejected
-from .daemon import request, run_service
+from .daemon import remove_stale_socket, request, run_service
 from .environment import (checklist_index, configure_path, data_root, kit_root,
                           results_db_path, resume_db_path)
 from .findings import TRIAGE_STATES
@@ -34,13 +34,21 @@ def daemon_unavailable(socket: Path, error: BaseException) -> str:
 
     A refused UNIX-socket connection is not a slow or gated daemon: the path
     exists and nothing is listening on it, which is exactly what a daemon that
-    died without unlinking its socket leaves behind. Name that instead of the
-    bare errno, so the operator knows to start the daemon or remove the file.
+    died without unlinking its socket leaves behind. The CLI removes that dead
+    file itself (``remove_stale_socket`` only unlinks a socket that nothing
+    accepts on), so the next ``daemon`` start finds a clean path instead of
+    making the operator delete it by hand.
     """
     if isinstance(error, ConnectionRefusedError) or getattr(error, "errno", None) == errno.ECONNREFUSED:
+        if remove_stale_socket(socket):
+            return (f"the daemon is dead and {socket} was a stale socket "
+                    f"(the file existed but nothing was listening on it); "
+                    f"removed the dead socket file, start the daemon")
         return (f"the daemon is dead and {socket} is a stale socket "
                 f"(the file exists but nothing is listening on it); "
                 f"start the daemon or remove the file")
+    if isinstance(error, FileNotFoundError) or getattr(error, "errno", None) == errno.ENOENT:
+        return f"no daemon is listening on {socket} (the file does not exist); start the daemon"
     return str(error)
 
 

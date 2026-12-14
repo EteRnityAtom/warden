@@ -201,6 +201,53 @@ def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
         os.close(lock_fd)
 
 
+def remove_stale_socket(path: Path) -> bool:
+    """Unlink a socket file that nothing accepts on, else leave it alone.
+
+    A daemon that died without unlinking its socket leaves the file behind, and
+    every later CLI command then reports a dead daemon until someone removes
+    it. The CLI calls this on a refused connection so the next ``daemon`` start
+    is clean. Only a socket path with no listener is removed: the daemon's own
+    ``.lock`` file is taken first, so a start that already holds it (and has
+    bound the path but not yet accepted) is never pulled out from under it.
+    """
+    import fcntl
+
+    lock_fd = None
+    try:
+        try:
+            lock_fd = os.open(str(path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            # No lock means no proof that the socket is safe to remove. The
+            # caller is already reporting a dead daemon, so a removal failure
+            # must not replace that report with a traceback.
+            return False
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # a daemon is starting on this path right now
+        try:
+            current = os.lstat(path)
+        except OSError:
+            return False  # already gone, so there is nothing to remove
+        if not stat.S_ISSOCK(current.st_mode):
+            return False
+        if _socket_accepts(path):
+            return False
+        try:
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+
+
 async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int, rate: int,
                 host_parallel: int = 3, max_candidates: int | None = None,
                 checklist_index: Path | None = None,
