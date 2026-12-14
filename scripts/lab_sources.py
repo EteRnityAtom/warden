@@ -60,7 +60,14 @@ class SourceFixture(ArchiveFixture):
 
     def __init__(self, domain: str):
         super().__init__(domain, HOSTS)
-        self.names = [f"www.{domain}", f"api.{domain}"]
+        # ``www`` and ``api`` also exist in public data; ``stub-one`` does not,
+        # so a candidate carrying it can only have come from this fixture.
+        self.names = [f"www.{domain}", f"api.{domain}", f"stub-one.{domain}"]
+
+    @property
+    def unique_name(self) -> str:
+        """The one name that exists only in this fixture."""
+        return self.names[-1]
 
     def _answer(self, host: str, path: str) -> tuple[int, str, str]:
         host = host.lower()

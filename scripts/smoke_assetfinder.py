@@ -18,4 +18,5 @@ from smoke_lab_recorder import main_sources
 
 if __name__ == "__main__":
     # assetfinder refuses any rate or thread count other than 1.
-    main_sources("assetfinder", {"rate": 1, "threads": 1})
+    main_sources("assetfinder", {"rate": 1, "threads": 1},
+                 require_unique_name=True)

@@ -17,4 +17,4 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from smoke_lab_recorder import main_sources
 
 if __name__ == "__main__":
-    main_sources("subfinder")
+    main_sources("subfinder", require_unique_name=True)

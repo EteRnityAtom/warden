@@ -257,22 +257,26 @@ def main_archive(tool: str, options: dict | None = None) -> None:
 SOURCE_DOMAIN = "coderabbit.ai"
 
 
-class FixtureNamesMissing(RuntimeError):
-    """The tool ran, but the fixture's own names did not reach its candidates."""
+class FixtureUnused(RuntimeError):
+    """The tool ran, but the evidence does not show the fixture answered it."""
 
 
 async def record_sources(tool: str, options: dict | None = None,
-                         require_fixture_names: bool = False) -> int:
+                         require_names: tuple[str, ...] = (),
+                         require_unique_name: bool = False) -> int:
     """Answer the tool's passive sources from the loopback proxy.
 
     amass, assetfinder and ctfr only re-publish what a provider already holds,
     so the fixture stands in for every provider the tool asks. The target is
     never contacted: these tools are passive toward it.
 
-    ``require_fixture_names`` makes the recorder refuse the card unless both
-    names the fixture publishes became candidates. It is raised from inside
-    ``smoke_test``, before the controller records anything, so a failed check
-    leaves the previous card alone instead of writing a false positive.
+    ``require_names`` and ``require_unique_name`` make the recorder refuse the
+    card unless those names became candidates and the fixture actually served
+    at least one request. ``require_unique_name`` demands the name that exists
+    only in the fixture, so that card cannot be proven by a public source. The
+    check runs inside ``smoke_test``, before the controller records anything,
+    so a failed check leaves the previous card alone instead of writing a
+    false positive.
     """
     from warden.adapters.registry import get as adapter_for
 
@@ -280,16 +284,21 @@ async def record_sources(tool: str, options: dict | None = None,
     fixture = SourceFixture(SOURCE_DOMAIN)
     adapter = adapter_for(tool)
     original = adapter.smoke_test
-    if require_fixture_names:
+    required = tuple(require_names) + ((fixture.unique_name,) if require_unique_name else ())
+    if required:
         async def watched(controller, target: str, settings: dict,
                           expected_kind: str) -> dict:
             result = await original(controller, target, settings, expected_kind)
             values = [candidate["value"] for candidate in controller.candidates]
-            missing = [name for name in fixture.names if name not in values]
+            missing = [name for name in required if name not in values]
             if missing:
-                raise FixtureNamesMissing(
+                raise FixtureUnused(
                     f"{tool} produced none of {', '.join(missing)} that the fixture "
                     "answered, so the card would not prove the stub was used")
+            if not fixture.requests:
+                raise FixtureUnused(
+                    f"{tool} never asked the fixture for anything, so the card "
+                    "would not prove the stub answered")
             return result
         adapter.smoke_test = watched
     try:
@@ -309,7 +318,7 @@ async def record_sources(tool: str, options: dict | None = None,
                 result = await controller.smoke(tool, SOURCE_DOMAIN, settings, "asset")
         finally:
             await controller.close()
-    except FixtureNamesMissing as exc:
+    except FixtureUnused as exc:
         print(json.dumps({"tool": tool, "state": "refused", "compatible": False,
                           "produced": False, "reason": str(exc),
                           "proxy_requests": len(fixture.requests),
@@ -332,9 +341,11 @@ async def record_sources(tool: str, options: dict | None = None,
 
 
 def main_sources(tool: str, options: dict | None = None,
-                 require_fixture_names: bool = False) -> None:
+                 require_names: tuple[str, ...] = (),
+                 require_unique_name: bool = False) -> None:
     """Record one passive-source tool's card from the loopback proxy."""
-    raise SystemExit(asyncio.run(record_sources(tool, options, require_fixture_names)))
+    raise SystemExit(asyncio.run(record_sources(
+        tool, options, require_names, require_unique_name)))
 
 
 def _dmarc_fixture(path: Path) -> list[str]:

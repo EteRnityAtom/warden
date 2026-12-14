@@ -529,6 +529,9 @@ STAGE_BUDGETS = {"alterx": 10, "dnsgen": 25, "gotator": 25,
 # its own result set, and alterx used to emit ~14k names from 25 seeds before
 # DNS ran. These are the tools' own generation limits, applied per job.
 GENERATION_LIMITS = {"alterx": ("result_limit", 100)}
+# Stages that invent names instead of reporting them. A bounded stage must
+# spend its cap on discovered hosts before it spends it on these guesses.
+GENERATED_STAGE_TOOLS = frozenset({"alterx", "dnsgen", "gotator"})
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
@@ -785,6 +788,7 @@ async def execute(controller, run, spec, *, resume=None):
     tasks = {}
     active = set()
     stage_failures = []
+    stage_tools = {node["id"]: node["tool"] for node in spec["nodes"]}
     preserved = resume or {}
     unready = run.get('unready') or {}
 
@@ -831,7 +835,9 @@ async def execute(controller, run, spec, *, resume=None):
             # No reviewed stage takes a bare range: the host and url transforms
             # cannot use one, and probing it would invent a host from the first
             # octet. A range stays an observation; it is never a stage input.
-            inputs = {value for ref in source["from"] for kind, value in outputs[ref]
+            # A best-effort upstream (amass) that failed contributes nothing
+            # instead of failing every stage that reads it.
+            inputs = {value for ref in source["from"] for kind, value in outputs.get(ref, ())
                       if (source.get("kind") is None or kind == source["kind"])
                       and network_of(value) is None}
             if source.get("include_target"):
@@ -840,8 +846,22 @@ async def execute(controller, run, spec, *, resume=None):
                 inputs = {value for value in inputs
                           if any(name for name, _value in parse_qsl(
                               urlsplit(value).query, keep_blank_values=True))}
+        # Values an expansion stage invented are guesses, not discoveries. The
+        # deep recon run showed why that matters: ~1000 alterx permutations
+        # sorted ahead of the 133 hosts subfinder, amass and assetfinder had
+        # reported, so the DNS cap of 1000 kept 6 real hosts and looked up
+        # permutations instead. Guesses now sort after every reported host.
+        generated_raw = set()
+        if isinstance(source, dict):
+            generators = {ref for ref in source.get("from", ())
+                          if stage_tools.get(ref) in GENERATED_STAGE_TOOLS}
+            generated_raw = {value for ref in generators
+                             for kind, value in outputs.get(ref, ())
+                             if (source.get("kind") is None or kind == source["kind"])}
+        generated = set()
         transformed = set()
         for value in inputs:
+            reported = value
             if not controller.scope.allows(value):
                 controller.event("pipeline_input_dropped", run=run["id"], node=identity, reason="out of scope")
                 continue
@@ -861,6 +881,8 @@ async def execute(controller, run, spec, *, resume=None):
                 # stored almost nothing.
                 value = seed_domain(value, controller.scope)
             transformed.add(value)
+            if reported in generated_raw:
+                generated.add(value)
         if (not transformed and isinstance(source, dict) and source.get("from")
                 and not source.get("params_only")
                 and tool in SEED_FALLBACK_TOOLS):
@@ -902,8 +924,10 @@ async def execute(controller, run, spec, *, resume=None):
             # Alphabetical order put a deep subdomain ahead of the seed and its
             # www host. Prefer the operator's seed, its apex and www host, then
             # shallow hosts and short URLs, so a bounded stage spends its budget
-            # on the main site.
-            ordered = sorted(transformed, key=lambda value: target_priority(value, spec['target']))
+            # on the main site. Reported hosts come before invented ones; inside
+            # each group the same ranking applies.
+            ordered = sorted(transformed, key=lambda value: (
+                value in generated, target_priority(value, spec['target'])))
         if limit is not None and len(ordered) > limit:
             dropped = len(ordered) - limit
             run["summary"]["truncated"] += dropped

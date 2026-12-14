@@ -166,20 +166,23 @@ def _deep_recon_nodes():
         # whole candidate buffer and made the dns stage take hours. The tool's
         # own -limit bounds each seed's output, so the stage cannot outgrow the
         # dns budget (10 seeds x 100 permutations) before DNS sees it.
-        # amass does not gate DNS. It spent 325 s on the reviewed target and
-        # returned no host subfinder had not already found: 100 assets, one
-        # unique value, and that value was the apex. DNS therefore starts from
-        # subfinder, assetfinder and the permutations instead of idling until
-        # amass finishes; the amass stage still runs as an observation and its
-        # assets stay in the candidate store.
+        # amass spent 325 s on the reviewed target and returned no host
+        # subfinder had not already found, but DNS still reads it, because a
+        # discovered host must never lose its lookup to a permutation. The
+        # stage is optional, so a slow or failed amass skips instead of
+        # holding DNS forever.
         _node("permutations", "alterx",
               _from("subdomains", "assetfinder", kind="asset", transform="host"),
               output="asset", max_targets=10, on_upstream_failure="skip",
               options={"result_limit": 100}),
+        # Every reported host feeds DNS, including amass's, because a bounded
+        # stage that reads only some discovery stages spends its cap on the
+        # permutations that follow. The pipeline sorts reported hosts ahead of
+        # generated ones, so the 1000 lookups go to real names first.
         # One DNS job per name: ~1000 lookups finish inside a normal run at
         # the daemon's observed job rate, while an uncapped stage queued 74k.
         _node("dns", "dnsx",
-              _from("subdomains", "assetfinder", "permutations", kind="asset"),
+              _from("subdomains", "amass", "assetfinder", "permutations", kind="asset"),
               output="asset", max_targets=1000),
         # The port scan runs behind the alive gate, not on every resolved name:
         # on the reviewed run it spent 98 s on 117 names, most of which never

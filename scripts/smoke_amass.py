@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Record amass's smoke card against the loopback passive-source proxy.
 
-amass resolves the names it collects through the host's DNS servers, and its
-reviewed argv reads that pool from a file, so only its passive sources are
-fixtured here: the proxy answers them. The recorder refuses the card unless
-both names the fixture publishes became candidates, so the card proves the stub
-answered amass rather than a public source.
+amass resolves the names it collects and prints only the ones that resolve, so
+it cannot echo a name that has no DNS record: ``stub-one.coderabbit.ai`` is
+answered by the stub but never appears in amass's output. The card therefore
+requires the two fixture names amass does print, plus at least one request
+served by the stub, so it cannot be recorded without the fixture.
 
     python3 scripts/smoke_amass.py
 """
@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from smoke_lab_recorder import main_sources
+from smoke_lab_recorder import SOURCE_DOMAIN, main_sources
 
 if __name__ == "__main__":
-    main_sources("amass", require_fixture_names=True)
+    main_sources("amass", require_names=(f"www.{SOURCE_DOMAIN}", f"api.{SOURCE_DOMAIN}"))
