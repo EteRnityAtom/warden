@@ -257,15 +257,41 @@ def main_archive(tool: str, options: dict | None = None) -> None:
 SOURCE_DOMAIN = "coderabbit.ai"
 
 
-async def record_sources(tool: str, options: dict | None = None) -> int:
+class FixtureNamesMissing(RuntimeError):
+    """The tool ran, but the fixture's own names did not reach its candidates."""
+
+
+async def record_sources(tool: str, options: dict | None = None,
+                         require_fixture_names: bool = False) -> int:
     """Answer the tool's passive sources from the loopback proxy.
 
     amass, assetfinder and ctfr only re-publish what a provider already holds,
     so the fixture stands in for every provider the tool asks. The target is
     never contacted: these tools are passive toward it.
+
+    ``require_fixture_names`` makes the recorder refuse the card unless both
+    names the fixture publishes became candidates. It is raised from inside
+    ``smoke_test``, before the controller records anything, so a failed check
+    leaves the previous card alone instead of writing a false positive.
     """
+    from warden.adapters.registry import get as adapter_for
+
     configure_path()
     fixture = SourceFixture(SOURCE_DOMAIN)
+    adapter = adapter_for(tool)
+    original = adapter.smoke_test
+    if require_fixture_names:
+        async def watched(controller, target: str, settings: dict,
+                          expected_kind: str) -> dict:
+            result = await original(controller, target, settings, expected_kind)
+            values = [candidate["value"] for candidate in controller.candidates]
+            missing = [name for name in fixture.names if name not in values]
+            if missing:
+                raise FixtureNamesMissing(
+                    f"{tool} produced none of {', '.join(missing)} that the fixture "
+                    "answered, so the card would not prove the stub was used")
+            return result
+        adapter.smoke_test = watched
     try:
         environment = {"HTTP_PROXY": fixture.url, "HTTPS_PROXY": fixture.url,
                        "http_proxy": fixture.url, "https_proxy": fixture.url,
@@ -283,7 +309,15 @@ async def record_sources(tool: str, options: dict | None = None) -> int:
                 result = await controller.smoke(tool, SOURCE_DOMAIN, settings, "asset")
         finally:
             await controller.close()
+    except FixtureNamesMissing as exc:
+        print(json.dumps({"tool": tool, "state": "refused", "compatible": False,
+                          "produced": False, "reason": str(exc),
+                          "proxy_requests": len(fixture.requests),
+                          "fixture_names": fixture.names,
+                          "target": SOURCE_DOMAIN}, indent=2))
+        return 1
     finally:
+        adapter.smoke_test = original
         fixture.close()
     print(json.dumps({"tool": result.get("tool"), "state": result.get("state"),
                       "compatible": result.get("compatible"),
@@ -297,9 +331,10 @@ async def record_sources(tool: str, options: dict | None = None) -> int:
     return 0 if result.get("compatible") else 1
 
 
-def main_sources(tool: str, options: dict | None = None) -> None:
+def main_sources(tool: str, options: dict | None = None,
+                 require_fixture_names: bool = False) -> None:
     """Record one passive-source tool's card from the loopback proxy."""
-    raise SystemExit(asyncio.run(record_sources(tool, options)))
+    raise SystemExit(asyncio.run(record_sources(tool, options, require_fixture_names)))
 
 
 def _dmarc_fixture(path: Path) -> list[str]:
