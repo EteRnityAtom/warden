@@ -19,8 +19,12 @@ import threading
 class DnsFixture:
     """Answer A queries for a fixed set of names on an ephemeral UDP port."""
 
-    def __init__(self, addresses: dict[str, str]):
+    def __init__(self, addresses: dict[str, str], wildcard: str | None = None):
         self.addresses = {name.lower().rstrip("."): value for name, value in addresses.items()}
+        # A wildcard answers every A query that has no exact record. amass
+        # probes a name it expects to exist before it trusts a resolver file,
+        # so a zone that only knows a few names builds no pool at all.
+        self.wildcard = wildcard
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.socket.bind(("127.0.0.1", 0))
         self.port = self.socket.getsockname()[1]
@@ -66,14 +70,17 @@ class DnsFixture:
         question = data[12:position + 4]
         name = ".".join(labels)
         answer, rcode = b"", 0
-        if qtype in (1, 255) and name in self.addresses:
+        address = self.addresses.get(name)
+        if address is None and self.wildcard is not None:
+            address = self.wildcard
+        if qtype in (1, 255) and address is not None:
             try:
-                packed = socket.inet_aton(self.addresses[name])
+                packed = socket.inet_aton(address)
             except OSError:
                 packed = b""
             if packed:
                 answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + packed
-        elif name not in self.addresses:
+        elif name not in self.addresses and self.wildcard is None:
             rcode = 3
         header = data[:2] + struct.pack("!HHHHH", 0x8180 | rcode, 1, 1 if answer else 0, 0, 0)
         return header + question + answer

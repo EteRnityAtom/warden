@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from lab_archive import ArchiveFixture
 from lab_dns import DnsFixture
+from lab_sources import SourceFixture
 from lab_vuln import make_cert, serve
 
 from warden.adapters.registry import _fingerprint, record_smoke
@@ -251,6 +252,182 @@ async def record_archive(tool: str, options: dict | None = None) -> int:
 def main_archive(tool: str, options: dict | None = None) -> None:
     """Record one archive tool's card from the loopback proxy."""
     raise SystemExit(asyncio.run(record_archive(tool, options)))
+
+
+SOURCE_DOMAIN = "coderabbit.ai"
+
+
+async def record_sources(tool: str, options: dict | None = None) -> int:
+    """Answer the tool's passive sources from the loopback proxy.
+
+    amass, assetfinder and ctfr only re-publish what a provider already holds,
+    so the fixture stands in for every provider the tool asks. The target is
+    never contacted: these tools are passive toward it.
+    """
+    configure_path()
+    fixture = SourceFixture(SOURCE_DOMAIN)
+    try:
+        environment = {"HTTP_PROXY": fixture.url, "HTTPS_PROXY": fixture.url,
+                       "http_proxy": fixture.url, "https_proxy": fixture.url,
+                       "NO_PROXY": "", "no_proxy": "",
+                       "SSL_CERT_FILE": str(fixture.pem),
+                       "REQUESTS_CA_BUNDLE": str(fixture.pem)}
+        settings = {"timeout": 600, **(options or {})}
+        if tool == "subfinder":
+            # subfinder ignores the proxy environment and takes its own -proxy.
+            settings["proxy"] = fixture.url
+        controller = Controller(Scope([SOURCE_DOMAIN, "*." + SOURCE_DOMAIN]), True,
+                                parallel=1, rate_cap=5, host_parallel=1)
+        try:
+            with patch.dict(os.environ, environment):
+                result = await controller.smoke(tool, SOURCE_DOMAIN, settings, "asset")
+        finally:
+            await controller.close()
+    finally:
+        fixture.close()
+    print(json.dumps({"tool": result.get("tool"), "state": result.get("state"),
+                      "compatible": result.get("compatible"),
+                      "produced": result.get("produced_expected_output"),
+                      "reason": result.get("reason"),
+                      "output_tail": result.get("output_tail"),
+                      "stderr_tail": result.get("stderr_tail"),
+                      "proxy_requests": len(fixture.requests),
+                      "fixture_names": fixture.names,
+                      "target": SOURCE_DOMAIN}, indent=2))
+    return 0 if result.get("compatible") else 1
+
+
+def main_sources(tool: str, options: dict | None = None) -> None:
+    """Record one passive-source tool's card from the loopback proxy."""
+    raise SystemExit(asyncio.run(record_sources(tool, options)))
+
+
+def _dmarc_fixture(path: Path) -> list[str]:
+    """Build the reverse-DMARC database from the target's own TXT record.
+
+    The address is read from the live ``_dmarc`` record, not hard-coded, so the
+    fixture cannot drift from what the tool resolves. The sibling domain is a
+    fixture name under the target, never a real third party.
+    """
+    import sqlite3
+
+    from warden.data.dmarc_recon import extract_report_addresses, resolve_dmarc_txt
+
+    addresses = extract_report_addresses(resolve_dmarc_txt(SOURCE_DOMAIN))
+    if not addresses:
+        raise SystemExit(f"{SOURCE_DOMAIN} publishes no DMARC report address")
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE domains (domain TEXT NOT NULL, rua TEXT NOT NULL, "
+                           "UNIQUE(domain, rua))")
+        connection.executemany("INSERT INTO domains VALUES (?, ?)",
+                               [(f"sibling.{SOURCE_DOMAIN}", addresses[0])])
+        connection.commit()
+    finally:
+        connection.close()
+    return addresses
+
+
+def _openintel_fixture(path: Path) -> list[str]:
+    """Build a subs.db snapshot with two names under the target."""
+    import sqlite3
+
+    names = [f"www.{SOURCE_DOMAIN}", f"api.{SOURCE_DOMAIN}"]
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE domains (domain TEXT NOT NULL, sub TEXT NOT NULL, "
+                           "PRIMARY KEY (domain, sub)) WITHOUT ROWID")
+        connection.executemany("INSERT INTO domains VALUES (?, ?)",
+                               [(SOURCE_DOMAIN, name) for name in names])
+        connection.commit()
+    finally:
+        connection.close()
+    return names
+
+
+async def record_local_db(tool: str) -> int:
+    """Record a local-snapshot tool's card from a fixture database."""
+    configure_path()
+    directory = tempfile.TemporaryDirectory(prefix="warden-db-lab-")
+    work = Path(directory.name)
+    try:
+        if tool == "dmarc-recon":
+            path = work / "dmarc.sqlite"
+            _dmarc_fixture(path)
+            settings = {"dmarc_db": str(path)}
+        else:
+            path = work / "subs.db"
+            _openintel_fixture(path)
+            settings = {"openintel_db": str(path)}
+        controller = Controller(Scope([SOURCE_DOMAIN, "*." + SOURCE_DOMAIN]), True,
+                                parallel=1, rate_cap=5, host_parallel=1)
+        try:
+            result = await controller.smoke(tool, SOURCE_DOMAIN, settings, "asset")
+        finally:
+            await controller.close()
+    finally:
+        directory.cleanup()
+    print(json.dumps({"tool": result.get("tool"), "state": result.get("state"),
+                      "compatible": result.get("compatible"),
+                      "produced": result.get("produced_expected_output"),
+                      "reason": result.get("reason"),
+                      "output_tail": result.get("output_tail"),
+                      "stderr_tail": result.get("stderr_tail"),
+                      "target": SOURCE_DOMAIN}, indent=2))
+    return 0 if result.get("compatible") else 1
+
+
+def main_local_db(tool: str) -> None:
+    """Record one local-snapshot tool's card from a fixture database."""
+    raise SystemExit(asyncio.run(record_local_db(tool)))
+
+
+
+ASN_RANGE = "203.0.113.0/24"
+
+
+async def record_asnmap() -> int:
+    """Record asnmap's card from a stub ASNmap provider.
+
+    asnmap resolves the domain through the host's DNS servers, then asks the
+    ProjectDiscovery API for the address's network. The stub answers that API
+    with a documentation range, and the range is in scope because the card is
+    about a discovered network, not a host. A dummy PDCP key is set so the
+    launch gate passes: the provider is the stub, so no real key is needed.
+    """
+    configure_path()
+    fixture = SourceFixture(SOURCE_DOMAIN)
+    try:
+        environment = {"HTTP_PROXY": fixture.url, "HTTPS_PROXY": fixture.url,
+                       "http_proxy": fixture.url, "https_proxy": fixture.url,
+                       "NO_PROXY": "", "no_proxy": "",
+                       "SSL_CERT_FILE": str(fixture.pem),
+                       "REQUESTS_CA_BUNDLE": str(fixture.pem),
+                       "PDCP_API_KEY": "stub-provider-key"}
+        controller = Controller(Scope([SOURCE_DOMAIN, ASN_RANGE]), True, parallel=1,
+                                rate_cap=5, host_parallel=1)
+        try:
+            with patch.dict(os.environ, environment):
+                result = await controller.smoke("asnmap", SOURCE_DOMAIN,
+                                                {"timeout": 600}, "asset")
+        finally:
+            await controller.close()
+    finally:
+        fixture.close()
+    print(json.dumps({"tool": result.get("tool"), "state": result.get("state"),
+                      "compatible": result.get("compatible"),
+                      "produced": result.get("produced_expected_output"),
+                      "reason": result.get("reason"),
+                      "output_tail": result.get("output_tail"),
+                      "stderr_tail": result.get("stderr_tail"),
+                      "proxy_requests": len(fixture.requests),
+                      "stub_range": ASN_RANGE, "target": SOURCE_DOMAIN}, indent=2))
+    return 0 if result.get("compatible") else 1
+
+
+def main_asnmap() -> None:
+    """Record asnmap's card from the stub ASNmap provider."""
+    raise SystemExit(asyncio.run(record_asnmap()))
 
 
 def main_source(tool: str, default_fixture: str) -> None:

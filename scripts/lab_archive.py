@@ -32,12 +32,12 @@ TIMEOUT = 15
 class ArchiveFixture:
     """Answer archive requests with two fixed URLs for one domain."""
 
-    def __init__(self, domain: str):
+    def __init__(self, domain: str, hosts: tuple[str, ...] = HOSTS):
         self.domain = domain
         self.urls = [f"https://{domain}/archive-one", f"https://{domain}/archive-two?x=1"]
         self.requests: list[str] = []
         self.directory = tempfile.TemporaryDirectory(prefix="warden-archive-lab-")
-        self.certs = make_cert(Path(self.directory.name), HOSTS)
+        self.certs = make_cert(Path(self.directory.name), hosts)
         if self.certs is None:
             self.directory.cleanup()
             raise SystemExit("the archive fixture needs openssl to make its certificate")
