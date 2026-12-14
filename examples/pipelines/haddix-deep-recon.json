@@ -126,6 +126,7 @@
         "transform": "host"
       },
       "output": "endpoint",
+      "on_upstream_failure": "skip",
       "options": {}
     },
     {
