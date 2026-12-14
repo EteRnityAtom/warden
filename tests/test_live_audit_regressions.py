@@ -134,6 +134,41 @@ def test_a_pipeline_skips_an_optional_asnmap_stage_without_a_key(tmp_path):
     assert any('PDCP API key' in row['reason'] for row in state.get('warnings', []))
 
 
+def test_a_pipeline_skips_an_optional_stage_whose_binary_is_absent(tmp_path):
+    """A binary that is not installed is a readiness gap, not 100 failed jobs.
+
+    A deep recon run spent every urlfinder job failing at spawn with "tool
+    executable is missing". The stage must end skipped, with one reason, before
+    it submits a job that cannot launch.
+    """
+    import asyncio
+    from unittest.mock import patch
+
+    from warden.core import Controller, Scope
+
+    async def scenario():
+        controller = Controller(Scope(['example.com']), True)
+        try:
+            run = await controller.run_pipeline({
+                'version': 1, 'target': 'example.com', 'timeout': 20,
+                'nodes': [{'id': 'urlfinder', 'tool': 'urlfinder', 'input': 'target',
+                           'output': 'endpoint', 'on_upstream_failure': 'skip'}]})
+            await controller.runs[run['id']]['task']
+            return controller.runs[run['id']]
+        finally:
+            await controller.close()
+
+    with patch('shutil.which', return_value=None), \
+            patch('warden.environment.installed_binary', return_value=None):
+        state = asyncio.run(scenario())
+    stage = state['nodes']['urlfinder']
+    assert stage['state'] == 'skipped', stage
+    assert stage['reason'] == 'urlfinder is not installed on the daemon PATH; run setup'
+    assert state['job_ids'] == [], 'an absent binary must submit no job'
+    assert any('urlfinder is not installed' in row['reason']
+               for row in state.get('warnings', [])), 'the run must warn once'
+
+
 def test_arjun_native_delay_and_threads_are_not_silently_overwritten():
     import pytest
 

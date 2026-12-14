@@ -11,6 +11,7 @@ import asyncio
 import copy
 import math
 import re
+import shutil
 import time
 import uuid
 from contextlib import nullcontext
@@ -33,6 +34,31 @@ SEED_FALLBACK_TOOLS = frozenset({"httpx", "katana", "tlsx", "whatweb"})
 VALIDATION_STAGE_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "commix", "sstimap",
                                     "crlfuzz", "nuclei"})
 VALIDATION_TAIL_SHARE = 0.4
+
+
+def missing_executable(tool: str, command) -> str:
+    """The reason a stage cannot launch because its binary is absent, else "".
+
+    Without this check a stage whose tool is not installed still submits every
+    job, and each one dies at spawn with "tool executable is missing". A deep
+    recon run spent all 100 urlfinder jobs that way. The lookup matches what the
+    launcher and readiness use, so a tool that is only in the managed bin
+    directory is still found, and an intentional internal tool never counts.
+    """
+    from .environment import installed_binary
+
+    if tool == 'url-triage' or not command:
+        return ''
+    binary = str(command[0])
+    if shutil.which(binary) or installed_binary(binary):
+        return ''
+    if binary == 'deep_crawler':
+        # The bridge also accepts a reviewed local build, which is not on PATH.
+        from .deep_crawler_bridge import find_binary
+
+        if find_binary():
+            return ''
+    return f"{binary} is not installed on the daemon PATH; run setup"
 
 
 def stage_deadline(run, spec, node):
@@ -694,6 +720,12 @@ async def start(controller, specification, *, resume=None, resume_of=None):
                     options, _command, _addresses = await controller._prepare_target(
                         node['tool'], target, launch_options(node['options']))
                     await controller._check_wordlist(node['tool'], options)
+                    absent = missing_executable(node['tool'], _command)
+                    if absent:
+                        # Raise it here so the stage takes the readiness path
+                        # below: an optional node is skipped with this one
+                        # reason instead of submitting jobs that then fail.
+                        raise Rejected(absent)
                 except Rejected as error:
                     # An optional stage (on_upstream_failure=skip) whose tool
                     # is not launchable is skipped with its reason. asnmap
