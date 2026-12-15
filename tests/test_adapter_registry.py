@@ -44,6 +44,13 @@ class RegistryTests(unittest.TestCase):
         stdin = registry.stdin_tools()
         self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "waybackurls", "waymore"})
 
+    def test_cloud_enum_does_not_pass_a_log_file_flag_for_stdout(self):
+        command = registry.get("cloud_enum").build_cmd("example.com", {}, 5)
+        self.assertEqual(command, ["cloud_enum", "-k", "example.com"])
+        self.assertNotIn("-l", command)
+        self.assertNotIn("--logfile", command)
+        self.assertNotIn("/dev/stdout", command)
+
     def test_spec_adapter_rejects_unknown_options(self):
         spec = ToolSpec("demo", "demo", lambda t, o, r: ["demo"], lambda line: None)
         from warden.adapters.spec import SpecAdapter

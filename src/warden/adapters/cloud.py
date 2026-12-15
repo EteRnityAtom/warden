@@ -14,11 +14,10 @@ from .spec import ToolSpec, bare_host, plain_line
 
 SPECS = (
     ToolSpec("cloud_enum", "cloud_enum",
-             lambda t, o, r: ["cloud_enum", "-k", bare_host(t, "cloud_enum"),
-                              "-l", "/dev/stdout"],
+             lambda t, o, r: ["cloud_enum", "-k", bare_host(t, "cloud_enum")],
              plain_line,
              options=frozenset(),
-             notes="public bucket and app discovery for one keyword; stdout only",
+             notes="public bucket and app discovery for one keyword; prints to stdout",
              blocked_reason="cloud_enum probes provider assets it derives from a keyword; "
                             "Warden cannot gate those outbound probes by its scope"),
 )
