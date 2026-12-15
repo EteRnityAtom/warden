@@ -9,9 +9,11 @@ Only a small recent window is cached for repeat sightings and the finding UI.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -22,6 +24,10 @@ DEFAULT_WINDOW = 2_000
 DEFAULT_INDEX_LIMIT = 2_000
 DEFAULT_SEEN_LIMIT = 5_000
 FETCH_CHUNK = 256
+DELETE_CHUNK = 500
+MAX_DROPPED_RECORDS = 20_000
+LOGGER = logging.getLogger(__name__)
+URL_PREFIXES = ("http://", "https://", "ws://", "wss://")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS candidates(
@@ -79,6 +85,20 @@ CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+-- Dropped records keep the reason, category, cause and fix beside the job.
+CREATE TABLE IF NOT EXISTS dropped_records(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job TEXT,
+    tool TEXT,
+    reason TEXT NOT NULL,
+    category TEXT NOT NULL,
+    cause TEXT,
+    remediation TEXT,
+    value TEXT,
+    time REAL
+);
+CREATE INDEX IF NOT EXISTS dropped_records_job ON dropped_records(job);
+CREATE INDEX IF NOT EXISTS dropped_records_category ON dropped_records(category);
 """
 
 
@@ -126,7 +146,7 @@ def _candidate_surface_refs(candidate: dict, normalized=None) -> dict[str, set]:
         host = _surface_host(value)
         if host:
             refs["assets"].add(host)
-    elif value.startswith(("http://", "https://")):
+    elif value.startswith(URL_PREFIXES):
         endpoint = normalized if isinstance(normalized, str) and normalized else value
         refs["endpoints"].add(endpoint)
         host = _surface_host(value)
@@ -202,6 +222,8 @@ class CandidateStore(Sequence):
             # slow every page read.
             self._db.execute("PRAGMA journal_size_limit=67108864")
             self._db.executescript(SCHEMA)
+        self._dropped_count = int(self._db.execute(
+            "SELECT COUNT(*) FROM dropped_records").fetchone()[0])
         self._cache: OrderedDict[int, dict] = OrderedDict()
         self._stored: dict[int, str] = {}
         self._rowids: dict[int, int] = {}
@@ -275,7 +297,7 @@ class CandidateStore(Sequence):
             host = _surface_host(value)
             if host:
                 self._add_surface("assets", host, candidate_id)
-        elif include_urls and value.startswith(("http://", "https://")):
+        elif (kind == "endpoint" or include_urls) and value.startswith(URL_PREFIXES):
             endpoint = normalized if isinstance(normalized, str) and normalized else value
             self._add_surface("endpoints", endpoint, candidate_id)
             host = _surface_host(value)
@@ -287,19 +309,7 @@ class CandidateStore(Sequence):
                 return
             for name, _value in parse_qsl(query, keep_blank_values=True):
                 self._add_surface("parameters", (endpoint, name), candidate_id)
-        elif kind == "endpoint" and value.startswith(("http://", "https://")):
-            endpoint = normalized if isinstance(normalized, str) and normalized else value
-            self._add_surface("endpoints", endpoint, candidate_id)
-            host = _surface_host(value)
-            if host:
-                self._add_surface("assets", host, candidate_id)
-            try:
-                query = urlsplit(value).query
-            except ValueError:
-                return
-            for name, _value in parse_qsl(query, keep_blank_values=True):
-                self._add_surface("parameters", (endpoint, name), candidate_id)
-        elif kind == "asset" and not value.startswith(("http://", "https://")):
+        elif kind == "asset" and not value.startswith(URL_PREFIXES):
             self._add_surface("assets", value.lower(), candidate_id)
 
     def _backfill_surfaces(self) -> None:
@@ -329,6 +339,14 @@ class CandidateStore(Sequence):
                 "SELECT COUNT(*) FROM surface_owners").fetchone()[0])
             if count:
                 return
+            existing = {
+                table: {row[0] for row in self._db.execute(f"SELECT value FROM {table}")}
+                for table in ("surface_assets", "surface_endpoints", "surface_services")
+            }
+            existing_parameters = {
+                (row[0], row[1]) for row in self._db.execute(
+                    "SELECT value,name FROM surface_parameters")}
+            pending: list[tuple] = []
             with self._transaction():
                 for rowid, payload, normalized in self._db.execute(
                         "SELECT id,payload,norm FROM candidates ORDER BY id"):
@@ -340,23 +358,22 @@ class CandidateStore(Sequence):
                     for kind in ("assets", "endpoints", "services"):
                         table = _surface_table(kind)
                         for value in refs[kind]:
-                            if not self._db.execute(
-                                    f"SELECT 1 FROM {table} WHERE value=?",
-                                    (value,)).fetchone():
-                                continue
-                            self._db.execute(
-                                "INSERT OR IGNORE INTO surface_owners"
-                                "(table_name,value,name,candidate_id) VALUES(?,?,'',?)",
-                                (table, value, candidate_id))
+                            if value in existing[table]:
+                                pending.append((table, value, "", candidate_id))
                     for value, name in refs["parameters"]:
-                        if not self._db.execute(
-                                "SELECT 1 FROM surface_parameters"
-                                " WHERE value=? AND name=?", (value, name)).fetchone():
-                            continue
-                        self._db.execute(
+                        if (value, name) in existing_parameters:
+                            pending.append(("surface_parameters", value, name, candidate_id))
+                    if len(pending) >= 1_000:
+                        self._db.executemany(
                             "INSERT OR IGNORE INTO surface_owners"
                             "(table_name,value,name,candidate_id) VALUES(?,?,?,?)",
-                            ("surface_parameters", value, name, candidate_id))
+                            pending)
+                        pending.clear()
+                if pending:
+                    self._db.executemany(
+                        "INSERT OR IGNORE INTO surface_owners"
+                        "(table_name,value,name,candidate_id) VALUES(?,?,?,?)",
+                        pending)
 
     @contextmanager
     def _transaction(self):
@@ -735,35 +752,50 @@ class CandidateStore(Sequence):
                 if not wanted:
                     continue
                 if kind == "parameters":
-                    for value, name in sorted(wanted):
-                        row = self._db.execute(
-                            "SELECT MIN(candidate_id) FROM surface_owners"
-                            " WHERE table_name=? AND value=? AND name=?",
-                            (table, value, name)).fetchone()
-                        owner = row[0] if row and row[0] is not None else None
-                        if owner is None:
-                            self._db.execute(
-                                "DELETE FROM surface_parameters"
-                                " WHERE value=? AND name=?", (value, name))
-                        else:
-                            self._db.execute(
+                    pairs = sorted(wanted)
+                    for start in range(0, len(pairs), DELETE_CHUNK):
+                        chunk = pairs[start:start + DELETE_CHUNK]
+                        values = sorted({value for value, _name in chunk})
+                        marks = ",".join("?" * len(values))
+                        rows = self._db.execute(
+                            "SELECT value,name,MIN(candidate_id) FROM surface_owners"
+                            f" WHERE table_name=? AND value IN ({marks}) GROUP BY value,name",
+                            (table, *values)).fetchall()
+                        owners = {(row[0], row[1]): int(row[2]) for row in rows
+                                  if row[2] is not None}
+                        updates = [(owners[pair], pair[0], pair[1]) for pair in chunk
+                                   if pair in owners]
+                        deletes = [(pair[0], pair[1]) for pair in chunk
+                                   if pair not in owners]
+                        if deletes:
+                            self._db.executemany(
+                                "DELETE FROM surface_parameters WHERE value=? AND name=?",
+                                deletes)
+                        if updates:
+                            self._db.executemany(
                                 "UPDATE surface_parameters SET candidate_id=?"
-                                " WHERE value=? AND name=?",
-                                (int(owner), value, name))
+                                " WHERE value=? AND name=?", updates)
                 else:
-                    for value in sorted(wanted):
-                        row = self._db.execute(
-                            "SELECT MIN(candidate_id) FROM surface_owners"
-                            " WHERE table_name=? AND value=? AND name=''",
-                            (table, value)).fetchone()
-                        owner = row[0] if row and row[0] is not None else None
-                        if owner is None:
-                            self._db.execute(
-                                f"DELETE FROM {table} WHERE value=?", (value,))
-                        else:
-                            self._db.execute(
+                    values = sorted(wanted)
+                    for start in range(0, len(values), DELETE_CHUNK):
+                        chunk = values[start:start + DELETE_CHUNK]
+                        marks = ",".join("?" * len(chunk))
+                        rows = self._db.execute(
+                            "SELECT value,MIN(candidate_id) FROM surface_owners"
+                            f" WHERE table_name=? AND value IN ({marks}) AND name=''"
+                            " GROUP BY value", (table, *chunk)).fetchall()
+                        owners = {row[0]: int(row[1]) for row in rows
+                                  if row[1] is not None}
+                        updates = [(owners[value], value) for value in chunk
+                                   if value in owners]
+                        deletes = [(value,) for value in chunk if value not in owners]
+                        if deletes:
+                            self._db.executemany(f"DELETE FROM {table} WHERE value=?",
+                                                 deletes)
+                        if updates:
+                            self._db.executemany(
                                 f"UPDATE {table} SET candidate_id=? WHERE value=?",
-                                (int(owner), value))
+                                updates)
 
     def kind_counts(self) -> dict[str, int]:
         """Rows per candidate kind in the durable log."""
@@ -807,25 +839,36 @@ class CandidateStore(Sequence):
         if not values:
             return {"removed": 0, "kept": self._total, "removed_keys": []}
         with self._lock:
-            marks = ",".join("?" * len(values))
-            rows = self._db.execute(
-                f"SELECT id,dedup_key FROM candidates WHERE id IN ({marks})", values).fetchall()
+            rows = []
+            for start in range(0, len(values), DELETE_CHUNK):
+                chunk = values[start:start + DELETE_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                rows.extend(self._db.execute(
+                    f"SELECT id,dedup_key FROM candidates WHERE id IN ({marks})",
+                    chunk).fetchall())
             existing = [int(row[0]) for row in rows]
             if not existing:
                 return {"removed": 0, "kept": self._total, "removed_keys": []}
             removed_keys = [str(row[1]) for row in rows if row[1] is not None]
-            existing_marks = ",".join("?" * len(existing))
             self._db.execute("BEGIN")
             try:
-                affected = self._owned_surface_keys(existing)
-                self._db.execute(
-                    f"DELETE FROM surface_owners WHERE candidate_id IN ({existing_marks})",
-                    existing)
-                self._db.execute(
-                    f"DELETE FROM candidate_jobs WHERE candidate_id IN ({existing_marks})",
-                    existing)
-                self._db.execute(
-                    f"DELETE FROM candidates WHERE id IN ({existing_marks})", existing)
+                affected = {
+                    "surface_assets": set(), "surface_endpoints": set(),
+                    "surface_parameters": set(), "surface_services": set(),
+                }
+                for start in range(0, len(existing), DELETE_CHUNK):
+                    chunk = existing[start:start + DELETE_CHUNK]
+                    marks = ",".join("?" * len(chunk))
+                    for table, keys in self._owned_surface_keys(chunk).items():
+                        affected[table].update(keys)
+                    self._db.execute(
+                        f"DELETE FROM surface_owners WHERE candidate_id IN ({marks})",
+                        chunk)
+                    self._db.execute(
+                        f"DELETE FROM candidate_jobs WHERE candidate_id IN ({marks})",
+                        chunk)
+                    self._db.execute(
+                        f"DELETE FROM candidates WHERE id IN ({marks})", chunk)
                 self._reconcile_surfaces(affected)
             except BaseException:
                 self._db.execute("ROLLBACK")
@@ -1084,6 +1127,47 @@ class CandidateStore(Sequence):
         with self._lock:
             self._add_surface(kind, value, self._max_id)
 
+    def record_drop(self, job: str, tool: str, reason: str, category: str,
+                    cause: str = "", remediation: str = "", value: str = "") -> None:
+        """Persist one dropped record with its reason and advice."""
+        if not reason or not category:
+            return
+        with self._lock:
+            if self._dropped_count >= MAX_DROPPED_RECORDS:
+                remove = self._dropped_count - MAX_DROPPED_RECORDS + 1
+                cursor = self._db.execute(
+                    "DELETE FROM dropped_records WHERE id IN"
+                    " (SELECT id FROM dropped_records ORDER BY id LIMIT ?)", (remove,))
+                self._dropped_count = max(0, self._dropped_count - max(0, cursor.rowcount))
+            if self._dropped_count >= MAX_DROPPED_RECORDS:
+                return
+            self._db.execute(
+                "INSERT INTO dropped_records(job,tool,reason,category,cause,remediation,value,time)"
+                " VALUES(?,?,?,?,?,?,?,?)",
+                (job, tool, reason, category, cause, remediation, value, time.time()))
+            self._dropped_count += 1
+
+    def dropped_rows(self, job: str | None = None, category: str | None = None,
+                     limit: int = 100) -> list[dict]:
+        """Read recent dropped records, optionally by job or category."""
+        limit = max(1, min(1000, int(limit)))
+        sql = "SELECT job,tool,reason,category,cause,remediation,value,time FROM dropped_records"
+        clauses, params = [], []
+        if job:
+            clauses.append("job=?")
+            params.append(job)
+        if category:
+            clauses.append("category=?")
+            params.append(category)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._db.execute(sql, params).fetchall()
+        keys = ("job", "tool", "reason", "category", "cause", "remediation", "value", "time")
+        return [dict(zip(keys, row)) for row in rows]
+
     def get_meta(self, key: str):
         """Read a small JSON value stored beside the log, or ``None``."""
         with self._lock:
@@ -1124,7 +1208,7 @@ class CandidateStore(Sequence):
             try:
                 self._db.close()
             except sqlite3.Error:
-                pass
+                LOGGER.warning("failed to close candidate store", exc_info=True)
 
 
 class CandidateView(Sequence):

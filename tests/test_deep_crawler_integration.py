@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import os
 import subprocess
@@ -8,7 +9,7 @@ import pytest
 
 from warden import deep_crawler_bridge as bridge
 from warden.adapters import registry
-from warden.core import Controller, Rejected, Scope
+from warden.core import Controller, Job, Rejected, Scope
 from warden.pipelines import url_params, validate
 
 
@@ -202,6 +203,49 @@ def test_generic_entropy_hits_are_not_emitted(tmp_path, capsys):
     records = bridge.secret_findings(path)
     assert [record["name"] for record in records] == ["Google API Key"]
     assert "generic high-entropy" in capsys.readouterr().err
+
+
+def test_deep_crawler_websocket_records_survive_warden_ingestion():
+    lines = [
+        json.dumps({"type": "ENDPOINT", "url": "https://lab.test/a",
+                    "source": "deep-crawler-go"}),
+        json.dumps({"type": "WEBSOCKET", "url": "wss://lab.test/socket",
+                    "source": "deep-crawler-go"}),
+        json.dumps({"type": "WEBSOCKET", "url": "ws://lab.test/events",
+                    "source": "deep-crawler-go"}),
+    ]
+    controller = Controller(Scope(["lab.test"]), True)
+    job = Job("deep-crawler-fixture", "deep-crawler", "https://lab.test", ["deep-crawler"])
+    try:
+        for line in lines:
+            controller._candidate(job, line)
+        assert job.dropped == 0 and job.candidates == 3
+        assert {row["value"] for row in controller.candidates} == {
+            "https://lab.test/a", "wss://lab.test/socket", "ws://lab.test/events"}
+        assert {row["kind"] for row in controller.candidates} == {"endpoint"}
+        assert "wss://lab.test/socket" in set(controller.endpoints)
+        assert "ws://lab.test/events" in set(controller.endpoints)
+        assert controller._candidate_store.surface_has("endpoints", "wss://lab.test/socket")
+        assert controller._candidate_store.surface_has("endpoints", "ws://lab.test/events")
+        surface = controller.surface_view()
+        assert {row["url"] for row in surface["endpoints"]} == {
+            "https://lab.test/a", "wss://lab.test/socket", "ws://lab.test/events"}
+        assert surface["hosts"][0]["endpoints"] == 3
+    finally:
+        asyncio.run(controller.close())
+
+
+def test_websocket_urls_strip_default_ports_in_normalization():
+    assert (Controller._normalized_candidate_value("WSS://Lab.Test:443/socket")
+            == "wss://lab.test/socket")
+    assert (Controller._normalized_candidate_value("ws://lab.test:80/events")
+            == "ws://lab.test/events")
+    assert (Controller._normalized_candidate_value("wss://lab.test:8443/socket")
+            == "wss://lab.test:8443/socket")
+    assert (Controller._normalized_candidate_value("HTTPS://Lab.Test:443/a")
+            == "https://lab.test/a")
+    assert (Controller._normalized_candidate_value("http://lab.test:80/a")
+            == "http://lab.test/a")
 
 
 def test_deep_crawler_bridge_reports_findings_without_the_secret(tmp_path):

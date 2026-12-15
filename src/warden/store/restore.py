@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+LOGGER = logging.getLogger(__name__)
 MAX_FILE_BYTES = 512 * 1024 * 1024
 MAX_CANDIDATES = 100_000
 MAX_JOBS = 10_000
@@ -49,6 +51,7 @@ def _scope_allows(scope, value: str) -> bool:
     try:
         return bool(value) and scope.allows(value)
     except Exception:  # noqa: BLE001 - a malformed row must not abort the restore
+        LOGGER.warning("restore row failed scope validation", exc_info=True)
         return False
 
 
@@ -58,6 +61,7 @@ def _verify(path: Path) -> dict:
     try:
         return verify(str(path))
     except Exception as exc:  # noqa: BLE001 - verification is the trust boundary
+        LOGGER.warning("restore snapshot verification failed", exc_info=True)
         return {"ok": False, "error": str(exc)}
 
 

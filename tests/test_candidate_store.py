@@ -7,6 +7,7 @@ import pytest
 from warden.core import Controller, Rejected, Scope
 from warden.daemon import request, serve
 from warden.persistence import capture
+from warden.store import candidates as candidates_module
 from warden.store.candidates import CandidateSelection, CandidateStore, SurfaceSet
 
 
@@ -49,6 +50,79 @@ def test_disk_log_persists_and_keeps_a_bounded_window(tmp_path):
             f"https://lab.invalid/{index}?q={index}" for index in range(5)]
     finally:
         reopened.close()
+
+
+def test_delete_ids_chunks_large_lists_and_keeps_surviving_surfaces(tmp_path):
+    store = CandidateStore(tmp_path / "candidates.sqlite")
+    try:
+        for index in range(620):
+            store.append(_candidate(index), normalized=f"https://lab.invalid/{index}")
+        ids = [int(row[0]) for row in store._db.execute("SELECT id FROM candidates")]
+        statements = []
+        store._db.set_trace_callback(statements.append)
+        try:
+            result = store.delete_ids(ids[:600])
+        finally:
+            store._db.set_trace_callback(None)
+        assert result["removed"] == 600 and result["kept"] == 20
+        deletes = [sql for sql in statements if sql.startswith("DELETE FROM candidates WHERE id IN")]
+        assert len(deletes) == 2
+        assert all(sql.count("?") <= candidates_module.DELETE_CHUNK for sql in deletes)
+        owner_queries = [sql for sql in statements
+                         if "MIN(candidate_id) FROM surface_owners" in sql]
+        assert owner_queries and len(owner_queries) <= 5
+        assert all("GROUP BY" in sql for sql in owner_queries)
+        assert not store.surface_has("endpoints", "https://lab.invalid/0")
+        assert store.surface_has("endpoints", "https://lab.invalid/619")
+        remaining_owner = store._db.execute(
+            "SELECT candidate_id FROM surface_assets WHERE value='lab.invalid'").fetchone()[0]
+        assert remaining_owner == 601
+    finally:
+        store.close()
+
+
+def test_backfill_surface_owners_uses_batched_lookups(tmp_path):
+    path = tmp_path / "candidates.sqlite"
+    store = CandidateStore(path)
+    try:
+        for index in range(350):
+            store.append(_candidate(index), normalized=f"https://lab.invalid/{index}")
+    finally:
+        store.close()
+    reopened = CandidateStore(path)
+    try:
+        reopened._db.execute("DELETE FROM surface_owners")
+        statements = []
+        reopened._db.set_trace_callback(statements.append)
+        try:
+            reopened._backfill_surface_owners()
+        finally:
+            reopened._db.set_trace_callback(None)
+        owners = int(reopened._db.execute("SELECT COUNT(*) FROM surface_owners").fetchone()[0])
+        assert owners == 350 * 3
+        assert reopened.surface_has("endpoints", "https://lab.invalid/0")
+        assert not any(sql.startswith("SELECT 1 FROM surface_") for sql in statements)
+        assert any(sql.startswith("INSERT OR IGNORE INTO surface_owners")
+                   for sql in statements)
+    finally:
+        reopened.close()
+
+
+def test_record_drop_tracks_count_and_prunes_oldest_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(candidates_module, "MAX_DROPPED_RECORDS", 3)
+    store = CandidateStore(tmp_path / "candidates.sqlite")
+    try:
+        statements = []
+        store._db.set_trace_callback(statements.append)
+        for index in range(5):
+            store.record_drop("job", "tool", f"reason-{index}", "other", value=f"v{index}")
+        store._db.set_trace_callback(None)
+        rows = store.dropped_rows(limit=10)
+        assert [row["reason"] for row in rows] == ["reason-4", "reason-3", "reason-2"]
+        assert store._dropped_count == 3
+        assert not any("SELECT COUNT(*) FROM dropped_records" in sql for sql in statements)
+    finally:
+        store.close()
 
 
 def test_canonical_index_still_resolves_after_prune(tmp_path):

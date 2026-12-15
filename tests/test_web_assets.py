@@ -163,6 +163,9 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Owned by you, mode 0600.' in html
     assert 'job.output_capped' in script and 'output truncated' in script
     assert 'capped.reason' in script and "tag('output truncated', 'amber')" in script
+    assert 'pipeline-preview-cards' in markup.ids
+    assert 'renderPipelinePreview' in script and 'skip_reason' in script
+    assert "tag('skipped', 'amber')" in script and 'preview-card' in html
 
 
 def test_settings_key_datalist_matches_the_session_key_allowlist():

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import math
 import re
 import shutil
@@ -18,6 +19,8 @@ from contextlib import nullcontext
 from urllib.parse import parse_qsl, urlsplit
 
 from .adapters.options import probe_preset_conflict
+
+LOGGER = logging.getLogger(__name__)
 
 # These scanners place a payload into a named query parameter. Warden still
 # rejects a bare endpoint at the adapter boundary; this keeps a hand-written
@@ -1256,6 +1259,7 @@ async def execute(controller, run, spec, *, resume=None):
         run.update(state="killed", reason="cancelled by user")
         raise
     except Exception as exc:  # noqa: BLE001 - isolate one pipeline
+        LOGGER.exception("pipeline %s failed", run.get("id"))
         run.update(state="failed", reason=str(exc)[:1000])
     finally:
         for task in tasks.values():
@@ -1288,9 +1292,12 @@ async def execute(controller, run, spec, *, resume=None):
         if osint is not None and osint.auto:
             other_active = any(other is not run and other.get("state") in {"running", "queued"}
                                for other in controller.runs.values())
-            if not other_active:
+            crawler_active = getattr(osint, "state", "") == "running"
+            crawler_queued = bool(getattr(osint, "queue", None))
+            if not other_active and (crawler_active or crawler_queued):
                 try:
                     await osint.stop(keep_auto=True)
                 except Exception:  # noqa: BLE001 - shutdown must finish the run
-                    pass
+                    LOGGER.warning("pipeline finalizer could not stop OSINT crawler",
+                                   exc_info=True)
         controller.event("run_finished", run=run["id"], state=run["state"])

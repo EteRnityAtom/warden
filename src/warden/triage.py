@@ -21,7 +21,7 @@ TRACKING_KEYS = frozenset({
     "mc_eid", "msclkid", "wbraid", "yclid",
 })
 UNIQUE_MODES = frozenset({"url", "endpoint", "param", "host"})
-DEFAULT_PORTS = {"http": 80, "https": 443}
+DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 # Static assets sometimes carry an opaque base64 path/query fragment. It is not
 # a parameter name, and indexing it as one polluted the review buckets.
 _OPAQUE_PARAMETER = re.compile(r"^[A-Za-z0-9+/_-]{24,}={0,2}$")
@@ -161,7 +161,7 @@ def _split(value):
 
 
 def normalize(value: str, *, drop_tracking: bool = False) -> str | None:
-    """Return an http(s) URL without fragment, default port or query disorder."""
+    """Return an http(s)/ws(s) URL without fragment, default port or query disorder."""
     split = _split(value)
     if split is None:
         return None

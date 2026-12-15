@@ -467,6 +467,7 @@ async function perform(then, actionName, payload) {
   try {
     const result = await act(actionName, payload);
     report(result, actionName);
+    if (['pipeline-preview', 'preset-preview'].includes(actionName)) renderPipelinePreview(result);
     if (RECEIPT_ACTIONS.has(actionName) && !document.querySelector('dialog[open]')) setDrawer(true);
     message('done: ' + actionName, true);
     if (then) await then(result);
@@ -2681,6 +2682,32 @@ function renderWorkflow() {
   }
   setText('wf-note', workflowNodes.length + ' stage(s). FROM target means the stage reads the workflow target; type upstream stage IDs in FROM to chain stages. Local triage stages send no traffic; every other stage still needs its tool installed and an in-scope target.');
   setText('builder-title', workflowNodes.length ? 'Builder · ' + ($('wf-name')?.value.trim() || 'untitled') : 'Builder');
+}
+function renderPipelinePreview(preview) {
+  const root = clear('pipeline-preview-cards');
+  if (!root || !preview || !Array.isArray(preview.nodes)) return;
+  if (!preview.nodes.length) {
+    root.appendChild(node('span', 'muted tiny', 'No stages to preview.'));
+    return;
+  }
+  for (const row of preview.nodes) {
+    const plan = row.example_plan || {};
+    const card = node('div', 'preview-card' + (row.skipped ? ' skipped' : ''));
+    const head = node('div', 'preview-card-head');
+    const verdict = row.skipped ? tag('skipped', 'amber')
+      : plan.valid === false ? tag('invalid', 'red') : tag('ready', 'green');
+    add(head, node('b', '', row.id + ' · ' + row.tool), verdict);
+    card.appendChild(head);
+    if (row.skipped) {
+      card.appendChild(node('div', 'preview-reason',
+        plan.skip_reason || 'This stage will be skipped.'));
+    } else if (Array.isArray(plan.argv) && plan.argv.length) {
+      card.appendChild(node('div', 'preview-args mono', plan.argv.join(' ')));
+    } else if (plan.note) {
+      card.appendChild(node('div', 'preview-reason', plan.note));
+    }
+    root.appendChild(card);
+  }
 }
 function renderPresetOptions() {
   for (const id of ['preset-select', 'schedule-preset']) {

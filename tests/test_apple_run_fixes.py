@@ -39,6 +39,7 @@ def test_pipeline_finalizer_stops_osint_without_disabling_auto_feed(tmp_path):
             with patch.dict(registry.ADAPTERS, {"seed-fixture": _seed(tmp_path)}), \
                     patch.object(controller.osint, "feed_job", return_value=0), \
                     patch.object(controller.osint, "stop", fake_stop):
+                controller.osint.state = "running"
                 schema_id.cache_clear()
                 run = await controller.run_pipeline({
                     "version": 1, "name": "finalizer-fixture",

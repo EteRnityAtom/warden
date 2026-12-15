@@ -151,6 +151,37 @@ def test_progress_and_candidate_listing_explain_why_records_were_dropped():
     asyncio.run(scenario())
 
 
+def test_pipeline_finalizer_skips_stop_when_osint_is_already_idle(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            calls = []
+
+            async def fake_stop(*, keep_auto=False):
+                calls.append(keep_auto)
+                return {}
+
+            try:
+                with patch.object(controller.osint, 'stop', fake_stop), \
+                        patch.object(controller.osint, 'feed_job', return_value=0):
+                    controller.osint.state = 'idle'
+                    controller.osint.queue.clear()
+                    schema_id.cache_clear()
+                    result = await controller.run_pipeline({
+                        'version': 1, 'name': 'idle-finalizer',
+                        'target': 'http://127.0.0.1:9999', 'timeout': 20,
+                        'nodes': [{'id': 'discover', 'tool': 'seed-fixture',
+                                   'input': 'target'}]})
+                    await controller.runs[result['id']]['task']
+                assert calls == []
+                assert controller.osint.auto is True
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+    asyncio.run(scenario())
+
+
 def test_amass_reference_separates_external_targets_from_hosts():
     from warden.adapters.recon import amass_reference
 

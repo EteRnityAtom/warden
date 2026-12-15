@@ -13,12 +13,14 @@ redirect hop, and sensitive-looking paths are skipped.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections import deque
 from html import unescape
 from urllib.parse import urljoin, urlsplit
 
+LOGGER = logging.getLogger(__name__)
 MAX_PAGE_BYTES = 2_000_000
 MAX_TEXT_CHARS = 2_000_000
 MAX_QUEUE = 20_000
@@ -341,7 +343,7 @@ class OsintCrawler:
             try:
                 await client.aclose()
             except Exception:  # noqa: BLE001 - shutdown must continue
-                pass
+                LOGGER.warning("failed to close OSINT HTTP client", exc_info=True)
         self.wake.clear()
         self.event("osint_stopped", pages=self.stats["pages"],
                    records=len(self.records))
@@ -455,6 +457,7 @@ class OsintCrawler:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - admission failure must not crawl
+                        LOGGER.warning("OSINT admission failed for %s", host, exc_info=True)
                         self.stats["errors"] += 1
                         self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
                         continue
@@ -470,6 +473,7 @@ class OsintCrawler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not stop the crawler
+            LOGGER.exception("OSINT worker %s failed", index)
             self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
             self.event("osint_worker_failed", worker=index, reason=self.stats["last_error"])
 
@@ -480,6 +484,7 @@ class OsintCrawler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - dead pages are normal
+            LOGGER.debug("OSINT fetch failed for %s: %s", url, exc)
             self.stats["errors"] += 1
             self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
             return
