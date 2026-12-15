@@ -660,11 +660,13 @@ class Handler(BaseHTTPRequestHandler):
             # archives it collected, and that is exactly when they matter.
             from .sessions import list_sessions
 
-            return list_sessions(results_root(self.dashboard, _text(query, 'workspace')))
+            return list_sessions(results_root(self.dashboard, _text(query, 'workspace'),
+                                              getattr(self, 'bound_socket', None)))
         elif path == '/api/results-session':
             from .sessions import read_candidates
 
-            return read_candidates(results_root(self.dashboard, _text(query, 'workspace')),
+            return read_candidates(results_root(self.dashboard, _text(query, 'workspace'),
+                                                getattr(self, 'bound_socket', None)),
                                    _text(query, 'file'),
                                    _int(query, 'offset', 0, 0, 10 ** 9),
                                    _int(query, 'limit', 100, 1, 500))
@@ -1531,7 +1533,7 @@ LOCAL_GET_ROUTES = frozenset({'/api/audit', '/api/workspaces', '/api/presets', '
                               '/api/workflow-bindings', '/api/workflow-binding'})
 
 
-def results_root(dashboard, workspace):
+def results_root(dashboard, workspace, socket=None):
     """Results directory of the workspace the console is showing.
 
     A managed workspace keeps its archives under its own data root; anything
@@ -1541,12 +1543,10 @@ def results_root(dashboard, workspace):
 
     from .environment import results_dir
 
+    bound = socket if socket is not None else dashboard.socket
     name = workspace or next((key for key, path in dashboard.sessions.profiles.items()
-                              if path == dashboard.bound_socket), None)
-    try:
-        managed = dashboard.sessions.managed_name(name) if name else None
-    except ValueError:
-        managed = None
+                              if path == bound), None)
+    managed = dashboard.sessions.managed_name(name) if name else None
     if managed:
         record = dashboard.sessions.manager.records().get(managed)
         if record:

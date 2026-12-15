@@ -154,6 +154,86 @@ def test_resume_run_action_forwards_an_explicit_budget():
         handler._action('resume-run', payload)
 
 
+def test_results_session_routes_use_the_bound_socket_without_dashboard_bound_socket(tmp_path, monkeypatch):
+    import sqlite3
+
+    from warden.store.model import SCHEMA
+
+    data = tmp_path / 'managed-data'
+    results = data / 'warden' / 'results'
+    results.mkdir(parents=True)
+    database = sqlite3.connect(results / 'current.sqlite')
+    database.executescript(SCHEMA)
+    database.execute("INSERT INTO targets(rule) VALUES ('lab.invalid')")
+    database.execute("INSERT INTO jobs(id, tool, target, state) VALUES ('j1','subfinder','lab.invalid','succeeded')")
+    database.execute("INSERT INTO candidates(job, tool, profile, kind, value) "
+                     "VALUES ('j1','subfinder','unauth','asset','api.lab.invalid')")
+    database.commit()
+    database.close()
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'fallback'))
+    socket_path = tmp_path / 'lab.sock'
+
+    class Sessions:
+        profiles = {'lab': socket_path}
+
+        def managed_name(self, name):
+            if name not in self.profiles:
+                raise ValueError('unknown workspace connection')
+            return 'lab' if name == 'lab' else None
+
+    class Manager:
+        def records(self):
+            return {'lab': {'data': str(data)}}
+
+    class ResultsDashboard:
+        sessions = Sessions()
+        socket = socket_path
+
+    ResultsDashboard.sessions.manager = Manager()
+    handler = object.__new__(web.Handler)
+    handler.dashboard = ResultsDashboard()
+    handler.bound_socket = socket_path
+    listed = handler._api('/api/results-sessions', {})
+    assert listed['root'] == str(results)
+    assert [row['name'] for row in listed['sessions']] == ['current.sqlite']
+    assert listed['sessions'][0]['counts']['candidates'] == 1
+    page = handler._api('/api/results-session', {'file': ['current.sqlite'], 'limit': ['10']})
+    assert [row['value'] for row in page['rows']] == ['api.lab.invalid']
+    assert handler._api('/api/results-sessions', {'workspace': ['lab']})['root'] == str(results)
+    with pytest.raises(ValueError, match='unknown workspace'):
+        handler._api('/api/results-sessions', {'workspace': ['missing']})
+
+
+def test_results_session_falls_back_to_dashboard_socket_without_bound_socket(tmp_path, monkeypatch):
+    data = tmp_path / 'managed-data'
+    results = data / 'warden' / 'results'
+    results.mkdir(parents=True)
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'fallback'))
+    socket_path = tmp_path / 'lab.sock'
+
+    class Sessions:
+        profiles = {'lab': socket_path}
+
+        def managed_name(self, name):
+            return 'lab' if name == 'lab' else None
+
+    class Manager:
+        def records(self):
+            return {'lab': {'data': str(data)}}
+
+    class ResultsDashboard:
+        sessions = Sessions()
+        socket = socket_path
+
+    ResultsDashboard.sessions.manager = Manager()
+    handler = object.__new__(web.Handler)
+    handler.dashboard = ResultsDashboard()
+    assert not hasattr(handler, 'bound_socket')
+    assert handler._api('/api/results-sessions', {})['root'] == str(results)
+    handler.bound_socket = None
+    assert handler._api('/api/results-sessions', {})['root'] == str(results)
+
+
 @pytest.mark.parametrize('path', sorted(web.GET_COMMANDS))
 def test_each_web_read_route_emits_its_declared_ipc_commands(path):
     handler = _handler()
