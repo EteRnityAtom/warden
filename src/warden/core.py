@@ -1942,6 +1942,8 @@ class Controller:
         from .execution import expand_native as expand
 
         options = expand(tool, options)
+        if options.get('exact_args') and options.get('rotation') is not None:
+            raise Rejected("rotation requires the metered HTTP route; exact_args cannot use it")
         if not options.get('exact_args'):
             # Inputs Warden itself can supply (a DNS wordlist, a resolver list)
             # are resolved here, so submission and readiness agree on what will
@@ -2832,8 +2834,7 @@ class Controller:
             if job.meter is None:
                 from .rotation import load_rotation
 
-                rotation = (await asyncio.to_thread(load_rotation, job.options["rotation"], self.scope, job.target,
-                                                     enforce_review=not self.native_mode)
+                rotation = (await asyncio.to_thread(load_rotation, job.options["rotation"], self.scope, job.target)
                             if job.options.get("rotation") else None)
                 if rotation is not None:
                     self.event("rotation_enabled", job=job.id, provider=rotation.provider,

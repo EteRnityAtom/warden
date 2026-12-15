@@ -4,9 +4,11 @@ import os
 import sys
 from unittest.mock import patch
 
+import pytest
+
 from warden import core
 from warden.adapters import registry
-from warden.core import Controller, Scope
+from warden.core import Controller, Rejected, Scope
 from warden.custom_tools import CustomAdapter, validate
 
 
@@ -57,14 +59,39 @@ def test_public_inventory_does_not_report_legacy_launch_gates():
         assert rows[tool]['launchable'] and not rows[tool]['blocked_reason']
 
 
-def test_native_rotation_binding_needs_routing_data_without_approval_flags(tmp_path):
+def test_native_rotation_binding_uses_the_reviewed_contract(tmp_path):
     from warden.rotation import load_rotation
 
     path = tmp_path / 'rotation.yaml'
-    path.write_text('provider: fireprox\norigin: https://lab.invalid\nendpoints: [https://abc123.execute-api.us-east-1.amazonaws.com/fireprox]\n')
-    binding = load_rotation(str(path), Scope([], enforce=False), 'https://lab.invalid/', enforce_review=False)
-    assert binding.client_signoff == 'operator-requested'
+    path.write_text('provider: fireprox\norigin: https://lab.invalid\n'
+                    'endpoints: [https://abc123.execute-api.us-east-1.amazonaws.com/fireprox]\n'
+                    'cloud_approved: true\nclient_signoff: LAB-OPS-01\n'
+                    'redirects_disabled: true\nupstream_tls_verified: true\nheaders_preserved: true\n')
+    binding = load_rotation(str(path), Scope([], enforce=False), 'https://lab.invalid/')
+    assert binding.client_signoff == 'LAB-OPS-01'
     assert binding.request('https://lab.invalid/admin?q=1', 0)[0].endswith('/fireprox/admin?q=1')
+
+
+def test_native_mode_rejects_unreviewed_rotation_binding(tmp_path):
+    path = tmp_path / 'rotation.yaml'
+    path.write_text('provider: fireprox\norigin: https://lab.invalid\n'
+                    'endpoints: [https://abc123.execute-api.us-east-1.amazonaws.com/fireprox]\n')
+
+    async def scenario():
+        from warden.core import Job
+
+        controller = Controller(Scope(['lab.invalid']), True, native_mode=True)
+        job = Job('rotation', 'ffuf', 'https://lab.invalid/admin', ['/bin/true'],
+                  options={'rotation': str(path)}, use_meter=True)
+        try:
+            with pytest.raises(Rejected, match='deployment contract'):
+                await controller._run_once(job, 5)
+        finally:
+            if job.tool_workspace is not None:
+                job.tool_workspace.cleanup()
+            await controller.close()
+
+    asyncio.run(scenario())
 
 
 def test_explicit_meter_features_are_not_silently_ignored_in_native_mode():
