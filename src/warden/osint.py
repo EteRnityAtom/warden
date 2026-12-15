@@ -310,9 +310,12 @@ class OsintCrawler:
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> dict:
+        active = (self.state == "running" and bool(self.tasks)
+                  and any(not task.done() for task in self.tasks))
+        if not active:
+            self.stats["started_at"] = time.time()
         self.auto = True
         self.state = "running"
-        self.stats["started_at"] = self.stats["started_at"] or time.time()
         if not self.tasks or all(task.done() for task in self.tasks):
             try:
                 asyncio.get_running_loop()
@@ -325,8 +328,9 @@ class OsintCrawler:
             self.event("osint_started")
         return self.view()
 
-    async def stop(self) -> dict:
-        self.auto = False
+    async def stop(self, *, keep_auto: bool = False) -> dict:
+        if not keep_auto:
+            self.auto = False
         self.state = "stopped"
         for task in self.tasks:
             task.cancel()
@@ -402,7 +406,8 @@ class OsintCrawler:
         self.host_status.clear()
         self.dropped = 0
         self.stats.update(pages=0, errors=0, bytes=0, queued_total=0,
-                          last_url="", last_error="", last_page_at=None)
+                          last_url="", last_error="", last_page_at=None,
+                          started_at=None)
         return self.view()
 
     def _ensure_workers(self) -> None:

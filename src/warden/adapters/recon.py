@@ -7,6 +7,7 @@ an authorised lab target the adapter is reported ``unverified``.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shutil
@@ -18,7 +19,6 @@ from .spec import (
     ToolSpec,
     bare_host,
     http_url,
-    json_line,
     literal_ip,
     packet_rate,
     plain_line,
@@ -47,6 +47,45 @@ def waymore_line(line: str) -> ParsedLine | None:
     if not value.startswith(("http://", "https://")):
         return None
     return url_line(value)
+
+
+def tlsx_line(line: str, target: str | None = None) -> ParsedLine | None:
+    """Read tlsx JSON, keeping the host and the TLS fields it reported.
+
+    Current tlsx builds put the probed host in ``host`` (sometimes ``input``),
+    the port in ``port`` and the certificate facts in ``subject_cn``,
+    ``subject_an``, ``issuer_cn`` and ``tls_version``.  The old generic
+    json_line parser took only ``host`` and lost those fields.
+    """
+    import json
+
+    try:
+        record = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    host = record.get("host") or record.get("input")
+    if not isinstance(host, str) or not host:
+        return None
+    text = host.strip()
+    try:
+        value = str(ipaddress.ip_address(text.strip("[]")))
+    except ValueError:
+        try:
+            parsed = urlsplit(text if "://" in text else "//" + text)
+            hostname = parsed.hostname
+        except ValueError:
+            return None
+        if not hostname:
+            return None
+        try:
+            value = str(ipaddress.ip_address(hostname))
+        except ValueError:
+            value = hostname.removesuffix(".").lower()
+    if not value:
+        return None
+    return ParsedLine(value, record)
 
 
 def masscan_line(line: str) -> ParsedLine | None:
@@ -308,7 +347,7 @@ SPECS = (
              # a measured host finished inside 15 s and returned nothing at 5,
              # so the stage reported "empty" for a certificate that exists.
              lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '15', '-retry', '1'],
-             json_line,
+             tlsx_line,
              options=frozenset(),
              http=True,
              notes="certificate and TLS metadata; JSON output"),

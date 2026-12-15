@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -51,6 +51,39 @@ def test_preview_preflights_all_nodes_and_never_starts_a_process(tmp_path):
             finally:
                 await controller.close()
                 schema_id.cache_clear()
+    asyncio.run(scenario())
+
+
+def test_preview_accepts_a_skippable_unready_stage_but_rejects_a_required_one():
+    async def scenario():
+        controller = Controller(Scope([], enforce=False), True, native_mode=True)
+        try:
+            base = {"version": 1, "target": "example.com", "timeout": 20, "nodes": [
+                {"id": "optional", "tool": "urlfinder", "input": "target",
+                 "on_upstream_failure": "skip"},
+            ]}
+            failed = {"valid": False, "tool": "urlfinder", "target": "example.com",
+                      "errors": ["urlfinder is not installed"]}
+            ready = {"ready": False, "reasons": ["urlfinder is not installed"]}
+            with patch("warden.planning.prepare", new=AsyncMock(return_value=failed)), \
+                    patch("warden.planning.readiness", return_value=ready):
+                skipped = await preview(controller, base)
+                required = await preview(controller, {**base, "nodes": [
+                    {**base["nodes"][0], "on_upstream_failure": "continue"}]})
+                with patch("warden.planning.readiness",
+                           return_value={"ready": True, "reasons": []}):
+                    bad_options = await preview(controller, base)
+            assert skipped["valid"] is True
+            assert skipped["nodes"][0]["skipped"] is True
+            assert skipped["nodes"][0]["example_plan"]["skip_reason"] == "urlfinder is not installed"
+            assert skipped["warnings"][0]["node"] == "optional"
+            assert required["valid"] is False
+            assert required["errors"][0]["node"] == "optional"
+            assert bad_options["valid"] is False
+        finally:
+            await controller.close()
+            schema_id.cache_clear()
+
     asyncio.run(scenario())
 
 

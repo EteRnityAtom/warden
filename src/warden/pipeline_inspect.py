@@ -45,7 +45,7 @@ def sample_target(controller, spec, node):
 async def preview(controller, specification):
     from .pipelines import (launch_options, repair_archive_inputs,
                            repair_stage_budgets, validate, with_tool_defaults)
-    from .planning import prepare
+    from .planning import prepare, readiness
 
     try:
         spec = with_tool_defaults(validate(controller, specification), controller)
@@ -65,23 +65,35 @@ async def preview(controller, specification):
             completed.add(key)
             pending.pop(key)
     deadline = time.monotonic() + min(spec['timeout'], 60)
+    skip_warnings = []
     for node in spec['nodes']:
         virtual = node['tool'] == 'url-triage'
         if virtual:
             plan = {'valid': True, 'virtual': True, 'execution_performed': False,
                     'note': 'normalises and sorts discovered URLs; no process or request is created'}
         else:
+            options = launch_options(node['options'])
             try:
                 async with asyncio.timeout(max(0, deadline - time.monotonic())):
                     target = sample_target(controller, spec, node)
-                    plan = await prepare(controller, node['tool'], target,
-                                         launch_options(node['options']))
+                    plan = await prepare(controller, node['tool'], target, options)
             except (ValueError, OSError, TypeError, KeyError) as error:
                 plan = {'valid': False, 'errors': [str(error) or 'pipeline preview budget exhausted']}
+            if not plan.get('valid') and node.get('on_upstream_failure') == 'skip':
+                state = readiness(controller, node['tool'], options)
+                if not state.get('ready'):
+                    reason = ('; '.join(plan.get('errors') or [])
+                              or '; '.join(state.get('reasons') or [])
+                              or 'stage tool is not ready')
+                    plan = {**plan, 'valid': True, 'skipped': True,
+                            'skip_reason': reason, 'errors': []}
+                    skip_warnings.append({'node': node['id'], 'tool': node['tool'],
+                                          'reason': reason})
         source = node['input']
         rows.append({'id': node['id'], 'tool': node['tool'], 'dependencies': [] if source == 'target' else source['from'],
                      'dynamic_input': source != 'target', 'virtual': virtual,
                      'on_upstream_failure': node.get('on_upstream_failure', 'continue'),
+                     'skipped': bool(plan.get('skipped')),
                      'example_plan': plan})
     errors = [{'node': row['id'], 'errors': row['example_plan'].get('errors', [])} for row in rows if not row['example_plan']['valid']]
     result = {'valid': not errors, 'name': spec.get('name', 'pipeline'), 'target': spec['target'],
@@ -90,6 +102,7 @@ async def preview(controller, specification):
               'limits': {key: spec[key] for key in ('max_targets', 'max_jobs', 'timeout')}}
     if repairs:
         result['repairs'] = repairs
+    warnings = warnings + skip_warnings
     if warnings:
         result['warnings'] = warnings
     return result

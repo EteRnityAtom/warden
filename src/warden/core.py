@@ -1342,6 +1342,7 @@ class Controller:
         # from 429/403 telemetry and from clean runs, never from a config guess.
         self.adaptive: dict[tuple[str, str], int] = {}
         self.dropped = 0
+        self.candidate_evictions = 0
         self.failures: dict[tuple[str, str, str], int] = {}
         self.journal_path = Path(journal).expanduser() if journal else None
         self.journal = None
@@ -1438,6 +1439,55 @@ class Controller:
     def _candidate_capacity_reached(self) -> bool:
         return (self.max_candidates is not None
                 and len(self.candidates) >= self.max_candidates)
+
+    def _make_candidate_room(self, kind: str) -> bool:
+        """Make room for one kind by pruning the lowest-value over-quota row.
+
+        A kind may borrow idle quota while the log has room. Once the log is
+        full, an over-quota kind or a lower-priority kind gives up its oldest
+        row. Findings are highest priority and verified findings are never
+        auto-pruned.
+        """
+        if self.max_candidates is None or len(self.candidates) < self.max_candidates:
+            return True
+        if self.max_candidates <= 3:
+            return False
+        from .capacity import CANDIDATE_KIND_PRIORITY, candidate_kind_limits
+
+        limits = candidate_kind_limits(self.max_candidates) or {}
+        counts = self.candidates.kind_counts()
+        unused = sum(max(0, limits.get(name, 0) - counts.get(name, 0))
+                     for name in limits if name != kind)
+        if counts.get(kind, 0) >= limits.get(kind, 0) + unused:
+            return False
+        new_priority = CANDIDATE_KIND_PRIORITY.get(kind, 0)
+        donors = [(name, count) for name, count in counts.items()
+                  if name != kind and count > 0
+                  and (count > limits.get(name, 0)
+                       or CANDIDATE_KIND_PRIORITY.get(name, 0) < new_priority)]
+        if not donors:
+            return False
+        over = [(name, count) for name, count in donors
+                if count > limits.get(name, 0)]
+        pool = over or donors
+        victim = min(pool, key=lambda item: (
+            CANDIDATE_KIND_PRIORITY.get(item[0], 0), -item[1], item[0]))[0]
+        ids = self.candidates.oldest_ids(
+            victim, 1, allow_verified=victim != "finding_candidate")
+        if not ids:
+            return False
+        deleted = self.candidates.delete_ids(ids)
+        if not deleted.get("removed"):
+            return False
+        self.candidate_evictions += deleted["removed"]
+        for key in self.candidate_index.discard_encoded(deleted.get("removed_keys", ())):
+            self.seen_candidates.discard(key)
+        self._invalidate_surface()
+        self._archive_dirty = True
+        self.event("candidate_evicted", reason="candidate buffer full: kind limit",
+                   victim_kind=victim, replaced_by=kind, removed=deleted["removed"])
+        return True
+
 
     def _journal(self, record: dict) -> None:
         # Lifecycle stop events are useful in the live event stream but are not
@@ -1732,7 +1782,7 @@ class Controller:
                 self.candidate_index[key] = anchor
                 self.seen_candidates.add(key)
                 continue
-            if self._candidate_capacity_reached():
+            if not self._make_candidate_room("finding_candidate"):
                 self._drop(job, "candidate buffer full", value)
                 continue
             self.seen_candidates.add(key)
@@ -2355,7 +2405,7 @@ class Controller:
             def check_trusted():
                 entries = [entry for entry in read_text(path).splitlines() if entry]
                 if not entries or len(entries) > 10000:
-                    raise Rejected('Shuffledns needs 1–10000 trusted resolver IPs')
+                    raise Rejected('Shuffledns needs 1â€“10000 trusted resolver IPs')
                 for entry in entries:
                     if not entry:
                         continue
@@ -3927,7 +3977,7 @@ class Controller:
                 self.candidate_index[key] = anchor
                 self.seen_candidates.add(key)
                 return
-        if self._candidate_capacity_reached():
+        if not self._make_candidate_room(kind):
             self._drop(job, "candidate buffer full", value)
             return
         self.seen_candidates.add(key)

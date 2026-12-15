@@ -1,4 +1,5 @@
 import asyncio
+import time
 
 from warden.core import Scope
 from warden.osint import OsintCrawler, extract
@@ -145,6 +146,49 @@ def test_crawler_admits_before_fetching_and_shares_the_request_gate():
     view = asyncio.run(scenario())
     assert admitted == ["lab.invalid"]
     assert view["records_total"] == 1
+
+
+def test_stop_keeps_auto_feed_and_restart_gets_a_fresh_run_timer():
+    async def fetch(_url):
+        return 200, "text/html", "<p>ops@lab.invalid</p>"
+
+    class Job:
+        target = "https://lab.invalid/next"
+        observed = set()
+        id = "job-next"
+
+    async def scenario():
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, workers=1)
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        for _ in range(200):
+            if crawler.stats["pages"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        await crawler.stop(keep_auto=True)
+        assert crawler.auto is True and crawler.state == "stopped"
+
+        # An old timestamp must not carry into the next auto-fed run.
+        crawler.stats["started_at"] = time.time() - 120
+        assert crawler.feed_job(Job(), include_observed=False) == 1
+        started_at = crawler.stats["started_at"]
+        for _ in range(200):
+            if crawler.stats["pages"] >= 2:
+                break
+            await asyncio.sleep(0.01)
+        view = await crawler.stop()
+        return view, started_at
+
+    view, started_at = asyncio.run(scenario())
+    assert view["pages"] >= 2
+    assert started_at > time.time() - 5
+
+
+def test_clear_resets_the_run_timer():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+    crawler.stats["started_at"] = 123.0
+    crawler.clear()
+    assert crawler.stats["started_at"] is None
 
 
 def test_feed_job_can_queue_only_the_target_at_recon_start():

@@ -63,6 +63,16 @@ CREATE TABLE IF NOT EXISTS surface_services(
     value TEXT PRIMARY KEY,
     candidate_id INTEGER NOT NULL
 );
+-- Every candidate that contributes a surface key, so deleting a candidate does
+-- not need to scan the whole candidate log to find the next owner.
+CREATE TABLE IF NOT EXISTS surface_owners(
+    table_name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    candidate_id INTEGER NOT NULL,
+    PRIMARY KEY(table_name, value, name, candidate_id)
+);
+CREATE INDEX IF NOT EXISTS surface_owners_candidate ON surface_owners(candidate_id);
 -- Small durable facts about the log itself, such as the last automatic prune.
 -- Kept here so they survive a daemon restart with the workspace.
 CREATE TABLE IF NOT EXISTS meta(
@@ -101,6 +111,36 @@ def _surface_host(value: str) -> str:
     except ValueError:
         return ""
     return host.removesuffix(".").lower() if host else ""
+
+
+def _candidate_surface_refs(candidate: dict, normalized=None) -> dict[str, set]:
+    """Surface keys one candidate contributes, used when rehoming deleted rows."""
+    refs: dict[str, set] = {"assets": set(), "endpoints": set(),
+                            "parameters": set(), "services": set()}
+    kind = candidate.get("kind")
+    value = candidate.get("value")
+    if not isinstance(value, str):
+        return refs
+    if kind == "service":
+        refs["services"].add(value)
+        host = _surface_host(value)
+        if host:
+            refs["assets"].add(host)
+    elif value.startswith(("http://", "https://")):
+        endpoint = normalized if isinstance(normalized, str) and normalized else value
+        refs["endpoints"].add(endpoint)
+        host = _surface_host(value)
+        if host:
+            refs["assets"].add(host)
+        try:
+            query = urlsplit(value).query
+        except ValueError:
+            query = ""
+        for name, _value in parse_qsl(query, keep_blank_values=True):
+            refs["parameters"].add((endpoint, name))
+    elif kind == "asset":
+        refs["assets"].add(value.lower())
+    return refs
 
 
 def _surface_table(kind: str) -> str:
@@ -171,6 +211,7 @@ class CandidateStore(Sequence):
         self._version = 0
         self._refresh_counts()
         self._backfill_surfaces()
+        self._backfill_surface_owners()
 
     # -- internal -----------------------------------------------------
     def _refresh_counts(self) -> None:
@@ -207,12 +248,20 @@ class CandidateStore(Sequence):
                 self._db.execute(
                     f"INSERT OR IGNORE INTO {table}(value,name,candidate_id)"
                     " VALUES(?,?,?)", (url, name, candidate_id))
+                self._db.execute(
+                    "INSERT OR IGNORE INTO surface_owners"
+                    "(table_name,value,name,candidate_id) VALUES(?,?,?,?)",
+                    (table, url, name, candidate_id))
             else:
                 if not isinstance(value, str):
                     return
                 self._db.execute(
                     f"INSERT OR IGNORE INTO {table}(value,candidate_id) VALUES(?,?)",
                     (value, candidate_id))
+                self._db.execute(
+                    "INSERT OR IGNORE INTO surface_owners"
+                    "(table_name,value,name,candidate_id) VALUES(?,?,'',?)",
+                    (table, value, candidate_id))
 
     def _record_surfaces(self, candidate: dict, candidate_id: int,
                          normalized=None, include_urls: bool = False) -> None:
@@ -270,6 +319,44 @@ class CandidateStore(Sequence):
                     candidate = _decode(payload)
                     if candidate is not None:
                         self._record_surfaces(candidate, int(rowid), include_urls=True)
+
+    def _backfill_surface_owners(self) -> None:
+        """Populate owner rows for a log whose surface tables predate them."""
+        if not self._total:
+            return
+        with self._lock:
+            count = int(self._db.execute(
+                "SELECT COUNT(*) FROM surface_owners").fetchone()[0])
+            if count:
+                return
+            with self._transaction():
+                for rowid, payload, normalized in self._db.execute(
+                        "SELECT id,payload,norm FROM candidates ORDER BY id"):
+                    candidate = _decode(payload)
+                    if candidate is None:
+                        continue
+                    refs = _candidate_surface_refs(candidate, normalized)
+                    candidate_id = int(rowid)
+                    for kind in ("assets", "endpoints", "services"):
+                        table = _surface_table(kind)
+                        for value in refs[kind]:
+                            if not self._db.execute(
+                                    f"SELECT 1 FROM {table} WHERE value=?",
+                                    (value,)).fetchone():
+                                continue
+                            self._db.execute(
+                                "INSERT OR IGNORE INTO surface_owners"
+                                "(table_name,value,name,candidate_id) VALUES(?,?,'',?)",
+                                (table, value, candidate_id))
+                    for value, name in refs["parameters"]:
+                        if not self._db.execute(
+                                "SELECT 1 FROM surface_parameters"
+                                " WHERE value=? AND name=?", (value, name)).fetchone():
+                            continue
+                        self._db.execute(
+                            "INSERT OR IGNORE INTO surface_owners"
+                            "(table_name,value,name,candidate_id) VALUES(?,?,?,?)",
+                            ("surface_parameters", value, name, candidate_id))
 
     @contextmanager
     def _transaction(self):
@@ -497,7 +584,7 @@ class CandidateStore(Sequence):
             try:
                 self._db.execute("DELETE FROM candidates")
                 self._db.execute("DELETE FROM candidate_jobs")
-                for table in ("surface_assets", "surface_endpoints",
+                for table in ("surface_owners", "surface_assets", "surface_endpoints",
                               "surface_parameters", "surface_services"):
                     self._db.execute(f"DELETE FROM {table}")
                 self._db.execute("DELETE FROM sqlite_sequence WHERE name='candidates'")
@@ -558,8 +645,10 @@ class CandidateStore(Sequence):
             source = connection.execute("SELECT id,payload FROM candidates ORDER BY id")
         removed = kept = 0
         batch: list[int] = []
-        tables = ("candidate_jobs", "surface_assets", "surface_endpoints",
-                  "surface_parameters", "surface_services")
+        affected: dict[str, set] = {
+            "surface_assets": set(), "surface_endpoints": set(),
+            "surface_parameters": set(), "surface_services": set(),
+        }
 
         def flush() -> None:
             nonlocal removed
@@ -569,9 +658,12 @@ class CandidateStore(Sequence):
             with self._lock:
                 self._db.execute("BEGIN")
                 try:
-                    for table in tables:
-                        self._db.execute(
-                            f"DELETE FROM {table} WHERE candidate_id IN ({marks})", batch)
+                    for table, values in self._owned_surface_keys(batch).items():
+                        affected[table].update(values)
+                    self._db.execute(
+                        f"DELETE FROM surface_owners WHERE candidate_id IN ({marks})", batch)
+                    self._db.execute(
+                        f"DELETE FROM candidate_jobs WHERE candidate_id IN ({marks})", batch)
                     self._db.execute(
                         f"DELETE FROM candidates WHERE id IN ({marks})", batch)
                 except BaseException:
@@ -604,11 +696,74 @@ class CandidateStore(Sequence):
         if removed:
             with self._lock:
                 self._refresh_counts()
+                self._reconcile_surfaces(affected)
                 self._version += 1
                 # VACUUM needs the writer lock; an append arriving mid-vacuum
                 # would otherwise race the rewrite of the same file.
                 reclaimed = self._reclaim()
         return {"removed": removed, "kept": kept, **reclaimed}
+
+    def _owned_surface_keys(self, ids: list[int]) -> dict[str, set]:
+        """Surface keys whose stored owner is one of ``ids``."""
+        affected: dict[str, set] = {
+            "surface_assets": set(), "surface_endpoints": set(),
+            "surface_parameters": set(), "surface_services": set(),
+        }
+        if not ids:
+            return affected
+        marks = ",".join("?" * len(ids))
+        for table in ("surface_assets", "surface_endpoints", "surface_services"):
+            affected[table].update(
+                row[0] for row in self._db.execute(
+                    f"SELECT value FROM {table} WHERE candidate_id IN ({marks})",
+                    ids))
+        affected["surface_parameters"].update(
+            (row[0], row[1]) for row in self._db.execute(
+                "SELECT value,name FROM surface_parameters"
+                f" WHERE candidate_id IN ({marks})", ids))
+        return affected
+
+    def _reconcile_surfaces(self, affected: dict[str, set]) -> None:
+        """Keep or reassign surface rows whose owner candidate was deleted."""
+        if not any(affected.values()):
+            return
+        kinds = {"surface_assets": "assets", "surface_endpoints": "endpoints",
+                 "surface_parameters": "parameters", "surface_services": "services"}
+        with self._transaction():
+            for table, kind in kinds.items():
+                wanted = affected[table]
+                if not wanted:
+                    continue
+                if kind == "parameters":
+                    for value, name in sorted(wanted):
+                        row = self._db.execute(
+                            "SELECT MIN(candidate_id) FROM surface_owners"
+                            " WHERE table_name=? AND value=? AND name=?",
+                            (table, value, name)).fetchone()
+                        owner = row[0] if row and row[0] is not None else None
+                        if owner is None:
+                            self._db.execute(
+                                "DELETE FROM surface_parameters"
+                                " WHERE value=? AND name=?", (value, name))
+                        else:
+                            self._db.execute(
+                                "UPDATE surface_parameters SET candidate_id=?"
+                                " WHERE value=? AND name=?",
+                                (int(owner), value, name))
+                else:
+                    for value in sorted(wanted):
+                        row = self._db.execute(
+                            "SELECT MIN(candidate_id) FROM surface_owners"
+                            " WHERE table_name=? AND value=? AND name=''",
+                            (table, value)).fetchone()
+                        owner = row[0] if row and row[0] is not None else None
+                        if owner is None:
+                            self._db.execute(
+                                f"DELETE FROM {table} WHERE value=?", (value,))
+                        else:
+                            self._db.execute(
+                                f"UPDATE {table} SET candidate_id=? WHERE value=?",
+                                (int(owner), value))
 
     def kind_counts(self) -> dict[str, int]:
         """Rows per candidate kind in the durable log."""
@@ -617,6 +772,75 @@ class CandidateStore(Sequence):
                 "SELECT COALESCE(kind, 'unknown'), COUNT(*) FROM candidates"
                 " GROUP BY kind").fetchall()
         return {str(kind): int(count) for kind, count in rows}
+
+    def oldest_ids(self, kind: str, limit: int = 1, *,
+                   allow_verified: bool = True) -> list[int]:
+        """Oldest candidate row ids for one kind, skipping verified findings."""
+        ids: list[int] = []
+        if limit <= 0:
+            return ids
+        connection = self._reader()
+        try:
+            cursor = connection.execute(
+                "SELECT id,payload FROM candidates WHERE kind=? ORDER BY id", (kind,))
+            while len(ids) < limit:
+                rows = cursor.fetchmany(500)
+                if not rows:
+                    break
+                for rowid, payload in rows:
+                    if kind == "finding_candidate" and not allow_verified:
+                        candidate = _decode(payload)
+                        if candidate is not None and candidate.get("verified"):
+                            continue
+                    ids.append(int(rowid))
+                    if len(ids) >= limit:
+                        break
+        finally:
+            if connection is not self._db:
+                connection.close()
+        return ids
+
+    def delete_ids(self, ids) -> dict:
+        """Delete candidate rows without dropping surface rows still in use."""
+        values = sorted({int(value) for value in ids if isinstance(value, int)
+                         and not isinstance(value, bool) and value > 0})
+        if not values:
+            return {"removed": 0, "kept": self._total, "removed_keys": []}
+        with self._lock:
+            marks = ",".join("?" * len(values))
+            rows = self._db.execute(
+                f"SELECT id,dedup_key FROM candidates WHERE id IN ({marks})", values).fetchall()
+            existing = [int(row[0]) for row in rows]
+            if not existing:
+                return {"removed": 0, "kept": self._total, "removed_keys": []}
+            removed_keys = [str(row[1]) for row in rows if row[1] is not None]
+            existing_marks = ",".join("?" * len(existing))
+            self._db.execute("BEGIN")
+            try:
+                affected = self._owned_surface_keys(existing)
+                self._db.execute(
+                    f"DELETE FROM surface_owners WHERE candidate_id IN ({existing_marks})",
+                    existing)
+                self._db.execute(
+                    f"DELETE FROM candidate_jobs WHERE candidate_id IN ({existing_marks})",
+                    existing)
+                self._db.execute(
+                    f"DELETE FROM candidates WHERE id IN ({existing_marks})", existing)
+                self._reconcile_surfaces(affected)
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            else:
+                self._db.execute("COMMIT")
+            for rowid in existing:
+                candidate = self._cache.pop(rowid, None)
+                self._stored.pop(rowid, None)
+                if candidate is not None and self._rowids.get(id(candidate)) == rowid:
+                    self._rowids.pop(id(candidate), None)
+            self._refresh_counts()
+            self._version += 1
+            return {"removed": len(existing), "kept": self._total,
+                    "removed_keys": removed_keys}
 
     def persist(self, candidate: dict) -> bool:
         """Write back operator mutations (verification, triage, evidence)."""
@@ -1091,15 +1315,39 @@ class CandidateSelection(Sequence):
 class CandidateIndex(dict):
     """Bounded dedup index; a miss falls back to the persistent log."""
 
+    _missing = object()
+
     def __init__(self, store: CandidateStore, limit: int = DEFAULT_INDEX_LIMIT):
         super().__init__()
         self.store = store
         self.limit = max(1, int(limit))
+        self._by_encoded: dict[str, tuple] = {}
 
     def __setitem__(self, key, value) -> None:
         if key not in self and len(self) >= self.limit:
             self.pop(next(iter(self)))
         super().__setitem__(key, value)
+        encoded = _dedup_key(key)
+        if encoded is not None:
+            self._by_encoded[encoded] = key
+
+    def pop(self, key, default=_missing):
+        if key in self:
+            value = super().pop(key)
+            encoded = _dedup_key(key)
+            if encoded is not None and self._by_encoded.get(encoded) == key:
+                self._by_encoded.pop(encoded, None)
+            return value
+        if default is self._missing:
+            raise KeyError(key)
+        return default
+
+    def __delitem__(self, key) -> None:
+        self.pop(key)
+
+    def clear(self) -> None:
+        super().clear()
+        self._by_encoded.clear()
 
     def get(self, key, default=None):
         value = super().get(key)
@@ -1110,6 +1358,16 @@ class CandidateIndex(dict):
             return default
         self[key] = value
         return value
+
+    def discard_encoded(self, encoded_keys) -> list:
+        """Remove entries whose durable dedup key was deleted."""
+        removed = []
+        for encoded in {key for key in encoded_keys if key}:
+            key = self._by_encoded.get(encoded)
+            if key is not None and key in self:
+                self.pop(key)
+                removed.append(key)
+        return removed
 
 
 class BoundedSet(set):

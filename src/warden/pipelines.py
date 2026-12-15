@@ -1282,4 +1282,15 @@ async def execute(controller, run, spec, *, resume=None):
             controller.jobs[job_id] for job_id in run["job_ids"]
             if job_id in controller.jobs)
         controller._checkpoint_finish_run(run)
+        # The automatic OSINT sweep follows a recon run; once the last active
+        # run ends it must not keep fetching hosts in the background.
+        osint = getattr(controller, "osint", None)
+        if osint is not None and osint.auto:
+            other_active = any(other is not run and other.get("state") in {"running", "queued"}
+                               for other in controller.runs.values())
+            if not other_active:
+                try:
+                    await osint.stop(keep_auto=True)
+                except Exception:  # noqa: BLE001 - shutdown must finish the run
+                    pass
         controller.event("run_finished", run=run["id"], state=run["state"])
