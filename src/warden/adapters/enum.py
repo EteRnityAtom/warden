@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 from pathlib import Path
@@ -51,6 +52,52 @@ def dirsearch_line(line: str):
     return ParsedLine(match.group(0)) if match else None
 
 
+def dirsearch_ignored(line: str) -> bool:
+    """Banner and run metadata lines are expected non-results."""
+    text = line.strip()
+    if not text:
+        return True
+    if text.startswith(("_|.", "(_|||")):
+        return True
+    if re.match(r"^\[\d{2}:\d{2}:\d{2}\]\s+Starting:", text):
+        return True
+    if text == "Task Completed" or re.match(r"^\[[#\s.]*\]\s*\d+%", text):
+        return True
+    if text.startswith("Cannot connect to:"):
+        return True
+    return text.startswith(("Extensions:", "Wordlist size:", "Output File:",
+                            "Target:", "Threads:", "HTTP method:"))
+
+
+def arjun_ignored(line: str) -> bool:
+    """Arjun banners, chunk progress and skipped targets are not parse gaps."""
+    text = line.strip()
+    if not text:
+        return True
+    if re.match(r"^\[!\]\s*Processing chunks:", text):
+        return True
+    # The parser runs before this fallback, so a real finding line (for example
+    # "[+] Parameters found: q") is already kept; remaining bracketed lines
+    # are arjun's status, parameter-extraction and skip messages.
+    if text.startswith(("[*]", "[+]", "[!]", "[-]")):
+        return True
+    if "(//) v" in text and re.search(r"\(//\)\s*v\d", text):
+        return True
+    return bool(re.fullmatch(r"[_/|'().\s-]+", text))
+
+
+_LINKFINDER_NOISE = re.compile(
+    r'^(?:Traceback \(most recent call last\):|Usage:\s+python\s+|'
+    r'File "[^"]+", line \d+)'
+)
+
+
+def linkfinder_ignored(line: str) -> bool:
+    text = line.strip()
+    return bool(_LINKFINDER_NOISE.match(text)
+                or re.match(r"^Error:\s*invalid input defined or SSL error:", text))
+
+
 def gobuster_line(line: str, target: str):
     from .base import ParsedLine
 
@@ -63,22 +110,77 @@ def gobuster_line(line: str, target: str):
 def secretfinder_line(line: str, target: str):
     from .base import ParsedLine
 
-    name, separator, secret = line.partition("\t->\t")
-    if not separator or not name.strip() or not secret.strip():
+    text = line.strip()
+    if not text:
         return None
-    digest = hashlib.sha256(secret.strip().encode("utf-8")).hexdigest()
-    return ParsedLine(target, {"finding_type": "secret", "name": name.strip(),
+    # SecretFinder's CLI output is ``name\t->\tsecret``. Older builds also
+    # separate with plain ``->`` and prefix the name with ``[+]``.
+    match = re.match(r"^(?:\[\+\]\s*)?(.+?)\s*(?:\t->\t|\t->|\s+->\s+)\s*(\S.*?)\s*$", text)
+    if not match:
+        return None
+    name, secret = match.group(1).strip(), match.group(2).strip()
+    if not name or not secret or name.lower().startswith("[ + ]"):
+        return None
+    digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    return ParsedLine(target, {"finding_type": "secret", "name": name,
                                "sha256": digest}, "FINDING")
+
+
+def secretfinder_ignored(line: str) -> bool:
+    """SecretFinder's ``[ + ] URL: ...`` status line is not a parse gap."""
+    text = line.strip()
+    return bool(re.match(r"^\[\s*\+\s*\]\s*URL:", text, re.IGNORECASE))
+
+
+_URL_IN_LINE = re.compile(r"(?:https?://|//)[^\s\"'<>\\]+")
+_PATH_IN_LINE = re.compile(r"(?<![\w.])(/[A-Za-z0-9._~%!$&'()*+,;=:@/-]+)")
 
 
 def linkfinder_line(line: str, target: str):
     from .base import ParsedLine
 
-    value = line.strip()
-    if not value or any(char.isspace() for char in value) or value.startswith(("#", "//")):
+    text = line.strip()
+    if not text or text.startswith("#") or _LINKFINDER_NOISE.match(text):
         return None
-    if value.startswith(("http://", "https://", "/")) or "/" in value:
+    if text.startswith("//"):
+        return ParsedLine(urljoin(target, text.split()[0].rstrip(".,;:)]}")))
+    match = _URL_IN_LINE.search(text)
+    if match:
+        return ParsedLine(urljoin(target, match.group(0).rstrip(".,;:)]}")))
+    if any(char.isspace() for char in text):
+        # LinkFinder prints prefixes such as "[+] /api/v1/users" or
+        # "Endpoint: /api/v1/users"; keep the path token, not the whole line.
+        match = _PATH_IN_LINE.search(text)
+        if not match:
+            return None
+        value = match.group(1)
+    else:
+        value = text
+    if value.startswith("/") or "/" in value:
+        return ParsedLine(urljoin(target, value.rstrip(".,;:)]}")))
+    # Inline scripts also reference relative files such as "gtm.js",
+    # "lazy.action" or cache-busted chunks like "app.js?dpl=abc". Resolve
+    # those against the page, like a browser does.
+    if re.fullmatch(r"[A-Za-z0-9._~-]+\.[A-Za-z0-9._~-]+(?:\?[^\s]*)?", value):
         return ParsedLine(urljoin(target, value))
+    return None
+
+
+def subjs_line(line: str, target: str):
+    """Accept full script URLs and relative paths from subjs or its batches."""
+    from .base import ParsedLine
+
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    if text.startswith("//"):
+        return ParsedLine(urljoin(target, text.split()[0].rstrip(".,;:)]}")))
+    match = _URL_IN_LINE.search(text)
+    if match:
+        return ParsedLine(match.group(0))
+    if text.startswith("/") or "/" in text:
+        token = text.split()[0].strip(".,;:)]}")
+        return ParsedLine(urljoin(target, token))
     return None
 
 
@@ -164,9 +266,40 @@ def arjun_command(target: str, options: dict, cap: int) -> list[str]:
     return command
 
 
+def _arjun_json(line: str, target: str):
+    """Read the compact record our arjun wrapper writes after -oJ."""
+    try:
+        record = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    url = target
+    params = None
+    if isinstance(record.get("params"), list):
+        url = record.get("url") or record.get("endpoint") or target
+        params = record["params"]
+    elif len(record) == 1:
+        candidate_url, item = next(iter(record.items()))
+        if isinstance(item, dict) and isinstance(item.get("params"), list):
+            url, params = candidate_url, item["params"]
+    if not isinstance(url, str) or not isinstance(params, list):
+        return None
+    names = [name for name in params if isinstance(name, str)
+             and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", name)]
+    return (url, names) if names else None
+
+
 def arjun_line(line: str, target: str):
     from .base import ParsedLine
 
+    structured = _arjun_json(line, target)
+    if structured is not None:
+        target, names = structured
+        parts = urlsplit(target)
+        query = parse_qsl(parts.query, keep_blank_values=True)
+        query.extend((name, "") for name in names if name not in {key for key, _value in query})
+        return ParsedLine(urlunsplit(parts._replace(query=urlencode(query))), {"parameters": names})
     match = re.search(r"\bParameters found:\s*(.+?)\s*$", line, re.IGNORECASE)
     if match is not None:
         names = [name.strip() for name in match[1].split(",")]
@@ -190,10 +323,12 @@ def arjun_line(line: str, target: str):
 def arjun_records(line: str, target: str):
     from .base import ParsedLine
 
+    structured = _arjun_json(line, target)
+    url = structured[0] if structured is not None else target
     parsed = arjun_line(line, target)
     if parsed is None:
         return []
-    parts = urlsplit(target)
+    parts = urlsplit(url)
     original = parse_qsl(parts.query, keep_blank_values=True)
     return [ParsedLine(urlunsplit(parts._replace(query=urlencode([*original, (name, "")]))),
                        {"parameters": [name]}) for name in parsed.record["parameters"]]
@@ -215,6 +350,7 @@ SPECS = (
                               "-w", wordlist(o, "dirsearch"), "--full-url", "--no-color",
                               "-t", str(threads(o)), "--max-rate", str(rate(o, r))],
              dirsearch_line,
+             ignored_line=dirsearch_ignored,
              options=frozenset({"wordlist", "threads", "rate"}),
              proxy_flag="--proxy",
              http=True,
@@ -241,6 +377,7 @@ SPECS = (
              url_line,
              parse_target=arjun_line,
              parse_many_target=arjun_records,
+             ignored_line=arjun_ignored,
              progress_re=re.compile(r"Processing chunks:\s*(\d+)\s*/\s*(\d+)"),
              options=frozenset({"threads", "rate", "wordlist"}),
              proxy_env=True,
@@ -260,6 +397,7 @@ SPECS = (
              lambda t, o, r: ["linkfinder", "-i", http_url(t, "linkfinder"), "-o", "cli"],
              url_line,
              parse_target=linkfinder_line,
+             ignored_line=linkfinder_ignored,
              options=frozenset(),
              proxy_env=True,
              http=True,
@@ -268,12 +406,14 @@ SPECS = (
              lambda t, o, r: ["SecretFinder", "-i", http_url(t, "secretfinder"), "-o", "cli"],
              plain_line,
              parse_target=secretfinder_line,
+             ignored_line=secretfinder_ignored,
              options=frozenset(),
              proxy_env=True,
              http=True,
              notes="cli output; secrets are candidates for manual review only"),
     ToolSpec("subjs", "subjs",
              lambda t, o, r: ["subjs"], url_line,
+             parse_target=subjs_line,
              options=frozenset(), stdin=True, http=True,
              notes="Warden fetches the scoped page through the shared meter, then "
                    "SubJS extracts script URLs from a private local document"),

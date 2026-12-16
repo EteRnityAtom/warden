@@ -33,7 +33,7 @@ class OptionMeta:
 
 # One contract for every tool: core, declarative adapters, CLI, TUI and IPC all
 # accept these names, so a shared runtime setting never depends on the tool kind.
-COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'meter_http', 'exact_args'})
+COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'prefix_flags', 'meter_http', 'exact_args'})
 
 
 def probe_preset_conflict(options: dict) -> str | None:
@@ -66,6 +66,7 @@ OPTION_META = {
     'trusted_resolvers': OptionMeta('path', 'Trusted resolver list'),
     'trusted_only': OptionMeta('bool', 'Use explicitly trusted resolvers only'),
     'ports': OptionMeta('str', 'TCP ports (80,443,8000-8010)'),
+    'top_ports': OptionMeta('int', 'Top TCP ports instead of explicit ports (100 or 1000)', minimum=1, maximum=1000),
     'fingerprints': OptionMeta('path', 'Local Subzy fingerprint JSON'),
     'scheme': OptionMeta('choice', 'Protocol', choices=('http', 'https')),
     'templates': OptionMeta('path', 'Reviewed local Nuclei templates', directory=True),

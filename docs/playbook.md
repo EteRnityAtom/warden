@@ -356,7 +356,8 @@ execution.
 
 ### Native flags
 
-Use the tool's own spellings after `--`, or in the form's **Native flags** field:
+Use the tool's own spellings after `--`, or in the form's **Prefix flags**
+field (native arguments remain accepted as `native_args` in pipelines):
 
 ```bash
 bash warden.sh run nmap 127.0.0.1 -- -Pn -sV -p22,443 -T3
@@ -404,9 +405,16 @@ and `-D` keep their native comment/extension semantics.
 ### Per-tool defaults
 
 `<data-root>/tool_defaults/<tool>.json` holds saved defaults, shared by the TUI
-**Save as default**, the web Launch panel and pipeline stages. Defaults only
-pre-fill: preview and submit revalidate everything. A saved `rate` above the
-daemon's cap is dropped for that launch rather than failing the run.
+**Save as default**, the web Launch panel and pipeline stages. Each tool loads
+researched editable **Prefix flags** in the web form; edit them for one run, or
+click **Save as default** to keep a custom value until it is changed or cleared.
+Fixed Warden-managed switches appear separately as read-only flags, so they do
+not look editable while being ignored. **Clear default** restores the built-in
+prefix flags. Directory brute-force tools (`ffuf`, `feroxbuster`, `dirsearch`,
+`gobuster`, `wfuzz`) require a wordlist path; the web form prompts for it and
+saves the path for that tool until it is changed. Defaults only pre-fill: preview and submit revalidate
+everything. A saved `rate` above the daemon's cap is dropped for that launch
+rather than failing the run.
 
 ### Known limitations
 
@@ -668,8 +676,12 @@ URL:
 2. **Tools & readiness** → **Run a tool**.
 3. Set **Tool** and **Target**, then **Timeout (s)**, **Monitor interval (s)**
    and **Expected kind**, plus the per-tool form when the tool has one;
-   **Native flags** and **Advanced options JSON** are the escape hatches for
-   anything the form does not model.
+   **Prefix flags** and **Advanced options JSON** are the escape hatches for
+   anything the form does not model. Edit the editable prefix flags before
+   **Prepare** or **Run**, or click **Save as default** to persist them. Fixed
+   Warden-managed flags appear below the field and cannot be edited. Directory
+   brute-force tools focus the required wordlist path field and save it when
+   changed.
 4. **Prepare (no launch)** builds and validates argv — readiness is
    `result.valid`, not the HTTP status; the receipt also carries the argv, plan
    hash and readiness reasons.
@@ -699,7 +711,6 @@ version: 1
 name: loopback-crawl-triage
 target: http://127.0.0.1:8099/
 max_targets: 30
-max_jobs: 24
 nodes:
   - id: crawl
     tool: katana
@@ -875,9 +886,10 @@ nodes:
     options: {wordlist: '@quick-hits', threads: 40}
 ```
 
-Two escape hatches per stage: `native_args` (translated to adapter controls;
-unknown or Warden-owned switches rejected; a flag replaces the saved default) and
-`exact_args` (complete argv; scope still enforced but Warden cannot parse output).
+Two escape hatches per stage: `native_args` or its `prefix_flags` alias (translated
+to adapter controls; unknown or Warden-owned switches rejected; a flag replaces
+the saved default) and `exact_args` (complete argv; scope still enforced but
+Warden cannot parse output).
 
 ### Schedules and checkpoints
 
@@ -1024,20 +1036,14 @@ positive output cap stops the producer and marks the job `output_capped`.
 | --- | --- | --- |
 | Candidate log (`--max-candidates`) | 50,000 rows | `0` keeps everything |
 | Per-job output lines (`--max-output-lines`) | follows candidate cap; 200,000 | `0` = job timeout only |
-| Pipeline `max_jobs` | 1,000 submitted jobs | `0` in the spec |
 | Stage `max_targets` | unset = every upstream row | positive per-node cap |
-
-The archetypes cap only the stages that multiply work: the permutation stage
-expands at most 10 seeds at 100 generated names each, and the DNS stage runs at
-most 1000 names. Every other stage ships uncapped. A stored preset that leaves
-`alterx`/`dnsgen`/`gotator` or `dnsx`/`puredns`/`shuffledns` uncapped gets
-those budgets on the run (`repairs` in the preview and run view) unless it sets
-its own pipeline-wide `max_targets`; a stage that already has a cap is never
-changed. alterx also gets its own `-limit`, because a seed cap alone does not
-bound what each seed expands into.
 | HTTP evidence store | 256 records / 16 MB, 16 KiB body excerpts | — |
 | Evidence pins | `min(64, max_records/4)` | least-recently-selected released |
 | Custom tool reports | 8 MB each, 128 reports, 32 MB | export before eviction |
+
+There is no run-wide job budget: every stage input launches unless the preset
+or builder sets that stage's own `max_targets`. The archetypes ship without
+per-stage caps; `alterx` keeps its own generated-name `-limit` option.
 
 SQLmap, Ghauri and Commix get private tmpfs home/data/cache/working directories so
 their default session files are cleaned instead of escaping the save flow.

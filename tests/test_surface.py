@@ -52,6 +52,34 @@ def test_surface_groups_candidates_by_host_without_promoting_them():
                 if row['kind'] == 'finding_candidate')['verified'] is False
 
 
+def test_surface_lists_open_ports_from_naabu_only():
+    controller = Controller(Scope(['lab.invalid']), True)
+    controller.candidates = [
+        {'job': 'j', 'tool': 'naabu', 'kind': 'service', 'value': 'lab.invalid:443',
+         'evidence': {'record': {'host': 'lab.invalid', 'ip': '192.0.2.1',
+                                  'port': 443, 'protocol': 'tcp',
+                                  'service': {'product': 'nginx', 'version': '1.25'}}},
+         'observations': [{'time': 100.0}]},
+        {'job': 'j2', 'tool': 'naabu', 'kind': 'service', 'value': 'lab.invalid:443',
+         'observations': [{'time': 300.0}]},
+        {'job': 'j', 'tool': 'naabu', 'kind': 'service', 'value': 'lab.invalid:80',
+         'evidence': {'record': {'port': 80, 'state': 'open'}}},
+        {'job': 'j', 'tool': 'nmap', 'kind': 'service', 'value': 'lab.invalid:22'},
+        {'job': 'j', 'tool': 'naabu', 'kind': 'asset', 'value': 'api.lab.invalid'},
+    ]
+    result = controller.surface_view()
+    assert result['open_ports_total'] == 2 and result['open_ports_truncated'] is False
+    rows = result['open_ports']
+    assert [(row['host'], row['port']) for row in rows] == [
+        ('lab.invalid', 80), ('lab.invalid', 443)]
+    port_443 = rows[1]
+    assert port_443['protocol'] == 'tcp' and port_443['state'] == 'open'
+    assert port_443['service'] == 'nginx' and port_443['version'] == '1.25'
+    assert port_443['ip'] == '192.0.2.1'
+    assert port_443['first_seen'] == 100.0 and port_443['last_seen'] == 300.0
+    assert rows[0]['service'] == '' and rows[0]['version'] == ''
+
+
 def test_surface_carries_response_size_for_endpoint_deduplication():
     controller = Controller(Scope(['lab.invalid']), True)
     controller.candidates = [

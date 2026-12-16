@@ -27,6 +27,8 @@ MAX_QUEUE = 20_000
 MAX_RECORDS = 20_000
 DEFAULT_MAX_PAGES = 5_000
 DEFAULT_PER_HOST = 400
+DEFAULT_MAX_HOSTS = 2_000
+DEFAULT_MAX_SECONDS = 1_800
 KINDS = ("email", "phone", "address", "social", "document", "bucket")
 USER_AGENT = "Warden-OSINT/1.0 (authorized recon)"
 WARNING = ("Only crawl targets you are authorized to test. Extracted details are "
@@ -230,7 +232,8 @@ class OsintCrawler:
 
     def __init__(self, scope, *, event=None, fetch=None, admit=None, workers: int = 2,
                  max_pages: int = DEFAULT_MAX_PAGES, per_host_pages: int = DEFAULT_PER_HOST,
-                 request_timeout: float = 10.0):
+                 request_timeout: float = 10.0, max_hosts: int = DEFAULT_MAX_HOSTS,
+                 max_seconds: int = DEFAULT_MAX_SECONDS):
         self.scope = scope
         self.event = event or (lambda kind, **data: None)
         self.fetch = fetch
@@ -239,6 +242,9 @@ class OsintCrawler:
         self.max_pages = max(1, min(50_000, int(max_pages)))
         self.per_host_pages = max(1, min(5_000, int(per_host_pages)))
         self.request_timeout = max(2.0, min(60.0, float(request_timeout)))
+        self.max_hosts = max(1, min(20_000, int(max_hosts)))
+        self.max_seconds = max(0, min(86_400, int(max_seconds)))
+        self.hosts_seen: set[str] = set()
         self.auto = True
         self.state = "idle"
         self.queue: deque[str] = deque()
@@ -284,9 +290,15 @@ class OsintCrawler:
             return False
         if value in self.queued or value in self.seen:
             return False
+        host = (urlsplit(value).hostname or "").lower()
+        if host and host not in self.hosts_seen and len(self.hosts_seen) >= self.max_hosts:
+            self.dropped += 1
+            return False
         if len(self.queue) >= MAX_QUEUE:
             self.dropped += 1
             return False
+        if host:
+            self.hosts_seen.add(host)
         self.queue.append(value)
         self.queued.add(value)
         self.stats["queued_total"] += 1
@@ -392,6 +404,7 @@ class OsintCrawler:
             pages = item.get("pages")
             if type(pages) is int and pages > 0:
                 self.host_pages[host] = max(self.host_pages.get(host, 0), pages)
+            self.hosts_seen.add(host)
             code = item.get("status")
             if type(code) is int and 100 <= code <= 599:
                 previous = self.host_status.get(host)
@@ -406,6 +419,7 @@ class OsintCrawler:
         self.seen.clear()
         self.host_pages.clear()
         self.host_status.clear()
+        self.hosts_seen.clear()
         self.dropped = 0
         self.stats.update(pages=0, errors=0, bytes=0, queued_total=0,
                           last_url="", last_error="", last_page_at=None,
@@ -427,6 +441,13 @@ class OsintCrawler:
         try:
             while True:
                 if self.state == "stopped":
+                    return
+                started = self.stats.get("started_at")
+                if self.max_seconds and started and time.time() - started >= self.max_seconds:
+                    self.state = "stopped"
+                    self.auto = False
+                    self.event("osint_limit", reason="time limit reached",
+                               max_seconds=self.max_seconds)
                     return
                 if not self.queue:
                     try:
@@ -480,7 +501,7 @@ class OsintCrawler:
     # -- crawling -------------------------------------------------------
     async def _crawl(self, url: str) -> None:
         try:
-            status, content_type, body = await self._fetch(url)
+            status, _content_type, body = await self._fetch(url)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - dead pages are normal
@@ -653,6 +674,7 @@ class OsintCrawler:
             "last_page_at": self.stats["last_page_at"],
             "started_at": self.stats["started_at"],
             "limits": {"max_pages": self.max_pages, "per_host_pages": self.per_host_pages,
+                       "max_hosts": self.max_hosts, "max_seconds": self.max_seconds,
                        "workers": self.workers, "max_records": MAX_RECORDS},
             "warning": WARNING,
         }

@@ -5,7 +5,7 @@ import asyncio
 from warden.capacity import (DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_OUTPUT_LINES,
                              workspace_limits)
 from warden.core import Controller, Scope
-from warden.pipelines import DEFAULT_MAX_JOBS, validate
+from warden.pipelines import validate
 
 
 def _close(controller):
@@ -44,18 +44,17 @@ def test_workspace_limits_carry_the_candidate_default_and_allow_zero():
     assert workspace_limits({"max_candidates": 0})["max_candidates"] == 0
 
 
-def test_pipeline_defaults_carry_a_job_budget_and_allow_explicit_zero():
+def test_pipeline_validation_has_no_job_budget():
     controller = Controller(Scope(["lab.test"]), True, native_mode=True)
     try:
         spec = validate(controller, {"version": 1, "target": "lab.test",
                                      "nodes": [{"id": "probe", "tool": "httpx"}]},
                         check_tools=False)
-        assert DEFAULT_MAX_JOBS == 1000
-        assert spec["max_jobs"] == DEFAULT_MAX_JOBS
-        explicit = validate(controller, {"version": 1, "target": "lab.test",
-                                         "max_jobs": 0,
-                                         "nodes": [{"id": "probe", "tool": "httpx"}]},
-                            check_tools=False)
-        assert explicit["max_jobs"] == 0
+        assert "max_jobs" not in spec
+        legacy = validate(controller, {"version": 1, "target": "lab.test",
+                                       "max_jobs": 25,
+                                       "nodes": [{"id": "probe", "tool": "httpx"}]},
+                          check_tools=False)
+        assert "max_jobs" not in legacy
     finally:
         _close(controller)

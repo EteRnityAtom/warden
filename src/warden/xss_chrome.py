@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import sys
@@ -48,7 +49,11 @@ def browser_status() -> str:
     Readiness calls this from inside the daemon's event loop, and Playwright's
     sync API refuses to start there, so the probe runs in its own thread.
     """
-    if find_spec("playwright.sync_api") is None:
+    try:
+        available = find_spec("playwright.sync_api") is not None
+    except (ImportError, ValueError):
+        available = False
+    if not available:
         return ("playwright is not installed; pip install playwright and run "
                 "playwright install chromium")
     answer: list[str] = []
@@ -189,21 +194,41 @@ def with_param(url: str, name: str, value: str, double: bool) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
-def canary_fetch(url: str, args, timeout: float) -> str:
+def _fetch_same_origin(url: str, args, timeout: float, *, fields: dict[str, str] | None = None) -> str:
+    """Fetch a URL, following only same-origin redirects."""
     import httpx
 
-    with httpx.Client(follow_redirects=True, timeout=timeout,
+    origin = _url_origin(url)
+    if origin is None:
+        raise ValueError("target URL is not an HTTP(S) URL")
+    with httpx.Client(follow_redirects=False, timeout=timeout,
                       proxy=args.proxy or None, verify=not args.insecure) as client:
-        return client.get(url).text[:2_000_000]
+        current = url
+        pending = fields
+        for _ in range(5):
+            if _url_origin(current) != origin:
+                raise ValueError("redirect left the target origin")
+            response = (client.post(current, data=pending) if pending is not None
+                        else client.get(current))
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                return response.text[:2_000_000]
+            location = response.headers.get("location", "")
+            if not location:
+                return response.text[:2_000_000]
+            current = urljoin(current, location)
+            if response.status_code == 303 or (
+                    pending is not None and response.status_code in {301, 302}):
+                pending = None
+        raise ValueError("too many redirects")
+
+
+def canary_fetch(url: str, args, timeout: float) -> str:
+    return _fetch_same_origin(url, args, timeout)
 
 
 def form_fetch(action: str, fields: dict[str, str], args, timeout: float) -> str:
     """POST one form field set and return the served HTML."""
-    import httpx
-
-    with httpx.Client(follow_redirects=True, timeout=timeout,
-                      proxy=args.proxy or None, verify=not args.insecure) as client:
-        return client.post(action, data=fields).text[:2_000_000]
+    return _fetch_same_origin(action, args, timeout, fields=fields)
 
 
 def _form_attribute(attributes: str, name: str) -> str:
@@ -216,6 +241,7 @@ def _form_attribute(attributes: str, name: str) -> str:
 
 def discover_forms(body: str, page_url: str) -> list[dict]:
     """POST forms on the page: the action URL and the fields worth testing."""
+    page_origin = _url_origin(page_url)
     forms: list[dict] = []
     for match in re.finditer(r"<form\b([^>]*)>(.*?)</form\s*>", body,
                              re.IGNORECASE | re.DOTALL):
@@ -232,15 +258,62 @@ def discover_forms(body: str, page_url: str) -> list[dict]:
             if name:
                 names.append(name)
         if names:
-            action = _form_attribute(attributes, "action") or page_url
-            forms.append({"action": urljoin(page_url, action), "names": list(dict.fromkeys(names))})
+            action = urljoin(page_url, _form_attribute(attributes, "action") or page_url)
+            if _url_origin(action) != page_origin:
+                continue
+            forms.append({"action": action, "names": list(dict.fromkeys(names))})
     return forms
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return None
+    return (parts.scheme, parts.hostname.lower(),
+            port or (443 if parts.scheme == "https" else 80))
+
+
+def install_route_guard(page, url: str) -> None:
+    """Abort every request that is not inline or same-origin with ``url``."""
+    allowed = _url_origin(url)
+    if allowed is None:
+        return
+
+    def handle(route):
+        request_url = route.request.url
+        scheme = request_url.split(":", 1)[0].lower()
+        if scheme in {"data", "blob", "about"} or _url_origin(request_url) == allowed:
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/*", handle)
+
+
+def browser_arguments(proxy: str | None, *, root: bool | None = None) -> list[str]:
+    """Chromium flags; the sandbox is disabled only when root requires it."""
+    if root is None:
+        root = hasattr(os, "geteuid") and os.geteuid() == 0
+    arguments = ["--disable-dev-shm-usage"]
+    if root:
+        arguments.append("--no-sandbox")
+    if proxy:
+        # The request meter terminates HTTPS with its own ephemeral CA, which the
+        # browser cannot trust in advance. Without this, every HTTPS page behind
+        # the meter is an ERR_CERT_AUTHORITY_INVALID page and no payload runs.
+        arguments.append("--ignore-certificate-errors")
+    return arguments
 
 
 def probe(page, url: str, canary: str, timeout_ms: int, *, action: str | None = None,
           fields: dict[str, str] | None = None) -> dict:
     """Open one payload URL, or submit one POST form, and report our dialog."""
     dialogs: list[str] = []
+    install_route_guard(page, action if action is not None else url)
 
     def on_dialog(dialog):
         dialogs.append(dialog.message or "")
@@ -250,6 +323,14 @@ def probe(page, url: str, canary: str, timeout_ms: int, *, action: str | None = 
             pass
 
     page.on("dialog", on_dialog)
+
+    def close_popup(popup):
+        try:
+            popup.close()
+        except Exception:  # noqa: BLE001 - the popup may already be closed
+            pass
+
+    page.on("popup", close_popup)
     try:
         if action is not None:
             # Chromium cannot navigate with a POST, so build a real form and
@@ -307,13 +388,17 @@ def confirm(browser, name: str, canary: str, args, library: dict, *, tested: int
                 payload = variant.replace("{{T}}", canary)
                 target = action if action else with_param(url, name, payload, double)
                 tested += 1
-                page = browser.new_page()
+                browser_context = browser.new_context()
                 try:
+                    page = browser_context.new_page()
+                    # The page guard covers this page; the context guard also
+                    # bounds popups the payload might open.
+                    install_route_guard(browser_context, target)
                     result = probe(page, target, canary, int(args.timeout * 1000),
                                    action=action or None,
                                    fields={name: payload} if action else None)
                 finally:
-                    page.close()
+                    browser_context.close()
                 if result["proof"]:
                     record = {
                         "type": "FINDING",
@@ -426,19 +511,14 @@ def main(argv: list[str] | None = None) -> int:
               "'pip install playwright && playwright install chromium'", file=sys.stderr)
         return 127
     library = load_payloads(args.payload_file)
-    browser_args = ["--no-sandbox", "--disable-dev-shm-usage"]
-    if args.proxy:
-        # The request meter terminates HTTPS with its own ephemeral CA, which the
-        # browser cannot trust in advance. Without this, every HTTPS page behind
-        # the meter is an ERR_CERT_AUTHORITY_INVALID page and no payload runs.
-        browser_args.append("--ignore-certificate-errors")
+    launch_args = browser_arguments(args.proxy)
     started = time.time()
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(
                 headless=not args.headful,
                 proxy={"server": args.proxy} if args.proxy else None,
-                args=browser_args)
+                args=launch_args)
             try:
                 scan(browser, args.url, args, library)
             finally:

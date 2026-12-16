@@ -58,7 +58,12 @@ async def run_service(*args, **kwargs):
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     previous = signal.getsignal(signal.SIGTERM)
-    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+
+    def cancel_once():
+        if not task.done() and not task.cancelling():
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, cancel_once)
     try:
         await serve(*args, **kwargs)
     except asyncio.CancelledError:
@@ -181,7 +186,10 @@ def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
                 if exc.errno not in (errno.EADDRINUSE, errno.EEXIST):
                     raise
             else:
-                info = os.fstat(bound.fileno())
+                # The path's own filesystem inode is what shutdown compares
+                # with os.lstat(path). fstat on an AF_UNIX fd reports the
+                # sockfs inode, which never matches the path on Linux.
+                info = os.lstat(path)
                 return bound, (info.st_dev, info.st_ino)
             try:
                 existing = os.lstat(path)
@@ -480,9 +488,15 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 adapter = get(name)
                 if adapter is None:
                     raise Rejected('unknown tool')
+                from .prefix_flags import (DIRECTORY_BRUTEFORCE_TOOLS, default_prefix_flags,
+                                           pinned_prefix_flags)
+
                 result = {'tool': name, 'options': {key: asdict(meta) for key, meta in
                     tool_schema(name, None if controller.native_mode else controller.rate_cap).items()},
-                    'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {}}
+                    'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {},
+                    'default_prefix_flags': default_prefix_flags(name),
+                    'pinned_prefix_flags': pinned_prefix_flags(name),
+                    'directory_bruteforce': name in DIRECTORY_BRUTEFORCE_TOOLS}
             elif cmd == 'tool-output':
                 result = controller.tool_reports.get(request['job'], request.get('offset', 0), request.get('limit', 240000))
             elif cmd == "prepare-run":
@@ -927,13 +941,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                     controller.resume_plan,
                     request["run"], fresh_budget=request.get("fresh_budget", False),
                     retry_failed=request.get("retry_failed", False),
-                    timeout=request.get("timeout"),
-                    max_jobs=request.get("max_jobs"))
+                    timeout=request.get("timeout"))
             elif cmd == "resume-run":
                 result = await controller.resume_run(
                     request["run"], fresh_budget=request.get("fresh_budget", False),
-                    timeout=request.get("timeout"),
-                    max_jobs=request.get("max_jobs"))
+                    timeout=request.get("timeout"))
             elif cmd == "checkpoint-runs":
                 result = controller.checkpoint_runs(limit=request.get("limit", 100))
             elif cmd == "checkpoint-run-delete":

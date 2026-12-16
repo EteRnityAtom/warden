@@ -99,14 +99,6 @@ def subzy_line(line: str) -> ParsedLine | None:
     return ParsedLine(match[1], {"line": text[:2000]}, "FINDING") if match else None
 
 
-def bare_host_token(text: str) -> str:
-    # extract the last hostname-looking token from a status line
-    for token in reversed(re.findall(r"[A-Za-z0-9._:-]+", text)):
-        if "." in token and not token.startswith("["):
-            return token.rstrip(".:").lower()
-    return ""
-
-
 def subzy_target(line: str, target: str) -> ParsedLine | None:
     from warden.core import Rejected, host_of
 

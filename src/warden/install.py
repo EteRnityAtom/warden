@@ -99,6 +99,9 @@ RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186f
 # No trustworthy unattended source: installing these needs a manual decision
 # (a repo clone, a licence, a credential). Reported with the step to take,
 # never silently guessed.
+# Tools that are reported and usable when present but do not make a workspace
+# degraded when absent. httpx-waf has no maintained upstream source.
+OPTIONAL_TOOLS = frozenset({"httpx-waf"})
 MANUAL_SOURCES: dict[str, str] = {
     # There is no `smuggler` package on PyPI, so pipx cannot supply it: upstream
     # ships a single script and the payload directories next to it.
@@ -1024,7 +1027,7 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
     """
     report: dict = {"tools": {}, "installed": [], "missing": [], "unavailable": [],
                     "failed": [], "degraded": False, "install_enabled": False,
-                    "notes": []}
+                    "optional_missing": [], "notes": []}
     try:
         configure_path()
         try:
@@ -1106,13 +1109,14 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                                          "detail": plan.get("detail") or reason}
             report["degraded"] = bool(pending)
             for name, plan in pending.items():
-                if plan["method"] in {"manual", "unknown"}:
+                if plan["method"] in {"manual", "unknown"} and name not in OPTIONAL_TOOLS:
                     report["unavailable"].append(name)
             if _binary_path("massdns") is None:
                 for name in {"puredns", "shuffledns"} & report["tools"].keys():
                     report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
             report['missing'] = sorted(name for name, row in report['tools'].items() if row['state'] not in {'ready', 'installed'})
-            report['degraded'] = bool(report['missing'])
+            report['optional_missing'] = sorted(name for name in report['missing'] if name in OPTIONAL_TOOLS)
+            report['degraded'] = bool([name for name in report['missing'] if name not in OPTIONAL_TOOLS])
             return report
 
         if pending:
@@ -1170,11 +1174,16 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                     if _probe(name, plan["binary"])["state"] != "ready":
                         _prefer_working_apt_launcher(plan["binary"])
                 else:
-                    report["tools"][name] = {"state": "unavailable", "method": plan["method"],
+                    optional = name in OPTIONAL_TOOLS
+                    report["tools"][name] = {"state": "unavailable" if not optional else "optional",
+                                             "method": plan["method"],
                                              "binary": plan["binary"],
                                              "detail": plan.get("detail", "no installation source"),
                                              "by_design": name in BY_DESIGN}
-                    report["unavailable"].append(name)
+                    if not optional:
+                        report["unavailable"].append(name)
+                    else:
+                        report["notes"].append(f"{name} is optional: {plan.get('detail', 'not installed')}")
                     continue
                 found = _binary_path(plan["binary"])
                 after = _probe(name, plan["binary"]) if found else {"state": "missing"}
@@ -1230,23 +1239,31 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
     report["missing"] = sorted(name for name, row in report["tools"].items()
                                if row["state"] not in {"ready", "installed"})
+    report["optional_missing"] = sorted(name for name in report["missing"]
+                                        if name in OPTIONAL_TOOLS)
     report["incompatible"] = sorted(name for name, row in report["tools"].items()
                                     if row["state"] == "incompatible")
-    report["degraded"] = bool(report["missing"])
+    report["degraded"] = bool([name for name in report["missing"]
+                               if name not in OPTIONAL_TOOLS])
     return report
 
 
 def summary(report: dict) -> str:
     """One line an operator can act on."""
-    ready = sum(1 for row in report["tools"].values() if row["state"] in {"ready", "installed"})
+    ready = sum(1 for row in report["tools"].values()
+                if row.get("state") in {"ready", "installed"} or row.get("ready"))
     total = len(report["tools"])
     parts = [f"{ready}/{total} tools ready"]
-    if report["installed"]:
+    if report.get("installed"):
         parts.append(f"installed: {', '.join(report['installed'])}")
-    if report["failed"]:
+    if report.get("failed"):
         parts.append(f"failed: {', '.join(report['failed'])}")
-    if report["unavailable"]:
-        parts.append(f"no source: {', '.join(report['unavailable'])}")
-    if report["notes"]:
+    unavailable = [name for name in report.get("unavailable", [])
+                   if name not in OPTIONAL_TOOLS]
+    if unavailable:
+        parts.append(f"no source: {', '.join(unavailable)}")
+    if report.get("optional_missing"):
+        parts.append(f"optional missing: {', '.join(report['optional_missing'])}")
+    if report.get("notes"):
         parts.append(f"notes: {'; '.join(report['notes'])}")
     return " | ".join(parts)

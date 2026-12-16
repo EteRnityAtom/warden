@@ -219,6 +219,49 @@ def test_tool_default_api_uses_tool_field_and_validates(tmp_path, monkeypatch):
         dashboard.stop()
 
 
+def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    dashboard = isolated_dashboard(tmp_path)
+    first = tmp_path / 'first.txt'
+    second = tmp_path / 'second.txt'
+    first.write_text('admin\n')
+    second.write_text('login\n')
+    try:
+        code, reply = post(dashboard, {
+            'action': 'tool-default-save', 'tool': 'ffuf',
+            'options': {'wordlist': str(first), 'prefix_flags': '-mc 200 -t 2'}})
+        assert code == 200, reply
+        assert reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+        code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+        saved = json.loads(raw)
+        assert code == 200
+        assert saved['options']['prefix_flags'] == '-mc 200 -t 2'
+        assert saved['default_prefix_flags'] == ''
+        assert saved['pinned_prefix_flags'] == '-json -noninteractive'
+        assert saved['directory_bruteforce'] is True
+        code, reply = post(dashboard, {'action': 'tool-default-save', 'tool': 'ffuf',
+                                       'options': {'prefix_flags': '-json -mc 200'}})
+        assert code == 400 and 'Warden-pinned flags are fixed' in reply['error']
+        # Entering a replacement wordlist keeps the saved prefix flags.
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                       'wordlist': str(second)})
+        assert code == 200, reply
+        assert reply['result']['options']['wordlist'] == str(second.resolve())
+        assert reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'httpx',
+                                       'wordlist': str(second)})
+        assert code == 400 and 'directory brute-force' in reply['error']
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                       'wordlist': str(tmp_path / 'missing.txt')})
+        assert code == 400
+        code, reply = post(dashboard, {'action': 'tool-default-remove', 'tool': 'ffuf'})
+        assert code == 200
+        code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+        assert json.loads(raw)['options'] == {}
+    finally:
+        dashboard.stop()
+
+
 def test_workspace_busy_never_blocks_stop_and_invalid_switch_creates_nothing(tmp_path):
     dashboard = isolated_dashboard(tmp_path)
     try:

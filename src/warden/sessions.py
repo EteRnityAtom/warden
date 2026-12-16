@@ -9,6 +9,7 @@ results directory and read one back without ever opening it for writing.
 from __future__ import annotations
 
 import sqlite3
+import stat
 import time
 from pathlib import Path
 
@@ -78,9 +79,18 @@ def list_sessions(root: Path) -> dict:
     root = Path(root)
     if not root.is_dir():
         return {"root": str(root), "sessions": [], "error": "results directory does not exist yet"}
-    files = sorted((path for path in root.rglob("*.sqlite") if path.is_file()),
-                   key=lambda path: path.stat().st_mtime, reverse=True)
-    sessions = [describe(path) for path in files[:MAX_SESSIONS]]
+    files = []
+    for path in root.rglob("*.sqlite"):
+        if path.is_symlink():
+            continue
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            files.append((info.st_mtime, path))
+    files.sort(key=lambda entry: entry[0], reverse=True)
+    sessions = [describe(path) for _mtime, path in files[:MAX_SESSIONS]]
     if sessions and not any(row.get("current") for row in sessions):
         # A standalone daemon writes a timestamped file per launch, so no file
         # is literally named current.sqlite. The newest archive at the root is
@@ -148,12 +158,15 @@ def read_candidates(root: Path, name: str, offset: int = 0, limit: int = 100) ->
     path = resolve(root, name)
     offset = max(0, min(int(offset), 10 ** 9))
     limit = max(1, min(int(limit), MAX_ROWS))
-    database = _connect(path)
     try:
-        total = database.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
-        rows = [dict(row) for row in database.execute(
-            "SELECT job, tool, profile, kind, value FROM candidates ORDER BY rowid LIMIT ? OFFSET ?",
-            (limit, offset))]
-    finally:
-        database.close()
+        database = _connect(path)
+        try:
+            total = database.execute("SELECT COUNT(*) FROM candidates").fetchone()[0]
+            rows = [dict(row) for row in database.execute(
+                "SELECT job, tool, profile, kind, value FROM candidates ORDER BY rowid LIMIT ? OFFSET ?",
+                (limit, offset))]
+        finally:
+            database.close()
+    except sqlite3.Error as exc:
+        raise ValueError(f"session archive could not be read: {exc}") from exc
     return {"path": str(path), "total": total, "offset": offset, "limit": limit, "rows": rows}

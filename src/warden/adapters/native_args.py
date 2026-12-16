@@ -42,14 +42,16 @@ BASE = {
 }
 PINNED = {
     'nmap': {'-Pn', '-n'}, 'rustscan': {'--greppable', '-g', '--no-config', '-n'},
-    'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-json', '-j', '-duc'},
-    'ffuf': {'-json', '-s'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc', '-stats'},
+    'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-json', '-j', '-duc', '-td'},
+    'ffuf': {'-json', '-s', '-noninteractive'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc', '-stats'},
+    'deep-crawler': {'--no-params'}, 'kiterunner': {'-q'},
+    'httpx-waf': {'-silent', '-json', '-j', '-duc', '-td', '-title'},
     'katana': {'-jsonl', '-omit-raw', '-omit-body', '-dr', '-duc'},
     'dnsx': {'-silent', '-duc', '-j', '-json'}, 'naabu': {'-j', '-json', '-silent', '-duc', '-no-stdin'},
     'gau': {'--json'}, 'whatweb': {'--no-errors'}, 'amass': {'-norecursive', '-silent'},
     'puredns': {'-q'}, 'shuffledns': {'-silent', '-duc'}, 'asnmap': {'-silent'},
     'alterx': {'-silent'}, 'tlsx': {'-silent', '-json', '-j', '-duc'}, 'urlfinder': {'-silent', '-duc'},
-    'gospider': {'-q', '--no-redirect'}, 'hakrawler': {'-i', '-dr'},
+    'gospider': {'-q', '--no-redirect'}, 'hakrawler': {'-i', '-dr', '-u'},
     'feroxbuster': {'--json', '--silent'}, 'dirsearch': {'--full-url', '--no-color'},
     'gobuster': {'--no-error', '-q'}, 'arjun': {'--disable-redirects'},
     'x8': {'--disable-colors', '--disable-progress-bar', '--disable-custom-parameters'},
@@ -84,6 +86,22 @@ def tokens(value):
             sum(map(len, value)) > 32768):
         raise Rejected('Native flags must be a bounded string or list of text arguments')
     return list(value)
+
+
+def pinned_flags(tool, value):
+    """Return Warden-pinned flags present in native flag text or tokens."""
+    pinned = PINNED.get(tool, ())
+    if not pinned:
+        return []
+    found = []
+    for token in tokens(value):
+        if not token.startswith('-'):
+            continue
+        for part in token.split(','):
+            flag = part.partition('=')[0]
+            if flag in pinned and flag not in found:
+                found.append(flag)
+    return found
 
 
 def bindings(tool):
@@ -224,9 +242,15 @@ def expand(tool, options):
         raise Rejected('options must be an object')
     output = dict(options)
     raw = output.pop('native_args', None)
-    if raw is None:
+    prefix = output.pop('prefix_flags', None)
+    raw_tokens = tokens(raw) if raw is not None else []
+    prefix_tokens = tokens(prefix) if prefix is not None else []
+    if raw_tokens and prefix_tokens:
+        raise Rejected('Use Prefix flags or Native flags, not both')
+    args = raw_tokens or prefix_tokens
+    if not args:
         return output
-    args, rules, parsed = tokens(raw), bindings(tool), {}
+    rules, parsed = bindings(tool), {}
     if args and args[0] == tool:
         args.pop(0)
     if args and args[0] == SUBCOMMAND.get(tool):

@@ -205,8 +205,11 @@ def readiness(controller, tool: str, options: dict | None = None):
 
     execution = execution_state(canonical, data_root() / "smoke.json",
                                native_mode=controller.native_mode)
+    from .install import OPTIONAL_TOOLS
+
     return {"tool": tool, "binary": binary, "path": executable, "installed": bool(executable),
-            "ready": not reasons, "blocked_reason": blocked, "reasons": reasons,
+            "ready": not reasons, "optional": canonical in OPTIONAL_TOOLS,
+            "blocked_reason": blocked, "reasons": reasons,
             "missing_keys": missing_keys, "missing_dependencies": missing_dependencies,
             "required_options": required, "runtime_inputs": runtime_inputs,
             "execution": execution,

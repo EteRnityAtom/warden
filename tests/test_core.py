@@ -1347,6 +1347,21 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.state, "failed")
         self.assertIn("deadline", job.reason)
 
+    async def test_queue_wait_does_not_consume_the_job_timeout(self):
+        """A job queued behind a full scheduler keeps its full execution budget."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "subfinder"
+            binary.write_text("#!/bin/sh\nsleep 0.7\necho www.example.com\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True, parallel=1)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                first = await ctrl.submit("subfinder", "example.com", {"timeout": 1})
+                second = await ctrl.submit("subfinder", "example.com", {"timeout": 1})
+                await asyncio.gather(ctrl.jobs[first["id"]].task,
+                                     ctrl.jobs[second["id"]].task)
+            self.assertEqual(ctrl.jobs[first["id"]].state, "succeeded")
+            self.assertEqual(ctrl.jobs[second["id"]].state, "succeeded")
+
     async def test_attempt_timeout_cannot_exceed_the_job_timeout(self):
         ctrl = Controller(Scope(["127.0.0.1/32"]), True)
         with self.assertRaisesRegex(Rejected, "attempt timeout"):

@@ -26,6 +26,32 @@ def test_every_roster_adapter_has_typed_metadata():
     assert tool_schema('dmarc-recon')['dmarc_db'].required
 
 
+def test_default_prefix_flags_cover_every_adapter_and_directory_tools_require_wordlists():
+    from warden.adapters.native_args import PINNED, tokens
+    from warden.prefix_flags import (DEFAULT_PREFIX_FLAGS, DIRECTORY_BRUTEFORCE_TOOLS,
+                                     PINNED_PREFIX_FLAGS, default_prefix_flags,
+                                     pinned_prefix_flags)
+
+    assert set(DEFAULT_PREFIX_FLAGS) == set(registry.ADAPTERS)
+    assert set(PINNED_PREFIX_FLAGS) == set(registry.ADAPTERS)
+    for name in registry.ADAPTERS:
+        editable, pinned = default_prefix_flags(name), pinned_prefix_flags(name)
+        assert isinstance(editable, str) and isinstance(pinned, str)
+        tokens(editable)
+        tokens(pinned)
+        pinned_flags = PINNED.get(name, ())
+        assert not [token for token in tokens(editable) if token.partition('=')[0] in pinned_flags], name
+        assert all(token.partition('=')[0] in pinned_flags for token in tokens(pinned)), name
+    assert default_prefix_flags('ffuf') == '' and pinned_prefix_flags('ffuf') == '-json -noninteractive'
+    assert default_prefix_flags('feroxbuster') == '--depth 1'
+    assert pinned_prefix_flags('feroxbuster') == '--json --silent'
+    assert default_prefix_flags('hakrawler') == '' and pinned_prefix_flags('hakrawler') == '-u'
+    assert set(DIRECTORY_BRUTEFORCE_TOOLS) <= set(registry.ADAPTERS)
+    for name in DIRECTORY_BRUTEFORCE_TOOLS:
+        meta = tool_schema(name)['wordlist']
+        assert meta.required and meta.label == 'Wordlist file path (required)'
+
+
 def test_dmarc_recon_requires_its_db_path(tmp_path):
     db = tmp_path / 'reverse.sqlite'
     db.write_text('')

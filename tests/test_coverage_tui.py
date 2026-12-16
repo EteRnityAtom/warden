@@ -105,6 +105,23 @@ class TuiTests(unittest.IsolatedAsyncioTestCase):
                          {"cmd": "run", "tool": "subfinder", "target": "example.com", "options": {"rate": 2}})
         self.assertEqual(WardenApp._parse_command("export /tmp/results.ndjson ndjson"),
                          {"cmd": "export", "path": "/tmp/results.ndjson", "format": "ndjson"})
+        self.assertEqual(
+            WardenApp._parse_command("notify-enable /tmp/notify.yaml provider=ntfy external_approved=true"),
+            {"cmd": "notify-enable", "config": "/tmp/notify.yaml", "external_approved": True,
+             "provider": "ntfy"})
+        self.assertEqual(WardenApp._parse_command("candidate-burp 1 approved=true"),
+                         {"cmd": "candidate-burp", "index": 1, "approved": True})
+        self.assertEqual(
+            WardenApp._parse_command("run-trickest /tmp/binding.yaml example.com LAB-OPS-01 cloud_approved=true"),
+            {"cmd": "run-trickest", "binding": "/tmp/binding.yaml", "seeds": ["example.com"],
+             "client_signoff": "LAB-OPS-01", "cloud_approved": True})
+        for command in ("notify-enable /tmp/notify.yaml",
+                        "notify-enable /tmp/notify.yaml external_approved=false",
+                        "candidate-burp 1", "candidate-burp 1 approved=false",
+                        "run-trickest /tmp/binding.yaml example.com",
+                        "run-trickest /tmp/binding.yaml example.com LAB-OPS-01"):
+            with self.assertRaises(ValueError):
+                WardenApp._parse_command(command)
         with tempfile.TemporaryDirectory() as directory:
             app = WardenApp(Path(directory) / "missing.sock")
             async with app.run_test() as pilot:

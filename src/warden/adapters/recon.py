@@ -331,9 +331,11 @@ SPECS = (
              options=frozenset(), stdin=True,
              notes="reads the seed host on stdin"),
     ToolSpec("alterx", "alterx",
-             lambda t, o, r: ["alterx", "-silent"], plain_line,
+             lambda t, o, r: (["alterx", "-silent"] +
+                              ([] if "result_limit" in o else ["-limit", "100"])),
+             plain_line,
              options=frozenset(), stdin=True,
-             notes="reads the seed host on stdin"),
+             notes="reads the seed host on stdin; -limit defaults to 100 per seed"),
     ToolSpec("asnmap", "asnmap",
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,

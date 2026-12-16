@@ -8,6 +8,7 @@ guard in :mod:`warden.core` applies before launch.
 
 from __future__ import annotations
 
+import csv
 import ipaddress
 import json
 import re
@@ -35,9 +36,10 @@ SSLSCAN_ENDPOINT = re.compile(r"Testing SSL server (\S+) on port (\d{1,5})")
 # Dalfox prints one POC per confirmed XSS, URL last:
 #   [POC][V][GET][inHTML-URL] http://host/echo?q=%22%3E%3Csvg...
 DALFOX_POC = re.compile(r"\[POC\].*?(https?://\S+)")
-GRAPHQL_HIT = re.compile(r"\[!\]\s+Found GraphQL at\s+(\S+)")
+GRAPHQL_HIT = re.compile(r"(?:\[!\]\s*)?Found GraphQL at\s+(https?://\S+)", re.IGNORECASE)
 # "[+] The site http://x is behind Cloudflare (Cloudflare Inc.) WAF."
-WAF_HIT = re.compile(r"\[\+\]\s+The site\s+\S+\s+is behind\s+(.+)", re.IGNORECASE)
+WAF_HIT = re.compile(r"(?:\[\+\]\s*)?The site\s+\S+\s+is behind\s+(.+)", re.IGNORECASE)
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\([A-Za-z0-9]|[=>])")
 # Hit-only tools report a finding about the URL they were given, so the candidate
 # is that URL. A negative sentence must never look like a hit (sqlmap's
 # "might not be injectable" is not "is vulnerable").
@@ -82,16 +84,137 @@ def dalfox_line(line: str) -> ParsedLine | None:
     return ParsedLine(match[1], {"url": match[1]}, "VULNERABILITY")
 
 
-def graphw00f_line(line: str) -> ParsedLine | None:
-    match = GRAPHQL_HIT.search(line)
-    return ParsedLine(match[1]) if match else None
+def attack_noise(line: str) -> bool:
+    """Expected banner and progress lines from hit-only injection scanners."""
+    text = ANSI.sub("", line)
+    # Drop any terminal control residue and timestamps sqlmap/commix add to
+    # their progress lines ("[00:59:22] [INFO] testing connection").
+    text = "".join(character for character in text
+                   if ord(character) >= 32 and ord(character) != 127).strip()
+    if not text:
+        return True
+    text = re.sub(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*", "", text)
+    # Interactive prompts sqlmap/commix print and then answer from the batch
+    # stdin (redirect confirmation, cookie question, OS/tamper/404 questions).
+    # They are normal scan narration, never a candidate or a parser gap.
+    if re.search(r"\[(?:Y/n|y/N|Y/N|yes/no)\]\s*[YyNn]?\s*$", text):
+        return True
+    if re.search(r"\bdo you (?:want to|recognize|use|merge|follow|ignore)\b", text,
+                 re.IGNORECASE) and "?" in text:
+        return True
+    if text.startswith(("got a 3", "you have not declared", "you declared some cookie",
+                        "the value appears to be base64-encoded", "continuing in such cases")):
+        if text.startswith("got a 3"):
+            return bool(re.match(r"got a \d{3} redirect to ", text))
+        return True
+    if text.endswith((" > Y", " > N", "> Y", "> N")) and "?" in text:
+        return True
+    if text.startswith(("[INFO]", "[info]", "[WARNING]", "[warning]", "[WARN]", "[warn]",
+                        "[CRITICAL]", "[critical]", "[ERROR]", "[error]", "[DEBUG]",
+                        "[debug]", "[*]", "[+]", "[!]", "[.]", "[-]", "(!)")):
+        return True
+    # sqlmap prints an aggregated summary of HTTP error retries at exit, such
+    # as "429 (Too Many Requests) - 7 times" or a comma-separated list of codes.
+    # It narrates throttling; it is not a candidate or a parser gap.
+    if re.fullmatch(
+            r"\d{3}\s+\([^)]*\)\s+-\s+\d+\s+times"
+            r"(?:\s*,\s*\d{3}\s+\([^)]*\)\s+-\s+\d+\s+times)*",
+            text):
+        return True
+    if "sqlmap.org" in text or "commixproject.com" in text:
+        return True
+    if text.startswith(("Automated All-in-One", "Copyright ",
+                        "It is the end user's responsibility",
+                        "Developers assume no liability")):
+        return True
+    if re.match(r"^(?:___|__H__|\|_|sqlmap)", text):
+        return True
+    if any(character in text for character in "╔╗╚╝║═╦╩╣╠╬▀█│┌┐└┘├┤┬┴┼─━"):
+        return True
+    if set(text) <= set("_|\\/.,'\"`[](){}<>:;+*#=~- "):
+        return True
+    return text.startswith(("/", "\\"))
+
+
+def graphw00f_line(line: str, target: str | None = None) -> ParsedLine | None:
+    text = ANSI.sub("", line).strip()
+    match = GRAPHQL_HIT.search(text)
+    if match:
+        return ParsedLine(match[1].rstrip(".,;)]}"))
+    # "[!] Found GraphQL." has no URL; the probed target is the endpoint.
+    if target and re.search(r"\[!\]\s*Found GraphQL\.?\s*$", text):
+        return ParsedLine(target)
+    return None
+
+
+def graphw00f_ignored(line: str) -> bool:
+    """graphw00f's banner, endpoint checks and negative verdict are not gaps."""
+    text = ANSI.sub("", line).strip()
+    if not text:
+        return True
+    if text.startswith(("[*] Checking ", "[x] Could not find GraphQL", "{'User-Agent':")):
+        return True
+    if re.match(r"^(?:graphw00f - v|The fingerprinting tool for GraphQL|Dolev Farhi\b)", text):
+        return True
+    if text[0] in "+|*" and text[-1] in "+|*" and "Found GraphQL" not in text:
+        return True
+    return bool(re.search(r"\bNode [XYZ]\b", text) or set(text) <= {"*", " "})
 
 
 def wafw00f_line(line: str, target: str) -> ParsedLine | None:
-    match = WAF_HIT.search(line)
+    text = ANSI.sub("", line).strip()
+    if not text:
+        return None
+    # wafw00f -f csv -o - prints one row per target after this header.
+    if text.startswith("url,"):
+        return None
+    try:
+        row = next(csv.reader([text]))
+    except (csv.Error, StopIteration):
+        row = []
+    if len(row) >= 5 and row[0].startswith(("http://", "https://")):
+        # Two wafw00f CSV column orders exist: the reviewed build emits
+        # url,detected,trigger_url,firewall,manufacturer while older builds
+        # emitted url,trigger_url,detected,firewall,manufacturer. Locate the
+        # boolean column instead of assuming one position.
+        detected = row[1].strip().lower()
+        if detected in {"true", "false"}:
+            trigger, firewall, manufacturer = row[2].strip(), row[3].strip(), row[4].strip()
+        elif row[2].strip().lower() in {"true", "false"}:
+            detected = row[2].strip().lower()
+            trigger, firewall, manufacturer = row[1].strip(), row[3].strip(), row[4].strip()
+        else:
+            return None
+        if detected != "true" or not firewall or firewall.lower() in {"none", "no waf detected"}:
+            return None
+        return ParsedLine(target or row[0], {"waf": firewall,
+                                            "manufacturer": manufacturer,
+                                            "trigger_url": trigger})
+    match = WAF_HIT.search(text)
     if not match:
         return None
-    return ParsedLine(target, {"waf": match[1].strip()})
+    waf = match[1].strip().rstrip(".")
+    if waf.lower() in {"none", "no waf detected"}:
+        return None
+    return ParsedLine(target, {"waf": waf})
+
+
+def wafw00f_ignored(line: str) -> bool:
+    """CSV header and ``detected=False`` rows are expected, not parse gaps."""
+    text = ANSI.sub("", line).strip()
+    if not text or text.startswith("url,"):
+        return True
+    try:
+        row = next(csv.reader([text]))
+    except (csv.Error, StopIteration):
+        return False
+    if not (len(row) >= 5 and row[0].startswith(("http://", "https://"))):
+        return False
+    for index in (1, 2):
+        flag = row[index].strip().lower()
+        if flag in {"true", "false"}:
+            return flag != "true"
+    return False
 
 
 def testssl_openssl() -> str:
@@ -234,10 +357,17 @@ def dalfox_major_version() -> int:
     return _dalfox_major_version(str(Path(path).resolve()), info.st_mtime_ns, info.st_size)
 
 
-def dalfox_argv(target: str, _options: dict, _rate: int) -> list[str]:
+def dalfox_argv(target: str, options: dict, _rate: int) -> list[str]:
     url = parameterized_url(target, "dalfox")
-    subcommand = "scan" if dalfox_major_version() >= 3 else "url"
-    return ["dalfox", subcommand, url, "--silence"]
+    major = dalfox_major_version()
+    subcommand = "scan" if major >= 3 else "url"
+    command = ["dalfox", subcommand, url, "--silence"]
+    # v2's headless verification needs a Chrome runtime and panics (exit 2)
+    # inside chromedp when it cannot allocate one. Request scanning still runs
+    # without it; v3 has no such switch. An explicit false keeps the old path.
+    if major < 3 and options.get("skip_headless", True) is not False:
+        command.append("--skip-headless")
+    return command
 
 
 def dalfox_ok_codes() -> frozenset[int]:
@@ -323,6 +453,7 @@ SPECS = (
                               "--level", "1", "--risk", "1", "--smart", "--flush-session"],
              _target_hit(SQL_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
@@ -335,6 +466,7 @@ SPECS = (
                               "--level", "1"],
              _target_hit(SQL_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
@@ -354,6 +486,7 @@ SPECS = (
                               "--batch", "--level=1", "--ignore-stdin", "--technique=C"],
              _target_hit(COMMIX_HIT, "VULNERABILITY"),
              parse_target=_target_hit(COMMIX_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
@@ -367,6 +500,7 @@ SPECS = (
                               "--no-color", "--level", "1"],
              _target_hit(SSTI_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SSTI_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="-p",
              http=True,
@@ -380,16 +514,19 @@ SPECS = (
              http=True,
              notes="silent mode prints only the injected URL of a confirmed hit"),
     ToolSpec("graphw00f", "graphw00f",
-             lambda t, o, r: ["graphw00f", "-d", "-t", http_url(t, "graphw00f")],
+             lambda t, o, r: ["graphw00f", "-d", "-T", "5", "-t", http_url(t, "graphw00f")],
              graphw00f_line,
+             parse_target=graphw00f_line,
+             ignored_line=graphw00f_ignored,
              options=frozenset(),
              proxy_flag="-p",
              http=True,
              notes="[!] Found GraphQL at <url> is the one positive line"),
     ToolSpec("wafw00f", "wafw00f",
-             lambda t, o, r: ["wafw00f", http_url(t, "wafw00f")],
+             lambda t, o, r: ["wafw00f", "-f", "csv", "-o", "-", http_url(t, "wafw00f")],
              plain_line,
              parse_target=wafw00f_line,
+             ignored_line=wafw00f_ignored,
              options=frozenset(),
              proxy_flag="-p",
              http=True,

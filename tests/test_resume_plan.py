@@ -111,15 +111,17 @@ def test_resume_drops_retired_job_and_deadline_caps(tmp_path):
     try:
         plan = build_resume_plan(store, "legacy", scope=scope, fresh_budget=True)
         assert plan["budget_seconds"] == 0
+        assert "max_jobs" not in plan
         execution = build_resume_execution(store, "legacy", scope=scope,
                                            fresh_budget=True)
-        assert execution["spec"]["max_jobs"] == 0
+        assert "max_jobs" not in execution["spec"]
+        assert "max_jobs" not in execution
         assert execution["spec"]["timeout"] == 0
     finally:
         store.close()
 
 
-def test_resume_accepts_a_new_job_budget(tmp_path):
+def test_resume_plan_drops_a_stored_job_budget_and_has_no_override(tmp_path):
     store = CheckpointStore(tmp_path / "checkpoints.sqlite", owner_id="planner",
                             pid=20, clock=lambda: 1000.0)
     store.open()
@@ -135,20 +137,13 @@ def test_resume_accepts_a_new_job_budget(tmp_path):
     store.add_inputs("capped", "recon", ["a.example.com"])
     store.mark_run_state("capped", "interrupted")
     try:
-        stored = build_resume_plan(store, "capped", scope=scope, fresh_budget=True)
-        assert stored["max_jobs"] == 1000
-        assert stored["max_jobs_source"] == "spec"
-        plan = build_resume_plan(store, "capped", scope=scope, fresh_budget=True,
-                                 max_jobs=0)
-        assert plan["max_jobs"] == 0
-        assert plan["max_jobs_source"] == "override"
+        plan = build_resume_plan(store, "capped", scope=scope, fresh_budget=True)
+        assert "max_jobs" not in plan
+        assert "max_jobs_source" not in plan
         execution = build_resume_execution(store, "capped", scope=scope,
-                                           fresh_budget=True, max_jobs=4000)
-        assert execution["spec"]["max_jobs"] == 4000
-        assert execution["max_jobs"] == 4000
-        with pytest.raises(CheckpointError, match="max_jobs"):
-            build_resume_plan(store, "capped", scope=scope, fresh_budget=True,
-                              max_jobs=-1)
+                                           fresh_budget=True)
+        assert "max_jobs" not in execution["spec"]
+        assert execution["spec"]["timeout"] == 60
     finally:
         store.close()
 

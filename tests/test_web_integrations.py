@@ -128,6 +128,17 @@ def _wait_candidates(dashboard, job_id, expected, timeout=15):
                          f"{_job(dashboard, job_id)}")
 
 
+def _wait_accounted(dashboard, job_id, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        row = _job(dashboard, job_id)
+        if row["lines_accounted"] >= 1:
+            return row
+        time.sleep(.1)
+    raise AssertionError(f"job {job_id} never accounted for its output: "
+                         f"{_job(dashboard, job_id)}")
+
+
 @pytest.fixture
 def console(tmp_path):
     """A started console whose PATH resolves the two stub integration binaries."""
@@ -198,8 +209,11 @@ def test_bbot_launch_and_attach_feed_scoped_candidates(console):
                 "action": "attach-bbot", "path": str(ndjson), "target": "example.com"})
             assert status == 200, body
             attached = json.loads(body)["result"]
-            row = await asyncio.to_thread(_wait_candidates, dashboard, attached["id"], 1)
-            assert row["candidates"] == 1, row
+            row = await asyncio.to_thread(_wait_accounted, dashboard, attached["id"])
+            # The exported asset was already a candidate from the launch above,
+            # so this sighting attaches as an observation instead of a second row.
+            assert row["candidates"] == 0 and row["observations"] == 1, row
+            assert row["lines_unaccounted"] == 0, row
             assert ndjson.read_text() == before
             status, body = await asyncio.to_thread(_post, dashboard, {
                 "action": "stop-job", "job": attached["id"]})

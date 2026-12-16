@@ -318,6 +318,45 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(blocked), 1)
         self.assertEqual(blocked[0]["host"], "127.0.0.1")
 
+    async def test_rate_limit_flag_expires_with_the_retry_after_cooldown(self):
+        hits = []
+
+        async def handle(reader, writer):
+            try:
+                hits.append(await reader.readuntil(b"\r\n\r\n"))
+                if len(hits) == 1:
+                    writer.write(b"HTTP/1.1 429 Result\r\nRetry-After: 1\r\n"
+                                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                else:
+                    writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 2\r\n"
+                                 b"Connection: close\r\n\r\nok")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        port = server.sockets[0].getsockname()[1]
+        meter, url = await self.meter(SharedGovernor(20, 20))
+        async with httpx.AsyncClient(proxy=url, trust_env=False) as client:
+            first = await client.get(f"http://127.0.0.1:{port}/public")
+            self.assertEqual(first.status_code, 429)
+            self.assertTrue(meter.rate_limited)
+            await asyncio.sleep(1.15)
+            self.assertFalse(meter.rate_limited)
+            second = await client.get(f"http://127.0.0.1:{port}/public")
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(len(hits), 2)
+
+    async def test_rate_limited_setter_clears_the_cooldown(self):
+        meter = RequestMeter(SharedGovernor(10, 10), Scope(["127.0.0.1/32"]), 10,
+                             lambda *args, **kwargs: None)
+        self.assertFalse(meter.rate_limited)
+        meter.rate_limited = True
+        self.assertTrue(meter.rate_limited)
+        meter.rate_limited = False
+        self.assertFalse(meter.rate_limited)
+
     async def test_only_the_supplied_target_and_explicit_approval_skip_the_hold(self):
         seed, _seed_proxy = await self.meter(SharedGovernor(10, 10),
                                              seed_url="http://127.0.0.1:1/reset")

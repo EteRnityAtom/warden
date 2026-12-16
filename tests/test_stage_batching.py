@@ -1,8 +1,8 @@
-"""Staged stdin batching and the budget accounting that depends on it.
+"""Staged stdin batching and the removal of the run-wide job budget.
 
-One DNS job per name spent a whole run's job budget before the probe stage
-could run. These tests pin the chunking, the option strip that keeps the
-stage knob out of the adapter, and the budget message that names its consumer.
+One DNS job per name queued thousands of jobs before the probe stage could
+run. These tests pin the chunking, the option strip that keeps the stage knob
+out of the adapter, and that a legacy max_jobs field never caps batches.
 """
 
 import asyncio
@@ -154,14 +154,14 @@ def test_preview_strips_the_stage_knob_before_preparing_a_node(tmp_path):
     assert "batch_size" not in dns["example_plan"]["options"]
 
 
-def test_a_batch_can_spend_one_job_of_budget_and_the_reason_names_the_consumer(tmp_path):
+def test_legacy_job_budget_field_does_not_cap_stage_batches(tmp_path):
     state, jobs = asyncio.run(_run(tmp_path, max_jobs=2))
 
-    # The seed stage spends one job and the first DNS batch the other; the three
-    # names behind the remaining batches are reported as unlaunched inputs.
-    assert state["state"] == "partial"
-    assert state["summary"]["capped"] == 3
-    assert state["nodes"]["dns"]["reason"] == "job budget reached: 3 input(s) not launched"
-    assert "jobs were spent by" in state["reason"]
-    assert "dnsx" in state["reason"]
-    assert len(jobs) == 1
+    # The retired max_jobs field is accepted for old presets but ignored. All
+    # three DNS batches launch instead of stopping at the old cap.
+    assert state["state"] == "succeeded"
+    assert "capped" not in state["summary"]
+    assert state["nodes"]["dns"]["reason"] == ""
+    assert state["nodes"]["dns"]["state"] == "succeeded"
+    assert len(jobs) == 3
+    assert sum(len(payload.splitlines()) for payload, _options in jobs) == 5

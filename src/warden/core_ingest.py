@@ -155,7 +155,8 @@ class CandidateIngestionMixin:
             if not allowed_host and not resource_scope.allows(value):
                 self._drop(job, "imported resource is out of scope", value)
                 continue
-            key = (job.tool, "unauth", value, str(row.get("check", "")), "")
+            key = self._candidate_key(job.tool, "unauth", value,
+                                      str(row.get("check", "")), "")
             existing = self.candidate_index.get(key)
             if existing is not None:
                 self._record_observation(existing, job)
@@ -226,27 +227,47 @@ class CandidateIngestionMixin:
         return semantic_finding_identity(parsed) or hashlib.sha256(b"[]").hexdigest()
 
     @staticmethod
+    def _canonical_url_value(value: str) -> str:
+        """Canonical URL form shared by candidate display and deduplication."""
+        from .triage import _split
+
+        split = _split(value)
+        if split is None:
+            raise Rejected("unsupported URL")
+        scheme, netloc, path, query = split
+        return urlunsplit((scheme, netloc, path, query, ""))
+
+    @staticmethod
     def _normalized_candidate_value(value: str) -> str:
         from .core import host_of
+        from .triage import normalize as triage_normalize
 
         if "://" in value:
-            parts = urlsplit(value.strip())
+            normalized = triage_normalize(value)
+            if normalized is not None:
+                return normalized
             try:
                 canonical_host = host_of(value)
             except Rejected:
                 return value.strip().lower()
+            parts = urlsplit(value.strip())
             authority = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
             scheme = parts.scheme.lower()
             port = parts.port
             if port is not None and port != DEFAULT_PORTS[scheme]:
                 authority += f":{port}"
-            return urlunsplit((scheme, authority, parts.path, parts.query, parts.fragment))
+            return urlunsplit((scheme, authority, parts.path or "/", parts.query, ""))
         return value.strip().lower()
 
     @classmethod
     def _candidate_key(cls, tool: str, profile: str, value: str,
                        identity: str = "", secret: str = "") -> tuple:
-        return (tool, profile, cls._normalized_candidate_value(value), identity, secret)
+        # Endpoints, assets and services are shared across tools: the same
+        # URL discovered by httpx, katana and urlfinder is one row with
+        # observations, not three rows. Findings and ffuf records keep the tool
+        # in their identity because their tool-specific evidence differs.
+        owner = tool if (identity or secret) else ""
+        return (owner, profile, cls._normalized_candidate_value(value), identity, secret)
 
     def _prepare_finding(self, candidate: dict, provenance: dict | None = None) -> dict:
         """Attach canonical identity, display signature and triage metadata."""
@@ -311,7 +332,7 @@ class CandidateIngestionMixin:
                 mirrored.append(dict(entry))
         job = self.jobs.get(row.get("job"))
         if job is not None:
-            job.candidates += 1
+            job.observations += 1
         current = normalize_triage(candidate.get("triage"))
         incoming = normalize_triage(row.get("triage"))
         if (incoming["state"] != "new" and
@@ -329,14 +350,16 @@ class CandidateIngestionMixin:
 
     def _record_observation(self, candidate: dict, job, **details) -> None:
         """Attach a repeat sighting to the surviving candidate."""
-        self.candidates.persist(candidate)
+        job.observations += 1
         if candidate.get("job") == job.id:
+            self.candidates.persist(candidate)
             return
         entry = {"job": job.id, "tool": job.tool, "profile": job.profile,
                  "time": time.time(), **{key: value for key, value in details.items()
                                          if value not in (None, "")}}
         observations = candidate.setdefault("observations", [])
         if any(row.get("job") == job.id for row in observations):
+            self.candidates.persist(candidate)
             return
         observations.append(entry)
         evidence = candidate.get("evidence")
@@ -344,7 +367,6 @@ class CandidateIngestionMixin:
             mirrored = evidence.setdefault("observations", [])
             if not any(row.get("job") == job.id for row in mirrored):
                 mirrored.append(dict(entry))
-        job.candidates += 1
         self.candidates.persist(candidate)
         self.event("candidate_repeated", job=job.id, tool=job.tool,
                    value=str(candidate.get("value", ""))[:500])
@@ -378,7 +400,8 @@ class CandidateIngestionMixin:
             job.reason = ("candidate buffer full; results were not retained; "
                           "raise --max-candidates or lower the upstream cap")
         self.event("candidate_dropped", job=job.id, reason=reason,
-                   category=category, value=value[:500])
+                   category=category, cause=cause, remediation=remediation,
+                   value=value[:500])
 
     def _persist_screenshot(self, job, parsed, value: str) -> str:
         """Copy a tool's screenshot out of the disposable job workspace."""
@@ -442,8 +465,12 @@ class CandidateIngestionMixin:
             adapter = None
         if adapter is not None:
             if hasattr(adapter, 'definition') and extracted_override is None:
+                parsed_any = False
                 for record in adapter.parse_many_for_job(job, line):
+                    parsed_any = True
                     self._candidate(job, line, record)
+                if not parsed_any:
+                    job.ignored += 1
                 return
             if extracted_override is None:
                 contextual = getattr(adapter, "parse_many_for_target", None)
@@ -454,7 +481,13 @@ class CandidateIngestionMixin:
                     if len(records) > 1000:
                         self._drop(job, "service line exceeds 1000 ports", line)
                     elif not records:
-                        self._drop(job, "no candidate field", line)
+                        ignored_line = getattr(getattr(adapter, "spec", None), "ignored_line", None)
+                        if ignored_line is None:
+                            ignored_line = getattr(adapter, "ignored_line", None)
+                        if ignored_line is not None and ignored_line(line):
+                            job.ignored += 1
+                        else:
+                            self._drop(job, "no candidate field", line)
                     else:
                         for record in records:
                             self._candidate(job, line, record)
@@ -466,6 +499,8 @@ class CandidateIngestionMixin:
                 extracted = extracted_override
             if extracted is None:
                 ignored_line = getattr(getattr(adapter, "spec", None), "ignored_line", None)
+                if ignored_line is None:
+                    ignored_line = getattr(adapter, "ignored_line", None)
                 if ignored_line is not None and ignored_line(line):
                     job.ignored += 1
                     return
@@ -552,11 +587,26 @@ class CandidateIngestionMixin:
                             self._drop(job, "service IP differs from requested target", line)
                             return
                         if reported_ip not in allowed.get(chosen, frozenset()):
-                            if chosen == default_host and reported_ip not in job.resolved_ips:
+                            # Batch naabu resolves each stdin hostname itself; a
+                            # round-robin/anycast answer can differ from the
+                            # address sampled at submission. When naabu names a
+                            # requested batch hostname, keep the port on that
+                            # host instead of dropping a real open service.
+                            rotated = False
+                            if (batch and reported_host is not None and
+                                    chosen == output_host and chosen in batch):
+                                try:
+                                    ipaddress.ip_address(chosen)
+                                except ValueError:
+                                    rotated = True
+                            if rotated:
+                                pass
+                            elif chosen == default_host and reported_ip not in job.resolved_ips:
                                 self._drop(job, "service IP differs from resolved target", line)
+                                return
                             else:
                                 self._drop(job, "service IP differs from requested target", line)
-                            return
+                                return
                     if chosen is None:
                         chosen = default_host
                     host = chosen
@@ -577,10 +627,17 @@ class CandidateIngestionMixin:
             if hasattr(adapter, 'definition') and adapter.definition['output']['kind'] == 'finding_candidate':
                 value = value.strip()
             elif "://" in value:
+                # Archive tools print spaces in query values verbatim (for
+                # example "?q=Web Developer"). Browsers encode them as %20;
+                # do the same before scope and host validation so the URL is
+                # kept instead of dropped as a malformed target.
+                if " " in value:
+                    value = value.replace(" ", "%20")
+                value = value.replace("&amp;", "&")
                 parts = urlsplit(value)
                 if parts.scheme not in URL_SCHEMES or not parts.hostname or parts.username or parts.password or parts.port == 0:
                     raise Rejected("unsupported URL")
-                value = urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+                value = self._canonical_url_value(value)
             elif event_type == "OPEN_TCP_PORT" or job.tool in SERVICE_TOOLS:
                 service = urlsplit("//" + value)
                 if service.path or service.query or service.fragment or not service.hostname or not service.port:
@@ -670,7 +727,7 @@ class CandidateIngestionMixin:
         asn = _body_asn(parsed) if isinstance(parsed, dict) else ""
         waf = _body_waf(parsed) if isinstance(parsed, dict) else ""
         screenshot = self._persist_screenshot(job, parsed, value) if isinstance(parsed, dict) else ""
-        key = (job.tool, job.profile, normalized, identity, secret_fingerprint)
+        key = self._candidate_key(job.tool, job.profile, normalized, identity, secret_fingerprint)
         if len(job.observed) < 20_000:
             job.observed.add(normalized)
         if isinstance(parsed, dict) and len(job.observed_status) < 20_000:

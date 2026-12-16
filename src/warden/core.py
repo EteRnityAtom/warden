@@ -74,6 +74,44 @@ class StallError(TimeoutError):
     pass
 
 
+class EventLog:
+    """Ordered event store that bounds only high-volume output events.
+
+    Drop and lifecycle events must survive so a run can still explain why a
+    record was rejected after tens of thousands of lines. Output lines are
+    kept as a rolling tail.
+    """
+
+    def __init__(self, max_output: int = 2000):
+        self.max_output = max_output
+        self._events: OrderedDict = OrderedDict()
+        self._output_seqs: deque = deque()
+        self.evicted = 0
+
+    def append(self, item: dict) -> None:
+        self._events[item["seq"]] = item
+        if item.get("kind") == "output":
+            self._output_seqs.append(item["seq"])
+            while len(self._output_seqs) > self.max_output:
+                old = self._output_seqs.popleft()
+                if old in self._events and self._events[old].get("kind") == "output":
+                    del self._events[old]
+                    self.evicted += 1
+
+    def __iter__(self):
+        return iter(self._events.values())
+
+    def __len__(self) -> int:
+        return len(self._events)
+
+    def __bool__(self) -> bool:
+        return bool(self._events)
+
+    def __getitem__(self, index):
+        values = list(self._events.values())
+        return values[index]
+
+
 def valid_dns_name(name: str) -> bool:
     if len(name) > 253 or re.fullmatch(r"[0-9.]+", name):
         return False
@@ -292,7 +330,7 @@ TOOL_OPTIONS = {
     "nuclei": {"rate", "threads", "templates", "templates_approved", "sensitive_approved", "proxy", "profile", "severity", "tags"},
     "katana": {"rate", "threads", "sensitive_approved", "proxy", "profile", "depth", "js_crawl"},
     "whatweb": {"rate", "threads", "proxy"},
-    "naabu": {"rate", "threads", "ports", "scan_type"},
+    "naabu": {"rate", "threads", "ports", "top_ports", "scan_type"},
 }
 # Tools whose candidates are host:port records. The TLS scanners belong here:
 # they report the endpoint they audited, which is a service, not an asset.
@@ -710,7 +748,12 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     fixed_slot = tool in {"assetfinder", "gau", "waybackurls", "whatweb"}
     default_threads = 4 if tool == "gau" else (1 if fixed_slot else 5)
     threads = positive_int(opts.get("threads", default_threads), "threads", 100)
-    rate = rate_int(opts.get("rate", 1 if fixed_slot else min(5, rate_cap)), rate_cap)
+    if tool == "naabu":
+        # Naabu's -rate is packets/second, not HTTP requests/second. It has
+        # its own band and does not inherit the small HTTP rate ceiling.
+        rate = positive_int(opts.get("rate", 1000), "packet rate", 100_000)
+    else:
+        rate = rate_int(opts.get("rate", 1 if fixed_slot else min(5, rate_cap)), rate_cap)
     proxy = validated_proxy(opts.get("proxy")) if "proxy" in TOOL_OPTIONS[tool] else None
     host = host_of(target)
     if "://" in target:
@@ -775,13 +818,21 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if tool == "naabu":
         if not is_bare_host(target, host):
             raise Rejected("naabu requires a bare hostname or IP address")
-        ports = validated_ports(opts.get("ports", "80,443"))
+        if "top_ports" in opts and "ports" in opts:
+            raise Rejected("naabu accepts ports or top_ports, not both")
+        if "top_ports" in opts:
+            top = positive_int(opts["top_ports"], "top ports", 1000)
+            if top not in (100, 1000):
+                raise Rejected("naabu top_ports must be 100 or 1000")
+            port_flags = ["-top-ports", str(top)]
+        else:
+            port_flags = ["-p", validated_ports(opts.get("ports", "80,443"))]
         # Connect scan by default. naabu's SYN default is blind under WSL
         # mirrored networking and in containers without raw-socket reach, where
         # it reports no ports for hosts that answer on 80/443. The full word is
         # spelled out because the shorthand is not accepted by every build.
         scan = OPTION_META['scan_type'].validate(opts.get("scan_type", "connect"))
-        return ["naabu", "-host", host, "-p", ports, "-rate", str(rate),
+        return ["naabu", "-host", host, *port_flags, "-rate", str(rate),
                 "-c", str(threads), "-s", scan, "-duc", "-j", "-silent", "-no-stdin"]
     if tool == "httpx":
         # Technology detection is part of the default probe so every subdomain
@@ -942,6 +993,9 @@ class Job:
     # The targets a batched stage handed this job, kept because a retry must
     # re-fetch the same pages after stdin_data became the local document URLs.
     stdin_targets: list[str] | None = field(default=None, repr=False)
+    # Per-host pinned answers for a batched service scan, so every output
+    # record is attributed to the batch member that produced it.
+    batch_resolutions: dict[str, frozenset[str]] = field(default_factory=dict, repr=False)
     staged_templates: str | None = field(default=None, repr=False)
     # HTTP status per observed URL, so a crawl stage only spends a slot on a
     # host that actually served a page instead of a 403 wildcard/error page.
@@ -964,6 +1018,9 @@ class Job:
     lines: int = 0
     output_capped: bool = False
     candidates: int = 0
+    # Repeat sightings attached to an existing candidate row; kept separate
+    # from ``candidates`` so job totals equal stored rows they own.
+    observations: int = 0
     progress_current: int = 0
     progress_total: int = 0
     rate_limit_hits: int = 0
@@ -1018,6 +1075,21 @@ class Job:
 
     def view(self) -> dict:
         result = {k: getattr(self, k) for k in ("id", "tool", "target", "profile", "state", "started", "ended", "last_output", "returncode", "lines", "output_capped", "candidates", "dropped", "attempts", "rss_bytes", "cpu_seconds", "reason", "cause", "remediation", "raw_output")}
+        result["parse_failed"] = self.parse_failed
+        result["lines_ignored"] = self.ignored
+        result["observations"] = self.observations
+        result["generated"] = self.generated
+        result["generated_count"] = self.generated_count
+        result["lines_accounted"] = (self.candidates + self.observations + self.generated_count
+                                     + self.ignored + self.dropped)
+        result["lines_unaccounted"] = max(0, self.lines - result["lines_accounted"])
+        result["unparsed_samples"] = list(self.unparsed_samples)
+        result["drop_reasons"] = dict(self.drop_reasons)
+        categories: Counter = Counter()
+        for reason, count in self.drop_reasons.items():
+            categories[drop_category(reason)] += count
+        result["drop_categories"] = dict(categories)
+        result["drop_details"] = drop_details([self])
         now = time.time()
         process = self.process
         live = process is not None and process.returncode is None and self.reaped_process is not process
@@ -1115,7 +1187,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         # Job history is unbounded by default; runs/monitors/schedules keep
         # their small UI-state caps. A positive jobs value restores a hard cap.
         self.state_limits = {"jobs": 0, "runs": 1000, "monitors": 100, "schedules": 100}
-        self.events: deque = deque(maxlen=2000)
+        self.events= EventLog()
         from .tool_reports import Reports
 
         self.tool_reports = Reports()
@@ -1261,9 +1333,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
     def event(self, kind: str, **data):
         self.event_seq += 1
         item = {"seq": self.event_seq, "time": time.time(), "kind": kind, **data}
-        if self.events.maxlen is not None and len(self.events) >= self.events.maxlen:
-            self.events_evicted += 1
         self.events.append(item)
+        self.events_evicted = self.events.evicted
         self._archive_dirty = True
         self._journal({"record": "event", **item})
         if self.notifier is not None:
@@ -1281,9 +1352,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         return {"events": page,
                 "next_after": page[-1]["seq"] if page else after,
                 "has_more": len(pool) > len(page),
-                "evicted": self.events_evicted,
-                "oldest": self.events[0]["seq"] if self.events else None,
-                "retained": len(self.events)}
+                "evicted": self.events.evicted,
+                "retained": len(self.events),
+                "oldest": self.events[0]["seq"] if self.events else None}
 
     async def pause(self) -> dict:
         async with self.rate_condition:
@@ -1393,7 +1464,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("notifications are already enabled")
         from .notifications import Notifier
 
-        self.notifier = Notifier(config, True if self.native_mode else approved, provider, self.event)
+        self.notifier = Notifier(config, approved, provider, self.event)
         self.event("notifications_enabled", provider=provider)
         return self.notifier.status()
 
@@ -1721,12 +1792,19 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         supplied_rate = "rate" in options
         options.setdefault("rate", 1 if fixed_rate
                            else max(1, cap // self.parallel))
-        # Packet-rate tools are not HTTP request streams: masscan's --rate is
-        # packets/sec, and 5 pkts/s would make a port scan unusable. They keep
-        # their own band (default 1000) and reserve a single scheduler slot.
-        if spec is not None and spec.rate_unit == "packets":
-            options["rate"] = positive_int(options["rate"] if supplied_rate else 1000,
-                                           "packet rate", 100_000)
+        # Packet-rate tools are not HTTP request streams: naabu and masscan
+        # send packets/sec, and the HTTP rate cap would make a port scan
+        # unusable. They keep their own band (default 1000 packets/sec) and
+        # reserve a single scheduler slot.
+        packet_tool = tool == "naabu" or (spec is not None and spec.rate_unit == "packets")
+        if packet_tool:
+            if "packet_rate" in options:
+                raw_packet_rate = options["packet_rate"]
+            elif supplied_rate:
+                raw_packet_rate = options["rate"]
+            else:
+                raw_packet_rate = 1000
+            options["rate"] = positive_int(raw_packet_rate, "packet rate", 100_000)
         else:
             # Reject an over-cap rate here instead of carrying it into the job: slot()
             # can only ever admit rates within the cap, so an oversized reservation
@@ -1826,7 +1904,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if Controller._uses_meter(tool):
             return 0  # Actual shared buckets meter traffic; idle jobs need no RPS reservation.
         spec = getattr(adapter_for(tool), "spec", None)
-        return 1 if spec is not None and spec.rate_unit == "packets" else options["rate"]
+        if tool == "naabu" or (spec is not None and spec.rate_unit == "packets"):
+            return 1
+        return options["rate"]
 
     async def _resolve_host(self, tool: str, host: str) -> frozenset[str]:
         """Resolve one scanning target, retrying a lookup that timed out.
@@ -1888,7 +1968,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                      checkpoint_node_id: str | None = None,
                      checkpoint_input_id: str | None = None,
                      run_id: str | None = None,
-                     stdin_values: list[str] | None = None) -> dict:
+                     stdin_values: list[str] | None = None,
+                     generated: bool = False) -> dict:
         from .adapters.registry import get as adapter_for
 
         # The budget starts at submission, not at process spawn: resolver lookups,
@@ -1929,6 +2010,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                   profile=options.get("profile", "unauth"),
                   adapter=adapter, native_mode=self.native_mode and not self._metered(tool, options), use_meter=self._metered(tool, options),
                   auth_headers=self.profiles.headers(options.get("profile", "unauth")))
+        job.generated = bool(generated)
         if (adapter is not None and hasattr(adapter, 'definition') and
                 adapter.definition['input']['kind'] == 'path' and adapter.definition['input']['mode'] == 'stdin'):
             job.stdin_data = None
@@ -1948,7 +2030,33 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     self.event("scope_block", target=value)
                     raise Rejected("target is out of scope")
                 lines.append(value if url_stdin else host_of(value))
-            job.stdin_data = "\n".join(dict.fromkeys(lines)) + "\n"
+            unique_hosts = list(dict.fromkeys(lines))
+            if tool == "naabu":
+                resolutions = {}
+                first_host = host_of(target)
+                if first_host in unique_hosts and resolved_ips:
+                    resolutions[first_host] = resolved_ips
+
+                async def resolve_batch_host(host):
+                    try:
+                        return host, frozenset({str(ipaddress.ip_address(host))})
+                    except ValueError:
+                        return host, await self._resolve_host(tool, host)
+
+                pending = [host for host in unique_hosts if host not in resolutions]
+                for host, answers in await asyncio.gather(
+                        *(resolve_batch_host(host) for host in pending)):
+                    resolutions[host] = answers
+                command = list(job.command)
+                if "-host" in command:
+                    index = command.index("-host")
+                    del command[index:index + 2]
+                command = [token for token in command if token != "-no-stdin"]
+                job.command = command
+                job.batch_resolutions = resolutions
+                job.resolved_ips = (frozenset().union(*resolutions.values())
+                                    if resolutions else resolved_ips)
+            job.stdin_data = "\n".join(unique_hosts) + "\n"
             job.stdin_targets = list(dict.fromkeys(values))
         from .routing import route_for
 
@@ -1979,7 +2087,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             def check_trusted():
                 entries = [entry for entry in read_text(path).splitlines() if entry]
                 if not entries or len(entries) > 10000:
-                    raise Rejected('Shuffledns needs 1â€“10000 trusted resolver IPs')
+                    raise Rejected('Shuffledns needs 1–10000 trusted resolver IPs')
                 for entry in entries:
                     if not entry:
                         continue
@@ -2096,14 +2204,30 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 job.attempts = attempt
                 job.state = "queued" if attempt > 1 else job.state
                 admission = contextlib.AsyncExitStack()
-                try:
-                    # Admission waits under the same absolute deadline: a paused
-                    # scheduler expires the job instead of parking it until resume.
-                    async with asyncio.timeout(None if collector else
-                                               max(0.1, deadline - time.monotonic())):
-                        await admission.enter_async_context(self.slot(0 if self.native_mode else self._reservation(job.tool, {'rate': job.rate}), host))
-                except TimeoutError:
-                    fail_deadline()
+                # Waiting for a scheduler slot is not tool execution time. Under
+                # a large pipeline fan-out many stages queue at once; charging
+                # that wait to a short per-job timeout killed healthy wafw00f
+                # jobs before they ever started. Refund each admission wait
+                # window while the scheduler is running; a paused scheduler
+                # still expires queued jobs instead of parking them forever.
+                while True:
+                    queue_started = time.monotonic()
+                    try:
+                        async with asyncio.timeout(None if collector else
+                                                   max(0.1, deadline - queue_started)):
+                            await admission.enter_async_context(self.slot(0 if self.native_mode else self._reservation(job.tool, {'rate': job.rate}), host))
+                        if not collector:
+                            deadline += max(0.0, time.monotonic() - queue_started)
+                        break
+                    except TimeoutError:
+                        waited = max(0.0, time.monotonic() - queue_started)
+                        if collector or not self.launch_gate.is_set():
+                            fail_deadline()
+                            break
+                        if not collector:
+                            deadline += waited
+                        continue
+                if job.state == "failed":
                     break
                 try:
                     if exhausted():
@@ -2132,6 +2256,21 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     # job whose remaining output was intentionally discarded.
                     job.state, job.reason, job.cause, job.remediation = (
                         "succeeded", job.reason, "", "")
+                    break
+                # subjs, linkfinder and secretfinder only fetch read-only pages
+                # or scripts. An origin that answers HTTP 429 refused that
+                # content; it is the same empty result as a refused 403/404
+                # page, not a broken tool or a failed stage.
+                if (job.tool in ALWAYS_METERED_TOOLS and job.rate_limit_hits
+                        and job.returncode != 0):
+                    note = (f"{job.tool} got HTTP 429 from a read-only fetch; "
+                            "the refused content was skipped")
+                    job.bounded_negative = note
+                    job.state, job.reason, job.cause, job.remediation = (
+                        "succeeded", "", "", "")
+                    self.event("bounded_negative", job=job.id, tool=job.tool,
+                               note=note)
+                    self._cleared(job, host)
                     break
                 tolerated = job.adapter.spec.nonzero_ok if hasattr(job.adapter, 'definition') else _tolerated_exits(job.tool)
                 # A tool that died in its own pre-flight tested nothing on this
@@ -2633,6 +2772,32 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 tee = stream = Tee(stream)
                 job.parser_state['_stdout_capture'] = tee
             async for line in records(stream):
+                if is_error:
+                    # Stderr is diagnostics, not tool output: keep it out of
+                    # the output-line accounting so every stdout line is
+                    # either kept, ignored, generated, or dropped with a reason.
+                    if line is None:
+                        continue
+                    value = self.secrets.redact(line.decode("utf-8", "replace").rstrip())
+                    for header in job.auth_headers:
+                        secret = header.partition(":")[2].strip()
+                        if secret:
+                            value = value.replace(secret, "[redacted]")
+                    # Stderr is not counted as tool output, but progress and
+                    # activity signals printed there still belong to the job.
+                    job.last_output = time.time()
+                    progress = adapter.progress(value) if adapter else None
+                    if progress is not None:
+                        job.progress_current, job.progress_total = progress.current, progress.total
+                    if not native_child_errors and job.tool == 'naabu' and job.options.get('service_detection') and any(
+                            marker in value.lower() for marker in ('could not run nmap scan', 'could not create nmap scanner')):
+                        native_child_errors.append('Naabu service-detection child scan failed')
+                    if job.tool == "secretfinder":
+                        missing = re.search(r"ModuleNotFoundError: No module named '[\\w.-]+'", value)
+                        job.stderr.append(missing[0] if missing else "SecretFinder diagnostic withheld to protect credentials")
+                    else:
+                        job.stderr.append(value[:20000])
+                    continue
                 if not await self._admit_output_line(job):
                     break
                 if line is None:
@@ -2656,6 +2821,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 progress = adapter.progress(value) if adapter else None
                 if progress is not None:
                     job.progress_current, job.progress_total = progress.current, progress.total
+                    job.ignored += 1
                 if not is_error:
                     from .health.taxonomy import signature, tolerated_crash
 
@@ -2671,8 +2837,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     else:
                         job.stderr.append(value[:20000])
                 else:
-                    if (job.tool != "secretfinder" or "\t->\t" in value) and not (
-                            hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'file'):
+                    if (progress is None and
+                            not (hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'file')):
                         self._candidate(job, value)
                     if self._response_status(value) == 429 and not job.native_mode:
                         job.rate_limit_hits += 1
@@ -2959,6 +3125,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
     def _rate_controlled(self, tool: str) -> bool:
         from .adapters.registry import get as adapter_for
 
+        if tool == "naabu":
+            return False
         spec = getattr(adapter_for(tool), "spec", None)
         if spec is not None:
             # A declarative adapter without a native rate option rejects any
@@ -2966,7 +3134,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             return "rate" in spec.options and spec.rate_unit == "requests"
         if self._uses_meter(tool):
             return True
-        return tool in {"subfinder", "dnsx", "httpx", "ffuf", "nuclei", "katana", "naabu"}
+        return tool in {"subfinder", "dnsx", "httpx", "ffuf", "nuclei", "katana"}
 
     async def _admit_output_line(self, job: Job) -> bool:
         """Count one native record and stop the producer at the total cap.
@@ -3936,7 +4104,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
     def resume_plan(self, run_id: str, *, fresh_budget: bool = False,
                     retry_failed: bool = False, timeout: int | None = None,
-                    max_jobs: int | None = None, now: float | None = None) -> dict:
+                    now: float | None = None) -> dict:
         """Return the side-effect-free Phase 1 resume plan for a run."""
         if self.checkpoints is None:
             raise Rejected("checkpoint store is not enabled for this daemon")
@@ -3949,7 +4117,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 profile_exists=lambda name: any(row["name"] == name
                                                 for row in self.profiles.names()),
                 fresh_budget=fresh_budget, retry_failed=retry_failed, now=now,
-                timeout=timeout, max_jobs=max_jobs)
+                timeout=timeout)
         except CheckpointError as exc:
             raise Rejected(str(exc)) from exc
 
@@ -4062,10 +4230,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         """Run one reviewed hosted workflow; its inputs and outputs are scope gated."""
         from .trickest_hosted import checked_seeds, load_binding
 
-        if not self.authorized or not self.native_mode and cloud_approved is not True:
+        if not self.authorized or cloud_approved is not True:
             raise Rejected("hosted execution requires authorization and cloud_approved=true")
-        if self.native_mode and not client_signoff:
-            client_signoff = 'operator-requested'
         if not isinstance(client_signoff, str) or not 3 <= len(client_signoff.strip()) <= 200:
             raise Rejected("client sign-off reference is required for cloud execution")
         positive_int(timeout, "timeout", 86400)
@@ -4073,7 +4239,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("Trickest CLI executable is missing")
         if not self.secrets.get("TRICKEST_TOKEN"):
             raise Rejected("store TRICKEST_TOKEN in the daemon session before cloud execution")
-        binding = load_binding(binding_path, enforce_review=False) if self.native_mode else load_binding(binding_path)
+        binding = load_binding(binding_path)
         checked = checked_seeds(self.scope, seeds)
         if len(checked) > 1 and not binding.accepts_list:
             raise Rejected("Trickest binding must declare accepts_list=true for multiple seeds")
@@ -4589,14 +4755,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
                     async def consume(stream, is_error):
                         while line := await stream.readline():
-                            if not await self._admit_output_line(job):
-                                break
                             value = line.decode("utf-8", "replace").rstrip()
                             if is_error:
                                 job.stderr.append(value[:20000])
-                            else:
-                                self._candidate(job, value)
-                                self.event("output", job=job.id, line=value[:1000])
+                                continue
+                            if not await self._admit_output_line(job):
+                                break
+                            self._candidate(job, value)
+                            self.event("output", job=job.id, line=value[:1000])
 
                     readers = [asyncio.create_task(consume(job.process.stdout, False)),
                                asyncio.create_task(consume(job.process.stderr, True))]

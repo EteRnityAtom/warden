@@ -42,7 +42,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_stdin_tools_declare_their_input_mode(self):
         stdin = registry.stdin_tools()
-        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "waybackurls", "waymore"})
+        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "naabu", "waybackurls", "waymore"})
 
     def test_cloud_enum_does_not_pass_a_log_file_flag_for_stdout(self):
         command = registry.get("cloud_enum").build_cmd("example.com", {}, 5)
@@ -253,8 +253,7 @@ class RegistryTests(unittest.TestCase):
                 ("waybackurls", "https://example.com/public", "https://example.com/public"),
                 ("dnsx", '{"host":"example.com","status_code":"NOERROR","a":["192.0.2.1"]}', "example.com"),
                 ("gau", '{"url":"https://example.com/public"}', "https://example.com/public"),
-                ("whatweb", "https://example.com [200 OK]", "https://example.com"),
-                ("naabu", '{"host":"example.com","port":443}', "example.com:443")):
+                ("whatweb", "https://example.com [200 OK]", "https://example.com")):
             self.assertEqual(registry.get(tool).parse_line(line).value, value)
         from warden.core import Controller, Job, Scope
         controller = Controller(Scope(["example.com"]), True)

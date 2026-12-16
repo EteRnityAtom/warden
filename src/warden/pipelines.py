@@ -39,6 +39,18 @@ VALIDATION_STAGE_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "commix", "sst
 VALIDATION_TAIL_SHARE = 0.4
 
 
+JAVASCRIPT_SUFFIXES = (".js", ".mjs")
+
+
+def is_javascript_url(value: str) -> bool:
+    """True for a URL whose path names a script file."""
+    try:
+        path = urlsplit(str(value)).path.lower()
+    except (TypeError, ValueError):
+        return False
+    return path.endswith(JAVASCRIPT_SUFFIXES)
+
+
 def missing_executable(tool: str, command) -> str:
     """The reason a stage cannot launch because its binary is absent, else "".
 
@@ -88,35 +100,17 @@ def stage_deadline(run, spec, node):
     if not waiting:
         return deadline
     return deadline - (deadline - now) * VALIDATION_TAIL_SHARE
-# A pipeline is bounded by default: an unattended workflow cannot submit an
-# unbounded number of jobs. An explicit 0 in the specification is the
-# documented opt-out for an engagement that needs the whole fan-out.
-DEFAULT_MAX_JOBS = 1000
 # A stage can carry tens of thousands of inputs. One task per input kept every
 # job object and checkpoint write alive at once and starved the daemon loop, so
 # launches follow the configured parallel limit instead.
 
 
-class BudgetReached(Exception):
-    """A stage input was not launched because the run's job budget is spent.
-
-    A spent budget is a limit the operator set, not a tool failure: it is
-    counted once on the run and never reported as a stage error. ``inputs``
-    is how many stage inputs the refused launch would have covered: a batched
-    stdin job covers several names at once.
-    """
-
-    def __init__(self, inputs: int = 1):
-        self.inputs = max(1, int(inputs))
-        super().__init__(f"job budget reached; {self.inputs} input(s) not launched")
-
-
 # Tools whose stdin contract is one independent target per line. One job per
-# name spent a whole run's job budget on DNS and JavaScript before the probe
-# could run, so a stage hands several names to one job unless the operator sets
+# name queued thousands of jobs on DNS and JavaScript before the probe could
+# run, so a stage hands several names to one job unless the operator sets
 # batch_size. subjs is smaller because every URL in a batch is first fetched
 # through the job's meter to build its local document.
-BATCH_STDIN_TOOLS = {"dnsx": 100, "subjs": 10}
+BATCH_STDIN_TOOLS = {"dnsx": 100, "subjs": 10, "naabu": 25}
 # Options that configure a stage rather than one job. They are removed before
 # an adapter validates a launch, so they never reach prepare() or submit().
 STAGE_ONLY_OPTIONS = frozenset({"batch_size", "rank_params"})
@@ -318,7 +312,7 @@ def validate(controller, specification: dict, *, check_tools=True,
 
     if not controller.authorized:
         raise Rejected("authorization gate is closed")
-    allowed = {"version", "target", "nodes", "max_targets", "max_jobs", "timeout", "params_only", "name"}
+    allowed = {"version", "target", "nodes", "max_targets", "max_jobs", "timeout", "params_only", "name", "confirm_attack_repairs"}
     if not isinstance(specification, dict) or set(specification) - allowed:
         raise Rejected("pipeline contains unknown fields")
     spec = copy.deepcopy(specification)
@@ -332,15 +326,19 @@ def validate(controller, specification: dict, *, check_tools=True,
     nodes = spec.get("nodes")
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= 100:
         raise Rejected("pipeline needs 1 to 100 nodes")
-    # A pipeline gets a total job budget by default. 0 is still accepted as the
-    # explicit no-limit value for max_targets and max_jobs; max_targets keeps
-    # its unbounded default because the stage caps live on the nodes.
-    for field, default in (("max_targets", 0), ("max_jobs", DEFAULT_MAX_JOBS),
-                           ("timeout", 3600)):
+    if "max_jobs" in spec:
+        # The run-wide job budget was removed. Accept the retired field so old
+        # presets still load, validate it as an integer, then drop it so it can
+        # never limit a run.
+        limit_int(spec.get("max_jobs"), "max_jobs", 10**9)
+        spec.pop("max_jobs")
+    for field, default in (("max_targets", 0), ("timeout", 3600)):
         spec[field] = limit_int(spec.get(field, default), field, 10**9)
     if type(spec.get("params_only", False)) is not bool:
         raise Rejected("params_only must be a boolean")
     spec.setdefault("params_only", False)
+    if type(spec.get("confirm_attack_repairs", False)) is not bool:
+        raise Rejected("confirm_attack_repairs must be a boolean")
     if not isinstance(spec.get("name", "pipeline"), str) or len(spec.get("name", "pipeline")) > 120:
         raise Rejected("pipeline name must be short text")
     ids = set()
@@ -401,7 +399,7 @@ def validate(controller, specification: dict, *, check_tools=True,
             raise Rejected("input.from needs node IDs")
         if source.get("kind") not in (None, "asset", "endpoint", "service", "finding_candidate"):
             raise Rejected("invalid pipeline input kind")
-        if source.get("transform", "identity") not in ("identity", "host", "url"):
+        if source.get("transform", "identity") not in ("identity", "host", "url", "javascript"):
             raise Rejected("unknown input transform")
         if any(type(source.get(field, False)) is not bool for field in ("include_target", "params_only")):
             raise Rejected("pipeline input switches must be booleans")
@@ -540,6 +538,9 @@ def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
 # multiplication of every seed. A preset saved without a cap runs them
 # unbounded, which on a real target spends the candidate buffer and the run
 # budget before coverage stages get a turn.
+# Attack validators get a lowered cap only after the operator sees it in the
+# repair banner; the marker travels with every repair so the UI can require it.
+ATTACK_REPAIR_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "sstimap", "commix", "crlfuzz"})
 STAGE_BUDGETS = {"alterx": 10, "dnsgen": 25, "gotator": 25,
                  "dnsx": 1000, "puredns": 500, "shuffledns": 500,
                  # A crawl of a large site produces thousands of endpoints. The
@@ -561,38 +562,43 @@ GENERATION_LIMITS = {"alterx": ("result_limit", 100)}
 # Stages that invent names instead of reporting them. A bounded stage must
 # spend its cap on discovered hosts before it spends it on these guesses.
 GENERATED_STAGE_TOOLS = frozenset({"alterx", "dnsgen", "gotator"})
+# One job per service origin is the useful unit for these tools: a fingerprint,
+# TLS handshake, crawl or directory scan does not change per URL path. Without
+# collapsing duplicate paths first, a site with thousands of discovered pages
+# queued thousands of identical jobs.
+ORIGIN_STAGE_TOOLS = frozenset({"whatweb", "wafw00f", "graphw00f", "tlsx",
+                                "katana", "deep-crawler", "dirsearch"})
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
-    """Bound uncapped expansion/DNS stages of a stored preset at run time.
+    """Leave stage inputs alone; only the operator's preset caps apply.
 
-    The pipeline-wide ``max_targets`` is the operator's own ceiling, so a
-    preset that sets it is left alone; a stage that already carries one is as
-    well. Only the defaults no preset could have chosen knowingly are added,
-    and every addition is reported like the archive repair.
+    Warden used to add hidden max_targets to expansion, crawl-fed and attack
+    stages at run time, which silently cut thousands of discovered inputs and
+    made the stored preset describe a different graph from the one that ran.
+    There is no run-wide job budget: every stage input is launched unless the
+    preset or builder sets its own max_targets.
     """
-    if spec.get("max_targets"):
-        return spec, []
-    capped = []
-    for node in spec.get("nodes") or []:
-        limit = STAGE_BUDGETS.get(node.get("tool"))
-        if limit is None or node.get("max_targets"):
-            continue
-        node["max_targets"] = limit
-        repair = {"node": node.get("id"), "tool": node.get("tool"),
-                  "max_targets": limit,
-                  "reason": "uncapped stage would exhaust the candidate budget"}
-        key, ceiling = GENERATION_LIMITS.get(node.get("tool"), (None, None))
-        if key is not None:
-            options = node.get("options")
-            if not isinstance(options, dict):
-                options = {}
-                node["options"] = options
-            if not isinstance(options.get(key), int):
-                options[key] = ceiling
-                repair[key] = ceiling
-        capped.append(repair)
-    return spec, capped
+    return spec, []
+
+
+def require_repair_confirmation(spec: dict, repairs: list[dict]) -> None:
+    """Refuse a run whose attack-tool limits were lowered without consent.
+
+    The preview shows the proposed repairs; a run applies them only after the
+    operator sets ``confirm_attack_repairs``. Non-attack repairs (archive
+    rewiring, crawl/DNS caps) stay automatic.
+    """
+    from .core import Rejected
+
+    unconfirmed = [row for row in repairs if row.get("requires_confirmation")]
+    if unconfirmed and spec.get("confirm_attack_repairs") is not True:
+        detail = ", ".join(
+            f"{row.get('node')} ({row.get('tool')}) max_targets={row.get('max_targets')}"
+            for row in unconfirmed)
+        raise Rejected(
+            "attack-tool limit repairs need operator confirmation before launch: "
+            + detail + ". Review pipeline-preview, then set confirm_attack_repairs: true")
 
 
 def url_params(target: str, tools: list[str], options=None, max_targets=0, timeout=3600) -> dict:
@@ -705,6 +711,7 @@ async def start(controller, specification, *, resume=None, resume_of=None):
     spec, archive_repairs, archive_warnings = repair_archive_inputs(spec)
     spec, budget_repairs = repair_stage_budgets(spec)
     repairs = archive_repairs + budget_repairs
+    require_repair_confirmation(spec, budget_repairs)
     if repairs:
         controller.event("pipeline_repaired",
                          nodes=[row["node"] for row in repairs], detail=repairs,
@@ -754,17 +761,19 @@ async def start(controller, specification, *, resume=None, resume_of=None):
         if entry is None:
             views[node["id"]] = {"tool": node["tool"], "state": "queued", "jobs": [], "reason": "",
                                  'dependencies': [] if node['input'] == 'target' else node['input']['from'],
-                                 'started': None, 'ended': None}
+                                 'started': None, 'ended': None,
+                                 'max_targets': node.get('max_targets')}
         else:
             views[node["id"]] = {"tool": node["tool"], "state": entry["state"], "jobs": [],
                                  "reason": f"preserved from run {resume_of}",
                                  'dependencies': [] if node['input'] == 'target' else node['input']['from'],
                                  'started': started, 'ended': started,
-                                 "output_count": len(entry.get("outputs") or ())}
+                                 "output_count": len(entry.get("outputs") or ()),
+                                 'max_targets': node.get('max_targets')}
     run = {"id": identity, "kind": "pipeline", "recipe": spec.get("name", "pipeline"),
            "target": spec["target"], "state": "running", "started": started, "ended": None,
            "params_only": spec["params_only"], "job_ids": [], "max_hosts": spec["max_targets"],
-           "summary": {"submitted": 0, "truncated": 0, "held": 0, "capped": 0,
+           "summary": {"submitted": 0, "truncated": 0, "held": 0,
                        "params_only": spec['params_only']},
            "nodes": views}
     if repairs:
@@ -905,6 +914,15 @@ async def execute(controller, run, spec, *, resume=None):
                 value = host_of(value)
             elif transform == "url":
                 value = as_url(value) if "://" not in value else value
+            elif transform == "javascript":
+                # A JS stage needs a script file, not a page. subjs is the only
+                # page-to-script stage, and it yields nothing on a host that
+                # answers 403 to every page it fetches. The crawl and the deep
+                # JavaScript crawl already report the scripts they loaded, so
+                # those hand a real .js URL to linkfinder and secretfinder.
+                value = as_url(value) if "://" not in value else value
+                if not is_javascript_url(value):
+                    continue
             else:
                 value = adapt_input(tool, value)
                 if tool in {"subfinder", "amass", "assetfinder"}:
@@ -918,6 +936,24 @@ async def execute(controller, run, spec, *, resume=None):
             transformed.add(value)
             if reported in generated_raw:
                 generated.add(value)
+        if tool in ORIGIN_STAGE_TOOLS and transformed:
+            from .triage import normalize as normalize_url
+
+            origins = {}
+            for value in transformed:
+                normalized = normalize_url(value) if isinstance(value, str) and "://" in value else None
+                parts = urlsplit(normalized or value)
+                key = (parts.scheme.lower(), (parts.hostname or "").lower(),
+                       parts.port or (443 if parts.scheme.lower() == "https" else 80))
+                previous = origins.get(key)
+                rank = (len(parts.path.rstrip("/")), len(parts.query), len(value))
+                if previous is None or rank < previous[0]:
+                    origins[key] = (rank, value)
+            collapsed = {item[1] for item in origins.values()}
+            if len(collapsed) < len(transformed):
+                controller.event("pipeline_inputs_collapsed", run=run["id"], node=identity,
+                                 tool=tool, inputs=len(transformed), kept=len(collapsed))
+            transformed = collapsed
         if (not transformed and isinstance(source, dict) and source.get("from")
                 and not source.get("params_only")
                 and tool in SEED_FALLBACK_TOOLS):
@@ -1035,13 +1071,11 @@ async def execute(controller, run, spec, *, resume=None):
             return
 
         # A per-name stdin tool takes many names per job; a per-target tool
-        # still gets one job per input. The chunk is what the budget counts.
+        # still gets one job per input.
         size = stage_batch_size(tool, node.get("options") or {}) or 1
         units = [ordered[start:start + size] for start in range(0, len(ordered), size)]
 
         async def launch(unit):
-            if spec["max_jobs"] and run["summary"]["submitted"] >= spec["max_jobs"]:
-                raise BudgetReached(len(unit))
             run["summary"]["submitted"] += 1
             value = unit[0]
             checkpoint_kwargs = ({}
@@ -1053,7 +1087,8 @@ async def execute(controller, run, spec, *, resume=None):
             submitted = await controller.submit(
                 tool, value, bounded_job_options(launch_options(node["options"]), job_deadline),
                 stdin_values=unit if len(unit) > 1 else None,
-                run_id=run["id"], **checkpoint_kwargs)
+                run_id=run["id"], generated=tool in GENERATED_STAGE_TOOLS,
+                **checkpoint_kwargs)
             job = controller.jobs[submitted["id"]]
             view["jobs"].append(job.id)
             run["job_ids"].append(job.id)
@@ -1087,14 +1122,8 @@ async def execute(controller, run, spec, *, resume=None):
                     await controller.kill(job_id)
                 except Exception:  # noqa: BLE001 - a job that already finished cannot be killed
                     pass
-        capped = [result for result in results if isinstance(result, BudgetReached)]
-        capped_inputs = sum(result.inputs for result in capped)
         errors = [str(result) for result in results
-                  if isinstance(result, BaseException) and not isinstance(result, BudgetReached)]
-        if capped:
-            # A spent budget is one run-level limit, not one failure per input.
-            run["summary"]["capped"] = run["summary"].get("capped", 0) + capped_inputs
-            view["capped"] = capped_inputs
+                  if isinstance(result, BaseException)]
         if timed_out:
             view.update(state="partial" if view["jobs"] else "failed",
                         reason="stage deadline share exhausted; reserved time kept for later stages")
@@ -1114,27 +1143,39 @@ async def execute(controller, run, spec, *, resume=None):
                                  reason=reason, jobs=len(view['jobs']))
             stage_failures.append(f"{tool}: {reason}")
             view.update(state="partial" if view["jobs"] else "failed", reason=reason)
-        elif capped:
-            view.update(state="partial",
-                        reason=f"job budget reached: {capped_inputs} input(s) not launched")
         elif ordered:
             view["state"] = "succeeded"
         job_ids = set(view["jobs"])
         collected: set[tuple[str, str]] = set()
+
+        normalize = getattr(controller, "_normalized_candidate_value", None)
+
+        def output_row(kind: str, value: str) -> tuple[str, str]:
+            # Job outputs use the normalized candidate form while persisted
+            # rows keep the first raw value seen. Normalize both before the
+            # union so one URL with reordered query parameters is not handed
+            # to the next stage twice.
+            if kind == "finding_candidate" or normalize is None:
+                return kind, value
+            try:
+                return kind, normalize(value)
+            except (Rejected, ValueError):
+                return kind, value
+
         for job_id in job_ids:
             job = controller.jobs.get(job_id)
             if job is not None:
-                collected.update((kind, value) for kind, value in getattr(job, "outputs", ())
+                collected.update(output_row(kind, value) for kind, value in getattr(job, "outputs", ())
                                  if node.get("output") is None or kind == node["output"])
         read_candidates = getattr(controller.candidates, "for_jobs", None)
         if read_candidates is not None:
             # Stream this stage's results from the durable candidate log. The
             # per-job handoff set is capped, so it cannot be the only source
             # when a stage produces a very large result set.
-            collected.update((candidate["kind"], candidate["value"])
+            collected.update(output_row(candidate["kind"], candidate["value"])
                              for candidate in read_candidates(job_ids, node.get("output")))
         else:
-            collected.update((candidate["kind"], candidate["value"])
+            collected.update(output_row(candidate["kind"], candidate["value"])
                              for candidate in controller.candidates
                              if (candidate["job"] in job_ids or any(
                                  row.get("job") in job_ids
@@ -1221,10 +1262,9 @@ async def execute(controller, run, spec, *, resume=None):
         # A preset's own stage caps bound the fan-out by design, so a stage that
         # kept 500 of 5,034 inputs is not a gap: every truncation is already
         # recorded per stage in truncated_stages and reported by its own event.
-        # Only real trouble -- a stage error, a request held by policy, or the
-        # job budget running out -- turns the run partial.
+        # Only a stage error or a request held by policy turns the run partial.
         run["state"] = ("partial" if stage_failures
-                         or run['summary']['held'] or run["summary"].get("capped")
+                         or run['summary']['held']
                          else "succeeded")
         if run["state"] == "partial":
             reasons = []
@@ -1239,17 +1279,6 @@ async def execute(controller, run, spec, *, resume=None):
                     reasons.append("stage target caps: " + detail)
                 else:
                     reasons.append(f"target limit truncated {run['summary']['truncated']} input(s)")
-            if run["summary"].get("capped"):
-                # Name who spent it: summing jobs across twenty stages was the
-                # only way to discover which stage exhausted the budget.
-                spend = sorted(((len(view["jobs"]), view["tool"])
-                                for view in run["nodes"].values() if view.get("jobs")),
-                               reverse=True)[:3]
-                consumers = ", ".join(f"{tool} {count}" for count, tool in spend)
-                reasons.append(
-                    f"job budget reached: max_jobs={spec['max_jobs']}, "
-                    f"{run['summary']['capped']} input(s) not launched"
-                    + (f"; jobs were spent by {consumers}" if consumers else ""))
             if run["summary"]["held"]:
                 reasons.append(f"{run['summary']['held']} request(s) held by policy")
             run["reason"] = "; ".join(reasons)[:1000]

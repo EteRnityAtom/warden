@@ -60,6 +60,7 @@ def test_go_flags_precede_positional_target_and_defaults_are_replaced():
     command = registry.get('cero').build_cmd('127.0.0.1', {'threads': 2, 'ports': '443,8443', 'native_timeout': 7}, 5)
     assert command == ['cero', '-c', '2', '-p', '443,8443', '-t', '7', '-d', '127.0.0.1']
     command = registry.get('hakrawler').build_cmd('http://127.0.0.1/', {'threads': 2, 'depth': 3}, 5)
+    assert command.count('-u') == 1
     assert command.count('-d') == command.count('-t') == 1
     # The maintained build has -u (unique URLs only); -i and -dr do not exist.
     assert command[command.index('-d') + 1] == '3'

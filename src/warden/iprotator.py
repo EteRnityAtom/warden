@@ -227,6 +227,7 @@ class MubengGateway:
         self._pool_size = 0
         self._proxies_path: Path | None = None
         self._log_path: Path | None = None
+        self._temporary_root: Path | None = None
 
     @property
     def running(self) -> bool:
@@ -254,7 +255,9 @@ class MubengGateway:
 
                 root = data_root() / "mubeng"
             except Exception:  # noqa: BLE001 - keep rotation usable off-platform
-                root = Path(tempfile.mkdtemp(prefix="warden-mubeng-"))
+                if self._temporary_root is None:
+                    self._temporary_root = Path(tempfile.mkdtemp(prefix="warden-mubeng-"))
+                root = self._temporary_root
         root.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             root.chmod(0o700)
@@ -424,8 +427,18 @@ class MubengGateway:
         else:
             self.jobs_failed += 1
 
+    def _discard_temporary_root(self) -> None:
+        root, self._temporary_root = self._temporary_root, None
+        if root is None:
+            return
+        shutil.rmtree(root, ignore_errors=True)
+        self._proxies_path = None
+        self._log_path = None
+        self._pool_size = 0
+
     async def stop(self) -> dict:
         await self._terminate()
+        self._discard_temporary_root()
         self.state = "stopped"
         self.exit_ip = ""
         self.started_at = None

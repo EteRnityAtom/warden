@@ -584,7 +584,10 @@ def parser():
     sub.add_parser("pipeline-schedules")
     sub.add_parser("pipeline-unschedule").add_argument("schedule")
     sub.add_parser("run-dag").add_argument("spec", type=Path)
-    sub.add_parser("run-pipeline").add_argument("spec", type=Path)
+    pipeline_run = sub.add_parser("run-pipeline")
+    pipeline_run.add_argument("spec", type=Path)
+    pipeline_run.add_argument("--confirm-repairs", action="store_true",
+                              help="confirm attack-tool limit repairs shown by pipeline-preview")
     sub.add_parser('pipeline-preview', help='validate workflow dependencies/options and show example argv without launching').add_argument('spec', type=Path)
     sub.add_parser('run-progress', help='show observed workflow stages, job states and counts').add_argument('run')
     plan = sub.add_parser('resume-plan', help='show a read-only resume plan for an unfinished pipeline run')
@@ -595,16 +598,12 @@ def parser():
                       help='plan retries for failed, blocked and killed stages')
     plan.add_argument('--timeout', type=int,
                       help='project the plan with this fresh budget in seconds')
-    plan.add_argument('--max-jobs', type=int,
-                      help='project the plan with this job budget (0 = no limit)')
     resume_run = sub.add_parser('resume-run', help='resume an unfinished pipeline run with a fresh budget')
     resume_run.add_argument('run')
     resume_run.add_argument('--fresh-budget', action='store_true',
                             help='allow resume after the original deadline expired')
     resume_run.add_argument('--timeout', type=int,
                             help='fresh budget in seconds; defaults to the original pipeline timeout')
-    resume_run.add_argument('--max-jobs', type=int,
-                            help='job budget for the resumed run (0 = no limit); defaults to the original cap')
     sub.add_parser('preset-list', help='list saved local pipeline presets')
     for name in ('preset-show', 'preset-save', 'preset-remove', 'preset-preview', 'preset-lint', 'preset-run'):
         entry = sub.add_parser(name, help='manage or explicitly preview/run a named pipeline preset')
@@ -614,6 +613,9 @@ def parser():
             entry.add_argument('--replace', action='store_true')
         elif name in {'preset-preview', 'preset-lint', 'preset-run'}:
             entry.add_argument('--target', help='override the saved target; required for targetless presets')
+            if name == 'preset-run':
+                entry.add_argument('--confirm-repairs', action='store_true',
+                                   help='confirm attack-tool limit repairs shown by preset-preview')
     recipe = sub.add_parser("run-recipe")
     recipe.add_argument("name", choices=("subdomain-web", "subdomain-nuclei", "url-params"))
     recipe.add_argument("target")
@@ -692,6 +694,8 @@ def main():
                 result = store.remove(args.name)
             else:
                 spec = store.resolve(args.name, args.target)
+                if args.cmd == 'preset-run' and getattr(args, 'confirm_repairs', False) and isinstance(spec, dict):
+                    spec = {**spec, 'confirm_attack_repairs': True}
                 result = asyncio.run(request(args.socket, {'cmd': 'run-pipeline' if args.cmd == 'preset-run' else 'pipeline-preview', 'spec': spec}))
             print(json.dumps(result, indent=2))
             if isinstance(result, dict) and (result.get('ok') is False or
@@ -831,10 +835,13 @@ def main():
             root = Path(record["data"]) / "warden" / "results"
         else:
             root = data_root() / "results"
-        if args.file:
-            print(json.dumps(read_candidates(root, args.file, args.offset, args.limit), indent=2))
-        else:
-            print(json.dumps(list_sessions(root), indent=2))
+        try:
+            if args.file:
+                print(json.dumps(read_candidates(root, args.file, args.offset, args.limit), indent=2))
+            else:
+                print(json.dumps(list_sessions(root), indent=2))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"results-sessions failed: {exc}") from exc
         return
     if args.cmd == "workspaces":
         from .workspaces import WorkspaceManager
@@ -1211,6 +1218,8 @@ def main():
             for node in data['spec'].get('nodes', []):
                 if isinstance(node, dict) and isinstance(node.get('options'), dict):
                     resolve_tool_files(node['options'], args.spec.absolute().parent)
+        if args.cmd == 'run-pipeline' and getattr(args, 'confirm_repairs', False) and isinstance(data.get('spec'), dict):
+            data['spec']['confirm_attack_repairs'] = True
     elif args.cmd == "run-recipe":
         data.update(name=args.name, target=args.target, max_hosts=args.max_hosts,
                     tools=args.tools, timeout=args.timeout)
@@ -1237,11 +1246,10 @@ def main():
         data["run"] = args.run
     elif args.cmd == "resume-plan":
         data.update(run=args.run, fresh_budget=args.fresh_budget,
-                    retry_failed=args.retry_failed, timeout=args.timeout,
-                    max_jobs=args.max_jobs)
+                    retry_failed=args.retry_failed, timeout=args.timeout)
     elif args.cmd == "resume-run":
         data.update(run=args.run, fresh_budget=args.fresh_budget,
-                    timeout=args.timeout, max_jobs=args.max_jobs)
+                    timeout=args.timeout)
     elif args.cmd == "wordlists":
         data.update(search=args.search, limit=args.limit)
     elif args.cmd == "notify-enable":
@@ -1261,6 +1269,14 @@ def main():
         result = asyncio.run(request(args.socket, data))
     except (ConnectionError, OSError) as exc:
         raise SystemExit(f"daemon unavailable: {daemon_unavailable(args.socket, exc)}") from exc
+    if result.get("ok") and args.cmd in {"run-pipeline", "run-dag"}:
+        # A stage whose tool cannot launch is known before the run starts. Say
+        # it on stderr so an operator sees the gap without reading the report
+        # below: a whole urlfinder stage once died this way, 100 jobs at a time.
+        run = result.get("result") if isinstance(result.get("result"), dict) else {}
+        for row in run.get("warnings") or ():
+            print(f"warning: stage {row.get('node')} will be skipped: {row.get('reason')}",
+                  file=sys.stderr)
     if (args.cmd == "run-recipe" and result.get("ok") and not args.no_wait
             and isinstance(result.get("result"), dict)
             and isinstance(result["result"].get("id"), str)):

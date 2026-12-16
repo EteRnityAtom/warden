@@ -27,7 +27,8 @@ def expand_native(tool, options):
     adapter = get(tool)
     if hasattr(adapter, 'definition'):
         result = dict(options)
-        extra = raw_arguments(result.pop('native_args', result.get('native_extra', [])))
+        native_value = result.pop('prefix_flags', result.pop('native_args', result.get('native_extra', [])))
+        extra = raw_arguments(native_value)
         controls = {option['flag']: (key, option) for key, option in adapter.definition['options'].items()}
         for index, token in enumerate(extra):
             flag, equal, inline = token.partition('=')
@@ -43,13 +44,17 @@ def expand_native(tool, options):
         if extra:
             result['native_extra'] = extra
         return result
+    if 'native_args' in options and 'prefix_flags' in options:
+        if raw_arguments(options['native_args']) and raw_arguments(options['prefix_flags']):
+            raise Rejected('Use Prefix flags or Native flags, not both')
     try:
         return expand(tool, options)
     except Rejected:
-        if 'native_args' not in options:
+        if 'native_args' not in options and 'prefix_flags' not in options:
             raise
     result = dict(options)
-    extra = raw_arguments(result.pop('native_args'))
+    raw = result.pop('prefix_flags', result.pop('native_args', None))
+    extra = raw_arguments(raw)
     result['native_extra'] = extra
     # Keep required file controls usable when an otherwise unfamiliar switch is
     # present. The complete original argv still reaches the native parser.

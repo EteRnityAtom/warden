@@ -66,7 +66,7 @@ COMMAND_HELP = (
     "pause | resume | parallel N [HOST_N]\n"
     "candidate-get INDEX | candidate-handoff INDEX | candidate-verify INDEX PROOF\n"
     "evidence-list [JOB] | evidence-get ID | candidate-evidence INDEX ID\n"
-    "candidate-burp INDEX | burp-inspect\n"
+    "candidate-burp INDEX approved=true | burp-inspect\n"
     "attach-bbot PATH TARGET | launch-bbot TARGET [profile=NAME] [rate=N] [keep_raw=true] [skip_keyless=false]\n"
     "run-dag FILE | run-pipeline FILE | pipeline-preview FILE | run-progress ID\n"
     "pipeline-schedule FILE [interval=N] [name=NAME] | pipeline-schedules | pipeline-unschedule ID\n"
@@ -83,8 +83,8 @@ COMMAND_HELP = (
     "wordlists [SEARCH] | profile-add NAME FILE | profile-remove NAME | profile-list\n"
     "profile-diff TARGET TOOL LEFT RIGHT | health | recipes\n"
     "trickest-inspect URL | trickest-inspect WORKFLOW SPACE [PROJECT]\n"
-    "run-trickest BINDING SEED\n"
-    "notify-enable CONFIG [provider=NAME]\n"
+    "run-trickest BINDING SEED SIGNOFF cloud_approved=true\n"
+    "notify-enable CONFIG [provider=NAME] external_approved=true\n"
     "notify-disable | notify-status | key-list | key-remove NAME\n"
     "smoke TOOL TARGET [expected=KIND] [rate=N] [wordlist=PATH]\n"
     "save PATH [force=true] | export PATH FORMAT [kind=endpoint] [params_only=true] [job=ID] | help\n\n"
@@ -1885,9 +1885,9 @@ class WardenApp(App):
                 else:
                     options[key] = int(raw) if key == "rate" else raw
             return options
-        if cmd == "run-trickest" and len(args) == 2:
-            return {"cmd": cmd, "binding": client_path(args[0]), "seeds": [args[1]], "client_signoff": '', "cloud_approved": False}
-        if cmd == "run-trickest" and len(args) == 4 and args[3] == "cloud_approved=true":
+        if cmd == "run-trickest":
+            if len(args) != 4 or args[3] != "cloud_approved=true":
+                raise ValueError("run-trickest needs BINDING SEED SIGNOFF cloud_approved=true")
             return {"cmd": cmd, "binding": client_path(args[0]), "seeds": [args[1]],
                     "client_signoff": args[2], "cloud_approved": True}
         if cmd == "trickest-inspect" and len(args) in {1, 2, 3}:
@@ -1966,12 +1966,21 @@ class WardenApp(App):
             return {"cmd": cmd, "search": args[0] if args else ""}
         if cmd == "notify-enable" and 1 <= len(args) <= 3:
             provider = None
+            approved = False
             for option in args[1:]:
-                if option == 'external_approved=true':
-                    continue
-                key, separator, provider = option.partition("=")
-                if key != "provider" or not separator:
-                    raise ValueError("notification option must be provider=NAME")
+                key, separator, value = option.partition("=")
+                if not separator:
+                    raise ValueError("notification options are provider=NAME and external_approved=true")
+                if key == "external_approved":
+                    if value != "true":
+                        raise ValueError("external_approved must be true")
+                    approved = True
+                elif key == "provider" and value:
+                    provider = value
+                else:
+                    raise ValueError("notification options are provider=NAME and external_approved=true")
+            if not approved:
+                raise ValueError("notify-enable needs external_approved=true")
             return {"cmd": cmd, "config": client_path(args[0]), "external_approved": True,
                     "provider": provider}
         if cmd in {"harness", 'harness-job'} and len(args) in {1, 2}:
@@ -2070,11 +2079,10 @@ class WardenApp(App):
             options = WardenApp._parse_tool_options(args[0], pairs)
             return {"cmd": cmd, "tool": args[0], "target": args[1],
                     "expected": expected, "options": resolve_tool_files(options)}
-        if cmd == "candidate-burp" and 1 <= len(args) <= 2:
-            approved = len(args) == 2 and args[1] == "approved=true"
-            if len(args) == 2 and not approved:
-                raise ValueError("candidate-burp approval must be approved=true")
-            return {"cmd": cmd, "index": int(args[0]), "approved": approved}
+        if cmd == "candidate-burp":
+            if len(args) != 2 or args[1] != "approved=true":
+                raise ValueError("candidate-burp needs INDEX approved=true")
+            return {"cmd": cmd, "index": int(args[0]), "approved": True}
         if cmd in {"jobs", "status", "events", "runs", "monitors", "pipeline-schedules",
                    "pause", "resume", "notify-disable", "notify-status", "key-list",
                    "profile-list", "health", "recipes", "burp-inspect"} and not args:

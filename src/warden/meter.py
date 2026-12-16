@@ -205,7 +205,19 @@ class RequestMeter:
         self.server = None
         self.tasks: set[asyncio.Task] = set()
         self.requests = 0
-        self.rate_limited = False
+        self.rate_limited_until = 0.0
+
+    @property
+    def rate_limited(self) -> bool:
+        """True while the cooldown from an upstream 429 is still active."""
+        return time.monotonic() < self.rate_limited_until
+
+    @rate_limited.setter
+    def rate_limited(self, value: bool) -> None:
+        if value:
+            self.rate_limited_until = max(self.rate_limited_until, time.monotonic() + 1.0)
+        else:
+            self.rate_limited_until = 0.0
 
     async def start(self):
         creation = asyncio.create_task(asyncio.to_thread(Authority))
@@ -475,11 +487,12 @@ class RequestMeter:
                 async with self.stream(method, routed_url, forwarded, body) as response:
                     stage = "upstream-response"
                     if response.status_code == 429:
-                        self.rate_limited = True
                         try:
                             cooldown = min(300, max(1, int(response.headers.get("retry-after", "1"))))
                         except ValueError:
                             cooldown = 1
+                        self.rate_limited_until = max(self.rate_limited_until,
+                                                      time.monotonic() + cooldown)
                         self.governor.defer(host_key, cooldown)
                         self.event("response_rate_limited", host=parts.hostname, cooldown=cooldown)
                     stage = "client-write"

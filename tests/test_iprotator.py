@@ -228,6 +228,25 @@ def test_mubeng_command_uses_a_loopback_listener_and_private_pool_file(tmp_path)
     asyncio.run(scenario())
 
 
+def test_mubeng_fallback_directory_is_reused_and_cleaned(monkeypatch):
+    def unavailable():
+        raise RuntimeError("no writable data root")
+
+    monkeypatch.setattr("warden.environment.data_root", unavailable)
+    gateway = MubengGateway(binary="/usr/local/bin/mubeng")
+    gateway.write_pool(["http://1.1.1.1:8080"])
+    first = gateway._proxies_path
+    assert first is not None and first.read_text(encoding="utf-8") == "http://1.1.1.1:8080\n"
+    gateway.write_pool(["http://8.8.8.8:3128"])
+    assert gateway._proxies_path == first
+    assert first.read_text(encoding="utf-8") == "http://8.8.8.8:3128\n"
+    root = first.parent
+    assert root.name.startswith("warden-mubeng-")
+    asyncio.run(gateway.stop())
+    assert not root.exists()
+    assert gateway._proxies_path is None
+
+
 def test_mubeng_gateway_reports_a_missing_binary_and_stops_cleanly():
     gateway = MubengGateway(resolver=lambda: None)
     assert "mubeng was not found" in gateway.preflight()

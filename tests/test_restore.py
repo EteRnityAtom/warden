@@ -179,6 +179,31 @@ def test_restore_rejects_missing_symlink_corrupt_and_modified_snapshots(tmp_path
         asyncio.run(controller.restore_async(str(modified)))
 
 
+def test_restore_replaces_non_finite_numbers_with_safe_defaults(tmp_path):
+    _source, path, _saved = _seed(tmp_path)
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO job_metrics(job,requests_sent,progress_current,"
+            "progress_total,proxy_route,declared_rate) VALUES (?,?,?,?,?,?)",
+            ("job-1", float("inf"), 0, 0, "", float("nan")))
+        db.execute(
+            "UPDATE jobs SET started=?, ended=?, last_output=?, returncode=?, lines=?,"
+            " dropped=?, attempts=?, rss_bytes=?, cpu_seconds=? WHERE id='job-1'",
+            (float("inf"), float("nan"), float("-inf"), float("nan"),
+             float("inf"), float("nan"), float("inf"), float("nan"), float("inf")))
+        db.commit()
+
+    fresh = Controller(Scope(["example.com"]), True)
+    result = asyncio.run(fresh.restore_async(str(path)))
+    assert result["restored"]["jobs"] == 1
+    job = fresh.jobs["job-1"]
+    assert job.started is None and job.ended is None and job.last_output is None
+    assert job.returncode is None
+    assert job.lines == 0 and job.dropped == 0 and job.attempts == 0
+    assert job.rss_bytes == 0 and job.cpu_seconds == 0.0
+    assert job.requests_sent == 0 and job.rate == 1
+
+
 def test_restore_command_is_exposed_by_the_cli_and_daemon():
     from warden.daemon import COMMANDS
 

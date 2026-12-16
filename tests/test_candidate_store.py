@@ -1,6 +1,7 @@
 import asyncio
 import os
 import stat
+from collections import OrderedDict
 
 import pytest
 
@@ -250,3 +251,84 @@ def test_persist_writes_operator_mutations(tmp_path):
         assert reopened.find_finding("finding-1")["verified"] is True
     finally:
         reopened.close()
+
+
+def test_persist_keeps_the_insert_normalized_value_and_endpoint_surface(tmp_path):
+    store = CandidateStore(tmp_path / "candidates.sqlite")
+    try:
+        candidate = _candidate(0)
+        normalized = "https://lab.invalid/normalized-endpoint"
+        store.append(candidate, normalized=normalized)
+        candidate["verified"] = True
+        candidate["proof"] = "manual proof"
+        assert store.persist(candidate) is True
+        row = store._db.execute("SELECT norm FROM candidates WHERE id=1").fetchone()
+        assert row[0] == normalized
+        endpoints = {entry[0] for entry in
+                     store._db.execute("SELECT value FROM surface_endpoints")}
+        assert endpoints == {normalized}
+    finally:
+        store.close()
+
+
+class _LockProbe:
+    """Record whether code enters the store lock while it runs."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.depth = 0
+
+    def __enter__(self):
+        self.inner.acquire()
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        self.inner.release()
+        return False
+
+
+def test_find_finding_updates_the_cache_while_holding_the_lock(tmp_path):
+    store = CandidateStore(tmp_path / "candidates.sqlite")
+    try:
+        candidate = _candidate(0, kind="finding_candidate")
+        candidate["finding_id"] = "finding-lock"
+        store.append(candidate)
+        store._cache.clear()
+        probe = _LockProbe(store._lock)
+        store._lock = probe
+        depths = []
+        remember = store._remember
+
+        def observed_remember(rowid, value, payload=None):
+            depths.append(probe.depth)
+            return remember(rowid, value, payload)
+
+        store._remember = observed_remember
+        found = store.find_finding("finding-lock")
+        assert found is not None and found["finding_id"] == "finding-lock"
+        assert depths and all(depth > 0 for depth in depths)
+    finally:
+        store.close()
+
+
+def test_replace_clears_the_cache_while_holding_the_lock(tmp_path):
+    store = CandidateStore(tmp_path / "candidates.sqlite")
+    try:
+        probe = _LockProbe(store._lock)
+        store._lock = probe
+        clear_depths = []
+
+        class TrackingCache(OrderedDict):
+            def clear(self):
+                clear_depths.append(probe.depth)
+                super().clear()
+
+        store._cache = TrackingCache()
+        store.append(_candidate(0))
+        store.replace([])
+        assert len(store) == 0
+        assert clear_depths and all(depth > 0 for depth in clear_depths)
+    finally:
+        store.close()

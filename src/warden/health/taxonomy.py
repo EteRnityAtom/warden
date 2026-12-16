@@ -61,6 +61,10 @@ CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
 # that merely quotes one of those lines, or fails somewhere else in arjun, does
 # not match and stays a failure.
 TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "dalfox": ((re.compile(r"chromedp", re.IGNORECASE),
+                "dalfox panicked inside its headless browser step after the request "
+                "scan; only that browser verification failed, so there is no result "
+                "to report"),),
     "arjun": ((re.compile(
         r"in initialize\s*\n"
         r"(?=[\s\S]*target returned http[\s\S]*"

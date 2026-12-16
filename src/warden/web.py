@@ -499,7 +499,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parts.path == '/api/screenshot':
             try:
-                payload, content_type = _screenshot_payload(_text(query, 'path'))
+                root = screenshot_root(self.dashboard, _text(query, 'workspace'),
+                                       getattr(self, 'bound_socket', None))
+                payload, content_type = _screenshot_payload(_text(query, 'path'), root)
             except ValueError as exc:
                 self._send(400, {'error': str(exc)})
                 return
@@ -685,8 +687,7 @@ class Handler(BaseHTTPRequestHandler):
             reply = self._fetch({'cmd': 'resume-plan', 'run': run,
                                  'fresh_budget': _bool(query, 'fresh_budget'),
                                  'retry_failed': _bool(query, 'retry_failed'),
-                                 'timeout': _int(query, 'timeout', None, 1, 86400),
-                                 'max_jobs': _int(query, 'max_jobs', None, 0, 10**9)})
+                                 'timeout': _int(query, 'timeout', None, 1, 86400)})
         elif path == '/api/checkpoint-runs':
             reply = self._fetch({'cmd': 'checkpoint-runs',
                                  'limit': _int(query, 'limit', 100, 1, 1000)})
@@ -709,11 +710,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/preset':
             return self.dashboard.preset_store.get(_text(query, 'name'))
         elif path == '/api/tool-defaults':
+            from .prefix_flags import (DIRECTORY_BRUTEFORCE_TOOLS, default_prefix_flags,
+                                       pinned_prefix_flags)
             from .tool_defaults import ToolDefaultStore
 
             store = ToolDefaultStore()
             tool = _text(query, 'tool')
-            return {'tool': tool, 'options': store.get(tool)}
+            return {'tool': tool, 'options': store.get(tool),
+                    'default_prefix_flags': default_prefix_flags(tool),
+                    'pinned_prefix_flags': pinned_prefix_flags(tool),
+                    'directory_bruteforce': tool in DIRECTORY_BRUTEFORCE_TOOLS}
         elif path == '/api/workflow-archetypes':
             from .workflow_archetypes import list_archetypes
 
@@ -855,6 +861,19 @@ class Handler(BaseHTTPRequestHandler):
         if action in LOCAL_ACTIONS:
             return self._local_action(action, payload)
         options = _options(payload)
+        if action in {"prepare", "run", "smoke", "monitor-start"}:
+            from .errors import Rejected
+            from .prefix_flags import DIRECTORY_BRUTEFORCE_TOOLS
+            from .tool_defaults import save_wordlist_default
+
+            tool_name = payload.get("tool")
+            wordlist = options.get("wordlist") if isinstance(options, dict) else None
+            if (isinstance(tool_name, str) and tool_name in DIRECTORY_BRUTEFORCE_TOOLS
+                    and isinstance(wordlist, str) and wordlist.strip()):
+                try:
+                    save_wordlist_default(tool_name, wordlist)
+                except (Rejected, OSError, ValueError):
+                    pass  # launch validation reports the exact wordlist error
         if action in {"prepare", "run", "smoke"}:
             tool = _text_field(payload, "tool", limit=64)
             command = {"prepare": "prepare-run", "run": "run", "smoke": "smoke"}[action]
@@ -886,8 +905,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "resume-run":
             body = {"cmd": "resume-run", "run": _text_field(payload, "run", limit=64),
                     "fresh_budget": _bool_field(payload, "fresh_budget"),
-                    "timeout": _int_field(payload, "timeout", None, 1, 86400),
-                    "max_jobs": _int_field(payload, "max_jobs", None, 0, 10**9)}
+                    "timeout": _int_field(payload, "timeout", None, 1, 86400)}
             timeout = 120
         elif action == "save":
             body = {"cmd": "save", "path": _text_field(payload, "path", limit=4096),
@@ -950,6 +968,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("spec must be a pipeline object or list")
             if len(json.dumps(spec)) > 1_000_000:
                 raise ValueError("pipeline specification is too large")
+            confirm_repairs = _bool_field(payload, "confirm_attack_repairs", False)
+            if confirm_repairs and isinstance(spec, dict):
+                spec = {**spec, "confirm_attack_repairs": True}
             body = {"cmd": action, "spec": spec}
             timeout = 120
         elif action in {"osint-start", "osint-stop", "osint-clear",
@@ -977,6 +998,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(spec, dict):
                 raise ValueError("spec must be a pipeline object")
             name = _optional_field(payload, "name", 120)
+            if _bool_field(payload, "confirm_attack_repairs", False):
+                spec = {**spec, "confirm_attack_repairs": True}
             body = {"cmd": "pipeline-schedule", "spec": spec,
                     "interval": _int_field(payload, "interval", 3600, 60, 86400)}
             if name:
@@ -1162,7 +1185,7 @@ class Handler(BaseHTTPRequestHandler):
     def _local_action(self, action, payload):
         if action in {'workflow-bind', 'workflow-unbind'}:
             name = _text_field(payload, 'profile', limit=32)
-        elif action in {'tool-default-save', 'tool-default-remove'}:
+        elif action in {'tool-default-save', 'tool-default-remove', 'tool-wordlist-save'}:
             name = _optional_field(payload, 'name', 64)
         else:
             name = _text_field(payload, 'name', limit=64)
@@ -1203,17 +1226,21 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.dashboard.preset_store.save(name, payload.get('spec'), replace=overwrite)
         elif action == 'preset-remove':
             result = self.dashboard.preset_store.remove(name)
-        elif action in {'tool-default-save', 'tool-default-remove'}:
-            from .tool_defaults import ToolDefaultStore
+        elif action in {'tool-default-save', 'tool-default-remove', 'tool-wordlist-save'}:
+            from .tool_defaults import ToolDefaultStore, save_wordlist_default
 
             store = ToolDefaultStore()
             tool = _text_field(payload, 'tool', limit=128)
             if action == 'tool-default-save':
                 result = store.save(tool, payload.get('options'))
+            elif action == 'tool-wordlist-save':
+                result = save_wordlist_default(tool, _text_field(payload, 'wordlist', limit=4096), store)
             else:
                 result = store.remove(tool)
         elif action in {'preset-preview', 'preset-run'}:
             spec = self.dashboard.preset_store.resolve(name, _optional_field(payload, 'target', 4096))
+            if action == 'preset-run' and isinstance(spec, dict) and _bool_field(payload, 'confirm_attack_repairs', False):
+                spec = {**spec, 'confirm_attack_repairs': True}
             reply = self._fetch({'cmd': 'pipeline-preview' if action == 'preset-preview' else 'run-pipeline', 'spec': spec}, timeout=120)
             if not reply.get('ok'):
                 raise ValueError(str(reply.get('error') or 'preset action rejected'))
@@ -1315,13 +1342,34 @@ class Handler(BaseHTTPRequestHandler):
 SCREENSHOT_PATH = re.compile(r"[a-f0-9]{12}/[a-f0-9]{20}\.(?:png|jpe?g)\Z")
 
 
-def _screenshot_payload(relative: str):
+def screenshot_root(dashboard, workspace=None, socket=None) -> Path:
+    """Screenshots directory of the workspace the console is showing.
+
+    A managed workspace writes screenshots under its own data root; anything
+    else falls back to this process's data root.
+    """
+    from .environment import data_root
+
+    bound = socket if socket is not None else dashboard.socket
+    name = workspace or next((key for key, path in dashboard.sessions.profiles.items()
+                              if path == bound), None)
+    managed = dashboard.sessions.managed_name(name) if name else None
+    if managed:
+        record = dashboard.sessions.manager.records().get(managed)
+        if record:
+            return Path(record['data']) / 'warden' / 'screenshots'
+    return data_root() / 'screenshots'
+
+
+def _screenshot_payload(relative: str, root: Path | None = None):
     """Read one captured image without accepting an arbitrary filesystem path."""
     from .environment import data_root
 
     if not SCREENSHOT_PATH.fullmatch(relative or ""):
         raise ValueError('invalid screenshot path')
-    root = (data_root() / 'screenshots').resolve()
+    if root is None:
+        root = data_root() / 'screenshots'
+    root = Path(root).resolve()
     target = (root / relative).resolve()
     if root not in target.parents:
         raise ValueError('invalid screenshot path')
@@ -1469,25 +1517,10 @@ def _options(payload: dict) -> dict:
     if native is not None:
         if not isinstance(native, str) or len(native) > 8192 or any(ord(c) < 32 and c != "\n" for c in native):
             raise ValueError("native flags must be text up to 8192 characters")
-        if native.strip():
-            options["native_args"] = native
+        options["native_args"] = native
     # The selected daemon owns current built-in/custom adapters and expands
     # native syntax in _prepare; the web process's registry can be older.
     return options
-
-
-def _custom_tool_text(name: str) -> str:
-    from .adapters.registry import get
-
-    if not isinstance(name, str) or not name:
-        raise ValueError("name is required")
-    adapter = get(name)
-    path = getattr(adapter, "definition_path", None)
-    if path is None:
-        raise ValueError("unknown custom tool")
-    import yaml
-
-    return yaml.safe_dump(adapter.definition, sort_keys=False)
 
 
 _DIRECT_ACTIONS = frozenset({
@@ -1507,7 +1540,7 @@ ACTION_COMMANDS = {action: frozenset({{'prepare': 'prepare-run', 'stop-job': 'ki
     'custom-tool-remove': 'tool-remove', 'custom-tool-install': 'tool-install'}.get(action, action)})
     for action in _DIRECT_ACTIONS}
 LOCAL_ACTIONS = frozenset({'workspace-new', 'workspace-switch', 'workspace-inspect-delete', 'workspace-delete',
-    'tool-default-save', 'tool-default-remove', 'workflow-bind', 'workflow-unbind',
+    'tool-default-save', 'tool-default-remove', 'tool-wordlist-save', 'workflow-bind', 'workflow-unbind',
                            'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run'})
 ACTIONS = frozenset(ACTION_COMMANDS) | LOCAL_ACTIONS
 GET_COMMANDS = {path: frozenset({command}) for path, command in {

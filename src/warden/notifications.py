@@ -1,7 +1,8 @@
 """Explicitly enabled, bounded delivery to the local notify CLI.
 
-Privacy contract: the query string is dropped, but the scheme, host **and path**
-are kept on purpose - a path is what makes a candidate actionable. Paths on a
+Privacy contract: credentials, query strings and fragments are dropped for
+every URL-like value, but the scheme, host **and path** are kept on purpose - a
+path is what makes a candidate actionable. Paths on a
 sensitive host can still identify an asset, so notifications additionally need
 ``external_approved``. Operators sending to a shared channel should use a
 private provider or disable notifications for sensitive engagements.
@@ -24,13 +25,15 @@ SEND_KINDS = {"candidate", "failed", "quarantined", "monitor_diff", "pipeline_sc
 
 
 def public_candidate(value: str) -> str:
-    """Remove URL query values before sending an external notification."""
+    """Remove credentials, query values and fragments before external delivery."""
     if not isinstance(value, str):
         return ""
-    parts = urlsplit(value)
-    if parts.scheme in {"http", "https"}:
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-    return value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 class Notifier:
@@ -105,7 +108,7 @@ class Notifier:
                        f"{' (incomplete snapshot)' if item.get('incomplete') else ''}")
         else:
             message = (f"Warden {item['kind']}: "
-                       f"{public_candidate(item.get('value')) or item.get('reason') or item.get('job') or ''}")
+                       f"{public_candidate(item.get('value')) or public_candidate(item.get('reason')) or item.get('job') or ''}")
         command = ["notify", "-pc", str(self.config), "-silent", "-duc", "-rl", "1"]
         if self.provider:
             command.extend(["-p", self.provider])

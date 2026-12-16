@@ -87,6 +87,101 @@ def test_every_context_has_a_payload_with_a_token_and_a_source():
             assert entry["source"].startswith("https://portswigger.net/"), entry
 
 
+class _GuardPage:
+    def __init__(self):
+        self.pattern = None
+        self.handler = None
+
+    def route(self, pattern, handler):
+        self.pattern = pattern
+        self.handler = handler
+
+
+class _GuardRoute:
+    def __init__(self, url):
+        self.request = SimpleNamespace(url=url)
+        self.outcome = ""
+
+    def continue_(self):
+        self.outcome = "continue"
+
+    def abort(self):
+        self.outcome = "abort"
+
+
+def test_route_guard_allows_only_same_origin_and_inline_requests():
+    page = _GuardPage()
+    xss_chrome.install_route_guard(page, "https://lab.invalid:8443/start?q=1")
+    assert page.pattern == "**/*"
+
+    def outcome(url):
+        route = _GuardRoute(url)
+        page.handler(route)
+        return route.outcome
+
+    assert outcome("https://lab.invalid:8443/app.js") == "continue"
+    assert outcome("http://lab.invalid:8443/app.js") == "abort"
+    assert outcome("https://lab.invalid/app.js") == "abort"
+    assert outcome("https://evil.invalid/app.js") == "abort"
+    assert outcome("data:image/png;base64,AA==") == "continue"
+    assert outcome("blob:https://lab.invalid:8443/abc") == "continue"
+    assert outcome("about:blank") == "continue"
+    assert outcome("ws://lab.invalid:8443/socket") == "abort"
+
+
+def test_browser_arguments_keep_the_sandbox_for_non_root_runs():
+    assert xss_chrome.browser_arguments(None, root=False) == ["--disable-dev-shm-usage"]
+    assert "--no-sandbox" in xss_chrome.browser_arguments(None, root=True)
+    proxied = xss_chrome.browser_arguments("http://127.0.0.1:9", root=False)
+    assert "--ignore-certificate-errors" in proxied
+    assert "--no-sandbox" not in proxied
+
+
+def test_discover_forms_skips_cross_origin_actions():
+    body = ('<form method="post" action="https://lab.invalid/login"><input name="q"></form>'
+            '<form method="post" action="https://evil.invalid/steal"><input name="q"></form>'
+            '<form method="post" action="/local"><input name="q"></form>')
+    forms = xss_chrome.discover_forms(body, "https://lab.invalid/page")
+    assert [form["action"] for form in forms] == [
+        "https://lab.invalid/login", "https://lab.invalid/local"]
+
+
+def test_canary_fetch_follows_only_same_origin_redirects(monkeypatch):
+    import httpx
+
+    args = SimpleNamespace(proxy=None, insecure=False)
+
+    def client_class(locations):
+        class FakeClient:
+            def __init__(self, *args, **kwargs):
+                self.seen = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                self.seen.append(url)
+                location = locations.get(url)
+                if location:
+                    return httpx.Response(302, headers={"location": location},
+                                          request=httpx.Request("GET", url))
+                return httpx.Response(200, text="ok", request=httpx.Request("GET", url))
+
+        return FakeClient
+
+    good = client_class({"https://lab.invalid/start": "/next"})
+    monkeypatch.setattr(httpx, "Client", good)
+    assert xss_chrome.canary_fetch("https://lab.invalid/start", args, 5) == "ok"
+
+    bad = client_class({"https://lab.invalid/start": "https://evil.invalid/next"})
+    monkeypatch.setattr(httpx, "Client", bad)
+    with pytest.raises(ValueError, match="left the target origin"):
+        xss_chrome.canary_fetch("https://lab.invalid/start", args, 5)
+
+
 def test_encoding_variants_keep_the_action_and_name_the_variant():
     variants = dict(xss_chrome.encodings("js_dq", '";alert({{T}})//'))
     assert variants["raw"] == '";alert({{T}})//'
@@ -343,6 +438,29 @@ def test_the_readiness_probe_answers_inside_a_running_loop():
     status = asyncio.run(ask())
     assert isinstance(status, str)
     assert "asyncio loop" not in status
+
+
+def test_the_readiness_probe_reports_a_missing_playwright_package(monkeypatch):
+    def missing(name):
+        raise ModuleNotFoundError("No module named 'playwright'")
+
+    monkeypatch.setattr(xss_chrome, "find_spec", missing)
+    status = xss_chrome.browser_status()
+    assert status.startswith("playwright is not installed")
+
+
+def test_xss_chrome_readiness_returns_a_reason_without_playwright(monkeypatch):
+    from warden.core import Controller, Scope
+    from warden.planning import readiness
+
+    def missing(name):
+        raise ModuleNotFoundError("No module named 'playwright'")
+
+    monkeypatch.setattr(xss_chrome, "find_spec", missing)
+    controller = Controller(Scope(["lab.invalid"]), True)
+    row = readiness(controller, "xss-chrome")
+    assert row["ready"] is False
+    assert any("playwright is not installed" in reason for reason in row["reasons"])
 
 
 def test_a_bare_url_is_rejected_only_when_forms_are_skipped(capsys):

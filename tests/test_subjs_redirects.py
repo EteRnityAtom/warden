@@ -236,6 +236,45 @@ def test_a_document_warden_rejected_still_fails_the_batch(monkeypatch):
             ['https://lab.test/refused', 'https://lab.test/huge']))
 
 
+def test_read_only_fetch_rate_limit_is_skipped_not_failed(tmp_path):
+    async def handler(reader, writer):
+        try:
+            await reader.readuntil(b'\r\n\r\n')
+            writer.write(b'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n'
+                         b'Content-Length: 0\r\nConnection: close\r\n\r\n')
+            await writer.drain()
+        finally:
+            writer.close()
+
+    binary = tmp_path / 'subjs'
+    binary.write_text('#!/bin/sh\ncat >/dev/null\n', encoding='utf-8')
+    binary.chmod(0o700)
+
+    async def scenario():
+        server = await asyncio.start_server(handler, '127.0.0.1', 0)
+        port = server.sockets[0].getsockname()[1]
+        controller = Controller(Scope(['127.0.0.1/32']), True, native_mode=True,
+                                parallel=1, rate_cap=20)
+        try:
+            with patch.dict(os.environ, {
+                    'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                submitted = await controller.submit(
+                    'subjs', f'http://127.0.0.1:{port}/page',
+                    {'timeout': 60, 'rate': 10})
+                job = controller.jobs[submitted['id']]
+                await asyncio.wait_for(asyncio.shield(job.task), 60)
+            return job
+        finally:
+            await controller.close()
+            server.close()
+            await server.wait_closed()
+
+    job = asyncio.run(scenario())
+    assert job.state == 'succeeded', job.reason
+    assert job.rate_limit_hits == 1
+    assert 'HTTP 429' in job.bounded_negative
+
+
 def test_batched_subjs_is_mediated_even_in_native_mode(tmp_path):
     """subjs has no proxy flag, so native mode must not hand it the network.
 

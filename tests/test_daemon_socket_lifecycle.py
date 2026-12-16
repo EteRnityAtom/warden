@@ -11,11 +11,13 @@ unlinked warden.sock" / repeated-503 symptom this guards against.
 """
 import asyncio
 import os
+import signal
 import socket as socket_module
 
 import pytest
 
-from warden.daemon import request, serve
+from warden import daemon
+from warden.daemon import _claim_socket, request, serve
 
 
 async def _wait_for_socket(path):
@@ -24,6 +26,18 @@ async def _wait_for_socket(path):
             return
         await asyncio.sleep(.02)
     raise AssertionError('daemon socket did not appear')
+
+
+def test_claim_socket_reports_the_path_inode_used_at_shutdown(tmp_path):
+    """The saved identity must match the socket path, not an AF_UNIX fd inode."""
+    path = tmp_path / 'warden.sock'
+    bound, identity = _claim_socket(path)
+    try:
+        info = os.lstat(path)
+        assert identity == (info.st_dev, info.st_ino)
+    finally:
+        bound.close()
+        path.unlink(missing_ok=True)
 
 
 def test_normal_shutdown_still_removes_its_own_socket(tmp_path):
@@ -128,6 +142,42 @@ def test_startup_refuses_a_non_socket_file_without_deleting_it(tmp_path):
         with pytest.raises(Exception, match='not a socket'):
             await serve(path, scope, True, 1, 1)
         assert path.read_text() == 'operator note'
+
+    asyncio.run(scenario())
+
+
+def test_repeated_sigterm_does_not_cancel_graceful_cleanup(monkeypatch):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        handlers = {}
+        monkeypatch.setattr(
+            loop, "add_signal_handler",
+            lambda sig, callback, *args: handlers.__setitem__(sig, callback))
+        monkeypatch.setattr(
+            loop, "remove_signal_handler",
+            lambda sig: handlers.pop(sig, None) is not None)
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def fake_serve(*args, **kwargs):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await asyncio.sleep(0.05)
+                cleaned.set()
+
+        monkeypatch.setattr(daemon, "serve", fake_serve)
+        task = asyncio.create_task(daemon.run_service())
+        await started.wait()
+        callback = handlers[signal.SIGTERM]
+        callback()
+        await cleaning.wait()
+        callback()
+        await asyncio.wait_for(task, 1.0)
+        assert cleaned.is_set()
 
     asyncio.run(scenario())
 

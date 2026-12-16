@@ -64,7 +64,9 @@ async def preview(controller, specification):
         for key in layer:
             completed.add(key)
             pending.pop(key)
-    deadline = time.monotonic() + min(spec['timeout'], 60)
+    # Zero means no workflow time limit; the read-only preview still gets a
+    # bounded 60-second budget instead of expiring immediately.
+    deadline = time.monotonic() + min(spec['timeout'] or 60, 60)
     skip_warnings = []
     for node in spec['nodes']:
         virtual = node['tool'] == 'url-triage'
@@ -96,12 +98,21 @@ async def preview(controller, specification):
                      'skipped': bool(plan.get('skipped')),
                      'example_plan': plan})
     errors = [{'node': row['id'], 'errors': row['example_plan'].get('errors', [])} for row in rows if not row['example_plan']['valid']]
+    # A rough pre-run estimate: per-stage caps are the only known upper bound
+    # before discovery runs. There is no run-wide job budget to compare against.
+    estimated_jobs = sum((node.get('max_targets') or (1 if node['input'] == 'target' else 0))
+                         for node in spec['nodes'])
     result = {'valid': not errors, 'name': spec.get('name', 'pipeline'), 'target': spec['target'],
               'layers': layers, 'nodes': rows, 'errors': errors, 'execution_performed': False,
               'note': 'Dependent nodes show example argv for the seed. Discovered inputs are validated again at runtime.',
-              'limits': {key: spec[key] for key in ('max_targets', 'max_jobs', 'timeout')}}
+              'limits': {key: spec[key] for key in ('max_targets', 'timeout')},
+              'estimate': {'jobs': estimated_jobs,
+                           'note': 'Estimated jobs = sum of stage caps; actual fan-out depends on discovery.'}}
     if repairs:
         result['repairs'] = repairs
+    needs_confirmation = [row for row in repairs if row.get('requires_confirmation')]
+    if needs_confirmation:
+        result['confirmation_required'] = needs_confirmation
     warnings = warnings + skip_warnings
     if warnings:
         result['warnings'] = warnings
@@ -113,6 +124,38 @@ def _drop_summary(jobs) -> tuple[int, dict[str, int]]:
     from .core import drop_buckets
 
     return sum(job.dropped for job in jobs), drop_buckets(jobs)
+
+
+def _line_counts(jobs) -> dict:
+    """Lines read, values kept, parser failures and short unparsed samples."""
+    from .core import drop_details
+
+    samples = []
+    for job in jobs:
+        for sample in job.unparsed_samples:
+            if sample not in samples:
+                samples.append(sample)
+            if len(samples) >= 5:
+                break
+        if len(samples) >= 5:
+            break
+    lines_read = sum(job.lines for job in jobs)
+    lines_kept = sum(job.candidates for job in jobs)
+    observations = sum(job.observations for job in jobs)
+    generated = sum(job.generated_count for job in jobs)
+    ignored = sum(job.ignored for job in jobs)
+    dropped = sum(job.dropped for job in jobs)
+    accounted = lines_kept + observations + generated + ignored + dropped
+    return {"lines_read": lines_read,
+            "lines_kept": lines_kept,
+            "lines_observations": observations,
+            "lines_generated": generated,
+            "lines_ignored": ignored,
+            "lines_accounted": accounted,
+            "lines_unaccounted": max(0, lines_read - accounted),
+            "parse_failed": sum(job.parse_failed for job in jobs),
+            "unparsed_samples": samples,
+            "drop_details": drop_details(jobs)}
 
 
 def progress(controller, identity):
@@ -137,7 +180,11 @@ def progress(controller, identity):
             'input_count': node.get('input_count'), 'output_count': node.get('output_count'),
             'elapsed_seconds': round(max(0, (end or now) - start), 2) if start else None, 'reason': node.get('reason', '')}
         dropped, dropped_reasons = _drop_summary(jobs)
-        row.update(dropped=dropped, dropped_reasons=dropped_reasons)
+        row.update(dropped=dropped, dropped_reasons=dropped_reasons, **_line_counts(jobs))
+        if node.get('max_targets') is not None:
+            row['max_targets'] = node['max_targets']
+        if node.get('available_count') is not None and node.get('kept_count') is not None:
+            row['limited'] = node['kept_count'] < node['available_count']
         # available_count/kept_count: a stage that dedups before it bounds
         # (url-triage) reads far more than it emits, so both numbers travel
         # with the row instead of only inside the run summary.
@@ -153,11 +200,45 @@ def progress(controller, identity):
     jobs = [controller.jobs[job] for job in job_ids if job in controller.jobs]
     candidates = controller._filtered_candidates(run=identity)
     dropped, dropped_reasons = _drop_summary(jobs)
+    totals = _line_counts(jobs)
+    candidate_capacity = {
+        'used': len(controller.candidates),
+        'limit': controller.max_candidates,
+        'percent': (round(len(controller.candidates) * 100 / controller.max_candidates, 1)
+                    if controller.max_candidates else None),
+        'kinds': controller.candidates.kind_counts(),
+        'evicted': getattr(controller, 'candidate_evictions', 0),
+    }
+    from .capacity import candidate_kind_limits
+    kind_limits = candidate_kind_limits(controller.max_candidates)
+    if kind_limits is not None:
+        candidate_capacity['kind_limits'] = kind_limits
+    osint = getattr(controller, 'osint', None)
+    osint_status = None
+    if osint is not None:
+        osint_status = {
+            'state': osint.state, 'running': osint.state == 'running', 'auto': osint.auto,
+            'queued': len(osint.queue), 'pages': osint.stats.get('pages', 0),
+            'hosts': len(osint.host_pages), 'records': len(osint.records),
+            'limits': {'max_hosts': getattr(osint, 'max_hosts', None),
+                       'max_seconds': getattr(osint, 'max_seconds', None),
+                       'max_pages': osint.max_pages},
+        }
     return {'id': identity, 'state': run['state'], 'name': run.get('recipe', run.get('kind', 'DAG')),
             'stages': rows, 'stage_states': dict(Counter(row['state'] for row in rows)),
             'stages_completed': terminal, 'stages_total': len(rows),
             'stage_completion_percent': round(terminal * 100 / len(rows), 1) if rows else None,
             'job_states': dict(Counter(job.state for job in jobs)), 'jobs_total': len(jobs), 'candidates': len(candidates),
             'dropped': dropped, 'dropped_reasons': dropped_reasons,
+            'lines_read': totals['lines_read'], 'lines_kept': totals['lines_kept'],
+            'lines_observations': totals['lines_observations'],
+            'lines_generated': totals['lines_generated'],
+            'lines_ignored': totals['lines_ignored'],
+            'lines_accounted': totals['lines_accounted'],
+            'lines_unaccounted': totals['lines_unaccounted'],
+            'parse_failed': totals['parse_failed'], 'unparsed_samples': totals['unparsed_samples'],
+            'drop_details': totals['drop_details'],
+            'repairs': run.get('repairs', []), 'warnings': run.get('warnings', []),
+            'candidate_capacity': candidate_capacity, 'osint': osint_status,
             'elapsed_seconds': round(max(0, (run.get('ended') or now) - run['started']), 2) if run.get('started') else None,
             'note': 'Stage completion is orchestration progress, not requests/packets scanned. Completed includes failed and skipped stages.'}

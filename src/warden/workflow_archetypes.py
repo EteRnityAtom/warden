@@ -189,7 +189,7 @@ def _deep_recon_nodes():
         # answered HTTP. It now sees only the hosts the probe kept.
         _node("ports", "naabu", _from("probe", kind="endpoint", transform="host"),
               output="service",
-              options={"ports": "80,443,8000-8100", "scan_type": "connect"},
+              options={"top_ports": 1000, "scan_type": "connect"},
               max_targets=20),
         # Alive gate: only hosts that answer with a 200-500 status leave this
         # stage. Everything below reads it, so an unresolvable or
@@ -241,11 +241,17 @@ def _deep_recon_nodes():
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
               output="endpoint", max_targets=30, on_upstream_failure="continue"),
+        # Both script parsers read the .js URLs the crawl and the deep crawl
+        # loaded, not only what subjs could fetch. subjs asks each page for its
+        # script tags, and a host that answers 403 to those page requests hands
+        # it nothing: a deep run on coderabbit.ai ran 30 subjs jobs and produced
+        # zero scripts, so linkfinder and secretfinder had 0 input and ended
+        # empty next to 155 script URLs the crawl had already reported.
         _node("jslinks", "linkfinder",
-              _from("scripts", kind="endpoint", transform="url"),
+              _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
               output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
-              _from("scripts", kind="endpoint", transform="url"),
+              _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
               output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", "scripts", "jslinks",
@@ -307,10 +313,14 @@ def _deep_recon_nodes():
         # parameters" after 54 s. The same page answered the same probe at
         # rate 1 and arjun found two parameters there. Arjun has no native
         # thread-safe rate above one worker, so threads stay at 1.
+        # Two threads at 2 req/s: the 300-endpoint stage ran at about 2 jobs a
+        # minute with one thread and 4 job slots, which is 2.5 hours of wall
+        # clock for one stage. arjun spends each job waiting on slow hosts, so
+        # two probes in flight per job halve that without a larger fan-out.
         _node("params", "arjun",
               _from("preparams", "endpoints", kind="endpoint", transform="url"),
               output="endpoint", max_targets=300,
-              options={"rate": 1, "threads": 1}),
+              options={"rate": 2, "threads": 2}),
         _node("triage", "url-triage",
               _from("passive", "urlfinder", "crawl", "deepjs", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", kind="endpoint"),
@@ -338,11 +348,7 @@ def _deep_recon_nodes():
     # The validators keep the caps written in _HANDOFFS (5/20/5/5/10) rather
     # than depending on the run-time repair, which is skipped as soon as a
     # preset sets a pipeline-wide max_targets.
-    return _unbounded(nodes + _handoff_nodes(),
-                      keep={"permutations", "dns", "passive", "preparams", "params",
-                            "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
-                            "urlfinder", "ports", "triage", "sqli", "xss", "ssti",
-                            "cmdi", "crlf"})
+    return _unbounded(nodes + _handoff_nodes())
 
 
 def _quick_nodes():
@@ -415,13 +421,23 @@ def _app_deep_nodes():
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
               output="endpoint", max_targets=30, on_upstream_failure="continue"),
+        # Both script parsers read the .js URLs the crawl and the deep crawl
+        # loaded, not only what subjs could fetch. subjs asks each page for its
+        # script tags, and a host that answers 403 to those page requests hands
+        # it nothing: a deep run on coderabbit.ai ran 30 subjs jobs and produced
+        # zero scripts, so linkfinder and secretfinder had 0 input and ended
+        # empty next to 155 script URLs the crawl had already reported.
         _node("jslinks", "linkfinder",
-              _from("scripts", kind="endpoint", transform="url"),
+              _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
               output="endpoint", max_targets=30, on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
-              _from("scripts", kind="endpoint", transform="url"),
+              _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
               output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
-        _node("dirs", "dirsearch", _from("probe", "crawl", kind="endpoint", transform="url"),
+        # Directory brute force belongs on the probed origins, not on every
+        # crawled asset URL. A live app run launched 29 dirsearch jobs from
+        # probe+crawl; ten stalled on /gtm.js and hashed JS/CSS paths and the
+        # stage ended partial. The crawl already supplies those files.
+        _node("dirs", "dirsearch", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=20,
               options={"wordlist": "@quick-hits", "threads": 2,
                        "timeout": 900, "stall_timeout": 300}),
@@ -488,8 +504,7 @@ def _continuous_nodes():
     # and on a reviewed tick the uncapped stage read 15,140 inputs while the
     # bucket filter then kept only its own first 50. Bounding the ranking at 100
     # keeps the same review value for a fraction of the input.
-    return _unbounded(nodes, keep={"passive", "crawl", "tech", "deepjs",
-                                   "triage", "bucket-idor"})
+    return _unbounded(nodes)
 
 
 _ARCHETYPES = (
@@ -542,13 +557,9 @@ _ARCHETYPES = (
              "launch against a host that answered nothing."),
             "Every finding remains a candidate until manual verification.",
         ),
-        # 0 means unlimited: no total job budget and no stage target truncation.
-        # The job budget still has to fit the per-host fan-out: a 105-endpoint
-        # probe spends ~900 jobs on the independent per-host stages (TLS,
-        # archives, crawl, WAF, GraphQL, content) before JavaScript, technology
-        # and validation get a turn, so 1000 left the exploit half unlaunched.
+        # No stage target truncation and no run-wide job budget.
         "pipeline": {"version": 1, "name": "haddix-deep-recon", "max_targets": 0,
-                     "max_jobs": 4000, "timeout": 0, "nodes": _deep_recon_nodes()},
+                     "timeout": 0, "nodes": _deep_recon_nodes()},
     },
     {
         "id": "haddix-app-deep-dive",
@@ -596,7 +607,7 @@ _ARCHETYPES = (
             ("Screenshots are opt-in on the HTTPX stage and require a local browser runtime."),
         ),
         "pipeline": {"version": 1, "name": "haddix-app-deep-dive", "max_targets": 0,
-                     "max_jobs": 1000, "timeout": 0, "nodes": _app_deep_nodes()},
+                     "timeout": 0, "nodes": _app_deep_nodes()},
     },
     {
         "id": "quick-urls-inject",
@@ -633,7 +644,7 @@ _ARCHETYPES = (
              "default template bundle for them; add a reviewed Nuclei stage if you have one."),
         ),
         "pipeline": {"version": 1, "name": "quick-urls-inject", "max_targets": 0,
-                     "max_jobs": 1000, "timeout": 0, "nodes": _quick_nodes()},
+                     "timeout": 0, "nodes": _quick_nodes()},
     },
     {
         "id": "continuous-asset-monitor",
@@ -660,7 +671,7 @@ _ARCHETYPES = (
             ("IDOR is a manual two-identity review bucket; no automatic IDOR scanner is claimed."),
         ),
         "pipeline": {"version": 1, "name": "continuous-asset-monitor", "max_targets": 0,
-                     "max_jobs": 1000, "timeout": 0, "nodes": _continuous_nodes()},
+                     "timeout": 0, "nodes": _continuous_nodes()}
     },
 )
 

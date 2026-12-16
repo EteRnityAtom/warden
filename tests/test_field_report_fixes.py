@@ -537,9 +537,9 @@ def test_delete_confirmation_token_survives_process_state_changes():
     # A restart is a new session and must still invalidate the confirmation.
     assert workspace_revision(base) != workspace_revision({**base, "identity": "other"})
 
-def test_uncapped_expansion_and_dns_stages_get_a_run_time_budget():
-    # A preset saved before these defaults carries no cap on alterx/dnsx, so the
-    # repair is what bounds the run, exactly as the archive repair does.
+def test_uncapped_expansion_and_dns_stages_are_not_capped_at_run_time():
+    # Stage caps were removed: the stored preset describes the graph that runs,
+    # and there is no run-wide job budget.
     from warden.pipelines import repair_stage_budgets
 
     spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
@@ -550,20 +550,16 @@ def test_uncapped_expansion_and_dns_stages_get_a_run_time_budget():
     ]}
     checked, repairs = repair_stage_budgets(spec)
     nodes = {node["id"]: node for node in checked["nodes"]}
-    assert nodes["permutations"]["max_targets"] == 10
-    assert nodes["permutations"]["options"]["result_limit"] == 100
-    assert nodes["dns"]["max_targets"] == 1000
+    assert "max_targets" not in nodes["permutations"]
+    assert "result_limit" not in nodes["permutations"].get("options", {})
+    assert "max_targets" not in nodes["dns"]
     assert nodes["dns-bounded"]["max_targets"] == 5
-    assert {row["node"] for row in repairs} == {"permutations", "dns"}
-    # Running the repaired graph again finds nothing to change.
-    _again, second = repair_stage_budgets(checked)
-    assert second == []
+    assert repairs == []
 
 
 def test_crawl_fed_and_validation_stages_get_a_run_time_budget():
-    # A crawl of a large site emits thousands of endpoints; without a cap on
-    # the stages that consume them the whole job budget went to JavaScript
-    # preparation and no validator ever launched.
+    # A crawl of a large site emits thousands of endpoints; no runtime repair
+    # adds hidden stage caps to the stages that consume them.
     from warden.pipelines import repair_stage_budgets
 
     spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
@@ -574,12 +570,9 @@ def test_crawl_fed_and_validation_stages_get_a_run_time_budget():
     ]}
     checked, repairs = repair_stage_budgets(spec)
     nodes = {node["id"]: node for node in checked["nodes"]}
-    assert nodes["scripts"]["max_targets"] == 300
-    assert nodes["jslinks"]["max_targets"] == 100
-    assert nodes["tech"]["max_targets"] == 100
-    assert nodes["xss"]["max_targets"] == 20
-    assert {row["node"] for row in repairs} == {"scripts", "jslinks", "tech", "xss"}
-    assert all("candidate budget" in row["reason"] for row in repairs)
+    for identity in ("scripts", "jslinks", "tech", "xss"):
+        assert "max_targets" not in nodes[identity], identity
+    assert repairs == []
 
 
 def test_pipeline_wide_target_cap_leaves_stage_budgets_alone():
@@ -631,8 +624,9 @@ def test_deep_recon_bounds_expansion_and_marks_asn_optional():
     from warden.workflow_archetypes import list_archetypes
 
     nodes = {node["id"]: node for node in list_archetypes()[0]["pipeline"]["nodes"]}
-    assert nodes["permutations"]["max_targets"] == 10
-    assert nodes["dns"]["max_targets"] == 1000
+    assert "max_targets" not in nodes["permutations"]
+    assert nodes["permutations"]["options"]["result_limit"] == 100
+    assert "max_targets" not in nodes["dns"]
     # An unreachable ASNmap API must not fail the whole run.
     assert nodes["asn"]["on_upstream_failure"] == "skip"
     assert nodes["ports"]["options"]["scan_type"] == "connect"

@@ -154,6 +154,20 @@ def test_bridge_fails_only_when_a_native_timeout_wrote_no_artifacts(tmp_path, mo
     assert bridge._run(_bridge_args(), "/nonexistent/deep_crawler", tmp_path / "empty") == 124
 
 
+def test_bridge_keeps_artifacts_when_native_exits_124_after_runtime_limit(tmp_path, monkeypatch, capsys):
+    output = tmp_path / "out"
+    domain = output / "lab.test"
+    domain.mkdir(parents=True)
+    (domain / "endpoints_1.txt").write_text("https://lab.test/a\n", encoding="utf-8")
+
+    def runtime_limit_run(*_args, **_kwargs):
+        return bridge.subprocess.CompletedProcess([], 124, stdout="", stderr="86.2% (493/572 known)")
+
+    monkeypatch.setattr(bridge.subprocess, "run", runtime_limit_run)
+    assert bridge._run(_bridge_args(), "/nonexistent/deep_crawler", output) == 0
+    assert "native runtime limit reached" in capsys.readouterr().err
+
+
 def test_deep_crawler_bridge_emits_endpoints_and_sorted_parameter_candidates(tmp_path):
     binary = tmp_path / "deep_crawler"
     binary.write_text(
@@ -203,6 +217,123 @@ def test_generic_entropy_hits_are_not_emitted(tmp_path, capsys):
     records = bridge.secret_findings(path)
     assert [record["name"] for record in records] == ["Google API Key"]
     assert "generic high-entropy" in capsys.readouterr().err
+
+
+def test_bridge_readers_cover_forms_technologies_logic_flaws_probes_and_fetch_errors(tmp_path):
+    forms = tmp_path / "forms_1.json"
+    forms.write_text(json.dumps([
+        {"source": "https://lab.test/page",
+         "form": {"action": "/login", "method": "post", "inputs": ["user", "pass"]}},
+        {"source": "https://lab.test/page",
+         "form": {"action": "javascript:void(0)", "method": "", "inputs": []}},
+        {"source": "not-a-url", "form": {"action": "/skip", "method": "GET", "inputs": []}},
+    ]), encoding="utf-8")
+    form_rows = bridge.form_records(forms)
+    assert [(row["url"], row["method"], row["inputs"]) for row in form_rows] == [
+        ("https://lab.test/login", "POST", ["user", "pass"]),
+        ("https://lab.test/page", "GET", []),
+    ]
+
+    technologies = tmp_path / "technologies_1.json"
+    technologies.write_text(json.dumps({
+        "lab.test": ["nginx", "PHP 8.2"],
+        "": ["skip"],
+        "https://other.test/app": ["React"],
+    }), encoding="utf-8")
+    tech_rows = bridge.technology_records(technologies, "https://lab.test")
+    assert [(row["url"], row["technologies"]) for row in tech_rows] == [
+        ("https://lab.test/", ["nginx", "PHP 8.2"]),
+        ("https://other.test/app", ["React"]),
+    ]
+
+    flaws = tmp_path / "app_logic_flaws_1.json"
+    flaws.write_text(json.dumps([
+        {"type": "exposed_source_map", "severity": "medium", "note": "source map",
+         "snippet": "https://lab.test/app.js.map",
+         "locations": ["https://lab.test/app.js"], "seen_count": 2},
+        {"type": "no_location", "severity": "low", "snippet": "x", "locations": []},
+    ]), encoding="utf-8")
+    flaw_rows = bridge.logic_flaw_findings(flaws)
+    assert len(flaw_rows) == 1
+    assert flaw_rows[0]["type"] == "FINDING"
+    assert flaw_rows[0]["url"] == "https://lab.test/app.js"
+    assert flaw_rows[0]["name"] == "exposed_source_map"
+    assert flaw_rows[0]["severity"] == "medium"
+    assert flaw_rows[0]["rule"].startswith("deep-crawler:logic:exposed_source_map:")
+    assert flaw_rows[0]["seen_count"] == 2
+
+    probes = tmp_path / "http_probe_1.json"
+    probes.write_text(json.dumps([
+        {"url": "https://lab.test/admin", "method": "post", "status_code": 200,
+         "note": "method-bypass-candidate: verify"},
+        {"url": "https://lab.test/page", "method": "GET", "status_code": 200,
+         "content_length": 12, "final_url": "https://lab.test/page"},
+        {"url": "ftp://lab.test/bad", "method": "GET", "status_code": 200},
+    ]), encoding="utf-8")
+    probe_rows = bridge.http_probe_records(probes)
+    assert len(probe_rows) == 2
+    assert probe_rows[0]["method"] == "POST"
+    assert probe_rows[0]["note"] == "method-bypass-candidate: verify"
+    assert probe_rows[1]["content_length"] == 12
+    assert probe_rows[1]["final_url"] == "https://lab.test/page"
+
+    errors = tmp_path / "fetch_errors_1.json"
+    errors.write_text(json.dumps({
+        "https://lab.test/dead": "timeout",
+        "not-a-url": "ignored",
+    }), encoding="utf-8")
+    error_rows = bridge.fetch_error_records(errors)
+    assert error_rows == [{"type": "FETCH_ERROR", "url": "https://lab.test/dead",
+                           "error": "timeout", "source": "deep-crawler-go"}]
+
+
+def test_deep_crawler_bridge_emits_all_native_artifacts_and_websocket_urls(tmp_path):
+    binary = tmp_path / "deep_crawler"
+    binary.write_text(
+        "#!/bin/sh\n"
+        "out=''\n"
+        "while [ \"$#\" -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --output|-o) out=\"$2\"; shift 2 ;;\n"
+        "    --*) shift ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "mkdir -p \"$out/lab.test\"\n"
+        "printf 'https://lab.test/a\\nwss://lab.test/socket\\n' > \"$out/lab.test/endpoints_1.txt\"\n"
+        "printf 'https://lab.test/a\\nws://lab.test/events\\n' > \"$out/lab.test/all_urls_raw_1.txt\"\n"
+        "printf '# paths\\n/admin\\n' > \"$out/lab.test/paths_1.txt\"\n"
+        "printf '%s' '{\"https://lab.test/view\":{\"id\":[\"sqli\"],\"next\":[]}}' > \"$out/lab.test/params_matrix_1.json\"\n"
+        "printf '%s' '[{\"source\":\"https://lab.test/page\",\"form\":{\"action\":\"/login\",\"method\":\"post\",\"inputs\":[\"user\"]}}]' > \"$out/lab.test/forms_1.json\"\n"
+        "printf '%s' '{\"lab.test\":[\"nginx\"]}' > \"$out/lab.test/technologies_1.json\"\n"
+        "printf '%s' '[{\"type\":\"exposed_source_map\",\"severity\":\"medium\",\"note\":\"source map\",\"snippet\":\"map\",\"locations\":[\"https://lab.test/app.js\"],\"seen_count\":1}]' > \"$out/lab.test/app_logic_flaws_1.json\"\n"
+        "printf '%s' '[{\"url\":\"https://lab.test/admin\",\"method\":\"POST\",\"status_code\":200,\"note\":\"method-bypass-candidate\"}]' > \"$out/lab.test/http_probe_1.json\"\n"
+        "printf '%s' '{\"https://lab.test/dead\":\"timeout\"}' > \"$out/lab.test/fetch_errors_1.json\"\n"
+    )
+    binary.chmod(0o755)
+    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
+    result = subprocess.run(
+        [sys.executable, "-m", "warden.deep_crawler_bridge",
+         "--target", "https://lab.test", "--max-urls", "50", "--max-runtime", "1"],
+        text=True, capture_output=True, env=env, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    by_type = {}
+    for record in records:
+        by_type.setdefault(record["type"], []).append(record)
+    assert {row["url"] for row in by_type["ENDPOINT"]} >= {
+        "https://lab.test/a", "https://lab.test/admin", "https://lab.test/view?id=1",
+        "https://lab.test/view?next=1",
+    }
+    assert {row["url"] for row in by_type["WEBSOCKET"]} == {
+        "wss://lab.test/socket", "ws://lab.test/events"}
+    assert by_type["FORM"][0]["method"] == "POST"
+    assert by_type["FORM"][0]["inputs"] == ["user"]
+    assert by_type["TECHNOLOGY"][0]["technologies"] == ["nginx"]
+    assert by_type["FINDING"][0]["name"] == "exposed_source_map"
+    assert by_type["HTTP_PROBE"][0]["status_code"] == 200
+    assert by_type["FETCH_ERROR"][0]["error"] == "timeout"
 
 
 def test_deep_crawler_websocket_records_survive_warden_ingestion():

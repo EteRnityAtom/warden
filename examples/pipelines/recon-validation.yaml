@@ -5,7 +5,6 @@ version: 1
 name: lab-recon-validation
 target: lab.example
 max_targets: 500
-max_jobs: 80
 timeout: 3600
 nodes:
   - id: subdomains

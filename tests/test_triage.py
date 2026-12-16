@@ -116,6 +116,7 @@ def test_url_triage_node_hands_deduplicated_parameters_to_validation():
 
         spec = {
             "version": 1, "target": "https://lab.test/",
+            "confirm_attack_repairs": True,
             "nodes": [
                 {"id": "crawl", "tool": "katana", "input": "target", "output": "endpoint"},
                 {"id": "triage", "tool": "url-triage",
@@ -133,7 +134,9 @@ def test_url_triage_node_hands_deduplicated_parameters_to_validation():
         run = controller.runs[result["id"]]
         assert run["state"] == "succeeded"
         assert run["nodes"]["triage"]["state"] == "succeeded", run["nodes"]["triage"]
-        assert run["nodes"]["triage"]["input_count"] == 4
+        # Query-order variants collapse to one candidate on ingestion, so the
+        # crawl hands over three unique URLs, not four raw strings.
+        assert run["nodes"]["triage"]["input_count"] == 3
         assert run["nodes"]["triage"]["output_count"] == 2
         assert [target for tool, target in launched if tool == "dalfox"] == [
             "https://lab.test/search?a=1&b=2",

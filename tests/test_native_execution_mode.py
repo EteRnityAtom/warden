@@ -100,3 +100,57 @@ def test_explicit_meter_features_are_not_silently_ignored_in_native_mode():
     for option in ({'rotation': '/binding.yaml'}, {'upstream_ca': '/ca.pem'}, {'capture_evidence': True}, {'meter_http': True}):
         assert controller._metered('ffuf', option)
     assert not controller._metered('nmap', {'rotation': '/binding.yaml'})
+
+
+def test_native_mode_trickest_requires_cloud_approval_signoff_and_reviewed_binding(tmp_path):
+    binding = tmp_path / 'binding.yaml'
+    binding.write_text('workflow: reviewed\nspace: lab\ntarget_input: input.domain\noutput_nodes: [report]\n')
+
+    async def scenario():
+        controller = Controller(Scope(['127.0.0.1']), True, native_mode=True)
+        controller.secrets.set('TRICKEST_TOKEN', 'fixture-token')
+        try:
+            with patch('warden.core.shutil.which', return_value='/bin/true'):
+                with pytest.raises(Rejected, match='cloud_approved'):
+                    await controller.launch_trickest(str(binding), ['127.0.0.1'], False, 'LAB-OPS-01')
+                with pytest.raises(Rejected, match='sign-off'):
+                    await controller.launch_trickest(str(binding), ['127.0.0.1'], True, '')
+                with pytest.raises(Rejected, match='nonrecursive'):
+                    await controller.launch_trickest(str(binding), ['127.0.0.1'], True, 'LAB-OPS-01')
+            assert not controller.jobs
+        finally:
+            await controller.close()
+
+    asyncio.run(scenario())
+
+
+def test_native_mode_notifications_require_external_approval(tmp_path):
+    async def scenario():
+        controller = Controller(Scope(['127.0.0.1']), True, native_mode=True)
+        try:
+            with pytest.raises(Rejected, match='explicit approval'):
+                await controller.notifications_enable(str(tmp_path / 'notify.yaml'), False)
+            with patch('warden.notifications.shutil.which', return_value='/bin/notify'):
+                with pytest.raises(Rejected, match='config is missing'):
+                    await controller.notifications_enable(str(tmp_path / 'missing.yaml'), True)
+        finally:
+            await controller.close()
+
+    asyncio.run(scenario())
+
+
+def test_native_mode_burp_handoff_requires_explicit_approval():
+    from warden.integrations import burp
+
+    async def scenario():
+        controller = Controller(Scope(['127.0.0.1']), True, native_mode=True)
+        try:
+            with pytest.raises(Rejected, match='explicit approval'):
+                await burp.push_candidate(controller, 0, False)
+            with patch.dict(os.environ, {}, clear=True):
+                with pytest.raises(Rejected, match='not configured'):
+                    await burp.push_candidate(controller, 0, True)
+        finally:
+            await controller.close()
+
+    asyncio.run(scenario())

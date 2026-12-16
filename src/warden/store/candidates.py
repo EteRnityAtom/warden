@@ -25,7 +25,7 @@ DEFAULT_INDEX_LIMIT = 2_000
 DEFAULT_SEEN_LIMIT = 5_000
 FETCH_CHUNK = 256
 DELETE_CHUNK = 500
-MAX_DROPPED_RECORDS = 20_000
+MAX_DROPPED_RECORDS = 200_000
 LOGGER = logging.getLogger(__name__)
 URL_PREFIXES = ("http://", "https://", "ws://", "wss://")
 
@@ -423,17 +423,30 @@ class CandidateStore(Sequence):
             return False
         finding_id = (candidate.get("finding_id")
                       if candidate.get("kind") == "finding_candidate" else None)
+        # Keep the normalized value recorded at insert. Mutations (triage,
+        # verification, merged evidence) never change the value itself, and
+        # rewriting norm with the raw value made SQL filters disagree with
+        # the rows that _insert had normalized.
+        existing = self._db.execute(
+            "SELECT norm, payload FROM candidates WHERE id=?", (rowid,)).fetchone()
+        previous = _decode(existing[1]) if existing is not None else None
+        if (existing is not None and isinstance(existing[0], str)
+                and previous is not None
+                and previous.get("value") == candidate.get("value")):
+            norm = existing[0]
+        else:
+            norm = str(candidate.get("value", ""))
         with self._transaction():
             self._db.execute(
                 "UPDATE candidates SET payload=?, finding_id=?, kind=?, job=?, tool=?,"
                 " norm=? WHERE id=?",
                 (payload, finding_id, candidate.get("kind"), candidate.get("job"),
-                 candidate.get("tool"), str(candidate.get("value", "")), rowid))
+                 candidate.get("tool"), norm, rowid))
             self._db.execute("DELETE FROM candidate_jobs WHERE candidate_id=?", (rowid,))
             self._db.executemany(
                 "INSERT OR IGNORE INTO candidate_jobs(candidate_id,job) VALUES(?,?)",
                 [(rowid, job) for job in self._jobs(candidate)])
-            self._record_surfaces(candidate, rowid)
+            self._record_surfaces(candidate, rowid, normalized=norm)
         self._stored[rowid] = payload
         return True
 
@@ -476,7 +489,8 @@ class CandidateStore(Sequence):
                 if not rows:
                     break
                 for rowid, payload in rows:
-                    cached = self._cache.get(int(rowid)) if use_cache else None
+                    with self._lock:
+                        cached = self._cache.get(int(rowid)) if use_cache else None
                     if cached is not None:
                         yield int(rowid), cached
                         continue
@@ -484,7 +498,8 @@ class CandidateStore(Sequence):
                     if candidate is None:
                         continue
                     if use_cache:
-                        self._remember(int(rowid), candidate, payload)
+                        with self._lock:
+                            self._remember(int(rowid), candidate, payload)
                     yield int(rowid), candidate
         finally:
             if connection is not self._db:
@@ -510,7 +525,8 @@ class CandidateStore(Sequence):
                 connection.close()
         result = []
         for rowid, payload in rows:
-            cached = self._cache.get(int(rowid)) if use_cache else None
+            with self._lock:
+                cached = self._cache.get(int(rowid)) if use_cache else None
             if cached is not None:
                 result.append((int(rowid), cached))
                 continue
@@ -518,7 +534,8 @@ class CandidateStore(Sequence):
             if candidate is None:
                 continue
             if use_cache:
-                self._remember(int(rowid), candidate, payload)
+                with self._lock:
+                    self._remember(int(rowid), candidate, payload)
             result.append((int(rowid), candidate))
         return result
 
@@ -567,8 +584,10 @@ class CandidateStore(Sequence):
         return NotImplemented
 
     def __repr__(self) -> str:
+        with self._lock:
+            cached = len(self._cache)
         return (f"CandidateStore(path={str(self.path) if self.path else ':memory:'!r}, "
-                f"total={self._total}, cached={len(self._cache)})")
+                f"total={self._total}, cached={cached})")
 
     # -- writer API ----------------------------------------------------
     def append(self, candidate: dict, *, key=None, normalized=None,
@@ -617,11 +636,11 @@ class CandidateStore(Sequence):
                 raise
             else:
                 self._db.execute("COMMIT")
-        self._cache.clear()
-        self._stored.clear()
-        self._rowids.clear()
-        self._refresh_counts()
-        self._version += 1
+            self._cache.clear()
+            self._stored.clear()
+            self._rowids.clear()
+            self._refresh_counts()
+            self._version += 1
 
     def clear(self) -> None:
         self.replace(())
@@ -929,7 +948,8 @@ class CandidateStore(Sequence):
             return None
         candidate = _decode(row[1])
         if candidate is not None:
-            self._remember(int(row[0]), candidate, row[1])
+            with self._lock:
+                self._remember(int(row[0]), candidate, row[1])
         return candidate
 
     def candidate_at(self, index: int) -> dict | None:
@@ -950,7 +970,8 @@ class CandidateStore(Sequence):
             return None
         candidate = _decode(row[0])
         if candidate is not None:
-            self._remember(rowid, candidate, row[0])
+            with self._lock:
+                self._remember(rowid, candidate, row[0])
         return candidate
 
     def find_finding(self, finding_id: str | None) -> dict | None:
@@ -961,18 +982,18 @@ class CandidateStore(Sequence):
             rows = self._db.execute(
                 "SELECT id,payload FROM candidates WHERE finding_id=?"
                 " ORDER BY id LIMIT 100", (finding_id,)).fetchall()
-        best = None
-        for rowid, payload in rows:
-            candidate = self._cache.get(int(rowid))
-            if candidate is None:
-                candidate = _decode(payload)
+            best = None
+            for rowid, payload in rows:
+                candidate = self._cache.get(int(rowid))
                 if candidate is None:
-                    continue
-                self._remember(int(rowid), candidate, payload)
-            if candidate.get("verified"):
-                return candidate
-            best = best or candidate
-        return best
+                    candidate = _decode(payload)
+                    if candidate is None:
+                        continue
+                    self._remember(int(rowid), candidate, payload)
+                if candidate.get("verified"):
+                    return candidate
+                best = best or candidate
+            return best
 
     def finding_rows(self) -> Iterator[dict]:
         """Stream finding rows in group order without caching the group."""
@@ -1199,9 +1220,10 @@ class CandidateStore(Sequence):
                     size += Path(str(self.path) + suffix).stat().st_size
                 except OSError:
                     pass
-        return {"backend": "sqlite", "path": str(self.path) if self.path else ":memory:",
-                "total": self._total, "cached": len(self._cache),
-                "window": self.window, "bytes": size}
+        with self._lock:
+            return {"backend": "sqlite", "path": str(self.path) if self.path else ":memory:",
+                    "total": self._total, "cached": len(self._cache),
+                    "window": self.window, "bytes": size}
 
     def close(self) -> None:
         with self._lock:

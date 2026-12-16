@@ -17,28 +17,15 @@ def _validated(archetype):
         asyncio.run(controller.close())
 
 
-def test_archetypes_ship_with_a_job_budget_and_bounded_expansion_stages():
-    # Every other stage stays uncapped for the builder to bound. Expansion and
-    # DNS keep a cap: 127 seeds became ~74k permutations and every one of them
-    # became a DNS job, which exhausted the candidate buffer and the run budget.
-    # Deep recon carries a larger budget because its per-host stages alone cost
-    # ~900 jobs on a 105-endpoint probe, which starved every validator at 1000.
+def test_archetypes_ship_without_a_job_budget_or_stage_caps():
+    # Every archetype is unbounded: there is no run-wide job budget and no
+    # hidden per-stage max_targets. The preset or builder can add a stage cap.
     for archetype in list_archetypes():
         pipeline = archetype["pipeline"]
-        expected = 4000 if archetype["id"] == "haddix-deep-recon" else 1000
-        assert pipeline["max_jobs"] == expected and pipeline["max_targets"] == 0
+        assert "max_jobs" not in pipeline and pipeline["max_targets"] == 0
         capped = {node["id"] for node in _validated(archetype)["nodes"]
                   if "max_targets" in node}
-        # Archive, parameter and every per-host stage ship capped: each
-        # launches one job per input, and they now read the probe's live
-        # endpoints rather than a handful of seeds. The validators keep the
-        # caps written for them (one job per matched URL), so a preset-level
-        # max_targets cannot strip the only bound on their fan-out.
-        assert capped <= {"permutations", "dns", "preparams", "params", "passive",
-                          "deepjs", "dirs", "tls", "crawl", "waf", "graphql",
-                          "urlfinder", "ports", "tech", "triage",
-                          "bucket-idor", "sqli", "xss", "ssti", "cmdi",
-                          "crlf"}, archetype["id"]
+        assert capped == set(), archetype["id"]
 
 
 def test_archetype_catalog_has_the_four_profile_workflow_shapes():
@@ -135,20 +122,14 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert preparams["tool"] == "httpx"
     assert preparams["input"] == {"from": ["endpoints"], "kind": "endpoint",
                                   "transform": "url"}
-    assert preparams["max_targets"] == 400
+    assert "max_targets" not in preparams
     assert preparams["options"]["rank_params"] is True
     assert nodes["params"]["input"] == {"from": ["preparams", "endpoints"],
                                         "kind": "endpoint", "transform": "url"}
-    assert nodes["params"]["max_targets"] == 300
-    # Triage keeps a cap the way the continuous monitor's does, but one large
-    # enough for the thirteen buckets behind it: at 200, ssti/cmdi/crlf/
-    # traversal/xxe got no URLs at all from the 627 parameter URLs available.
-    assert nodes["triage"]["max_targets"] == 500
-    # The validators carry their caps on the nodes, so the run-time repair table
-    # is not the only thing standing between a bucket and one job per URL.
-    for validator, cap in (("sqli", 5), ("xss", 20), ("ssti", 5),
-                           ("cmdi", 5), ("crlf", 10)):
-        assert nodes[validator]["max_targets"] == cap, validator
+    # No stage cap cuts discovered inputs and no run-wide job budget stops them.
+    for identity in ("preparams", "params", "triage", "sqli", "xss", "ssti",
+                     "cmdi", "crlf"):
+        assert "max_targets" not in nodes[identity], identity
     # A hanging validator fails inside the run: one sstimap job ran past 1,100 s
     # against the run's 3,600 s wall clock, and commix once produced nothing
     # for 666 s. Both carry the same 10-minute ceiling and 5-minute stall bound.
@@ -169,13 +150,10 @@ def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
                                         "transform": "url"}
     for identity in ("tls", "passive", "urlfinder", "crawl", "waf", "graphql", "dirs"):
         assert nodes[identity]["input"]["from"] == ["probe"], identity
-    # Each of these launches one job per input, so their written caps must
-    # survive into the shipped preset instead of being stripped.
-    assert {identity: nodes[identity]["max_targets"] for identity in
-            ("tls", "crawl", "waf", "graphql", "urlfinder", "ports",
-             "dirs", "deepjs")} == {
-                "tls": 50, "crawl": 100, "waf": 10, "graphql": 10,
-                "urlfinder": 100, "ports": 20, "dirs": 20, "deepjs": 1}
+    # Each of these launches one job per probe result; no stage cap cuts hosts.
+    for identity in ("tls", "crawl", "waf", "graphql", "urlfinder", "ports",
+                     "dirs", "deepjs"):
+        assert "max_targets" not in nodes[identity], identity
 
 
 def test_alive_gates_run_the_gate_probe_and_preparams_keeps_the_wide_preset():
@@ -195,6 +173,37 @@ def test_alive_gates_run_the_gate_probe_and_preparams_keeps_the_wide_preset():
                  for node in _validated(list_archetypes()[0])["nodes"]}["preparams"]
     assert preparams["options"]["haddix_preset"] is True
     assert "gate_probe" not in preparams["options"]
+
+
+def test_script_parsers_read_the_scripts_the_crawls_already_found():
+    # subjs asks each page for its script tags, and a host that answers 403 to
+    # those requests hands it nothing: a deep run on coderabbit.ai ran 30 subjs
+    # jobs and produced zero scripts. linkfinder and secretfinder then had no
+    # input and ended empty, next to 155 script URLs the crawl had reported.
+    archetype = next(item for item in list_archetypes()
+                     if item["id"] == "haddix-deep-recon")
+    nodes = {node["id"]: node for node in _validated(archetype)["nodes"]}
+    for identity in ("jslinks", "secrets"):
+        assert nodes[identity]["input"] == {
+            "from": ["scripts", "crawl", "deepjs"], "kind": "endpoint",
+            "transform": "javascript"}, identity
+
+
+def test_the_javascript_transform_keeps_script_urls_only():
+    from warden.pipelines import is_javascript_url
+
+    assert is_javascript_url("https://app.example.com/main-24fWWkeQ.js")
+    assert is_javascript_url("https://example.com/chunk.mjs?v=3")
+    assert not is_javascript_url("https://example.com/index.html")
+    assert not is_javascript_url("https://example.com/js/app")
+    assert not is_javascript_url("")
+
+
+def test_app_deep_dive_directory_scan_uses_the_probed_origins_only():
+    archetype = list_archetypes()[1]
+    nodes = {node["id"]: node for node in _validated(archetype)["nodes"]}
+    assert nodes["dirs"]["input"] == {"from": ["probe"], "kind": "endpoint",
+                                      "transform": "url"}
 
 
 def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queues():
@@ -272,16 +281,11 @@ def test_continuous_probe_applies_the_same_200_to_500_alive_gate():
     # preset's uncapping pass so a tick launches one crawl, not one per host.
     assert nodes["deepjs"]["input"] == {"from": ["probe"], "kind": "endpoint",
                                         "transform": "url"}
-    # The per-host stages keep the caps written on them, as the deep recon
-    # template does, so one tick cannot launch one job per live endpoint.
-    # Triage keeps its cap for the same reason: uncapped it ranked 15,140
-    # inputs on a reviewed tick, far past what the 50-target bucket filter
-    # behind it could ever use.
-    assert {identity: nodes[identity]["max_targets"] for identity in
-            ("passive", "crawl", "tech", "deepjs", "triage",
-             "bucket-idor")} == {
-                "passive": 100, "crawl": 100, "tech": 30, "deepjs": 1,
-                "triage": 100, "bucket-idor": 50}
+    # The per-host stages and triage stay unbounded; no stage or job cap
+    # drops discovered inputs.
+    for identity in ("passive", "crawl", "tech", "deepjs", "triage",
+                     "bucket-idor"):
+        assert "max_targets" not in nodes[identity], identity
 
 
 def test_scheduled_workflow_diff_reports_new_and_removed_candidate_values():
@@ -377,7 +381,9 @@ def test_slow_stages_ship_with_a_bounded_process_deadline():
     # hung job produced no output at all.
     assert next(node for node in nodes if node["id"] == "graphql")["options"]["timeout"] == 600
     assert next(node for node in nodes if node["id"] == "cmdi")["options"]["timeout"] == 600
-    # The JavaScript chain consumes what subjs discovers, so a subjs stage that
-    # yields nothing leaves both parsers without a single target.
+    # Both script parsers take the .js URLs the crawls report as well as what
+    # subjs discovers, so a host that refuses subjs' page fetches no longer
+    # starves linkfinder and secretfinder.
     for identity in ("jslinks", "secrets"):
-        assert next(node for node in nodes if node["id"] == identity)["input"]["from"] == ["scripts"]
+        assert next(node for node in nodes if node["id"] == identity)["input"]["from"] == [
+            "scripts", "crawl", "deepjs"]

@@ -165,10 +165,12 @@
       "tool": "linkfinder",
       "input": {
         "from": [
-          "scripts"
+          "scripts",
+          "crawl",
+          "deepjs"
         ],
         "kind": "endpoint",
-        "transform": "url"
+        "transform": "javascript"
       },
       "output": "endpoint",
       "options": {}
@@ -178,10 +180,12 @@
       "tool": "secretfinder",
       "input": {
         "from": [
-          "scripts"
+          "scripts",
+          "crawl",
+          "deepjs"
         ],
         "kind": "endpoint",
-        "transform": "url"
+        "transform": "javascript"
       },
       "output": "finding_candidate",
       "options": {}
@@ -575,7 +579,6 @@
     }
   ],
   "max_targets": 0,
-  "max_jobs": 0,
   "timeout": 0,
   "target": "nasa.gov",
   "params_only": false

@@ -437,8 +437,10 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if key not in options:
             continue
         value = options[key]
-        if tool == 'dalfox' and key == 'skip_headless' and dalfox_major() >= 3:
-            # v3 dropped the switch; its argv must not grow one.
+        if tool == 'dalfox' and key == 'skip_headless':
+            # The dalfox argv builder owns this switch: v2 gets --skip-headless
+            # by default (headless chromedp panics when no browser exists), v3
+            # never gets it, and an explicit false stays respected.
             continue
         if tool == 'testssl' and key in {'native_timeout', 'openssl_timeout'}:
             # The installed build may predate these switches; omit rather than

@@ -16,15 +16,13 @@ class PipelineOrchestrationMixin:
     """Controller pipeline, recipe and DAG run lifecycle operations."""
 
     async def resume_run(self, run_id: str, *, fresh_budget: bool = False,
-                         timeout: int | None = None,
-                         max_jobs: int | None = None) -> dict:
+                         timeout: int | None = None) -> dict:
         """Relaunch a failed run, preserving its successful stage subtree.
 
         The new run gets the original timeout, or an explicit larger override,
-        as a fresh budget, and the original job budget or an explicit
-        ``max_jobs`` override (0 = no limit).  Only stages whose complete
-        upstream subtree succeeded are copied forward; failed, blocked and
-        killed stages (and their descendants) are rerun.
+        as a fresh budget. Only stages whose complete upstream subtree succeeded
+        are copied forward; failed, blocked and killed stages (and their
+        descendants) are rerun.
         """
         if self.checkpoints is None:
             raise Rejected("checkpoint store is not enabled for this daemon")
@@ -39,12 +37,11 @@ class PipelineOrchestrationMixin:
                 build_resume_execution,
                 self.checkpoints, run_id, scope=self.scope,
                 authorized=self.authorized, fresh_budget=fresh_budget,
-                timeout=timeout, max_jobs=max_jobs)
+                timeout=timeout)
         except CheckpointError as exc:
             raise Rejected(str(exc)) from exc
         spec = copy.deepcopy(context["spec"])
         spec["timeout"] = context["timeout"]
-        spec["max_jobs"] = context["max_jobs"]
         base = str(spec.get("name") or "pipeline")
         spec["name"] = (base[:96] + f" (resume {run_id[:6]})")[:120]
         return await start(self, spec, resume=context["preserved"], resume_of=run_id)

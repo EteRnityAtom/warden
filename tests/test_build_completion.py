@@ -116,15 +116,19 @@ def test_selected_pipeline_routes_scoped_outputs_and_returns_only_parameter_urls
     asyncio.run(scenario())
 
 
-def test_pipeline_limits_default_to_a_job_budget_and_accept_explicit_zero():
+def test_pipeline_limits_have_no_job_budget_and_drop_the_legacy_field():
     controller = Controller(Scope(['lab.test']), True)
     spec = validate(controller, {'version': 1, 'target': 'lab.test', 'nodes': [
         {'id': 'probe', 'tool': 'httpx'}]})
-    assert spec['max_targets'] == 0 and spec['max_jobs'] == 1000 and spec['timeout'] == 3600
+    assert spec['max_targets'] == 0 and 'max_jobs' not in spec and spec['timeout'] == 3600
     explicit = validate(controller, {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                                      'max_jobs': 0, 'timeout': 0,
                                      'nodes': [{'id': 'probe', 'tool': 'httpx'}]})
-    assert explicit['max_targets'] == 0 and explicit['max_jobs'] == 0 and explicit['timeout'] == 0
+    assert (explicit['max_targets'] == 0 and 'max_jobs' not in explicit
+            and explicit['timeout'] == 0)
+    legacy = validate(controller, {'version': 1, 'target': 'lab.test', 'max_jobs': 1,
+                                   'nodes': [{'id': 'probe', 'tool': 'httpx'}]})
+    assert 'max_jobs' not in legacy
     with pytest.raises(Rejected, match='max_jobs'):
         validate(controller, {'version': 1, 'target': 'lab.test', 'max_jobs': -1,
                               'nodes': [{'id': 'probe', 'tool': 'httpx'}]})
@@ -179,7 +183,7 @@ def test_pipeline_without_a_budget_keeps_every_stage_input():
                 return job.view()
 
         controller = FakeController()
-        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0, 'max_jobs': 0,
+        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                 'timeout': 3600, 'params_only': False, 'name': 'unlimited',
                 'nodes': [
                     {'id': 'seed', 'tool': 'katana', 'input': 'target',
@@ -198,6 +202,94 @@ def test_pipeline_without_a_budget_keeps_every_stage_input():
         await execute(controller, run, spec)
         assert run['state'] == 'succeeded'
         assert len([tool for tool, _target in controller.submitted if tool == 'httpx']) == 120
+
+
+def test_uncapped_preparams_and_params_launch_past_the_old_4000_job_budget():
+    async def scenario():
+        class FakeController:
+            parallel = 64
+
+            def __init__(self):
+                self.scope = Scope(['lab.test'])
+                self.jobs, self.candidates, self.checkpoints = {}, [], None
+                self.submitted = []
+
+            def event(self, *args, **kwargs):
+                pass
+
+            def _checkpoint_inputs(self, run_id, node_id, values):
+                return {value: f'{node_id}-{index}' for index, value in enumerate(values)}
+
+            async def _checkpoint_inputs_async(self, run_id, node_id, values, *, kind='endpoint'):
+                return self._checkpoint_inputs(run_id, node_id, values)
+
+            def _checkpoint_node_state(self, *args, **kwargs):
+                pass
+
+            def _checkpoint_node_finished(self, *args, **kwargs):
+                pass
+
+            async def _checkpoint_node_finished_async(self, *args, **kwargs):
+                pass
+
+            def _checkpoint_finish_run(self, *args, **kwargs):
+                pass
+
+            def _finish_run_probe_coverage(self, jobs):
+                pass
+
+            async def kill(self, job_id):
+                pass
+
+            async def submit(self, tool, target, options, **kwargs):
+                self.submitted.append((tool, target))
+                job = Job(f'j{len(self.submitted)}', tool, target, [], options=dict(options))
+                self.jobs[job.id] = job
+                if tool == 'seed-fixture':
+                    job.outputs.update(('endpoint', f'https://lab.test/item{index}?id={index}')
+                                       for index in range(4100))
+                else:
+                    job.outputs.add(('endpoint', target))
+                job.state = 'succeeded'
+                job.task = asyncio.create_task(asyncio.sleep(0))
+                return job.view()
+
+        controller = FakeController()
+        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0, 'max_jobs': 4000,
+                'timeout': 3600, 'params_only': False, 'name': 'uncapped-params',
+                'nodes': [
+                    {'id': 'seed', 'tool': 'seed-fixture', 'input': 'target',
+                     'output': 'endpoint', 'options': {}},
+                    {'id': 'preparams', 'tool': 'httpx',
+                     'input': {'from': ['seed'], 'kind': 'endpoint', 'transform': 'url'},
+                     'output': 'endpoint', 'options': {'rank_params': True}},
+                    {'id': 'params', 'tool': 'arjun',
+                     'input': {'from': ['preparams', 'seed'], 'kind': 'endpoint',
+                               'transform': 'url'},
+                     'output': 'endpoint', 'options': {}},
+                ], '_deadline_at': None}
+        run = {'id': 'run', 'kind': 'pipeline', 'recipe': 'uncapped-params',
+               'target': 'lab.test', 'state': 'running', 'started': time.time(),
+               'ended': None, 'params_only': False, 'job_ids': [], 'max_hosts': 0,
+               'summary': {'submitted': 0, 'truncated': 0, 'held': 0, 'params_only': False},
+               'nodes': {node['id']: {'tool': node['tool'], 'state': 'queued', 'jobs': [],
+                                      'reason': '', 'dependencies': [], 'started': None,
+                                      'ended': None} for node in spec['nodes']}}
+        await execute(controller, run, spec)
+        assert run['state'] == 'succeeded'
+        assert 'capped' not in run['summary']
+        assert run['summary']['submitted'] == 1 + 4100 + 4100
+        for identity in ('preparams', 'params'):
+            node = run['nodes'][identity]
+            assert node['state'] == 'succeeded'
+            assert node['input_count'] == 4100
+            assert node['output_count'] == 4100
+            assert len(node['jobs']) == 4100
+            assert 'job budget' not in node['reason']
+        assert sum(1 for tool, _target in controller.submitted if tool == 'httpx') == 4100
+        assert sum(1 for tool, _target in controller.submitted if tool == 'arjun') == 4100
+
+    asyncio.run(scenario())
 
 
 def test_pipeline_stage_bounds_concurrent_launches():
@@ -250,7 +342,7 @@ def test_pipeline_stage_bounds_concurrent_launches():
                 return job.view()
 
         controller = FakeController()
-        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0, 'max_jobs': 0,
+        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                 'timeout': 3600, 'params_only': False, 'name': 'unlimited',
                 'nodes': [
                     {'id': 'seed', 'tool': 'katana', 'input': 'target',

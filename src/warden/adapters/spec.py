@@ -269,6 +269,9 @@ class ToolSpec:
     proxy_env: bool = False
     notes: str = ""
     parse_many_target: Callable[[str, str], list[ParsedLine] | None] | None = None
+    # Expected non-candidate lines (headers, banners, negative rows) that must
+    # not inflate parse_failed. They still count as lines read.
+    ignored_line: Callable[[str], bool] | None = None
     stdin_kind: str = "host"
     # A tool that opens an interactive shell after a confirmed hit has nothing to
     # read in a batch job and loops forever. This constant answer is written to

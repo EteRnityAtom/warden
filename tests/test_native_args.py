@@ -56,6 +56,19 @@ def test_cli_tui_and_form_accept_native_flags_without_renaming():
     assert WardenApp._parse_command('monitor-start subfinder lab.invalid interval=60 -- -timeout 7')['options']['native_timeout'] == 7
 
 
+def test_prefix_flags_alias_expands_and_rejects_dual_input(tmp_path):
+    assert expand('ffuf', {'prefix_flags': '-mc 200 -t 2'}) == {'match_codes': '200', 'threads': 2}
+    assert expand('ffuf', {'native_args': '', 'prefix_flags': '-mc 200'}) == {'match_codes': '200'}
+    assert expand('ffuf', {'native_args': '-t 2', 'prefix_flags': ''}) == {'threads': 2}
+    with pytest.raises(Rejected, match='Use Prefix flags or Native flags'):
+        expand('ffuf', {'native_args': '-t 2', 'prefix_flags': '-t 3'})
+    words = tmp_path / 'words.txt'
+    words.write_text('public\n')
+    assert parse_form('ffuf', tool_schema('ffuf'),
+                      {'wordlist': str(words), 'prefix_flags': '-mc 200 -t 2'}) == {
+        'wordlist': str(words), 'match_codes': '200', 'threads': 2}
+
+
 def test_native_wordlist_satisfies_form_required_input_with_quoted_path(tmp_path):
     words = tmp_path / 'words with spaces.txt'
     words.write_text('public\n')

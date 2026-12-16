@@ -200,6 +200,7 @@ class StageDeadlineWiringTests(unittest.IsolatedAsyncioTestCase):
             ctrl = Controller(Scope(["127.0.0.1/32"]), True)
             spec = {"version": 1, "name": "share", "target": "http://127.0.0.1:8080/",
                     "params_only": False, "max_targets": 0, "max_jobs": 10, "timeout": 4,
+                    "confirm_attack_repairs": True,
                     "nodes": [
                         {"id": "tech", "tool": "whatweb", "input": "target",
                          "output": "endpoint"},

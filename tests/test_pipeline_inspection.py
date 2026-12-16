@@ -54,6 +54,26 @@ def test_preview_preflights_all_nodes_and_never_starts_a_process(tmp_path):
     asyncio.run(scenario())
 
 
+def test_preview_with_zero_workflow_timeout_uses_the_preview_budget():
+    async def scenario():
+        controller = Controller(Scope([], enforce=False), True, native_mode=True)
+        try:
+            async def slow_ok(_controller, tool, target, _options):
+                await asyncio.sleep(0.01)
+                return {'valid': True, 'tool': tool, 'target': target}
+
+            base = {'version': 1, 'target': 'example.com', 'timeout': 0, 'nodes': [
+                {'id': 'one', 'tool': 'urlfinder', 'input': 'target'}]}
+            with patch('warden.planning.prepare', side_effect=slow_ok):
+                unexpired = await preview(controller, base)
+            assert unexpired['valid'] is True, unexpired
+        finally:
+            await controller.close()
+            schema_id.cache_clear()
+
+    asyncio.run(scenario())
+
+
 def test_preview_accepts_a_skippable_unready_stage_but_rejects_a_required_one():
     async def scenario():
         controller = Controller(Scope([], enforce=False), True, native_mode=True)
