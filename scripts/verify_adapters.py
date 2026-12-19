@@ -145,12 +145,18 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
             body = (b'const google_api="AIzaSyA0000000000000000000000000000000000";'
                     b'const endpoint="/public";')
             ctype = "application/javascript"
-        else:
+        elif path == "/":
+            # Keep the root body distinct from /public and /search so dirsearch
+            # does not treat those pages as wildcard copies of the root.
             # The tracking IDs give tracking-relations real values to extract.
             body = (b'<html><body><a href="/public">ok</a>'
                     b'<script src="/app.js"></script>'
                     b'<script>var ua="UA-123456-1",gtm="GTM-LAB123";'
                     b"fbq('init','123456789012345');</script>"
+                    b'<form action="/search"></form></body></html>')
+            ctype = "text/html"
+        else:
+            body = (b'<html><body><a href="/public">ok</a>'
                     b'<form action="/search"></form></body></html>')
             ctype = "text/html"
         self._reply(body, ctype=ctype)
@@ -245,9 +251,14 @@ def _options(tool: str, extra: dict, lab: Path, slow: bool) -> dict:
     if tool == "deep-crawler":
         # The bridge stays silent until the crawler exits, so the job budget
         # must exceed the one-minute crawl. The stall default follows
-        # max_runtime (core.py), so it needs no override.
+        # max_runtime (core.py), so it needs no override. Skip the crawler's
+        # 146-name parameter phase: it is bounded only by rate, not max_runtime.
         options.update(timeout=240, max_runtime=1, max_urls=200,
-                       no_passive=True, no_subdomains=True, threads=1)
+                       no_passive=True, no_subdomains=True, no_params=True, threads=1)
+    if tool == "whatweb":
+        # Heavy aggression 4 adds many requests; at the smoke sweep's 1 req/s
+        # meter, stealthy aggression 1 with one worker fits the loopback budget.
+        options.update(aggression="1", threads=1)
     return options
 
 
