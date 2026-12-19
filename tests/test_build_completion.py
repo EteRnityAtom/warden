@@ -97,7 +97,12 @@ def test_selected_pipeline_routes_scoped_outputs_and_returns_only_parameter_urls
             job.task = asyncio.create_task(emit())
             return job.view()
 
-        with patch.object(controller, 'submit', side_effect=submit):
+        # submit() is replaced by a fake runner, so do not require the host's
+        # PATH to contain subfinder and katana for this routing test.
+        with (
+            patch.object(controller, 'submit', side_effect=submit),
+            patch('warden.pipelines.missing_executable', return_value=''),
+        ):
             result = await controller.run_recipe('url-params', 'lab.test', {}, 100,
                                                  ['subfinder', 'katana'])
             await controller.runs[result['id']]['task']
