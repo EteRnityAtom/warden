@@ -95,6 +95,13 @@ def _handoff_nodes(source="triage"):
         nodes.append(_bucket_node(bucket_id, bucket, source))
         if tool is not None:
             nodes.append(_validation_node(bucket, tool, bucket_id, max_targets=cap))
+    # Second SQLi engine, same parameter-only bucket handoff as sqlmap.
+    nodes.append(_validation_node("ghauri", "ghauri", "bucket-sqli", max_targets=5))
+    # Reflection screen for the matched XSS bucket, before the popup validator.
+    nodes.append(_node("kxss", "kxss",
+                       _from("bucket-xss", kind="endpoint", params_only=True),
+                       output="endpoint", max_targets=50,
+                       on_upstream_failure="skip"))
     return nodes
 
 
@@ -244,6 +251,11 @@ def _deep_recon_nodes():
               _from("subdomains", "assetfinder", kind="asset", transform="host"),
               output="asset", max_targets=10, on_upstream_failure="skip",
               options={"result_limit": 100}),
+        # A second, independent permutation generator: dnsgen uses a different
+        # name grammar, so its guesses complement alterx's.
+        _node("permutations2", "dnsgen",
+              _from("subdomains", "assetfinder", kind="asset", transform="host"),
+              output="asset", on_upstream_failure="skip"),
         # Every reported host feeds DNS, including amass's, because a bounded
         # stage that reads only some discovery stages spends its cap on the
         # permutations that follow. The pipeline sorts reported hosts ahead of
@@ -251,7 +263,8 @@ def _deep_recon_nodes():
         # One DNS job per name: ~1000 lookups finish inside a normal run at
         # the daemon's observed job rate, while an uncapped stage queued 74k.
         _node("dns", "dnsx",
-              _from("subdomains", "amass", "assetfinder", "permutations", kind="asset"),
+              _from("subdomains", "amass", "assetfinder", "permutations",
+                    "permutations2", kind="asset"),
               output="asset", max_targets=1000),
         # The port scan runs behind the alive gate, not on every resolved name:
         # on the reviewed run it spent 98 s on 117 names, most of which never
@@ -273,6 +286,8 @@ def _deep_recon_nodes():
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=50),
+        _node("tlsscan", "sslscan", _from("probe", kind="endpoint", transform="url"),
+              output="service", on_upstream_failure="skip"),
         # Archive providers only index hosts that answered at some point; a
         # permutation set is ~99% NXDOMAIN, so feeding it here dispatched
         # thousands of jobs that could never return a URL. Consume the live
@@ -356,6 +371,8 @@ def _deep_recon_nodes():
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=10, on_upstream_failure="skip",
               options={"timeout": 600, "stall_timeout": 300}),
+        _node("githack", "githack", _from("probe", kind="endpoint", transform="url"),
+              output="finding_candidate", on_upstream_failure="skip"),
         # 4.9x on a measured job: the 419-entry @quick-hits list took 454 s at
         # the adapter's 1 req/s default and 92 s at rate 5 with four threads,
         # same target and the same one hit. The daemon's per-host cap still
@@ -514,6 +531,8 @@ def _app_deep_nodes():
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", max_targets=5, on_upstream_failure="skip"),
+        _node("tlsscan", "sslscan", _from("probe", kind="endpoint", transform="url"),
+              output="service", on_upstream_failure="skip"),
         _node("tech", "whatweb", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=10, on_upstream_failure="skip"),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
@@ -522,6 +541,8 @@ def _app_deep_nodes():
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=5, on_upstream_failure="skip",
               options={"timeout": 600, "stall_timeout": 300}),
+        _node("githack", "githack", _from("probe", kind="endpoint", transform="url"),
+              output="finding_candidate", on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=100,
               options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
@@ -631,6 +652,9 @@ def _research_recon_nodes():
         _node("permutations", "alterx",
               _from("subdomains", "assetfinder", kind="asset", transform="host"),
               output="asset", on_upstream_failure="skip"),
+        _node("permutations2", "dnsgen",
+              _from("subdomains", "assetfinder", kind="asset", transform="host"),
+              output="asset", on_upstream_failure="skip"),
         # Extra optional passive seeds: GitHub code search, OpenINTEL snapshot
         # and reverse-DMARC. OpenINTEL and DMARC require an operator-supplied
         # SQLite path, so readiness skips them cleanly unless configured.
@@ -639,7 +663,8 @@ def _research_recon_nodes():
         _node("dmarc", "dmarc-recon", output="asset", on_upstream_failure="skip"),
         _node("dns", "dnsx",
               _from("subdomains", "amass", "assetfinder", "ct", "permutations",
-                    "github", "openintel", "dmarc", kind="asset", include_target=True),
+                    "permutations2", "github", "openintel", "dmarc",
+                    kind="asset", include_target=True),
               output="asset", options={"threads": 100}),
         # Takeover screening is cheap once names resolve and belongs before
         # the expensive crawl/content/parameter work. It needs the shared HTTP
@@ -663,6 +688,8 @@ def _research_recon_nodes():
                        "timeout": 900, "stall_timeout": 300}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
               output="asset", on_upstream_failure="skip", options={"threads": 100}),
+        _node("tlsscan", "sslscan", _from("probe", kind="endpoint", transform="url"),
+              output="service", on_upstream_failure="skip"),
         # SAN hostnames from a live certificate are another independent source
         # of names. They are recorded as assets for correlation and scope-checked
         # by the controller; only the live hosts feed later HTTP stages.
@@ -753,6 +780,8 @@ def _research_recon_nodes():
               options={"wordlist": "@quick-hits", "threads": 100,
                        "timeout": 1800, "stall_timeout": 600}),
         _node("git", "git-dumper", _from("probe", kind="endpoint", transform="url"),
+              output="finding_candidate", on_upstream_failure="skip"),
+        _node("githack", "githack", _from("probe", kind="endpoint", transform="url"),
               output="finding_candidate", on_upstream_failure="skip"),
         _node("dirs", "ffuf", _from("probe", kind="endpoint", transform="url"),
               output="endpoint",
@@ -901,25 +930,26 @@ _ARCHETYPES = (
         ),
         "phases": (
             {"id": "seeds", "name": "Seeds, ASN and certificate metadata", "nodes": (
-                "asn", "subdomains", "amass", "assetfinder", "permutations", "dns")},
+                "asn", "subdomains", "amass", "assetfinder", "permutations",
+                "permutations2", "dns")},
             {"id": "surface", "name": "Ports, HTTP, technology and edge", "nodes": (
-                "ports", "probe", "tls", "tech", "waf", "graphql")},
+                "ports", "probe", "tls", "tlsscan", "tech", "waf", "graphql")},
             {"id": "urls", "name": "Archive, crawl, JavaScript and secrets", "nodes": (
                 "passive", "gau", "waybackurls", "urlfinder", "crawl", "gospider",
                 "hakrawler", "deepjs", "jsmap", "jsbundles", "scripts", "jslinks", "secrets")},
             {"id": "content", "name": "Directory and parameter discovery", "nodes": (
-                "dirs", "endpoints", "preparams", "params", "params2")},
+                "githack", "dirs", "endpoints", "preparams", "params", "params2")},
             {"id": "triage", "name": "Normalise, deduplicate and classify", "nodes": ("triage",)},
             {"id": "verify", "name": "Active status verification", "nodes": ("verify",)},
             {"id": "review", "name": "Manual review queues", "nodes": (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
                 "bucket-ssrf", "bucket-redirect", "bucket-generic")},
             {"id": "exploit", "name": "Bucket-matched validation", "nodes": (
-                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
-                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+                "bucket-sqli", "sqli", "ghauri", "bucket-xss", "kxss", "xss",
+                "bucket-ssti", "ssti", "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
         ),
         "playbooks": {
-            "xss": ["dalfox"],
+            "xss": ["kxss", "dalfox"],
             "sqli": ["sqlmap", "ghauri"],
             "ssti": ["sstimap"],
             "cmdi": ["commix"],
@@ -956,22 +986,22 @@ _ARCHETYPES = (
         ),
         "phases": (
             {"id": "surface", "name": "HTTP, TLS, technology and edge", "nodes": (
-                "probe", "tls", "tech", "waf", "graphql")},
+                "probe", "tls", "tlsscan", "tech", "waf", "graphql")},
             {"id": "routes", "name": "Crawl, JavaScript and secrets", "nodes": (
                 "crawl", "deepjs", "jsmap", "jsbundles", "scripts", "jslinks", "secrets")},
             {"id": "content", "name": "Content and parameter discovery", "nodes": (
-                "dirs", "endpoints", "preparams", "params", "params2")},
+                "githack", "dirs", "endpoints", "preparams", "params", "params2")},
             {"id": "triage", "name": "Normalise and classify", "nodes": ("triage",)},
             {"id": "verify", "name": "Active status verification", "nodes": ("verify",)},
             {"id": "review", "name": "Manual application-review queues", "nodes": (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
                 "bucket-ssrf", "bucket-redirect", "bucket-generic")},
             {"id": "exploit", "name": "Bounded validation", "nodes": (
-                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
-                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+                "bucket-sqli", "sqli", "ghauri", "bucket-xss", "kxss", "xss",
+                "bucket-ssti", "ssti", "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
         ),
         "playbooks": {
-            "xss": ["dalfox"],
+            "xss": ["kxss", "dalfox"],
             "sqli": ["sqlmap", "ghauri"],
             "ssti": ["sstimap"],
             "cmdi": ["commix"],
@@ -1010,11 +1040,11 @@ _ARCHETYPES = (
                 "endpoints", "preparams", "params", "params2", "verify", "triage", "bucket-idor", "bucket-traversal",
                 "bucket-xxe", "bucket-nosql", "bucket-ssrf", "bucket-redirect", "bucket-generic")},
             {"id": "inject", "name": "Bucket-matched injection checks", "nodes": (
-                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
-                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+                "bucket-sqli", "sqli", "ghauri", "bucket-xss", "kxss", "xss",
+                "bucket-ssti", "ssti", "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
         ),
         "playbooks": {
-            "xss": ["dalfox"],
+            "xss": ["kxss", "dalfox"],
             "sqli": ["sqlmap", "ghauri"],
             "ssti": ["sstimap"],
             "cmdi": ["commix"],
@@ -1074,14 +1104,14 @@ _ARCHETYPES = (
         "phases": (
             {"id": "seeds", "name": "ASN, passive/CT, GitHub/OpenINTEL/DMARC seeds; DNS and takeover screening", "nodes": (
                 "asn", "subdomains", "amass", "assetfinder", "ct", "permutations",
-                "github", "openintel", "dmarc", "dns", "takeover")},
+                "permutations2", "github", "openintel", "dmarc", "dns", "takeover")},
             {"id": "surface", "name": "Alive gate, TLS/SAN, ports, technology, WAF/httpx-waf, cloud_enum, GraphQL, framework playbooks and tracking", "nodes": (
-                "probe", "tls", "san", "ports", "tech", "waf", "waf-probe", "cloud", "graphql", "playbooks", "tracking")},
+                "probe", "tls", "tlsscan", "san", "ports", "tech", "waf", "waf-probe", "cloud", "graphql", "playbooks", "tracking")},
             {"id": "urls", "name": "Archives, crawl, JavaScript and secrets", "nodes": (
                 "passive", "gau", "waybackurls", "urlfinder", "crawl", "gospider",
                 "hakrawler", "deepjs", "jsmap", "jsbundles", "scripts", "jslinks", "secrets")},
             {"id": "content", "name": "Canary, .git exposure, deep content, parameter engines and exposures", "nodes": (
-                "quickdirs", "git", "dirs", "endpoints", "preparams", "params", "params2",
+                "quickdirs", "git", "githack", "dirs", "endpoints", "preparams", "params", "params2",
                 "endpoints2", "endpoints3", "exposures")},
             {"id": "triage", "name": "Normalise, deduplicate and classify", "nodes": ("triage",)},
             {"id": "verify", "name": "Active status verification", "nodes": ("verify_archive", "verify", "verify2", "verify3")},
@@ -1089,11 +1119,11 @@ _ARCHETYPES = (
                 "bucket-idor", "bucket-traversal", "bucket-xxe", "bucket-nosql",
                 "bucket-ssrf", "bucket-redirect", "bucket-generic")},
             {"id": "exploit", "name": "Bucket-matched validation", "nodes": (
-                "bucket-sqli", "sqli", "bucket-xss", "xss", "bucket-ssti", "ssti",
-                "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
+                "bucket-sqli", "sqli", "ghauri", "bucket-xss", "kxss", "xss",
+                "bucket-ssti", "ssti", "bucket-cmdi", "cmdi", "bucket-crlf", "crlf")},
         ),
         "playbooks": {
-            "xss": ["dalfox"],
+            "xss": ["kxss", "dalfox"],
             "sqli": ["sqlmap", "ghauri"],
             "ssti": ["sstimap"],
             "cmdi": ["commix"],

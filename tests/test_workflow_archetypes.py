@@ -317,10 +317,16 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
         assert nodes[identity].get("on_upstream_failure") in {None, "skip", "continue"}
     assert nodes["quickdirs"]["options"]["wordlist"] == "@quick-hits"
     assert nodes["dns"]["input"]["from"] == ["subdomains", "amass", "assetfinder",
-                                             "ct", "permutations", "github", "openintel",
-                                             "dmarc"]
+                                             "ct", "permutations", "permutations2", "github",
+                                             "openintel", "dmarc"]
     assert nodes["permutations"]["input"]["from"] == ["subdomains", "assetfinder"]
     assert nodes["permutations"].get("on_upstream_failure") == "skip"
+    assert nodes["permutations2"]["tool"] == "dnsgen"
+    assert nodes["permutations2"]["input"] == nodes["permutations"]["input"]
+    assert nodes["tlsscan"]["tool"] == "sslscan"
+    assert nodes["tlsscan"]["output"] == "service"
+    assert nodes["githack"]["tool"] == "githack"
+    assert nodes["githack"]["output"] == "finding_candidate"
     assert nodes["dns"]["input"].get("include_target") is True
     assert nodes["takeover"]["input"] == {"from": ["dns"], "kind": "asset"}
     assert nodes["san"]["input"] == {"from": ["probe"], "kind": "endpoint",
@@ -336,6 +342,18 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
     assert nodes["deepjs"]["options"]["no_params"] is True
     assert "params2" in nodes["triage"]["input"]["from"]
     assert nodes["verify"]["input"]["from"] == ["endpoints", "params", "params2"]
+    # The second SQLi engine and reflection screen read the same buckets as
+    # sqlmap and dalfox in every validation workflow.
+    for archetype in list_archetypes():
+        checked = {node["id"]: node for node in _validated(archetype)["nodes"]}
+        if "bucket-sqli" in checked:
+            assert checked["ghauri"]["tool"] == "ghauri", archetype["id"]
+            assert checked["ghauri"]["input"]["from"] == ["bucket-sqli"], archetype["id"]
+            assert checked["ghauri"]["input"]["params_only"] is True, archetype["id"]
+            assert checked["kxss"]["tool"] == "kxss", archetype["id"]
+            assert checked["kxss"]["input"]["from"] == ["bucket-xss"], archetype["id"]
+        else:
+            assert "ghauri" not in checked and "kxss" not in checked, archetype["id"]
     # deep-recon-2026 ships with no host, URL, result or time limits.
     assert archetype["pipeline"]["max_targets"] == 0
     assert archetype["pipeline"]["timeout"] == 0
