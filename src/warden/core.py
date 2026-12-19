@@ -226,6 +226,28 @@ def pdcp_key_source(store=None) -> str:
     return ""
 
 
+def github_token(store=None) -> str:
+    """Return a GitHub token from Warden's store or the environment.
+
+    github-subdomains exits 255 when no token is present. The adapter passes
+    the token only through the child environment, never through argv, options
+    or job records.
+    """
+    try:
+        if store is not None:
+            for name in ("GITHUB_TOKEN", "GITHUB_API_KEY"):
+                value = store.get(name)
+                if value:
+                    return str(value)
+    except (KeyError, OSError, ValueError):
+        pass
+    for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
 def network_of(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
     """The network a value is, or ``None`` when it is not one.
 
@@ -1653,6 +1675,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if not isinstance(options, dict):
             raise Rejected("options must be an object")
         options = dict(options)
+        if tool == "masscan":
+            from .planning import _raw_socket_available
+
+            if not _raw_socket_available():
+                raise Rejected("masscan needs raw socket privileges; run the daemon as root or grant CAP_NET_RAW")
         rotate_ip = options.pop("rotate_ip", False)
         if type(rotate_ip) is not bool and rotate_ip is not None:
             raise Rejected("rotate_ip must be true or false")
@@ -1761,6 +1788,13 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 "the lookup and asnmap tries to prompt on a terminal the daemon "
                 "does not have. Store one with 'warden key-set PDCP_API_KEY', "
                 "export PDCP_API_KEY, or configure asnmap's own provider config")
+        if (tool == "github-subdomains"
+                and not (isinstance(options, dict) and options.get("exact_args"))
+                and not github_token(self.secrets)):
+            raise Rejected(
+                "github-subdomains requires a GitHub token: without one the tool "
+                "exits 255 with 'token not found'. Store one with 'warden key-set "
+                "GITHUB_TOKEN' or export GITHUB_TOKEN/GH_TOKEN")
         if tool in {"puredns", "shuffledns"} and shutil.which("massdns") is None:
             raise Rejected(f"{tool} requires massdns; run setup to install the dependency")
         if tool == "testssl":
@@ -2664,6 +2698,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             token = self.secrets.get('PDCP_API_KEY')
             if token:
                 env['PDCP_API_KEY'] = token
+        if job.tool == 'github-subdomains':
+            # The tool reads GITHUB_TOKEN from the environment; keep the token
+            # out of argv, the plan, checkpoints and job records.
+            token = github_token(self.secrets)
+            if token:
+                env['GITHUB_TOKEN'] = token
         # Tools may write reports, session caches or default configuration even
         # without an output flag. Keep those side effects out of the checkout
         # and operator home; only explicit save/export persists scan state.

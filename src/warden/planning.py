@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,11 +17,12 @@ API_VERSION = 2
 # asnmap's -auth=false only disables the interactive configurator. Its API
 # still requires a key: without one the lookup is rejected and asnmap opens a
 # terminal prompt no headless run can answer, so it is not launchable.
-REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",), "asnmap": ("PDCP_API_KEY",)}
+REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",), "asnmap": ("PDCP_API_KEY",),
+                 "github-subdomains": ("GITHUB_TOKEN",)}
 # Native mode skips the key check because a native run uses no hosted API. These
 # tools still refuse every launch without their key, so the gap has to stay
 # visible in both modes.
-KEYED_IN_NATIVE = {"trickest", "asnmap"}
+KEYED_IN_NATIVE = {"trickest", "asnmap", "github-subdomains"}
 DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
                 "testssl": ("warden-testssl-openssl",)}
 INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),
@@ -77,6 +79,23 @@ def _binary_signature_error(executable: str, mtime_ns: int, size: int,
     return ""
 
 
+def _raw_socket_available() -> bool:
+    """True when this process may open raw sockets (root or CAP_NET_RAW)."""
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return True
+    try:
+        status = Path("/proc/self/status").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    for line in status.splitlines():
+        if line.startswith("CapEff:"):
+            try:
+                return bool(int(line.split()[1], 16) & (1 << 13))
+            except (IndexError, ValueError):
+                return False
+    return False
+
+
 def _binary_signature_check(tool: str, executable: str | None) -> str:
     required = BINARY_SIGNATURES.get(tool)
     if not required or not executable:
@@ -131,7 +150,13 @@ def readiness(controller, tool: str, options: dict | None = None):
         # proxy route check applies at launch, and the reason has to stay
         # visible instead of a ready card that a run then rejects.
         blocked = ''
-    if canonical == "asnmap":
+    if canonical == "github-subdomains":
+        # The installed github-subdomains exits 255 with "token not found" when
+        # no token is available, so a ready card would promise a failed launch.
+        from .core import github_token
+
+        missing_keys = [] if github_token(controller.secrets) else ["GITHUB_TOKEN"]
+    elif canonical == "asnmap":
         # A launch is refused without a reachable key in native mode too, so
         # readiness has to agree, or a preview calls a stage ready that the
         # launcher then rejects. Any source asnmap itself accepts counts.
@@ -177,6 +202,8 @@ def readiness(controller, tool: str, options: dict | None = None):
         reasons.append(f"{binary} is not installed on the daemon PATH; run setup")
     if signature_error:
         reasons.append(signature_error)
+    if canonical == "masscan" and not _raw_socket_available():
+        reasons.append("masscan needs raw socket privileges; run the daemon as root or grant CAP_NET_RAW")
     if canonical == "xss-chrome":
         # The scanner is the browser: Playwright and a Chromium build both have
         # to exist, or every launch exits with 127.

@@ -194,7 +194,8 @@ class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
             threads.append(threading.get_ident())
             return [(2, 1, 6, "", ("192.0.2.10", 0))]
 
-        with patch("warden.core.socket.getaddrinfo", side_effect=resolve):
+        with (patch("warden.core.socket.getaddrinfo", side_effect=resolve),
+              patch("warden.planning._raw_socket_available", return_value=True)):
             options, command, addresses = await controller._prepare_target("masscan", "example.com", {})
         self.assertNotEqual(threads[0], threading.get_ident())
         self.assertEqual(command[1], "192.0.2.10")

@@ -20,7 +20,7 @@ NO_NATIVE_CONTROLS = {
     'framework-playbooks': 'Probes reviewed framework discovery paths through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
     'git-dumper': 'Probes reviewed .git paths through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
     'githack': 'Probes reviewed .git source-recovery paths through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
-    'github-subdomains': 'Queries GitHub code search; the token comes from GITHUB_TOKEN/GH_TOKEN and is never a job option. Use the job timeout and scope.',
+    'github-subdomains': 'Queries GitHub code search; the token comes from Warden secrets or GITHUB_TOKEN/GH_TOKEN and is never a job option. Missing token blocks launch; use the job timeout and scope.',
     'ws-fuzz': 'Bounded WebSocket probe with reviewed GraphQL messages; scope is pinned by the adapter and messages are capped. Bidirectional WebSocket frames are not counted by the HTTP request meter.',
 }
 LIMIT_FIELDS = frozenset({'threads', 'ports', 'depth', 'retries', 'native_timeout', 'native_timeout_ms',

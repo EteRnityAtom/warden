@@ -113,7 +113,8 @@ class PacketRateBandTests(unittest.TestCase):
         return Controller(Scope(["127.0.0.1/32"]), True, parallel=2, rate_cap=5)
 
     def test_masscan_gets_its_own_packet_band(self):
-        options, command = self.controller()._prepare("masscan", "127.0.0.1", {})
+        with patch("warden.planning._raw_socket_available", return_value=True):
+            options, command = self.controller()._prepare("masscan", "127.0.0.1", {})
         self.assertEqual(options["rate"], 100000)
         self.assertEqual(command[command.index("--rate") + 1], "100000")
 
@@ -125,7 +126,8 @@ class PacketRateBandTests(unittest.TestCase):
         self.assertEqual(Controller._reservation("subfinder", {"rate": 3}), 3)
 
     def test_explicit_packet_rate_is_kept(self):
-        options, command = self.controller()._prepare("masscan", "127.0.0.1", {"rate": 250})
+        with patch("warden.planning._raw_socket_available", return_value=True):
+            options, command = self.controller()._prepare("masscan", "127.0.0.1", {"rate": 250})
         self.assertEqual(options["rate"], 250)
         self.assertEqual(command[command.index("--rate") + 1], "250")
 

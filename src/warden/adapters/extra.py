@@ -10,7 +10,6 @@ leaving the tool unverified.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 
@@ -206,11 +205,9 @@ def ctfr_command(target: str, options: dict, cap: int) -> list[str]:
 
 
 def github_subdomains_command(target: str, options: dict, cap: int) -> list[str]:
-    command = ["github-subdomains", "-d", bare_host(target, "github-subdomains")]
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token:
-        command.extend(["-t", token])
-    return command
+    # The binary reads GITHUB_TOKEN from the child environment. Warden injects
+    # the stored token there, so the token never appears in argv or the plan.
+    return ["github-subdomains", "-d", bare_host(target, "github-subdomains")]
 
 
 def httpx_waf_command(target: str, options: dict, cap: int) -> list[str]:
@@ -334,15 +331,17 @@ SPECS = (
               "name is an asset candidate",
     ),
     # github-subdomains queries GitHub's code search index (passive toward the
-    # target); the token comes from the daemon environment and is never stored
-    # in job options. Missing token still allows unauthenticated attempts.
+    # target); the token comes from Warden's secret store or the environment and
+    # is passed only in the child environment. The installed build exits 255
+    # without a token, so readiness and launch both refuse a missing token.
     ToolSpec(
         "github-subdomains", "github-subdomains", github_subdomains_command,
         host_line,
         options=frozenset(),
         http=False,
-        notes="passive GitHub code-search subdomain discovery; reads GITHUB_TOKEN or "
-              "GH_TOKEN from the environment, never from job options",
+        notes="passive GitHub code-search subdomain discovery; needs GITHUB_TOKEN "
+              "(stored or in the environment; GH_TOKEN also accepted), passed only "
+              "through the child environment, never argv",
     ),
     # httpx-waf is the same executable as httpx plus one addition: on a 403 page
     # it fingerprints the WAF and emits waf_name, which Warden already keeps as

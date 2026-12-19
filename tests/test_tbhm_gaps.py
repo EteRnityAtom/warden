@@ -16,19 +16,115 @@ from warden.planning import readiness
 from warden.workflow_archetypes import list_archetypes
 
 
-def test_github_subdomains_adapter_parses_and_uses_environment_token(monkeypatch, tmp_path):
+def test_github_subdomains_adapter_parses_and_keeps_token_out_of_argv(monkeypatch):
     adapter = registry.get("github-subdomains")
     assert adapter is not None and adapter.http is False
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_example")
     argv = adapter.build_cmd("Lab.Example", {}, 10)
-    assert argv[:3] == ["github-subdomains", "-d", "lab.example"]
-    assert argv[argv.index("-t") + 1] == "ghp_example"
-    monkeypatch.delenv("GITHUB_TOKEN")
+    assert argv == ["github-subdomains", "-d", "lab.example"]
     monkeypatch.setenv("GH_TOKEN", "gho_other")
-    argv = adapter.build_cmd("lab.example", {}, 10)
-    assert argv[argv.index("-t") + 1] == "gho_other"
+    assert adapter.build_cmd("lab.example", {}, 10) == ["github-subdomains", "-d", "lab.example"]
     parsed = adapter.parse_line("found.lab.example")
     assert parsed.value == "found.lab.example"
+
+
+def test_github_subdomains_readiness_and_launch_require_a_token(monkeypatch):
+    import pytest
+    from unittest.mock import patch
+
+    from warden.core import Controller, Rejected, Scope
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    with patch("warden.secrets._keyring", return_value=None):
+        controller = Controller(Scope(["example.com"]), True, native_mode=True)
+    state = readiness(controller, "github-subdomains")
+    assert state["ready"] is False
+    assert state["missing_keys"] == ["GITHUB_TOKEN"]
+    with pytest.raises(Rejected, match="GitHub token"):
+        controller._prepare("github-subdomains", "example.com", {})
+    monkeypatch.setenv("GH_TOKEN", "gho_example")
+    assert readiness(controller, "github-subdomains")["missing_keys"] == []
+    monkeypatch.delenv("GH_TOKEN")
+    with patch("warden.secrets._keyring", return_value=None):
+        controller.secrets.set("GITHUB_TOKEN", "ghp_stored")
+    assert readiness(controller, "github-subdomains")["missing_keys"] == []
+    _options, command = controller._prepare("github-subdomains", "example.com", {})
+    assert command == ["github-subdomains", "-d", "example.com"]
+    assert "ghp_stored" not in " ".join(command)
+
+
+def test_masscan_readiness_requires_raw_socket_privileges(monkeypatch):
+    from unittest.mock import patch
+
+    from warden.core import Controller, Scope
+    import warden.planning as planning
+
+    with patch("warden.secrets._keyring", return_value=None):
+        controller = Controller(Scope(["example.com"]), True, native_mode=True)
+    monkeypatch.setattr(planning, "_raw_socket_available", lambda: False)
+    state = planning.readiness(controller, "masscan")
+    assert state["ready"] is False
+    assert any("raw socket" in reason for reason in state["reasons"])
+
+
+def test_masscan_launch_is_rejected_without_raw_socket_privileges(monkeypatch):
+    import pytest
+    from unittest.mock import patch
+
+    from warden.core import Controller, Rejected, Scope
+    import warden.planning as planning
+
+    monkeypatch.setattr(planning, "_raw_socket_available", lambda: False)
+    with patch("warden.secrets._keyring", return_value=None):
+        controller = Controller(Scope(["example.com"]), True, native_mode=True)
+    with pytest.raises(Rejected, match="raw socket privileges"):
+        controller._prepare("masscan", "example.com", {})
+    with pytest.raises(Rejected, match="raw socket privileges"):
+        controller._prepare("masscan", "example.com", {
+            "exact_args": ["masscan", "-p80", "example.com"]})
+
+
+def test_stored_github_token_reaches_the_child_environment(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from warden.core import Controller, Scope
+
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    binary = tmp_path / "github-subdomains"
+    argv_file = tmp_path / "argv.txt"
+    binary.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, sys\n"
+        f"open({str(argv_file)!r}, 'w').write(' '.join(sys.argv))\n"
+        "if os.environ.get('GITHUB_TOKEN') != 'ghp_from_store':\n"
+        "    print('token not found', file=sys.stderr)\n"
+        "    raise SystemExit(255)\n"
+        "print('child.example.com')\n"
+    )
+    binary.chmod(0o700)
+
+    async def scenario():
+        with patch("warden.secrets._keyring", return_value=None):
+            controller = Controller(Scope(["example.com", "*.example.com"]), True,
+                                    native_mode=True)
+        try:
+            with patch("warden.secrets._keyring", return_value=None):
+                controller.secrets.set("GITHUB_TOKEN", "ghp_from_store")
+            with patch("warden.core.shutil.which", return_value=str(binary)):
+                submitted = await controller.submit("github-subdomains", "example.com", {})
+                job = controller.jobs[submitted["id"]]
+                await job.task
+            return job.state, [row["value"] for row in controller.candidates]
+        finally:
+            await controller.close()
+
+    state, values = asyncio.run(scenario())
+    assert state == "succeeded"
+    assert "child.example.com" in values
+    argv = argv_file.read_text()
+    assert "-d" in argv and "ghp_from_store" not in argv
 
 
 def test_git_exposure_bridge_detects_git_files_and_keeps_bodies_out(tmp_path):
