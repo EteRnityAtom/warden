@@ -3,7 +3,6 @@
   "name": "selected-url-discovery",
   "target": "lab.example",
   "max_targets": 100,
-  "max_jobs": 300,
   "timeout": 3600,
   "params_only": true,
   "nodes": [

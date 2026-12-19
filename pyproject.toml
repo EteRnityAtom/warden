@@ -29,6 +29,9 @@ keywords = ["security", "reconnaissance", "kali", "wsl", "cli"]
 [project.optional-dependencies]
 keyring = ["keyring>=25,<26", "secretstorage>=3.3,<4"]
 bbot = ["bbot==2.7.1"]
+# Headless Chrome proof for xss-chrome. Install the browser once with
+# `playwright install chromium`; readiness reports the gap until both exist.
+xss = ["playwright>=1.40,<2"]
 dev = ["pytest>=8", "pyflakes>=3.2,<5"]
 
 [project.urls]
@@ -39,6 +42,7 @@ Changelog = "https://github.com/EteRnityAtom/warden/releases"
 
 [project.scripts]
 warden = "warden.cli:main"
+warden-xss-chrome = "warden.xss_chrome:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

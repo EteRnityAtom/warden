@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -28,6 +29,13 @@ def _positive(value: str) -> int:
     return number
 
 
+def _non_negative(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return number
+
+
 def _useful_output(line: str) -> bool:
     """Count only JSON records with a URL that has a scheme and host."""
     try:
@@ -40,7 +48,7 @@ def _useful_output(line: str) -> bool:
             return False
         if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
             return False
-        parsed.port  # Force validation of a malformed port.
+        _ = parsed.port  # Force validation of a malformed port.
         return True
     except (TypeError, ValueError):
         return False
@@ -70,6 +78,12 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
             text=True,
             bufsize=1,
         )
+        try:
+            pid = getattr(process, "pid", None)
+            if pid and hasattr(os, "setpriority"):
+                os.setpriority(os.PRIO_PROCESS, pid, 10)
+        except (OSError, ValueError):
+            pass
     except OSError as error:
         detail = "executable not found" if isinstance(error, FileNotFoundError) else str(error)
         note = f"gau provider {provider}: failed to start ({detail})"
@@ -104,7 +118,10 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
 
     timed_out = False
     try:
-        process.wait(timeout=timeout)
+        if timeout > 0:
+            process.wait(timeout=timeout)
+        else:
+            process.wait()
     except subprocess.TimeoutExpired:
         timed_out = True
         process.kill()
@@ -135,7 +152,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", required=True)
     parser.add_argument("--providers", required=True)
     parser.add_argument("--concurrency", type=_positive, default=4)
-    parser.add_argument("--provider-timeout", type=_positive, default=45)
+    parser.add_argument("--provider-timeout", type=_non_negative, default=45,
+                        help="seconds per provider; 0 = no time limit")
     parser.add_argument("--base-json", default="[]")
     args = parser.parse_args(argv)
 
@@ -151,10 +169,6 @@ def main(argv: list[str] | None = None) -> int:
         # The caller's base command must not select providers a second time.
         print("gau bridge: base arguments must not include --providers", file=sys.stderr)
         return 2
-    if "--retries" not in base:
-        base.extend(["--retries", "0"])
-    if "--threads" not in base:
-        base.extend(["--threads", "1"])
     if "--json" not in base:
         base.append("--json")
 

@@ -219,6 +219,51 @@ def test_tool_default_api_uses_tool_field_and_validates(tmp_path, monkeypatch):
         dashboard.stop()
 
 
+def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    dashboard = isolated_dashboard(tmp_path)
+    first = tmp_path / 'first.txt'
+    second = tmp_path / 'second.txt'
+    first.write_text('admin\n')
+    second.write_text('login\n')
+    try:
+        code, reply = post(dashboard, {
+            'action': 'tool-default-save', 'tool': 'ffuf',
+            'options': {'wordlist': str(first), 'prefix_flags': '-mc 200 -t 2'}})
+        assert code == 200, reply
+        assert reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+        code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+        saved = json.loads(raw)
+        assert code == 200
+        assert saved['options']['prefix_flags'] == '-mc 200 -t 2'
+        assert saved['default_prefix_flags'] == '-json -noninteractive'
+        assert saved['pinned_prefix_flags'] == ''
+        assert saved['directory_bruteforce'] is True
+        code, reply = post(dashboard, {'action': 'tool-default-save', 'tool': 'ffuf',
+                                       'options': {'wordlist': str(first),
+                                                   'prefix_flags': '-json -noninteractive -mc 200'}})
+        assert code == 200, reply
+        assert reply['result']['options']['prefix_flags'] == '-json -noninteractive -mc 200'
+        # Entering a replacement wordlist keeps the saved prefix flags.
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                       'wordlist': str(second)})
+        assert code == 200, reply
+        assert reply['result']['options']['wordlist'] == str(second.resolve())
+        assert reply['result']['options']['prefix_flags'] == '-json -noninteractive -mc 200'
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'httpx',
+                                       'wordlist': str(second)})
+        assert code == 400 and 'directory brute-force' in reply['error']
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                       'wordlist': str(tmp_path / 'missing.txt')})
+        assert code == 400
+        code, reply = post(dashboard, {'action': 'tool-default-remove', 'tool': 'ffuf'})
+        assert code == 200
+        code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+        assert json.loads(raw)['options'] == {}
+    finally:
+        dashboard.stop()
+
+
 def test_workspace_busy_never_blocks_stop_and_invalid_switch_creates_nothing(tmp_path):
     dashboard = isolated_dashboard(tmp_path)
     try:
@@ -278,6 +323,21 @@ def test_readiness_reports_effective_native_or_explicit_meter_mode():
     assert metered['traffic']['mode'] == 'shared-http-meter' and metered['traffic']['http_requests_measured']
     exact = readiness(controller, 'whatweb', {'meter_http': True, 'exact_args': '{target}'})
     assert exact['traffic']['mode'] == 'native' and not exact['traffic']['http_requests_measured']
+
+
+def test_readiness_keeps_a_route_blocker_when_the_meter_is_selected():
+    # smuggler has no proxy flag and its own socket transport, so it cannot use
+    # the shared meter. Its card must not say ready and measured when a run
+    # with --meter-http is rejected for having no verified proxy route.
+    controller = Controller(Scope([], enforce=False), True, native_mode=True)
+    metered = readiness(controller, 'smuggler', {'meter_http': True})
+    assert metered['ready'] is False
+    assert metered['blocked_reason']
+    assert metered['blocked_reason'] in metered['reasons']
+    assert metered['traffic']['mode'] == 'blocked'
+    assert metered['traffic']['http_requests_measured'] is False
+    direct = readiness(controller, 'smuggler')
+    assert direct['ready'] is True and direct['traffic']['mode'] == 'native'
 
 
 def test_cookie_reload_bootstraps_the_authenticated_page_token(tmp_path):

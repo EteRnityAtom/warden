@@ -42,7 +42,19 @@ class RegistryTests(unittest.TestCase):
 
     def test_stdin_tools_declare_their_input_mode(self):
         stdin = registry.stdin_tools()
-        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "waybackurls"})
+        self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "naabu", "waybackurls", "waymore"})
+
+    def test_cloud_enum_does_not_pass_a_log_file_flag_for_stdout(self):
+        from pathlib import Path
+
+        command = registry.get("cloud_enum").build_cmd("example.com", {}, 5)
+        self.assertEqual(Path(command[-3]).name, "cloud_enum")
+        self.assertEqual(command[-2:], ["-k", "example.com"])
+        # A Python launcher may be wrapped under its interpreter to force
+        # unbuffered output; the cloud_enum arguments still start at the tool.
+        self.assertNotIn("-l", command)
+        self.assertNotIn("--logfile", command)
+        self.assertNotIn("/dev/stdout", command)
 
     def test_spec_adapter_rejects_unknown_options(self):
         spec = ToolSpec("demo", "demo", lambda t, o, r: ["demo"], lambda line: None)
@@ -118,6 +130,122 @@ class RegistryTests(unittest.TestCase):
             rows = {row["name"]: row for row in registry.compatibility(path)}
             self.assertEqual(rows["sqlmap"]["compatibility"], "unverified")
 
+    def test_execution_state_reports_the_smoke_verdict_for_this_build(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v1"}),
+              patch("warden.adapters.registry._build_matches", return_value=True)):
+            path = Path(directory) / "smoke.json"
+            self.assertEqual(registry.execution_state("amass", path), "unverified")
+            recorded = registry.record_smoke(path, [{"tool": "amass", "compatible": True,
+                                                     "expected_kind": "asset", "state": "succeeded",
+                                                     "produced_expected_output": True}])
+            self.assertEqual(recorded["amass"]["package_sha256"], registry._LOADED_PACKAGE_SHA256)
+            self.assertEqual(registry.execution_state("amass", path), "verified")
+            with patch("warden.adapters.registry._build_matches", return_value=False):
+                self.assertEqual(registry.execution_state("amass", path), "unverified")
+            with patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v2"}):
+                self.assertEqual({row["name"]: row for row in registry.compatibility(path)}["amass"]["compatibility"],
+                                 "unverified")
+
+    def test_an_adapter_edit_unverifies_only_the_tools_that_use_it(self):
+        """Editing one adapter must not unverify every other tool's card."""
+        from warden.verification import digest_paths, file_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(registry.__file__).resolve().parents[1]
+            first, second = Path(directory) / "first.py", Path(directory) / "second.py"
+            first.write_bytes(b"one")
+            second.write_bytes(b"two")
+            groups = {"alpha": {"build": {first}}, "beta": {"build": {second}}}
+            loaded = {first: file_hash(first), second: file_hash(second)}
+
+            def recorded(name):
+                return {"fingerprint": {"capabilities": {
+                    "build": digest_paths(groups[name]["build"], package)}}}
+
+            alpha, beta = recorded("alpha"), recorded("beta")
+            with (patch.object(registry, "_capability_groups", return_value=groups),
+                  patch.object(registry, "_LOADED_SOURCE_HASHES", loaded)):
+                self.assertTrue(registry._tool_code_matches("alpha", alpha))
+                first.write_bytes(b"one plus a new line")
+                loaded[first] = file_hash(first)
+                self.assertFalse(registry._tool_code_matches("alpha", alpha))
+                self.assertTrue(registry._tool_code_matches("beta", beta))
+                self.assertFalse(registry._tool_code_matches("alpha", {"fingerprint": {}}))
+                loaded.pop(second)
+                self.assertFalse(registry._tool_code_matches("beta", beta))
+
+    def test_the_shared_launcher_is_an_input_to_every_card(self):
+        """Every adapter starts through launch.py and preflight.py."""
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        for name, adapter in registry.ADAPTERS.items():
+            build = capability_paths(package, name, adapter)["build"]
+            self.assertIn(package / "adapters/launch.py", build, name)
+            self.assertIn(package / "adapters/preflight.py", build, name)
+
+    def test_each_tool_script_is_an_input_to_only_its_own_card(self):
+        """A bridge, staged script or engine must unverify one card, not all."""
+        from warden.verification import capability_paths
+
+        package = Path(registry.__file__).resolve().parents[1]
+        owners = {
+            "adapters/arjun_compat.py": "arjun",
+            "data/xss_payloads.json": "xss-chrome",
+            "xss_chrome.py": "xss-chrome",
+            "deep_crawler_bridge.py": "deep-crawler",
+            "gau_bridge.py": "gau",
+            "data/dmarc_recon.py": "dmarc-recon",
+            "data/openintel_subs.py": "openintel-subs",
+            "data/tracking_relations.py": "tracking-relations",
+            "trickest_hosted.py": "trickest",
+            "trickest_sources.py": "trickest",
+        }
+        names = set(registry.ADAPTERS) | registry.SOURCE_TOOLS | set(owners.values())
+        groups = {name: capability_paths(package, name, registry.ADAPTERS.get(name)) for name in names}
+        for relative, owner in owners.items():
+            path = package / relative
+            self.assertIn(path, groups[owner]["build"], owner)
+            for name, other in groups.items():
+                if name != owner:
+                    self.assertNotIn(path, set().union(*other.values()), name)
+
+    def test_a_card_checks_its_own_code_not_the_whole_package(self):
+        from warden.verification import file_hash
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "tool"
+            binary.write_bytes(b"fixture executable")
+            result = {"fingerprint": {"binary": str(binary),
+                                      "binary_sha256": file_hash(binary),
+                                      "capabilities": {"build": "recorded"}}}
+            with (patch.object(registry.shutil, "which", return_value=str(binary)),
+                  patch.object(registry, "_LOADED_PACKAGE_SHA256", "a-different-build"),
+                  patch.object(registry, "_tool_code_matches", return_value=True)):
+                self.assertTrue(registry._build_matches("amass", result))
+            with patch.object(registry, "_tool_code_matches", return_value=False):
+                self.assertFalse(registry._build_matches("amass", result))
+
+    def test_readiness_takes_execution_from_the_smoke_evidence(self):
+        import os
+
+        from warden.core import Controller, Scope
+        from warden.planning import readiness
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.dict(os.environ, {"XDG_DATA_HOME": directory}),
+              patch("warden.adapters.registry._fingerprint", return_value={"binary_sha256": "test-v1"}),
+              patch("warden.adapters.registry._build_matches", return_value=True)):
+            evidence = Path(directory) / "warden" / "smoke.json"
+            evidence.parent.mkdir(mode=0o700)
+            controller = Controller(Scope(["example.com"]), True)
+            self.assertEqual(readiness(controller, "amass")["execution"], "unverified")
+            registry.record_smoke(evidence, [{"tool": "amass", "compatible": True, "expected_kind": "asset",
+                                              "state": "succeeded",
+                                              "produced_expected_output": True}])
+            self.assertEqual(readiness(controller, "amass")["execution"], "verified")
+
     def test_spec_catalogue_is_json_ready(self):
         rows = registry.specs()
         self.assertEqual(len(rows), len(registry.SPEC_BY_NAME))
@@ -130,8 +258,7 @@ class RegistryTests(unittest.TestCase):
                 ("waybackurls", "https://example.com/public", "https://example.com/public"),
                 ("dnsx", '{"host":"example.com","status_code":"NOERROR","a":["192.0.2.1"]}', "example.com"),
                 ("gau", '{"url":"https://example.com/public"}', "https://example.com/public"),
-                ("whatweb", "https://example.com [200 OK]", "https://example.com"),
-                ("naabu", '{"host":"example.com","port":443}', "example.com:443")):
+                ("whatweb", "https://example.com [200 OK]", "https://example.com")):
             self.assertEqual(registry.get(tool).parse_line(line).value, value)
         from warden.core import Controller, Job, Scope
         controller = Controller(Scope(["example.com"]), True)

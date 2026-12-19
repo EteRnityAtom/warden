@@ -28,6 +28,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+
+# One upstream request's allowance. A caller that fetches on a tool's behalf and
+# hands the page to a parser must not cap that fetch below this: the parser's own
+# start-up timeout says how long the parser may run, not how long the origin may
+# take to answer, and a shorter ceiling fails pages the meter would have fetched.
+REQUEST_TIMEOUT = 30
 HOP_HEADERS = {b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive",
                b"transfer-encoding", b"te", b"trailer", b"upgrade", b"content-length"}
 
@@ -199,7 +205,19 @@ class RequestMeter:
         self.server = None
         self.tasks: set[asyncio.Task] = set()
         self.requests = 0
-        self.rate_limited = False
+        self.rate_limited_until = 0.0
+
+    @property
+    def rate_limited(self) -> bool:
+        """True while the cooldown from an upstream 429 is still active."""
+        return time.monotonic() < self.rate_limited_until
+
+    @rate_limited.setter
+    def rate_limited(self, value: bool) -> None:
+        if value:
+            self.rate_limited_until = max(self.rate_limited_until, time.monotonic() + 1.0)
+        else:
+            self.rate_limited_until = 0.0
 
     async def start(self):
         creation = asyncio.create_task(asyncio.to_thread(Authority))
@@ -215,7 +233,7 @@ class RequestMeter:
             def client(proxy, transport=None):
                 return httpx.AsyncClient(proxy=proxy, transport=transport,
                                          verify=self.upstream_tls, trust_env=False,
-                                         follow_redirects=False, timeout=30,
+                                         follow_redirects=False, timeout=REQUEST_TIMEOUT,
                                          limits=httpx.Limits(max_connections=16))
 
             if self.fuzzing:
@@ -267,8 +285,28 @@ class RequestMeter:
 
     def allowed(self, url: str) -> bool:
         parts = urlsplit(url)
-        return bool(parts.scheme in {'http', 'https'} and parts.hostname and not parts.username
-                    and not parts.password and not parts.fragment and self.scope.allows(url))
+        if not (parts.scheme in {'http', 'https'} and parts.hostname and not parts.username
+                and not parts.password and not parts.fragment and self.scope.allows(url)):
+            return False
+        if self.allow_sensitive or self.fuzzing:
+            return True
+        if self._is_seed(parts):
+            return True
+        from .core import sensitive_url
+
+        # A redirect or a link into a state-changing workflow is held for
+        # review; only the URL the operator supplied is exempt.
+        return not sensitive_url(url)
+
+    def _is_seed(self, parts) -> bool:
+        seed = self.seed
+        if seed is None or parts.scheme != seed.scheme or parts.hostname != seed.hostname:
+            return False
+        port, seed_port = parts.port, seed.port
+        return ((port or (443 if parts.scheme == 'https' else 80))
+                == (seed_port or (443 if seed.scheme == 'https' else 80))
+                and (parts.path or '/') == (seed.path or '/')
+                and parts.query == seed.query)
 
     def held(self, url, **data):
         self.event('request_blocked', host=urlsplit(url).hostname or '',
@@ -338,6 +376,10 @@ class RequestMeter:
             return
         self.tasks.add(task)
         sent_headers = False
+        # Which side the request was working on when it failed. A reset from
+        # the tool and a reset from the origin look the same in the error type
+        # alone, so the event names the stage.
+        stage = "client-request"
         try:
             async with asyncio.timeout(90):
                 first, headers = await self.headers(reader)
@@ -441,15 +483,19 @@ class RequestMeter:
                     return
                 self.requests += 1
                 self.event("request_admitted", host=parts.hostname, requests=self.requests, uri_id=request_identity(url))
+                stage = "upstream-request"
                 async with self.stream(method, routed_url, forwarded, body) as response:
+                    stage = "upstream-response"
                     if response.status_code == 429:
-                        self.rate_limited = True
                         try:
                             cooldown = min(300, max(1, int(response.headers.get("retry-after", "1"))))
                         except ValueError:
                             cooldown = 1
+                        self.rate_limited_until = max(self.rate_limited_until,
+                                                      time.monotonic() + cooldown)
                         self.governor.defer(host_key, cooldown)
                         self.event("response_rate_limited", host=parts.hostname, cooldown=cooldown)
+                    stage = "client-write"
                     writer.write(f"HTTP/1.1 {response.status_code} Response\r\n".encode())
                     response_tokens = {item.strip().lower() for key, value in response.headers.raw
                                        if key.lower() == b"connection" for item in value.split(b",")}
@@ -461,6 +507,7 @@ class RequestMeter:
                     size = 0
                     captured = bytearray()
                     digest = hashlib.sha256()
+                    stage = "upstream-body"
                     async for chunk in response.aiter_raw():
                         size += len(chunk)
                         if size > 67_108_864:
@@ -470,8 +517,10 @@ class RequestMeter:
                             # Keep enough lookahead to redact a protected key that
                             # crosses the final 16-KiB evidence boundary.
                             captured.extend(chunk[:max(0, 65536 - len(captured))])
+                        stage = "client-write"
                         writer.write(chunk)
                         await writer.drain()
+                        stage = "upstream-body"
                     if self.capture is not None:
                         capture_headers = [(key, value) for key, value in response.request.headers.raw
                                            if key.lower() not in {b"host", b"x-target-url"}]
@@ -484,7 +533,7 @@ class RequestMeter:
             raise
         except (ValueError, OSError, UnicodeError, TimeoutError, asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError, httpx.HTTPError, httpx.StreamError) as exc:
-            self.event("request_meter_error", error=type(exc).__name__)
+            self.event("request_meter_error", error=type(exc).__name__, stage=stage)
             if not sent_headers:
                 try:
                     await self.error(writer, 502 if isinstance(exc, httpx.HTTPError) else 400)

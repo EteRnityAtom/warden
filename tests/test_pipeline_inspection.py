@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -15,9 +15,10 @@ from warden.planning import schema_id
 from warden.tui import WardenApp
 
 
-def adapter(tmp_path, name, *, fail=False, sleep=False):
+def adapter(tmp_path, name, *, fail=False, sleep=False, silent=False):
     script = tmp_path / (name + '.py')
-    script.write_text('import sys,time\nprint(sys.argv[1]+"/' + name + '",flush=True)\n' +
+    printed = '' if silent else 'print(sys.argv[1]+"/' + name + '",flush=True)\n'
+    script.write_text('import sys,time\n' + printed +
         ('time.sleep(30)\n' if sleep else '') + ('raise SystemExit(2)\n' if fail else ''))
     return CustomAdapter(validate({'name': name, 'executable': sys.executable, 'args': [str(script), '{target}'],
         'input': {'kind': 'url'}, 'output': {'format': 'lines', 'kind': 'endpoint'}}))
@@ -50,6 +51,59 @@ def test_preview_preflights_all_nodes_and_never_starts_a_process(tmp_path):
             finally:
                 await controller.close()
                 schema_id.cache_clear()
+    asyncio.run(scenario())
+
+
+def test_preview_with_zero_workflow_timeout_uses_the_preview_budget():
+    async def scenario():
+        controller = Controller(Scope([], enforce=False), True, native_mode=True)
+        try:
+            async def slow_ok(_controller, tool, target, _options):
+                await asyncio.sleep(0.01)
+                return {'valid': True, 'tool': tool, 'target': target}
+
+            base = {'version': 1, 'target': 'example.com', 'timeout': 0, 'nodes': [
+                {'id': 'one', 'tool': 'urlfinder', 'input': 'target'}]}
+            with patch('warden.planning.prepare', side_effect=slow_ok):
+                unexpired = await preview(controller, base)
+            assert unexpired['valid'] is True, unexpired
+        finally:
+            await controller.close()
+            schema_id.cache_clear()
+
+    asyncio.run(scenario())
+
+
+def test_preview_accepts_a_skippable_unready_stage_but_rejects_a_required_one():
+    async def scenario():
+        controller = Controller(Scope([], enforce=False), True, native_mode=True)
+        try:
+            base = {"version": 1, "target": "example.com", "timeout": 20, "nodes": [
+                {"id": "optional", "tool": "urlfinder", "input": "target",
+                 "on_upstream_failure": "skip"},
+            ]}
+            failed = {"valid": False, "tool": "urlfinder", "target": "example.com",
+                      "errors": ["urlfinder is not installed"]}
+            ready = {"ready": False, "reasons": ["urlfinder is not installed"]}
+            with patch("warden.planning.prepare", new=AsyncMock(return_value=failed)), \
+                    patch("warden.planning.readiness", return_value=ready):
+                skipped = await preview(controller, base)
+                required = await preview(controller, {**base, "nodes": [
+                    {**base["nodes"][0], "on_upstream_failure": "continue"}]})
+                with patch("warden.planning.readiness",
+                           return_value={"ready": True, "reasons": []}):
+                    bad_options = await preview(controller, base)
+            assert skipped["valid"] is True
+            assert skipped["nodes"][0]["skipped"] is True
+            assert skipped["nodes"][0]["example_plan"]["skip_reason"] == "urlfinder is not installed"
+            assert skipped["warnings"][0]["node"] == "optional"
+            assert required["valid"] is False
+            assert required["errors"][0]["node"] == "optional"
+            assert bad_options["valid"] is False
+        finally:
+            await controller.close()
+            schema_id.cache_clear()
+
     asyncio.run(scenario())
 
 
@@ -117,13 +171,49 @@ def test_progress_and_candidate_listing_explain_why_records_were_dropped():
     asyncio.run(scenario())
 
 
+def test_pipeline_finalizer_skips_stop_when_osint_is_already_idle(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            calls = []
+
+            async def fake_stop(*, keep_auto=False):
+                calls.append(keep_auto)
+                return {}
+
+            try:
+                with patch.object(controller.osint, 'stop', fake_stop), \
+                        patch.object(controller.osint, 'feed_job', return_value=0):
+                    controller.osint.state = 'idle'
+                    controller.osint.queue.clear()
+                    schema_id.cache_clear()
+                    result = await controller.run_pipeline({
+                        'version': 1, 'name': 'idle-finalizer',
+                        'target': 'http://127.0.0.1:9999', 'timeout': 20,
+                        'nodes': [{'id': 'discover', 'tool': 'seed-fixture',
+                                   'input': 'target'}]})
+                    await controller.runs[result['id']]['task']
+                assert calls == []
+                assert controller.osint.auto is True
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+    asyncio.run(scenario())
+
+
 def test_amass_reference_separates_external_targets_from_hosts():
-    from warden.adapters.recon import amass_reference
+    from warden.adapters.recon import amass_ignored, amass_line, amass_reference
 
     assert amass_reference('api.urs.eosdis.nasa.gov (FQDN) --> cname_record --> '
                            'd1wlucd3hrtoa2.cloudfront.net (FQDN)') == 'd1wlucd3hrtoa2.cloudfront.net'
     assert amass_reference('ksc.nasa.gov (FQDN) --> a_record --> 131.182.80.206 (IPAddress)') == ''
     assert amass_reference('plain.host.nasa.gov') == ''
+    context = '133296 (ASN) --> managed_by --> WEBWERKS-AS-IN (RIROrganization)'
+    netblock = '103.102.234.0/24 (Netblock) --> contains --> 103.102.234.15 (IPAddress)'
+    assert amass_ignored(context) and amass_ignored(netblock)
+    assert amass_line(context) is None and amass_line(netblock) is None
+    assert not amass_ignored('ksc.nasa.gov (FQDN) --> a_record --> 131.182.80.206 (IPAddress)')
 
 
 def test_cancel_updates_waiting_and_running_stage_states_and_reaps_children(tmp_path):
@@ -176,8 +266,10 @@ def test_deadline_marks_unstarted_stages_blocked_and_running_stages_killed(tmp_p
 
 
 def test_pipeline_caps_a_hung_job_before_the_total_deadline(tmp_path):
+    # A hung job is the one that says nothing: its silence is what the stall
+    # watchdog reports, and a job with no output stays a failure at its budget.
     async def scenario():
-        tools = [adapter(tmp_path, 'seed-fixture', sleep=True)]
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True, silent=True)]
         with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
             controller = Controller(Scope([], enforce=False), True, native_mode=True)
             try:
@@ -198,6 +290,78 @@ def test_pipeline_caps_a_hung_job_before_the_total_deadline(tmp_path):
                 assert report['stages'][0]['state'] == 'partial'
             finally:
                 await controller.close()
+    asyncio.run(scenario())
+
+
+def test_a_job_stopped_by_its_own_budget_is_a_shortened_scan_not_a_partial_run(tmp_path):
+    """One dirsearch job streamed endpoints until its 900 s budget ran out, and
+    that alone marked the dirs stage and the whole deep recon run partial."""
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', sleep=True)]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                specification = spec()
+                specification['nodes'] = specification['nodes'][:1]
+                specification['nodes'][0]['options'] = {'timeout': 2}
+                specification['timeout'] = 30
+                result = await controller.run_pipeline(specification)
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                job = next(iter(controller.jobs.values()))
+                assert job.state == 'succeeded' and job.bounded_timeout
+                assert 'configured budget' in job.reason
+                assert report['job_states'] == {'succeeded': 1}
+                stage = next(row for row in report['stages'] if row['id'] == 'discover')
+                assert 'configured budget ran out' in stage['reason']
+                assert run['state'] == 'succeeded'
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
+def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_path):
+    """A silent arjun job is no parameters, not a broken run.
+
+    The deep recon's params stage ran 289 jobs fine and 11 arjun jobs went
+    quiet for the whole no-output window; failing those marked the stage and
+    the run partial on a target that simply had nothing to find.
+    """
+    async def scenario():
+        silent = tmp_path / 'arjun-silent.py'
+        silent.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        tool = CustomAdapter(validate({'name': 'arjun', 'executable': sys.executable,
+            'args': [str(silent), '{target}'], 'input': {'kind': 'url'},
+            'output': {'format': 'lines', 'kind': 'endpoint'}}))
+        tools = [adapter(tmp_path, 'seed-fixture'), tool]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                specification = spec()
+                specification['nodes'][1]['tool'] = 'arjun'
+                specification['nodes'][1]['options'] = {'timeout': 10, 'stall_timeout': 1}
+                result = await controller.run_pipeline(specification)
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                events = {event['kind'] for event in controller.events}
+                job = next(item for item in controller.jobs.values() if item.tool == 'arjun')
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+        assert run['state'] == 'succeeded', run['reason']
+        stage = report['stages'][1]
+        assert stage['state'] == 'empty'
+        # The stage reason repeats the job's own note, so it says which bound
+        # the job reached instead of a generic "stalled or timed out".
+        assert 'went quiet without a finding' in stage['reason']
+        assert 'no parameter to report' in stage['reason']
+        assert 'bounded_negative' in events and 'pipeline_stage_bounded_negative' in events
+        # The stage reads the outcome from the job itself, not from its stderr.
+        assert job.bounded_negative
+        # One attempt: a completed negative is not retried at a doubled window.
+        assert job.state == 'succeeded' and job.attempts == 1
     asyncio.run(scenario())
 
 

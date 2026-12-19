@@ -173,6 +173,46 @@ def whatweb_technologies(line: str) -> list[dict]:
     return normalise_many(values, "whatweb", trusted=True)
 
 
+def whatweb_json_technologies(record: dict) -> list[dict]:
+    """Read the plugin map from whatweb's ``--log-json`` record.
+
+    A plugin value is ``{"version": [...]}`` or ``{"string": [...]}``; the
+    plugin name is the product for most entries while HTTPServer, X-Powered-By
+    and MetaGenerator carry the product in the string value.
+    """
+    if not isinstance(record, dict) or not isinstance(record.get("plugins"), dict):
+        return []
+    values: list[dict] = []
+    for plugin, details in record["plugins"].items():
+        if plugin in _WHATWEB_NOISE or not isinstance(details, dict):
+            continue
+        version = details.get("version")
+        if isinstance(version, list) and version:
+            raw = _clean(str(version[0]))
+            item = normalise_one(f"{plugin} {raw}", "whatweb", trusted=True)
+            if item:
+                values.append(item)
+            continue
+        string = details.get("string")
+        if isinstance(string, list) and string:
+            raw = _clean(str(string[0]))
+            if plugin in _WHATWEB_VALUE_IS_PRODUCT:
+                for part in raw.split(","):
+                    item = normalise_one(part.strip(), "whatweb", trusted=True)
+                    if item:
+                        values.append(item)
+            elif raw and re.match(r"\d", raw):
+                item = normalise_one(f"{plugin} {raw}", "whatweb", trusted=True)
+                if item:
+                    values.append(item)
+            continue
+        if plugin in _WHATWEB_PRODUCTS:
+            item = normalise_one(plugin, "whatweb", trusted=True)
+            if item:
+                values.append(item)
+    return normalise_many(values, "whatweb", trusted=True)
+
+
 def from_candidate(candidate: dict) -> list[dict]:
     """Return all technologies attached to one candidate row."""
     if not isinstance(candidate, dict):

@@ -37,9 +37,53 @@ SEED = ("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);"
 
 INDEX = b"""<html><body>
 <a href="/search?q=laptop">search</a> <a href="/echo?q=hi">echo</a>
+<a href="/render?q=hello">render</a>
 <form action="/search" method="get"><input name="q"></form>
 <form action="/cmd" method="get"><input name="ip"></form>
 </body></html>"""
+
+# A deliberately unescaped template tag, like a renderer that evaluates what a
+# user types. Only integer arithmetic is evaluated: "{{7*7}}" renders 49, the
+# same signal an SSTI scanner looks for. Nothing is executed by the host.
+TEMPLATE_TAG = re.compile(r"\{\{\s*([^{}]{1,200}?)\s*\}\}")
+
+
+def template_result(expression: str) -> str | None:
+    """Evaluate a small integer expression, or None when it is not one."""
+    import ast
+    import operator
+
+    operations = {ast.Add: operator.add, ast.Sub: operator.sub,
+                  ast.Mult: operator.mul, ast.Div: operator.truediv,
+                  ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}
+
+    def evaluate(node):
+        if isinstance(node, ast.Expression):
+            return evaluate(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -evaluate(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in operations:
+            right = evaluate(node.right)
+            if right == 0 and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                raise ZeroDivisionError
+            return operations[type(node.op)](evaluate(node.left), right)
+        raise ValueError("not an integer expression")
+
+    try:
+        value = evaluate(ast.parse(expression.strip(), mode="eval"))
+    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    return str(value)
+
+
+def render_template(value: str) -> str:
+    def replace(match: re.Match) -> str:
+        result = template_result(match.group(1))
+        return match.group(0) if result is None else result
+
+    return TEMPLATE_TAG.sub(replace, value)
 
 
 def shell_echo(argument: str) -> str:
@@ -133,6 +177,11 @@ class Lab(http.server.BaseHTTPRequestHandler):
                 "message": "Cannot query field 'x' on type 'Query'.",
                 "locations": [{"line": 1, "column": 2}]}]}).encode(),
                 "application/json", {"X-Powered-By": "Graphene"})
+        if path == "/render":
+            # Template injection: the tag is evaluated server-side, unescaped.
+            body = ("<html><body><h1>render</h1><p>Hello, "
+                    + render_template(value) + "</p></body></html>")
+            return self._send(200, body.encode())
         if path == "/parameters":
             body = "<html><body>parameter lab"
             if "q" in query:
@@ -191,8 +240,9 @@ class Threaded(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
 
 
-def serve(tls_dir: Path | None = None, waf: bool = False) -> tuple[Threaded, int]:
-    server = Threaded(("127.0.0.1", 0), LabWaf if waf else Lab)
+def serve(tls_dir: Path | None = None, waf: bool = False,
+          port: int = 0) -> tuple[Threaded, int]:
+    server = Threaded(("127.0.0.1", port), LabWaf if waf else Lab)
     if tls_dir is not None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(tls_dir / "cert.pem"), str(tls_dir / "key.pem"))
@@ -201,14 +251,16 @@ def serve(tls_dir: Path | None = None, waf: bool = False) -> tuple[Threaded, int
     return server, server.server_address[1]
 
 
-def make_cert(directory: Path) -> Path | None:
+def make_cert(directory: Path, sans: tuple[str, ...] = ()) -> Path | None:
+    """Self-signed certificate for 127.0.0.1, with optional DNS SAN names."""
     if shutil.which("openssl") is None:
         return None
     cert, key = directory / "cert.pem", directory / "key.pem"
-    done = subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=127.0.0.1", "-keyout", str(key), "-out", str(cert)],
-        capture_output=True, text=True, timeout=120, check=False)
+    command = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+               "-subj", "/CN=127.0.0.1", "-keyout", str(key), "-out", str(cert)]
+    if sans:
+        command += ["-addext", "subjectAltName=" + ",".join("DNS:" + name for name in sans)]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
     return directory if done.returncode == 0 and cert.is_file() else None
 
 

@@ -74,7 +74,8 @@ class TieredHelpTests(unittest.TestCase):
             with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
                 command = SpecAdapter(sqlmap_spec()).build_cmd(
                     "http://127.0.0.1:8080/?q=1", {}, 5)
-            self.assertIn("--smart", command)
+            self.assertIn("--batch", command)
+            self.assertIn("--flush-session", command)
 
     def test_build_cmd_still_refuses_a_switch_no_help_lists(self):
         with tempfile.TemporaryDirectory() as directory:

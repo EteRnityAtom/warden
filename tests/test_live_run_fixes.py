@@ -68,6 +68,9 @@ class AsnmapOutcome(unittest.IsolatedAsyncioTestCase):
             from warden.core import Controller, Scope
 
             controller = Controller(Scope(["example.com"]), True)
+            # A PDCP key is required before asnmap may launch at all; this
+            # fixture only exercises the silent-exit classification.
+            controller.secrets.set("PDCP_API_KEY", "test-key-not-real")
             try:
                 with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"]}):
                     submitted = await controller.submit("asnmap", "example.com", {})
@@ -85,10 +88,10 @@ class StageBounds(unittest.TestCase):
         from warden.workflow_archetypes import get_archetype
 
         nodes = {node["id"]: node for node in get_archetype("haddix-deep-recon")["pipeline"]["nodes"]}
-        self.assertEqual(nodes["permutations"]["max_targets"], 10)
-        self.assertEqual(nodes["permutations"]["options"]["result_limit"], 100)
+        self.assertNotIn("max_targets", nodes["permutations"])
+        self.assertNotIn("result_limit", nodes["permutations"].get("options", {}))
 
-    def test_an_uncapped_stored_preset_gets_both_caps(self):
+    def test_an_uncapped_stored_preset_is_not_rewritten_at_run_time(self):
         from warden.pipelines import repair_stage_budgets
 
         spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0,
@@ -96,9 +99,9 @@ class StageBounds(unittest.TestCase):
                            "output": "asset"}]}
         checked, repairs = repair_stage_budgets(spec)
         node = checked["nodes"][0]
-        self.assertEqual(node["max_targets"], 10)
-        self.assertEqual(node["options"]["result_limit"], 100)
-        self.assertEqual(repairs[0]["result_limit"], 100)
+        self.assertNotIn("max_targets", node)
+        self.assertNotIn("options", node)
+        self.assertEqual(repairs, [])
 
 
 class DmarcDatabase(unittest.TestCase):

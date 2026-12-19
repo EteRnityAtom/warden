@@ -1,5 +1,7 @@
 import asyncio
+import socket
 import ssl
+import struct
 import time
 import unittest
 
@@ -43,6 +45,70 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         server = await asyncio.start_server(handle, "127.0.0.1", 0, ssl=tls)
         self.servers.append(server)
         return server.sockets[0].getsockname()[1]
+
+    async def truncated_origin(self):
+        async def handle(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 5000\r\n"
+                         b"Connection: close\r\n\r\n" + b"x" * 10)
+            await writer.drain()
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        return server.sockets[0].getsockname()[1]
+
+    async def test_a_short_upstream_body_records_the_stage_it_failed_in(self):
+        port = await self.truncated_origin()
+        _meter, url = await self.meter(SharedGovernor(10, 10))
+        async with httpx.AsyncClient(proxy=url, trust_env=False) as client:
+            with self.assertRaises(httpx.HTTPError):
+                await client.get(f"http://127.0.0.1:{port}/short")
+        errors = [data for kind, data in self.events if kind == "request_meter_error"]
+        self.assertTrue(errors)
+        self.assertEqual(errors[-1]["stage"], "upstream-body")
+
+    async def large_origin(self):
+        async def handle(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 4194304\r\n"
+                         b"Connection: close\r\n\r\n")
+            chunk = b"x" * 65536
+            for _ in range(64):
+                writer.write(chunk)
+                await writer.drain()
+                # Slow enough that the client can close while the meter is
+                # still relaying the body.
+                await asyncio.sleep(0.05)
+            writer.close()
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        return server.sockets[0].getsockname()[1]
+
+    async def test_a_client_that_closes_early_records_the_client_write_stage(self):
+        port = await self.large_origin()
+        _meter, url = await self.meter(SharedGovernor(10, 10))
+        host, _, meter_port = url.partition("://")[2].partition(":")
+        _reader, writer = await asyncio.open_connection(host, int(meter_port))
+        self.addCleanup(writer.close)
+        writer.write(f"GET http://127.0.0.1:{port}/big HTTP/1.1\r\n"
+                     f"Host: 127.0.0.1:{port}\r\n\r\n".encode())
+        await writer.drain()
+        # Wait until the meter is relaying the response body, then close with an
+        # RST so its next write fails at once instead of the write sitting in a
+        # buffer of a socket that closed with FIN.
+        await asyncio.wait_for(_reader.read(1024), 5)
+        await asyncio.sleep(0.1)
+        sock = writer.get_extra_info("socket")
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+        errors = []
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            errors = [data for kind, data in self.events if kind == "request_meter_error"]
+            if errors:
+                break
+        self.assertTrue(errors, "the meter never recorded the closed client socket")
+        self.assertEqual(errors[-1]["stage"], "client-write")
 
     async def meter(self, governor, **kwargs):
         meter = RequestMeter(governor, Scope(["127.0.0.1/32"]), 20,
@@ -214,6 +280,97 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plain.urls, ["http://example.test/a"])
         self.assertEqual(secure.urls, ["https://example.test/b"])
         await meter.close()
+
+    async def test_a_redirect_into_a_state_changing_workflow_is_held(self):
+        """subzy followed a /reset redirect ten times; the meter must hold it.
+
+        The guard existed only as an unused allow_sensitive flag, so every
+        state-changing redirect went through and the job recorded no
+        request_blocked event.
+        """
+        hits = []
+
+        async def handle(reader, writer):
+            try:
+                header = await reader.readuntil(b"\r\n\r\n")
+                path = header.split(b" ")[1].decode()
+                hits.append(path)
+                if path == "/":
+                    writer.write(b"HTTP/1.1 302 Found\r\nLocation: /reset\r\n"
+                                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                else:
+                    writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 2\r\n"
+                                 b"Connection: close\r\n\r\nok")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        port = server.sockets[0].getsockname()[1]
+        _meter, proxy = await self.meter(SharedGovernor(10, 10))
+        async with httpx.AsyncClient(proxy=proxy, trust_env=False,
+                                     follow_redirects=True) as client:
+            response = await client.get(f"http://127.0.0.1:{port}/")
+        self.assertEqual(hits, ["/"])
+        self.assertEqual(response.status_code, 403)
+        blocked = [data for kind, data in self.events if kind == "request_blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]["host"], "127.0.0.1")
+
+    async def test_rate_limit_flag_expires_with_the_retry_after_cooldown(self):
+        hits = []
+
+        async def handle(reader, writer):
+            try:
+                hits.append(await reader.readuntil(b"\r\n\r\n"))
+                if len(hits) == 1:
+                    writer.write(b"HTTP/1.1 429 Result\r\nRetry-After: 1\r\n"
+                                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                else:
+                    writer.write(b"HTTP/1.1 200 Result\r\nContent-Length: 2\r\n"
+                                 b"Connection: close\r\n\r\nok")
+                await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        self.servers.append(server)
+        port = server.sockets[0].getsockname()[1]
+        meter, url = await self.meter(SharedGovernor(20, 20))
+        async with httpx.AsyncClient(proxy=url, trust_env=False) as client:
+            first = await client.get(f"http://127.0.0.1:{port}/public")
+            self.assertEqual(first.status_code, 429)
+            self.assertTrue(meter.rate_limited)
+            await asyncio.sleep(1.15)
+            self.assertFalse(meter.rate_limited)
+            second = await client.get(f"http://127.0.0.1:{port}/public")
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(len(hits), 2)
+
+    async def test_rate_limited_setter_clears_the_cooldown(self):
+        meter = RequestMeter(SharedGovernor(10, 10), Scope(["127.0.0.1/32"]), 10,
+                             lambda *args, **kwargs: None)
+        self.assertFalse(meter.rate_limited)
+        meter.rate_limited = True
+        self.assertTrue(meter.rate_limited)
+        meter.rate_limited = False
+        self.assertFalse(meter.rate_limited)
+
+    async def test_only_the_supplied_target_and_explicit_approval_skip_the_hold(self):
+        seed, _seed_proxy = await self.meter(SharedGovernor(10, 10),
+                                             seed_url="http://127.0.0.1:1/reset")
+        self.assertTrue(seed.allowed("http://127.0.0.1:1/reset"))
+        self.assertFalse(seed.allowed("http://127.0.0.1:1/logout"))
+        fuzzing, _fuzz_proxy = await self.meter(SharedGovernor(10, 10), fuzzing=True)
+        self.assertTrue(fuzzing.allowed("http://127.0.0.1:1/admin"))
+        approved, _approved_proxy = await self.meter(SharedGovernor(10, 10),
+                                                     allow_sensitive=True)
+        self.assertTrue(approved.allowed("http://127.0.0.1:1/admin"))
+        plain, _plain_proxy = await self.meter(SharedGovernor(10, 10))
+        self.assertFalse(plain.allowed("http://127.0.0.1:1/admin"))
+        self.assertFalse(plain.allowed("http://127.0.0.1:1/%61dmin"))
+        self.assertTrue(plain.allowed("http://127.0.0.1:1/public"))
 
 class CustomPortMeterTests(unittest.IsolatedAsyncioTestCase):
     async def test_connect_to_a_custom_tls_port_is_metered(self):

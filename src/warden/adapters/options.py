@@ -33,17 +33,36 @@ class OptionMeta:
 
 # One contract for every tool: core, declarative adapters, CLI, TUI and IPC all
 # accept these names, so a shared runtime setting never depends on the tool kind.
-COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'meter_http', 'exact_args'})
+COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'prefix_flags', 'meter_http', 'exact_args'})
+
+
+def probe_preset_conflict(options: dict) -> str | None:
+    """The refusal for one httpx command's preset options, or None.
+
+    gate_probe is the wide preset without -pa, so asking for both is
+    contradictory: one option promises the all-IP dialing the other removes.
+    Both pipeline validation and the reviewed argv builder read this one
+    predicate, so a submitted spec and a built command cannot disagree about
+    which combinations are legal.
+    """
+    if options.get("haddix_preset") and options.get("gate_probe"):
+        return "httpx options haddix_preset and gate_probe are mutually exclusive"
+    return None
 
 OPTION_META = {
     'exact_args': OptionMeta('str', 'Exact native arguments (optional; use {target})',
         help='Complete native argument list. Overrides generated argv; include input/output flags yourself. No shell evaluation.'),
     'meter_http': OptionMeta('bool', 'Measure HTTP requests through Warden (optional)'),
     'rate': OptionMeta('int', 'Rate (requests/sec)', maximum=100000, help='Native rate or shared HTTP meter; the daemon enforces its caps.'),
+    'aggression': OptionMeta('choice', 'WhatWeb aggression', choices=('1', '3', '4'),
+        help='1 = stealthy, 3 = aggressive, 4 = heavy.'),
     'threads': OptionMeta('int', 'Concurrency', maximum=100),
-    'timeout': OptionMeta('int', 'Job timeout (seconds)'),
-    'stall_timeout': OptionMeta('int', 'No-output timeout (seconds)'),
-    'attempt_timeout': OptionMeta('int', 'Attempt timeout (seconds, never above the job timeout)'),
+    'timeout': OptionMeta('int', 'Job timeout (seconds; 0 = no limit)', minimum=0,
+        help='0 disables the wall-clock limit.'),
+    'stall_timeout': OptionMeta('int', 'No-output timeout (seconds; 0 = no limit)', minimum=0,
+        help='0 disables the no-output stall check.'),
+    'attempt_timeout': OptionMeta('int', 'Attempt timeout (seconds; 0 = use job timeout)', minimum=0,
+        help='Never above a positive job timeout.'),
     'wordlist': OptionMeta('path', 'Wordlist file', help='A path, @common, @quick-hits, or an available @trickest/wordlists/... selection.'),
     'fuzz_url': OptionMeta('str', 'FFUF URL template (uppercase FUZZ)', help='Use https://host/FUZZ, https://host/?q=FUZZ or https://FUZZ.authorized-domain/. Each generated request is scope checked.'),
     'request_body': OptionMeta('str', 'FFUF request body (optional FUZZ)', help='Native -d. Defaults to POST; use verb to choose another method.'),
@@ -52,11 +71,14 @@ OPTION_META = {
     'trusted_resolvers': OptionMeta('path', 'Trusted resolver list'),
     'trusted_only': OptionMeta('bool', 'Use explicitly trusted resolvers only'),
     'ports': OptionMeta('str', 'TCP ports (80,443,8000-8010)'),
+    'top_ports': OptionMeta('int', 'TCP port preset (0 = all 65535, 100 or 1000)', minimum=0, maximum=1000),
     'fingerprints': OptionMeta('path', 'Local Subzy fingerprint JSON'),
     'scheme': OptionMeta('choice', 'Protocol', choices=('http', 'https')),
     'templates': OptionMeta('path', 'Reviewed local Nuclei templates', directory=True),
     'dmarc_db': OptionMeta('path', 'Local DMARC reverse-lookup SQLite database',
         help='A read-only SQLite file the operator built or supplied; never bundled or fetched by Warden.'),
+    'openintel_db': OptionMeta('path', 'OpenINTEL subs.db snapshot (SQLite)',
+        help='The ~2.5 GB subs.db published with openintel-subs; opened read-only and never bundled, fetched or written by Warden.'),
     'templates_approved': OptionMeta('bool', 'I reviewed and approve these HTTP-only templates'),
     'sensitive_approved': OptionMeta('bool', 'Explicitly approve sensitive HTTP paths for this run'),
     'unsafe_verb_approved': OptionMeta('bool', 'Explicitly approve state-changing HTTP methods'),
@@ -66,7 +88,7 @@ OPTION_META = {
     'recursion': OptionMeta('bool', 'FFUF recursive discovery'),
     'recursion_depth': OptionMeta('int', 'FFUF maximum recursion depth', maximum=5),
     'recursion_strategy': OptionMeta('choice', 'FFUF recursion strategy', choices=('default', 'greedy')),
-    'depth': OptionMeta('int', 'Crawl depth', maximum=5),
+    'depth': OptionMeta('int', 'Crawl depth (0 = unlimited where supported)', minimum=0, maximum=1000000),
     'js_crawl': OptionMeta('bool', 'Parse JavaScript endpoints during crawling'),
     'severity': OptionMeta('str', 'Nuclei severities (comma-separated)'),
     'tags': OptionMeta('str', 'Nuclei tags (comma-separated)'),
@@ -74,6 +96,8 @@ OPTION_META = {
     'timing': OptionMeta('int', 'Nmap timing template (0–4)', minimum=0, maximum=4),
     'haddix_preset': OptionMeta('bool', 'Haddix wide-probe preset',
         help='HTTPX: adds status, title, content length, server, ASN, redirect location, all-IP probing and common alternate web ports.'),
+    'gate_probe': OptionMeta('bool', 'Alive-gate wide probe',
+        help='HTTPX: the wide probe without -pa all-IP dialing; keeps status, title, length, server, ASN, redirect location and the alternate web ports.'),
     'body_hash': OptionMeta('bool', 'Record SHA-256 body hash',
         help='HTTPX: adds -hash sha256; continuous diff can then detect a changed body at the same URL.'),
     'screenshot': OptionMeta('bool', 'Capture headless screenshots',

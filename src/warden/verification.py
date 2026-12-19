@@ -133,11 +133,25 @@ def _source_path(callback) -> Path | None:
     return resolved
 
 
+# Extra build inputs for one tool: the files that decide what that tool runs.
+_TOOL_BUILD_INPUTS = {
+    'arjun': {'adapters/arjun_compat.py'},
+    'deep-crawler': {'deep_crawler_bridge.py'},
+    'dmarc-recon': {'data/dmarc_recon.py'},
+    'gau': {'gau_bridge.py'},
+    'openintel-subs': {'data/openintel_subs.py'},
+    'tracking-relations': {'data/tracking_relations.py'},
+    'trickest': {'trickest_hosted.py', 'trickest_sources.py'},
+    'xss-chrome': {'xss_chrome.py', 'data/xss_payloads.json'},
+}
+
+
 def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> dict[str, set[Path]]:
     shared = {'core.py', 'errors.py', 'verification.py', 'adapters/registry.py', 'adapters/base.py',
               'environment.py', 'capacity.py', 'tool_reports.py', 'health/streams.py', 'health/supervisor.py', 'health/processes.py',
               'health/taxonomy.py', 'health/remediate.py', 'supervisor.py', 'taxonomy.py', 'anomalies.py'}
     build = {'execution.py', 'custom_tools.py', 'adapters/options.py', 'adapters/native_args.py', 'adapters/native_options.py',
+             'adapters/launch.py', 'adapters/preflight.py',
              'tool_options.py', 'native_catalog.py', 'data/native_flags.json', 'config/inputs.py',
              'wordlists.py', 'config/wordlists.py', 'config/trickest_assets.py'}
     traffic = {'meter.py', 'payload_transport.py', 'routing.py', 'rotation.py', 'profiles.py', 'secrets.py', 'traffic.py'}
@@ -153,6 +167,7 @@ def capability_paths(package: Path, name: str, adapter, existing_cache=None) -> 
         build.add('config/templates.py')
     if name == 'subzy':
         build.add('config/subzy.py')
+    build.update(_TOOL_BUILD_INPUTS.get(name, ()))
     if name == 'masscan':
         build.update({'config/masscan.py', 'install.py', 'bootstrap.py'})
     if name == 'x8':
@@ -203,11 +218,12 @@ def path_label(path: Path, package: Path) -> str:
         return 'external:' + str(path)
 
 
-def digest_paths(paths, package: Path) -> str:
+def digest_paths(paths, package: Path, hashes: dict | None = None) -> str:
+    """Digest paths, using already-loaded hashes when the caller has them."""
     digest = hashlib.sha256()
     for path in sorted(paths, key=lambda value: path_label(value, package)):
         digest.update(path_label(path, package).encode())
-        digest.update(file_hash(path).encode())
+        digest.update((file_hash(path) if hashes is None else hashes[path]).encode())
     return digest.hexdigest()
 
 

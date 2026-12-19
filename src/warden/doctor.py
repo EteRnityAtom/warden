@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 from .catalog import inventory
-from .environment import kit_root as default_kit_root
+from .environment import installed_binary, kit_root as default_kit_root
 
 FLAGS = {
     "subfinder": {"-d", "-all", "-rl", "-silent", "-duc"},
@@ -18,6 +17,10 @@ FLAGS = {
     "naabu": {"-host", "-p", "-rate", "-c", "-s", "-duc", "-j", "-silent", "-no-stdin"},
     "amass": {"-h"},
     "httpx": {"-u", "-rl", "-t", "-json", "-silent", "-duc", "-proxy"},
+    # -title/-td are what Warden's probe needs from the patched build: -title is
+    # the switch its fingerprint runs under, -td keeps tech detection identical
+    # to httpx's default probe.
+    "httpx-waf": {"-u", "-rl", "-t", "-json", "-td", "-title", "-silent", "-duc"},
     "ffuf": {"-u", "-w", "-X", "-rate", "-t", "-json", "-s", "-x"},
     "nuclei": {"-u", "-jsonl", "-omit-raw", "-ni", "-dr", "-duc", "-rl", "-c", "-p", "-H"},
     "katana": {"-u", "-jsonl", "-omit-raw", "-omit-body", "-fs", "-cs", "-cos", "-d", "-dr", "-duc", "-rl", "-c", "-proxy", "-H"},
@@ -42,11 +45,16 @@ SCRIPT_PROVIDES = {
 
 
 def check_tool(name: str, flags: set[str]) -> dict:
-    binary = shutil.which(name)
+    # Same lookup as the catalog row, so a setup install in the managed bin
+    # agrees here instead of reading as missing from a shell without it on PATH.
+    binary = installed_binary(name)
     if not binary:
         return {"present": False, "flags": "unavailable", "execution": "unverified"}
     try:
-        result = subprocess.run([binary, "-h"], capture_output=True, text=True,
+        # Flagless binaries read stdin, so a closed stdin keeps the probe from
+        # waiting on input until the timeout and reading as a launch error.
+        result = subprocess.run([binary, "-h"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True,
                                 timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"present": True, "flags": "error", "detail": str(exc), "execution": "unverified"}
@@ -85,11 +93,16 @@ def adapter_inventory() -> list[dict]:
 
     rows = []
     for name, spec in sorted(SPEC_BY_NAME.items()):
-        binary = shutil.which(spec.binary)
+        binary = installed_binary(spec.binary)
         launch = "unavailable"
         if binary:
             try:
-                result = subprocess.run([binary, "-h"], capture_output=True, text=True,
+                # Some implemented binaries (kxss) define no flags and read their
+                # input from stdin, so an inherited stdin leaves `-h` waiting for
+                # input until the timeout and reads as a launch failure. A closed
+                # stdin returns at once and the row reports what help it printed.
+                result = subprocess.run([binary, "-h"], stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True,
                                         timeout=10, check=False)
                 launch = "lists-help" if (result.stdout or result.stderr) else "no-help"
             except (OSError, subprocess.TimeoutExpired):
@@ -118,7 +131,7 @@ def doctor(kit_root: Path | None = None) -> dict:
         "tools": {name: check_tool(name, flags) for name, flags in FLAGS.items()},
         "bbot": {**_probe(next(spec for spec in MVP_REQUIRED if spec.name == "bbot")),
                  "execution": "unverified"},
-        "trickest": {"present": shutil.which("trickest-cli") is not None,
+        "trickest": {"present": installed_binary("trickest-cli") is not None,
                      "execution": "unverified", "cloud_scope_contract": "operator binding required"},
         "kit_root": str(kit_root),
         "harnesses": {name: check_script(kit_root / name) for name in HARNESSES},

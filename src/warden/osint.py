@@ -13,18 +13,21 @@ redirect hop, and sensitive-looking paths are skipped.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections import deque
 from html import unescape
 from urllib.parse import urljoin, urlsplit
 
+LOGGER = logging.getLogger(__name__)
 MAX_PAGE_BYTES = 2_000_000
 MAX_TEXT_CHARS = 2_000_000
-MAX_QUEUE = 20_000
-MAX_RECORDS = 20_000
-DEFAULT_MAX_PAGES = 5_000
-DEFAULT_PER_HOST = 400
+# 0 means unlimited for every crawl bound.
+DEFAULT_MAX_PAGES = 0
+DEFAULT_PER_HOST = 0
+DEFAULT_MAX_HOSTS = 0
+DEFAULT_MAX_SECONDS = 0
 KINDS = ("email", "phone", "address", "social", "document", "bucket")
 USER_AGENT = "Warden-OSINT/1.0 (authorized recon)"
 WARNING = ("Only crawl targets you are authorized to test. Extracted details are "
@@ -71,8 +74,14 @@ IGNORED_LINK_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".i
                            ".csv", ".rtf", ".odt")
 IGNORED_EMAIL_DOMAINS = {"example.com", "example.org", "example.net", "domain.com", "email.com"}
 # Injection/attack adapters emit URLs that contain payloads, not navigation
-# targets. Their successful jobs must not seed a read-only crawler.
-SKIP_FEED_TOOLS = frozenset({"sqlmap", "ghauri", "commix", "dalfox", "sstimap", "crlfuzz"})
+# targets. Their successful jobs must not seed a read-only crawler.  Built-in
+# bridge jobs are also excluded: they already fetch their own pages through the
+# per-job HTTP meter and scope-pinned client. Feeding them here would repeat
+# requests outside that meter and mix unmetered traffic into bridge metering
+# checks. An operator can still start the crawler explicitly with osint-scan.
+BRIDGE_FEED_TOOLS = frozenset({"js-analyze", "framework-playbooks", "git-dumper",
+                                "githack", "deep-crawler", "ws-fuzz"})
+SKIP_FEED_TOOLS = frozenset({"sqlmap", "ghauri", "commix", "dalfox", "sstimap", "crlfuzz"}) | BRIDGE_FEED_TOOLS
 
 
 def _clean(value: str, limit: int = 400) -> str:
@@ -224,19 +233,23 @@ def same_site(page: str, link: str) -> bool:
 
 
 class OsintCrawler:
-    """Bounded, continuous contact-detail crawler for observed in-scope hosts."""
+    """Continuous contact-detail crawler for observed in-scope hosts."""
 
     def __init__(self, scope, *, event=None, fetch=None, admit=None, workers: int = 2,
                  max_pages: int = DEFAULT_MAX_PAGES, per_host_pages: int = DEFAULT_PER_HOST,
-                 request_timeout: float = 10.0):
+                 request_timeout: float = 10.0, max_hosts: int = DEFAULT_MAX_HOSTS,
+                 max_seconds: int = DEFAULT_MAX_SECONDS):
         self.scope = scope
         self.event = event or (lambda kind, **data: None)
         self.fetch = fetch
         self.admit = admit
         self.workers = max(1, min(6, int(workers)))
-        self.max_pages = max(1, min(50_000, int(max_pages)))
-        self.per_host_pages = max(1, min(5_000, int(per_host_pages)))
+        self.max_pages = max(0, int(max_pages))
+        self.per_host_pages = max(0, int(per_host_pages))
         self.request_timeout = max(2.0, min(60.0, float(request_timeout)))
+        self.max_hosts = max(0, int(max_hosts))
+        self.max_seconds = max(0, int(max_seconds))
+        self.hosts_seen: set[str] = set()
         self.auto = True
         self.state = "idle"
         self.queue: deque[str] = deque()
@@ -264,6 +277,8 @@ class OsintCrawler:
         if not isinstance(target, str) or not target or len(target) > 8192:
             return False
         value = target.strip()
+        if value.startswith("//"):
+            value = "https:" + value
         if "://" not in value:
             try:
                 host = host_of(value)
@@ -282,23 +297,27 @@ class OsintCrawler:
             return False
         if value in self.queued or value in self.seen:
             return False
-        if len(self.queue) >= MAX_QUEUE:
+        host = (urlsplit(value).hostname or "").lower()
+        if (host and host not in self.hosts_seen and self.max_hosts
+                and len(self.hosts_seen) >= self.max_hosts):
             self.dropped += 1
             return False
+        if host:
+            self.hosts_seen.add(host)
         self.queue.append(value)
         self.queued.add(value)
         self.stats["queued_total"] += 1
         self.wake.set()
         return True
 
-    def feed_job(self, job, limit: int = 5_000, *, include_observed: bool = True) -> int:
-        """Queue the target, and optionally the observed values of a recon job."""
+    def feed_job(self, job, limit: int = 0, *, include_observed: bool = True) -> int:
+        """Queue the target, and optionally every observed value of a recon job."""
         if not self.auto or getattr(job, "tool", "") in SKIP_FEED_TOOLS:
             return 0
         values = [getattr(job, "target", "")]
         observed = getattr(job, "observed", ()) if include_observed else ()
         if isinstance(observed, (set, list, tuple)):
-            values.extend(list(observed)[:limit])
+            values.extend(list(observed)[:limit] if limit else list(observed))
         added = 0
         for value in values:
             if isinstance(value, str) and self.add_target(value):
@@ -310,9 +329,12 @@ class OsintCrawler:
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> dict:
+        active = (self.state == "running" and bool(self.tasks)
+                  and any(not task.done() for task in self.tasks))
+        if not active:
+            self.stats["started_at"] = time.time()
         self.auto = True
         self.state = "running"
-        self.stats["started_at"] = self.stats["started_at"] or time.time()
         if not self.tasks or all(task.done() for task in self.tasks):
             try:
                 asyncio.get_running_loop()
@@ -325,8 +347,9 @@ class OsintCrawler:
             self.event("osint_started")
         return self.view()
 
-    async def stop(self) -> dict:
-        self.auto = False
+    async def stop(self, *, keep_auto: bool = False) -> dict:
+        if not keep_auto:
+            self.auto = False
         self.state = "stopped"
         for task in self.tasks:
             task.cancel()
@@ -337,7 +360,7 @@ class OsintCrawler:
             try:
                 await client.aclose()
             except Exception:  # noqa: BLE001 - shutdown must continue
-                pass
+                LOGGER.warning("failed to close OSINT HTTP client", exc_info=True)
         self.wake.clear()
         self.event("osint_stopped", pages=self.stats["pages"],
                    records=len(self.records))
@@ -355,8 +378,6 @@ class OsintCrawler:
             key = (kind, key_value)
             existing = self.records.get(key)
             if existing is None:
-                if len(self.records) >= MAX_RECORDS:
-                    break
                 existing = self.records[key] = {
                     "kind": kind, "value": value, "host": str(row.get("host") or ""),
                     "first_seen": float(row.get("first_seen") or now),
@@ -386,8 +407,9 @@ class OsintCrawler:
             pages = item.get("pages")
             if type(pages) is int and pages > 0:
                 self.host_pages[host] = max(self.host_pages.get(host, 0), pages)
+            self.hosts_seen.add(host)
             code = item.get("status")
-            if type(code) is int and 100 <= code <= 599:
+            if type(code) is int and 200 <= code <= 500:
                 previous = self.host_status.get(host)
                 self.host_status[host] = (code if previous is None
                                           else _preferred_status(previous, code))
@@ -400,9 +422,11 @@ class OsintCrawler:
         self.seen.clear()
         self.host_pages.clear()
         self.host_status.clear()
+        self.hosts_seen.clear()
         self.dropped = 0
         self.stats.update(pages=0, errors=0, bytes=0, queued_total=0,
-                          last_url="", last_error="", last_page_at=None)
+                          last_url="", last_error="", last_page_at=None,
+                          started_at=None)
         return self.view()
 
     def _ensure_workers(self) -> None:
@@ -421,6 +445,13 @@ class OsintCrawler:
             while True:
                 if self.state == "stopped":
                     return
+                started = self.stats.get("started_at")
+                if self.max_seconds and started and time.time() - started >= self.max_seconds:
+                    self.state = "stopped"
+                    self.auto = False
+                    self.event("osint_limit", reason="time limit reached",
+                               max_seconds=self.max_seconds)
+                    return
                 if not self.queue:
                     try:
                         # asyncio.timeout, not wait_for: on CPython 3.11 a worker
@@ -434,7 +465,7 @@ class OsintCrawler:
                         pass
                     self.wake.clear()
                     continue
-                if self.stats["pages"] >= self.max_pages:
+                if self.max_pages and self.stats["pages"] >= self.max_pages:
                     await asyncio.sleep(1)
                     continue
                 url = self.queue.popleft()
@@ -442,7 +473,8 @@ class OsintCrawler:
                 if url in self.seen:
                     continue
                 host = urlsplit(url).hostname or ""
-                if self.host_pages.get(host, 0) >= self.per_host_pages:
+                if (self.per_host_pages
+                        and self.host_pages.get(host, 0) >= self.per_host_pages):
                     continue
                 if self.admit is not None:
                     try:
@@ -450,6 +482,7 @@ class OsintCrawler:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - admission failure must not crawl
+                        LOGGER.warning("OSINT admission failed for %s", host, exc_info=True)
                         self.stats["errors"] += 1
                         self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
                         continue
@@ -465,16 +498,18 @@ class OsintCrawler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not stop the crawler
+            LOGGER.exception("OSINT worker %s failed", index)
             self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
             self.event("osint_worker_failed", worker=index, reason=self.stats["last_error"])
 
     # -- crawling -------------------------------------------------------
     async def _crawl(self, url: str) -> None:
         try:
-            status, content_type, body = await self._fetch(url)
+            status, _content_type, body = await self._fetch(url)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - dead pages are normal
+            LOGGER.debug("OSINT fetch failed for %s: %s", url, exc)
             self.stats["errors"] += 1
             self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
             return
@@ -483,7 +518,7 @@ class OsintCrawler:
         self.stats["last_url"] = url
         self.stats["last_page_at"] = time.time()
         host = urlsplit(url).hostname or ""
-        if host and type(status) is int and 100 <= status <= 599:
+        if host and type(status) is int and 200 <= status <= 500:
             previous = self.host_status.get(host)
             merged = status if previous is None else _preferred_status(previous, status)
             if merged != previous:
@@ -506,29 +541,41 @@ class OsintCrawler:
 
     def _links(self, body: str, page: str) -> list[str]:
         from .core import sensitive_url
+        from .errors import Rejected
 
         links = HREF.findall(body[:MAX_TEXT_CHARS]) + ABSOLUTE_LINK.findall(body[:MAX_TEXT_CHARS])
         result: list[str] = []
-        for raw in links[:5_000]:
+        for raw in links:
             if not raw or len(raw) > 2048 or raw.lower().startswith(("mailto:", "tel:", "javascript:", "data:")):
                 continue
+            # HTML frequently carries literal spaces in href paths. Encode them
+            # before scope/host parsing so an own-domain link is followed
+            # instead of raising and killing the whole OSINT worker.
+            cleaned = raw.strip().replace(" ", "%20")
+            if any(ord(character) < 32 for character in cleaned):
+                continue
             try:
-                absolute = urljoin(page, raw)
+                absolute = urljoin(page, cleaned)
                 parts = urlsplit(absolute)
-            except ValueError:
+                if parts.scheme not in {"http", "https"} or not parts.hostname:
+                    continue
+                if parts.path.lower().endswith(IGNORED_LINK_EXTENSIONS):
+                    continue
+                if not same_site(page, absolute):
+                    continue
+                try:
+                    if not self.scope.allows(absolute):
+                        continue
+                except (Rejected, ValueError):
+                    continue
+                if sensitive_url(absolute):
+                    continue
+                normalized = page_key(absolute)
+            except (Rejected, ValueError, UnicodeError):
                 continue
-            if parts.scheme not in {"http", "https"} or not parts.hostname:
-                continue
-            if parts.path.lower().endswith(IGNORED_LINK_EXTENSIONS):
-                continue
-            if not same_site(page, absolute) or not self.scope.allows(absolute):
-                continue
-            if sensitive_url(absolute):
-                continue
-            normalized = page_key(absolute)
             if normalized and normalized not in result:
                 result.append(normalized)
-        return result[:200]
+        return result
 
     def _store(self, item: dict, source: str) -> bool:
         kind, value = item.get("kind"), item.get("value")
@@ -540,9 +587,6 @@ class OsintCrawler:
         host = urlsplit(source).hostname or ""
         row = self.records.get(key)
         if row is None:
-            if len(self.records) >= MAX_RECORDS:
-                self.dropped += 1
-                return False
             row = self.records[key] = {
                 "kind": kind, "value": value, "host": host, "first_seen": now,
                 "last_seen": now, "count": 0, "sources": [], "hosts": [],
@@ -579,7 +623,7 @@ class OsintCrawler:
                 content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
                 if content_type and not (content_type.startswith("text/") or
                                          content_type in {"application/xhtml+xml", "application/json",
-                                                          "application/xml", "application/xml"}):
+                                                          "application/xml"}):
                     return response.status_code, content_type, ""
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -643,6 +687,7 @@ class OsintCrawler:
             "last_page_at": self.stats["last_page_at"],
             "started_at": self.stats["started_at"],
             "limits": {"max_pages": self.max_pages, "per_host_pages": self.per_host_pages,
-                       "workers": self.workers, "max_records": MAX_RECORDS},
+                       "max_hosts": self.max_hosts, "max_seconds": self.max_seconds,
+                       "workers": self.workers, "max_records": 0},
             "warning": WARNING,
         }

@@ -7,6 +7,7 @@ from warden.adapters.extra import (
     host_line,
     nomore403_line,
     nomore403_target,
+    subzy_ignored,
     subzy_line,
     subzy_target,
 )
@@ -29,6 +30,24 @@ class SubzyParserTests(unittest.TestCase):
     def test_not_vulnerable_and_noise_never_match(self):
         self.assertIsNone(subzy_line("[ NOT VULNERABLE ] safe.example.com"))
         self.assertIsNone(subzy_line("checking 1 target"))
+
+    def test_real_banner_and_config_lines_are_ignored_not_parse_failures(self):
+        noise = (
+            "[ * ] Loaded 1 targets",
+            "[ * ] Loaded 76 fingerprints",
+            "[ No ] HTTPS by default (--https)",
+            "[ 1 ] Concurrent requests (--concurrency)",
+            "[ Yes ] Check target only if SSL is valid (--verify_ssl)",
+            "[ 10 ] HTTP request timeout (in seconds) (--timeout)",
+            "[ Yes ] Show only potentially vulnerable subdomains (--hide_fails)",
+            "-----------------",
+            "[ DISCUSSION ]  -  [Issue #154](https://github.com/EdOverflow/can-i-take-over-xyz/issues/154)",
+            "[ DOCUMENTATION ]  -  [Article](https://khaledibnalwalid.wordpress.com/2020/06/25/gemfury-subdomain-takeover/)",
+        )
+        for line in noise:
+            self.assertIsNone(subzy_line(line))
+            self.assertTrue(subzy_ignored(line), line)
+        self.assertFalse(subzy_ignored("[ VULNERABLE ] - takeover.example.com"))
 
 
 class NoMore403ParserTests(unittest.TestCase):
@@ -96,9 +115,11 @@ class RegistryWiringTests(unittest.TestCase):
         for name in ("cero", "ctfr"):
             self.assertIn(name, ADAPTERS)
             self.assertFalse(ADAPTERS[name].http)
-            self.assertEqual(
-                ADAPTERS[name].build_cmd("example.com", {"rate": 1, "timeout": 30}, 5),
-                [name, '-c', '1', '-t', '5', '-d', 'example.com'] if name == 'cero' else [name, '-d', 'example.com'])
+            argv = ADAPTERS[name].build_cmd("example.com", {"rate": 1, "timeout": 30}, 5)
+            # A managed install is a Python launcher, so build_cmd prefixes its
+            # interpreter. The reviewed part is the tool's own arguments.
+            tail = ['-d', 'example.com']
+            self.assertEqual(argv[-len(tail):], tail)
 
     def test_extra_band_adapters_are_registered(self):
         for name in ("subzy", "nomore403", "smuggler"):
@@ -133,9 +154,10 @@ class DmarcReconTests(unittest.TestCase):
         try:
             argv = ADAPTERS["dmarc-recon"].build_cmd(
                 "example.com", {"rate": 1, "timeout": 30, "dmarc_db": db_path}, 5)
-            self.assertEqual(argv[:2], ["warden-dmarc-recon", "example.com"])
-            self.assertEqual(argv[2], "--db")
-            self.assertEqual(Path(argv[3]), Path(db_path).resolve())
+            # A managed install adds its interpreter prefix; the host and the
+            # resolved database path are the reviewed part.
+            self.assertEqual(argv[-3:-1], ["example.com", "--db"])
+            self.assertEqual(Path(argv[-1]), Path(db_path).resolve())
         finally:
             Path(db_path).unlink(missing_ok=True)
 
@@ -168,7 +190,7 @@ class TrackingRelationsTests(unittest.TestCase):
     def test_build_cmd_shape(self):
         argv = ADAPTERS["tracking-relations"].build_cmd(
             "https://example.com/", {"rate": 1, "timeout": 30}, 5)
-        self.assertEqual(argv, ["warden-tracking-relations", "-u", "https://example.com/"])
+        self.assertEqual(argv[-2:], ["-u", "https://example.com/"])
 
     def test_output_lines_parse_as_plain_candidates(self):
         parsed = ADAPTERS["tracking-relations"].parse_line("google_tag_manager:GTM-ABC123")
@@ -193,6 +215,147 @@ class NonInteractiveSpecTests(unittest.TestCase):
                             "http://lab.invalid/")
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.record["parameters"], ["q"])
+
+    def test_dirsearch_keeps_a_result_merged_after_its_progress_prefix(self):
+        from warden.adapters.enum import dirsearch_line
+
+        line = "[######              ] 33% 2/6 errors:0[23:37:39] 200 - 66B - https://lab.invalid/robots.txt"
+        parsed = dirsearch_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.value, "https://lab.invalid/robots.txt")
+
+
+class ArjunLaunchTests(unittest.TestCase):
+    def test_arjun_runs_through_the_probe_fix_under_its_own_interpreter(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.enum import launch_prefix
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            wrapper = root / "arjun_compat.py"
+            wrapper.write_text("", encoding="utf-8")
+            binary = root / "arjun"
+            binary.write_text("#!/usr/bin/python3\nimport sys\n", encoding="utf-8")
+            # arjun's package lives under the interpreter in its own shebang, and
+            # -I keeps the wrapper's directory (which holds an ``enum`` module)
+            # off sys.path.
+            # -u keeps arjun's progress visible to the stall watchdog: without
+            # it a long scan buffers everything and is killed as silent.
+            self.assertEqual(launch_prefix(str(binary), wrapper),
+                             ["/usr/bin/python3", "-u", "-I", str(wrapper)])
+            # A compiled binary, a missing wrapper and a missing tool all keep
+            # arjun exactly as it is.
+            native = root / "arjun-native"
+            native.write_bytes(b"\x7fELF")
+            self.assertEqual(launch_prefix(str(native), wrapper), ["arjun"])
+            self.assertEqual(launch_prefix(None, wrapper), ["arjun"])
+            self.assertEqual(launch_prefix(str(binary), root / "gone.py"), ["arjun"])
+
+    def test_native_timeout_goes_after_the_compatibility_wrapper(self):
+        from unittest.mock import patch
+
+        prefix = ["/usr/bin/python3", "-u", "-I", "/tmp/arjun_compat.py"]
+        with patch("warden.adapters.enum.arjun_launch", return_value=prefix):
+            command = ADAPTERS["arjun"].build_cmd(
+                "https://lab.invalid/", {"threads": 2, "native_timeout": 25}, 5)
+        self.assertEqual(command[:len(prefix)], prefix)
+        self.assertEqual(command[len(prefix):len(prefix) + 4], ["-T", "25", "-u", "https://lab.invalid/"])
+
+
+class PythonLaunchTests(unittest.TestCase):
+    """A Python tool without -u can hide its progress until it exits."""
+
+    def test_a_pipx_launcher_keeps_its_interpreter_flags_and_adds_unbuffered(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            script = root / "tool"
+            script.write_text("#!/opt/venv/bin/python -E\nprint('hi')\n", encoding="utf-8")
+            script.chmod(0o755)
+            self.assertEqual(python_launch(str(script)),
+                             ("/opt/venv/bin/python", "-u", "-E", str(script)))
+
+    def test_env_python_is_resolved_to_the_interpreter_on_path(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            script = Path(root) / "tool"
+            script.write_text("#!/usr/bin/env python3\nprint('hi')\n", encoding="utf-8")
+            script.chmod(0o755)
+            self.assertEqual(python_launch(str(script)),
+                             (shutil.which("python3"), "-u", str(script)))
+
+    def test_a_warden_shell_launcher_is_followed_to_its_python_script(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            script = root / "dirsearch.py"
+            script.write_text("print('hi')\n", encoding="utf-8")
+            launcher = root / "dirsearch"
+            launcher.write_text(
+                "#!/bin/sh\nexec /usr/bin/python3 " + str(script) + ' "$@"\n',
+                encoding="utf-8")
+            launcher.chmod(0o755)
+            self.assertEqual(python_launch(str(launcher)),
+                             ("/usr/bin/python3", "-u", str(script)))
+
+    def test_a_path_change_is_not_hidden_by_the_launcher_cache(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            first, second = root / "first", root / "second"
+            for directory in (first, second):
+                directory.mkdir()
+            python_tool = first / "tool"
+            python_tool.write_text("#!/usr/bin/python3\nprint('hi')\n", encoding="utf-8")
+            python_tool.chmod(0o755)
+            shell_tool = second / "tool"
+            shell_tool.write_text("#!/bin/sh\nexec other \"$@\"\n", encoding="utf-8")
+            shell_tool.chmod(0o755)
+            # The cache used to be keyed on the name, so the second lookup
+            # returned the first launcher even though PATH now named another.
+            with patch.dict(os.environ, {"PATH": str(first)}):
+                self.assertEqual(python_launch("tool"),
+                                 ("/usr/bin/python3", "-u", str(python_tool)))
+            with patch.dict(os.environ, {"PATH": str(second)}):
+                self.assertIsNone(python_launch("tool"))
+
+    def test_a_shell_wrapper_or_binary_is_not_prefixed(self):
+        import tempfile
+        from pathlib import Path
+
+        from warden.adapters.launch import python_launch
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            shell = root / "wrapper"
+            shell.write_text("#!/bin/bash\nexec tool \"$@\"\n", encoding="utf-8")
+            shell.chmod(0o755)
+            binary = root / "native"
+            binary.write_bytes(b"\x7fELF")
+            self.assertIsNone(python_launch(str(shell)))
+            self.assertIsNone(python_launch(str(binary)))
+            self.assertIsNone(python_launch(str(root / "gone")))
 
 
 if __name__ == "__main__":

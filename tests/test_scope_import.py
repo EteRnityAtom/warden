@@ -66,3 +66,15 @@ def test_scope_normalizer_handles_flat_rows_and_width_limits():
          "eligible_for_submission": "false"},
     ])
     assert rules == ["*.example.com", "example.com"] and skipped == 4
+
+
+def test_scope_normalizer_skips_malformed_rows_instead_of_aborting():
+    rules, skipped = normalize_hackerone([
+        {"asset_identifier": "..", "asset_type": ""},
+        {"asset_identifier": "example.com:443", "asset_type": ""},
+        {"asset_identifier": "user@example.com", "asset_type": ""},
+        {"asset_identifier": "foo..bar", "asset_type": "DOMAIN"},
+        {"asset_identifier": "https://", "asset_type": "URL"},
+        {"asset_identifier": "good.example.com", "asset_type": ""},
+    ])
+    assert rules == ["good.example.com"] and skipped == 5

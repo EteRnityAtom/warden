@@ -10,12 +10,15 @@ listener out from under it -- producing exactly the "listening on an
 unlinked warden.sock" / repeated-503 symptom this guards against.
 """
 import asyncio
+import json
 import os
+import signal
 import socket as socket_module
 
 import pytest
 
-from warden.daemon import request, serve
+from warden import daemon
+from warden.daemon import _claim_socket, request, serve
 
 
 async def _wait_for_socket(path):
@@ -24,6 +27,18 @@ async def _wait_for_socket(path):
             return
         await asyncio.sleep(.02)
     raise AssertionError('daemon socket did not appear')
+
+
+def test_claim_socket_reports_the_path_inode_used_at_shutdown(tmp_path):
+    """The saved identity must match the socket path, not an AF_UNIX fd inode."""
+    path = tmp_path / 'warden.sock'
+    bound, identity = _claim_socket(path)
+    try:
+        info = os.lstat(path)
+        assert identity == (info.st_dev, info.st_ino)
+    finally:
+        bound.close()
+        path.unlink(missing_ok=True)
 
 
 def test_normal_shutdown_still_removes_its_own_socket(tmp_path):
@@ -132,6 +147,42 @@ def test_startup_refuses_a_non_socket_file_without_deleting_it(tmp_path):
     asyncio.run(scenario())
 
 
+def test_repeated_sigterm_does_not_cancel_graceful_cleanup(monkeypatch):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        handlers = {}
+        monkeypatch.setattr(
+            loop, "add_signal_handler",
+            lambda sig, callback, *args: handlers.__setitem__(sig, callback))
+        monkeypatch.setattr(
+            loop, "remove_signal_handler",
+            lambda sig: handlers.pop(sig, None) is not None)
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def fake_serve(*args, **kwargs):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await asyncio.sleep(0.05)
+                cleaned.set()
+
+        monkeypatch.setattr(daemon, "serve", fake_serve)
+        task = asyncio.create_task(daemon.run_service())
+        await started.wait()
+        callback = handlers[signal.SIGTERM]
+        callback()
+        await cleaning.wait()
+        callback()
+        await asyncio.wait_for(task, 1.0)
+        assert cleaned.is_set()
+
+    asyncio.run(scenario())
+
+
 def test_second_daemon_refuses_without_touching_a_live_first_daemons_socket(tmp_path):
     """Startup side (already correct): confirmed still correct after the change."""
     async def scenario():
@@ -149,5 +200,34 @@ def test_second_daemon_refuses_without_touching_a_live_first_daemons_socket(tmp_
         finally:
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_request_reads_surface_replies_larger_than_the_old_two_megabyte_limit(tmp_path):
+    """A full surface payload is multi-megabyte once the 500-row cap is gone."""
+    async def scenario():
+        path = tmp_path / 'big.sock'
+        payload = {'ok': True, 'result': {
+            'endpoints': [{'url': f'https://lab.invalid/p{index:05d}', 'status': 200}
+                          for index in range(45000)]}}
+        encoded = (json.dumps(payload) + '\n').encode()
+        assert len(encoded) > 2_000_000
+
+        async def handle(reader, writer):
+            await reader.readline()
+            writer.write(encoded)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_unix_server(handle, path=str(path))
+        try:
+            reply = await request(path, {'cmd': 'surface'})
+            assert reply['ok']
+            assert len(reply['result']['endpoints']) == 45000
+        finally:
+            server.close()
+            await server.wait_closed()
 
     asyncio.run(scenario())

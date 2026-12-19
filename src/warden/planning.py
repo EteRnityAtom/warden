@@ -13,9 +13,14 @@ from functools import lru_cache
 from pathlib import Path
 
 API_VERSION = 2
-# asnmap is not listed: its adapter passes -auth=false and runs unauthenticated,
-# so a missing key must not make readiness disagree with the launch.
-REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",)}
+# asnmap's -auth=false only disables the interactive configurator. Its API
+# still requires a key: without one the lookup is rejected and asnmap opens a
+# terminal prompt no headless run can answer, so it is not launchable.
+REQUIRED_KEYS = {"trickest": ("TRICKEST_TOKEN",), "asnmap": ("PDCP_API_KEY",)}
+# Native mode skips the key check because a native run uses no hosted API. These
+# tools still refuse every launch without their key, so the gap has to stay
+# visible in both modes.
+KEYED_IN_NATIVE = {"trickest", "asnmap"}
 DEPENDENCIES = {"puredns": ("massdns",), "shuffledns": ("massdns",),
                 "testssl": ("warden-testssl-openssl",)}
 INTEGRATIONS = {"bbot": ("bbot", "launch-bbot"),
@@ -57,8 +62,10 @@ def _binary_signature_error(executable: str, mtime_ns: int, size: int,
     CLI; the required tokens distinguish them. No target is contacted.
     """
     try:
-        result = subprocess.run([executable, "--help"], capture_output=True,
-                                text=True, timeout=5, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([executable, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         return f"{Path(executable).name} compatibility probe failed: {type(exc).__name__}"
     help_text = result.stdout + result.stderr
@@ -110,30 +117,57 @@ def readiness(controller, tool: str, options: dict | None = None):
     spec = getattr(adapter, "spec", None)
     integration = INTEGRATIONS.get(canonical)
     binary = integration[0] if integration else getattr(spec, "binary", tool)
+    if canonical == "npm-audit":
+        binary = "npm"
+    elif canonical == "yarn-audit":
+        binary = "yarn"
     executable = tool_path(binary)
+    effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
+    metered = controller._metered(tool, effective)
     blocked = getattr(spec, "blocked_reason", "")
-    if controller.native_mode:
+    if controller.native_mode and not metered:
+        # A native run without the shared meter sends its own traffic, so a
+        # guarded adapter can still launch directly. With the meter on, the
+        # proxy route check applies at launch, and the reason has to stay
+        # visible instead of a ready card that a run then rejects.
         blocked = ''
-    missing_keys = [] if controller.native_mode else [key for key in REQUIRED_KEYS.get(canonical, ()) if not controller.secrets.get(key)]
+    if canonical == "asnmap":
+        # A launch is refused without a reachable key in native mode too, so
+        # readiness has to agree, or a preview calls a stage ready that the
+        # launcher then rejects. Any source asnmap itself accepts counts.
+        from .core import pdcp_key_source
+
+        missing_keys = [] if pdcp_key_source(controller.secrets) else ["PDCP_API_KEY"]
+    elif controller.native_mode and canonical not in KEYED_IN_NATIVE:
+        missing_keys = []
+    else:
+        missing_keys = [key for key in REQUIRED_KEYS.get(canonical, ())
+                        if not controller.secrets.get(key)]
     missing_dependencies = [name for name in DEPENDENCIES.get(tool, ()) if tool_path(name) is None]
     signature_error = _binary_signature_check(canonical, executable)
-    effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
-    required = [key for key, meta in tool_schema(tool).items()
-                if meta.required and (effective.get(key) is None or effective.get(key) == ""
-                                     or meta.kind == "bool" and effective.get(key) is not True)] if adapter and not options.get('exact_args') else []
+    schema = tool_schema(tool) if adapter is not None else {}
     # A required input Warden can supply itself is not a gap: report the file it
     # will use, and keep only genuinely operator-supplied inputs as blockers.
     from .inputs import default_input
+    from .prefix_flags import default_prefix_flags
 
+    supplied = {key: default_input(tool, key) for key, meta in schema.items() if meta.required}
+    default_inputs = {key: value for key, value in supplied.items() if value}
+    required = []
     runtime_inputs = {}
-    unsatisfied = []
-    for key in required:
-        default = default_input(tool, key)
-        if default:
-            runtime_inputs[key] = default
-        else:
-            unsatisfied.append(key)
-    required = unsatisfied
+    if adapter is not None and not options.get('exact_args'):
+        for key, meta in schema.items():
+            if not meta.required:
+                continue
+            if effective.get(key) in (None, '') or (meta.kind == 'bool' and effective.get(key) is not True):
+                if supplied.get(key):
+                    runtime_inputs[key] = supplied[key]
+                else:
+                    required.append(key)
+    if canonical == "trickest" and "binding" not in required:
+        # run-trickest always needs a reviewed --binding file and Warden has no
+        # default to fill in, so a ready card would promise a launch that fails.
+        required.append("binding")
     reasons = ([blocked] if blocked else [])
     if not controller.authorized:
         reasons.append('authorization gate is closed')
@@ -143,6 +177,14 @@ def readiness(controller, tool: str, options: dict | None = None):
         reasons.append(f"{binary} is not installed on the daemon PATH; run setup")
     if signature_error:
         reasons.append(signature_error)
+    if canonical == "xss-chrome":
+        # The scanner is the browser: Playwright and a Chromium build both have
+        # to exist, or every launch exits with 127.
+        from .xss_chrome import browser_status
+
+        browser_gap = browser_status()
+        if browser_gap:
+            reasons.append(browser_gap)
     if missing_keys:
         reasons.append("missing keys: " + ", ".join(missing_keys))
     if missing_dependencies:
@@ -157,20 +199,32 @@ def readiness(controller, tool: str, options: dict | None = None):
     if adapter is None and tool not in source_tools and integration is None:
         reasons.append("no launch adapter is implemented")
     traffic = contract(tool) if adapter else {'mode': 'source' if tool in source_tools else 'integration'}
-    if adapter:
-        if controller._metered(tool, effective):
+    if adapter and not blocked:
+        if metered:
             traffic = {**traffic, 'mode': 'shared-http-meter', 'http_requests_measured': True,
                        'note': 'HTTP requests pass through the selected shared request meter.'}
         elif controller.native_mode or traffic.get('http_requests_measured'):
             traffic = {**traffic, 'mode': 'native', 'http_requests_measured': False,
                        'note': 'Native tool execution; shared HTTP request measurement is disabled.'}
+    # "verified" is a smoke verdict for this exact build, not a guess.
+    from .adapters.registry import execution_state
+    from .environment import data_root
+
+    execution = execution_state(canonical, data_root() / "smoke.json",
+                               native_mode=controller.native_mode)
+    from .install import OPTIONAL_TOOLS
+
     return {"tool": tool, "binary": binary, "path": executable, "installed": bool(executable),
-            "ready": not reasons, "blocked_reason": blocked, "reasons": reasons,
+            "ready": not reasons, "optional": canonical in OPTIONAL_TOOLS,
+            "blocked_reason": blocked, "reasons": reasons,
             "missing_keys": missing_keys, "missing_dependencies": missing_dependencies,
             "required_options": required, "runtime_inputs": runtime_inputs,
-            "execution": "unverified",
+            "execution": execution,
             'launch_command': integration[1] if integration else 'run-source' if tool in source_tools else 'run',
             'requires_reviewed_binding': canonical == 'trickest',
+            'default_prefix_flags': default_prefix_flags(canonical),
+            'pinned_prefix_flags': '',
+            'default_inputs': default_inputs,
             "traffic": traffic}
 
 

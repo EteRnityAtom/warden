@@ -24,6 +24,7 @@ NAMESERVER_RESOLVER_TOOLS = frozenset({"dnsx"})
 
 DEFAULT_RESOLVERS = "resources/resolvers.txt"
 SYSTEM_RESOLVERS = "/usr/share/seclists/Miscellaneous/dns-resolvers.txt"
+DEFAULT_PARAMETER_WORDLIST = "/usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt"
 RESOLV_CONF = Path("/etc/resolv.conf")
 
 
@@ -93,8 +94,32 @@ def system_resolvers() -> str | None:
 
 def default_input(tool: str, key: str) -> str | None:
     """The file Warden would use for one required option, or None."""
-    if key == "wordlist" and tool in TEXT_WORDLIST_TOOLS:
-        return default_wordlist()
+    if key == "wordlist":
+        from .prefix_flags import DEFAULT_DIRECTORY_WORDLIST, DIRECTORY_BRUTEFORCE_TOOLS
+
+        if tool in DIRECTORY_BRUTEFORCE_TOOLS:
+            # Every reviewed directory brute-force tool uses the same SecLists
+            # web-content list; Warden's bundled fallback keeps it runnable
+            # when SecLists is absent.
+            path = Path(DEFAULT_DIRECTORY_WORDLIST)
+            return str(path) if path.is_file() else default_wordlist()
+        if tool == "x8":
+            # x8 needs parameter names, not directory names. SecLists ships a
+            # dedicated parameter list; no unlike-format fallback is offered.
+            path = Path(DEFAULT_PARAMETER_WORDLIST)
+            return str(path) if path.is_file() else None
+        if tool in TEXT_WORDLIST_TOOLS:
+            return default_wordlist()
+    if key == "templates" and tool == "nuclei":
+        # Launch already falls back to the provisioned curated template set;
+        # readiness must report the same input or it blocks a runnable tool.
+        from .environment import nuclei_default_templates, nuclei_templates_dir
+
+        root = nuclei_templates_dir()
+        templates = nuclei_default_templates(root)
+        if templates:
+            return templates
+        return str(root) if (root / "http").is_dir() else None
     if key in {"resolvers", "trusted_resolvers"} and tool in NAMESERVER_RESOLVER_TOOLS:
         return system_resolvers() or default_resolvers()
     if key in {"resolvers", "trusted_resolvers"} and tool in RESOLVER_TOOLS:
@@ -104,7 +129,7 @@ def default_input(tool: str, key: str) -> str | None:
 
 def supply_defaults(tool: str, options: dict) -> dict:
     """Fill absent inputs Warden can supply; an explicit value always wins."""
-    for key in ("wordlist", "resolvers"):
+    for key in ("wordlist", "resolvers", "templates"):
         if options.get(key) not in (None, ""):
             continue
         value = default_input(tool, key)

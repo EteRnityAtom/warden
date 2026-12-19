@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import getpass
 import json
 import sys
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from .config.inputs import read_json
 from .core import TOOLS, Controller, Rejected
-from .daemon import request, run_service
+from .daemon import remove_stale_socket, request, run_service
 from .environment import (checklist_index, configure_path, data_root, kit_root,
                           results_db_path, resume_db_path)
 from .findings import TRIAGE_STATES
@@ -26,6 +27,29 @@ def default_socket() -> Path:
     and the CLI resolve this one path.
     """
     return data_root() / "run" / "warden.sock"
+
+
+def daemon_unavailable(socket: Path, error: BaseException) -> str:
+    """The CLI's explanation for a daemon it could not reach.
+
+    A refused UNIX-socket connection is not a slow or gated daemon: the path
+    exists and nothing is listening on it, which is exactly what a daemon that
+    died without unlinking its socket leaves behind. The CLI removes that dead
+    file itself (``remove_stale_socket`` only unlinks a socket that nothing
+    accepts on), so the next ``daemon`` start finds a clean path instead of
+    making the operator delete it by hand.
+    """
+    if isinstance(error, ConnectionRefusedError) or getattr(error, "errno", None) == errno.ECONNREFUSED:
+        if remove_stale_socket(socket):
+            return (f"the daemon is dead and {socket} was a stale socket "
+                    f"(the file existed but nothing was listening on it); "
+                    f"removed the dead socket file, start the daemon")
+        return (f"the daemon is dead and {socket} is a stale socket "
+                f"(the file exists but nothing is listening on it); "
+                f"start the daemon or remove the file")
+    if isinstance(error, FileNotFoundError) or getattr(error, "errno", None) == errno.ENOENT:
+        return f"no daemon is listening on {socket} (the file does not exist); start the daemon"
+    return str(error)
 
 
 def scope_enforcement(scope, enforce_scope: bool, authorized: bool = False) -> bool:
@@ -70,7 +94,8 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
         try:
             snapshot = asyncio.run(request(socket, {"cmd": "run-get", "run": run_id}))
         except (ConnectionError, OSError) as exc:
-            result["result"]["wait_error"] = f"daemon unavailable while following the run: {exc}"
+            result["result"]["wait_error"] = ("daemon unavailable while following the run: "
+                                               f"{daemon_unavailable(socket, exc)}")
             break
         if not snapshot.get("ok"):
             result["result"]["wait_error"] = snapshot.get("error", "run-get failed")
@@ -90,13 +115,55 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
     return result
 
 
+def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
+               stream=None) -> dict | None:
+    """Wait for one submitted job and return its final state view.
+
+    ``jobs`` is the only IPC call that names a single job, so this polls the
+    recent list and matches the id. Progress goes to stderr; the caller keeps
+    stdout for the findings.
+    """
+    stream = stream or sys.stderr
+    deadline = time.monotonic() + max(60, int(timeout) + 60)
+    seen = None
+    while True:
+        try:
+            reply = asyncio.run(request(socket, {"cmd": "jobs", "limit": 200}))
+        except (ConnectionError, OSError) as exc:
+            print(f"warden: daemon unavailable while waiting for job {job_id}: "
+                  f"{daemon_unavailable(socket, exc)}", file=stream, flush=True)
+            return None
+        if not reply.get("ok"):
+            print(f"warden: job wait failed: {reply.get('error', 'jobs failed')}",
+                  file=stream, flush=True)
+            return None
+        job = next((row for row in reply.get("result") or [] if row.get("id") == job_id), None)
+        if job is None:
+            print(f"warden: job {job_id} is no longer listed", file=stream, flush=True)
+            return None
+        state = job.get("state")
+        if state not in {"running", "queued"}:
+            return job
+        stamp = (state, job.get("requests_sent", 0))
+        if stamp != seen:
+            print(f"warden: job {job_id} {state}; requests={job.get('requests_sent', 0)} "
+                  f"elapsed={int(job.get('elapsed_seconds') or 0)}s", file=stream, flush=True)
+            seen = stamp
+        if time.monotonic() >= deadline:
+            print(f"warden: stopped waiting for {job_id} after {timeout}s; "
+                  "the job keeps running in the daemon", file=stream, flush=True)
+            return job
+        time.sleep(poll)
+
+
 def client_path(value: str, base: Path | None = None) -> str:
     path = Path(value).expanduser()
     return str((base / path if base is not None and not path.is_absolute() else path).absolute())
 
 
 def resolve_tool_files(options: dict, base: Path | None = None) -> dict:
-    for name in ("wordlist", "templates", "resolvers", "trusted_resolvers", "upstream_ca", "rotation", "fingerprints"):
+    for name in ("wordlist", "templates", "resolvers", "trusted_resolvers", "upstream_ca", "rotation",
+                 "fingerprints", "dmarc_db", "openintel_db"):
         value = options.get(name)
         if isinstance(value, str) and not value.startswith("@"):
             options[name] = client_path(value, base)
@@ -197,6 +264,10 @@ def parser():
     r.add_argument('--native-args', help='quoted native flags; alternatively append -- followed by native flags')
     r.add_argument('--exact-args', help='complete native argv after the executable; supports {target}, {host}, {url}')
     r.add_argument("--wordlist")
+    r.add_argument('--dmarc-db', dest='dmarc_db',
+                   help='dmarc-recon: operator-supplied reverse-lookup SQLite file')
+    r.add_argument('--openintel-db', dest='openintel_db',
+                   help="openintel-subs: operator-supplied OpenINTEL subs.db snapshot")
     r.add_argument('--fuzz-url', help='FFUF HTTP(S) template with uppercase FUZZ in path, query or hostname')
     r.add_argument('--request-body', help='FFUF body template; native equivalent -d')
     r.add_argument('--headers', help='FFUF JSON array of headers; native -H may be repeated')
@@ -234,8 +305,22 @@ def parser():
     flag_info = sub.add_parser('flags', help='show captured native help and selectable/managed flag dispositions')
     flag_info.add_argument('tool')
     flag_info.add_argument('--json', action='store_true')
+    xss = sub.add_parser("xss", help="test one URL for XSS with headless Chrome: GET parameters "
+                                    "and POST form fields")
+    xss.add_argument("target")
+    xss.add_argument("--params", help="extra parameter names to test, comma separated")
+    xss.add_argument("--max-params", type=int)
+    xss.add_argument("--max-payloads", type=int)
+    xss.add_argument("--request-timeout", type=int)
+    xss.add_argument("--stop-after-first", action="store_true")
+    xss.add_argument("--skip-forms", action="store_true")
+    xss.add_argument("--insecure", action="store_true")
+    xss.add_argument("--proxy")
+    xss.add_argument("--rate", type=int)
+    xss.add_argument("--timeout", type=int, default=1800)
     source = sub.add_parser("run-source", help="scan an explicitly authorized local source snapshot")
-    source.add_argument("tool", choices=("gitleaks", "trufflehog"))
+    source.add_argument("tool", choices=("gitleaks", "trufflehog", "semgrep", "opengrep",
+                                         "npm-audit", "yarn-audit"))
     source.add_argument("path")
     source.add_argument("--source-root", required=True)
     source.add_argument("--timeout", type=int, default=300)
@@ -317,6 +402,11 @@ def parser():
     groups = sub.add_parser("finding-groups", help="show canonical finding groups and triage")
     groups.add_argument("--state", choices=TRIAGE_STATES)
     groups.add_argument("--limit", type=int, default=200)
+    tracking = sub.add_parser("tracking", help="show already-discovered hosts that share a "
+                              "GA/GTM/Pixel tracking ID")
+    tracking.add_argument("--limit", type=int, default=200)
+    tracking.add_argument("--shared-only", action="store_true",
+                          help="only IDs seen on more than one host")
     save = sub.add_parser("save")
     save.add_argument("path")
     save.add_argument("--force", action="store_true")
@@ -349,6 +439,42 @@ def parser():
     web.add_argument('--port', type=int, default=8765)
     web.add_argument('--host', default='127.0.0.1', choices=('127.0.0.1', 'localhost', '::1'))
     web.add_argument('--open', action='store_true', help='open the dashboard in a browser')
+    web.add_argument('--offline', action='store_true', help='serve one result archive read-only without a daemon')
+    web.add_argument('--archive', help='results archive SQLite file for --offline')
+    imp = sub.add_parser('import-traffic', help='parse Burp/Caido/HAR traffic offline into endpoint JSONL')
+    imp.add_argument('file')
+    imp.add_argument('--format', choices=('auto', 'burp', 'caido', 'har'), default='auto')
+    imp.add_argument('--limit', type=int, help='maximum unique endpoint records')
+    imp.add_argument('--output', help='write JSONL to this file instead of stdout')
+    imp.add_argument('--archive', help='append parsed endpoints to this archive (created if missing)')
+    imp.add_argument('--replay', action='store_true', help='replay GET endpoints through the scope-gated client')
+    imp.add_argument('--allow-domain', action='append', default=[], help='allowed replay domain')
+    imp.add_argument('--rate', type=int, default=1, help='replay rate in GET requests per second')
+    imp.add_argument('--timeout', type=int, default=5, help='replay request timeout in seconds')
+    shots = sub.add_parser('screenshots', help='group screenshots and generate visual PNG diffs')
+    shots_sub = shots.add_subparsers(dest='shots_cmd', required=True)
+    shots_groups = shots_sub.add_parser('groups', help='group captured screenshots by visual digest')
+    shots_groups.add_argument('--root', help='screenshots directory (default: Warden data root)')
+    shots_groups.add_argument('--json', action='store_true')
+    shots_diff = shots_sub.add_parser('diff', help='compare two screenshots and optionally write a PNG diff')
+    shots_diff.add_argument('first')
+    shots_diff.add_argument('second')
+    shots_diff.add_argument('--output', help='write highlighted PNG diff to this file')
+    shots_diff.add_argument('--threshold', type=int, default=12, help='channel delta threshold (0-765)')
+    shots_diff.add_argument('--json', action='store_true')
+    ext = sub.add_parser('external', help='query a passive external data source')
+    ext.add_argument('source', choices=('shodan', 'fofa', 'censys', 'whoxy',
+                                        'reverse-whois', 'rdap', 'bgp', 'saas'))
+    ext.add_argument('query')
+    ext.add_argument('--limit', type=int, default=50)
+    mcp = sub.add_parser('mcp', help='read-only MCP stdio server for an offline result archive')
+    mcp.add_argument('--archive', required=True, help='path to a result archive SQLite file')
+    skill = sub.add_parser('skill', help='export an AI-agent skill and checklist')
+    skill_sub = skill.add_subparsers(dest='skill_cmd', required=True)
+    skill_export = skill_sub.add_parser('export', help='write the agent skill/checklist Markdown')
+    skill_export.add_argument('--archive', help='optional archive to include in the checklist')
+    skill_export.add_argument('--output', required=True)
+    skill_export.add_argument('--force', action='store_true', help='replace an existing output file')
     sub.add_parser("tools")
     sub.add_parser("adapters")
     plugins_parser = sub.add_parser("plugins")
@@ -388,6 +514,29 @@ def parser():
     scope_import.add_argument("--output", type=Path, required=True)
     sub.add_parser("health")
     sub.add_parser("recipes")
+    results = sub.add_parser("results", help="offline archive viewer, exports, reports and retention")
+    results_sub = results.add_subparsers(dest="results_cmd", required=True)
+    results_view = results_sub.add_parser("view", help="serve an archive read-only in a local web screen")
+    results_view.add_argument("--archive", required=True, help="path to a result archive SQLite file")
+    results_view.add_argument("--port", type=int, default=0)
+    results_view.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost", "::1"))
+    results_view.add_argument("--open", action="store_true", help="open the viewer URL in a browser")
+    results_export = results_sub.add_parser("export", help="export candidates from an archive offline")
+    results_export.add_argument("--archive", required=True)
+    results_export.add_argument("--format", dest="format_name", required=True,
+                                choices=("html", "markdown", "csv", "sarif", "ndjson"))
+    results_export.add_argument("--output", required=True)
+    results_export.add_argument("--kind", choices=("asset", "endpoint", "service", "finding_candidate"))
+    results_export.add_argument("--params-only", action="store_true")
+    results_export.add_argument("--job")
+    results_export.add_argument("--run", help="restrict export to a recipe/pipeline run")
+    results_export.add_argument("--force", action="store_true", help="replace an existing output file")
+    results_report = results_sub.add_parser("report", help="write manifest.json and report.html sidecars for an archive")
+    results_report.add_argument("--archive", required=True)
+    results_prune = results_sub.add_parser("prune", help="explicitly delete old archives beyond a keep count (never automatic)")
+    results_prune.add_argument("--keep", type=int, required=True, help="number of newest archives to keep (minimum 1)")
+    results_prune.add_argument("--dry-run", action="store_true", help="show what would be deleted without removing files")
+    results_prune.add_argument("--workspace", help="managed workspace name (default: this data root)")
     sessions = sub.add_parser("results-sessions",
                               help="list result archives, or one archive's candidates")
     sessions.add_argument("--workspace", help="managed workspace name (default: this data root)")
@@ -404,6 +553,8 @@ def parser():
     smoke.add_argument("--expected", default="asset",
                        choices=("asset", "endpoint", "service", "finding_candidate"))
     smoke.add_argument("--wordlist")
+    smoke.add_argument('--dmarc-db', dest='dmarc_db')
+    smoke.add_argument('--openintel-db', dest='openintel_db')
     smoke.add_argument("--resolvers")
     smoke.add_argument('--fingerprints')
     smoke.add_argument('--scheme', choices=('http', 'https'))
@@ -493,7 +644,10 @@ def parser():
     sub.add_parser("pipeline-schedules")
     sub.add_parser("pipeline-unschedule").add_argument("schedule")
     sub.add_parser("run-dag").add_argument("spec", type=Path)
-    sub.add_parser("run-pipeline").add_argument("spec", type=Path)
+    pipeline_run = sub.add_parser("run-pipeline")
+    pipeline_run.add_argument("spec", type=Path)
+    pipeline_run.add_argument("--confirm-repairs", action="store_true",
+                              help="confirm attack-tool limit repairs shown by pipeline-preview")
     sub.add_parser('pipeline-preview', help='validate workflow dependencies/options and show example argv without launching').add_argument('spec', type=Path)
     sub.add_parser('run-progress', help='show observed workflow stages, job states and counts').add_argument('run')
     plan = sub.add_parser('resume-plan', help='show a read-only resume plan for an unfinished pipeline run')
@@ -504,16 +658,12 @@ def parser():
                       help='plan retries for failed, blocked and killed stages')
     plan.add_argument('--timeout', type=int,
                       help='project the plan with this fresh budget in seconds')
-    plan.add_argument('--max-jobs', type=int,
-                      help='project the plan with this job budget (0 = no limit)')
     resume_run = sub.add_parser('resume-run', help='resume an unfinished pipeline run with a fresh budget')
     resume_run.add_argument('run')
     resume_run.add_argument('--fresh-budget', action='store_true',
                             help='allow resume after the original deadline expired')
     resume_run.add_argument('--timeout', type=int,
                             help='fresh budget in seconds; defaults to the original pipeline timeout')
-    resume_run.add_argument('--max-jobs', type=int,
-                            help='job budget for the resumed run (0 = no limit); defaults to the original cap')
     sub.add_parser('preset-list', help='list saved local pipeline presets')
     for name in ('preset-show', 'preset-save', 'preset-remove', 'preset-preview', 'preset-lint', 'preset-run'):
         entry = sub.add_parser(name, help='manage or explicitly preview/run a named pipeline preset')
@@ -523,6 +673,9 @@ def parser():
             entry.add_argument('--replace', action='store_true')
         elif name in {'preset-preview', 'preset-lint', 'preset-run'}:
             entry.add_argument('--target', help='override the saved target; required for targetless presets')
+            if name == 'preset-run':
+                entry.add_argument('--confirm-repairs', action='store_true',
+                                   help='confirm attack-tool limit repairs shown by preset-preview')
     recipe = sub.add_parser("run-recipe")
     recipe.add_argument("name", choices=("subdomain-web", "subdomain-nuclei", "url-params"))
     recipe.add_argument("target")
@@ -601,6 +754,8 @@ def main():
                 result = store.remove(args.name)
             else:
                 spec = store.resolve(args.name, args.target)
+                if args.cmd == 'preset-run' and getattr(args, 'confirm_repairs', False) and isinstance(spec, dict):
+                    spec = {**spec, 'confirm_attack_repairs': True}
                 result = asyncio.run(request(args.socket, {'cmd': 'run-pipeline' if args.cmd == 'preset-run' else 'pipeline-preview', 'spec': spec}))
             print(json.dumps(result, indent=2))
             if isinstance(result, dict) and (result.get('ok') is False or
@@ -622,6 +777,17 @@ def main():
         print(json.dumps(inventory().get('tools', {}).get(args.tool), indent=2) if args.json else describe(args.tool))
         return
     if args.cmd == 'web':
+        if args.offline:
+            if not args.archive:
+                raise SystemExit('web --offline requires --archive FILE')
+            from .results_view import serve_archive
+
+            try:
+                serve_archive(args.archive, port=args.port, host=args.host,
+                              open_browser=args.open)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f'cannot start offline viewer: {exc}') from exc
+            return
         from .web import Dashboard
 
         try:
@@ -727,6 +893,134 @@ def main():
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
         return
+    if args.cmd == "import-traffic":
+        from .traffic_import import import_traffic_archive, load_traffic, replay_traffic
+
+        if args.limit is not None and not 1 <= args.limit <= 100000:
+            raise SystemExit('import-traffic failed: limit must be from 1 to 100000')
+        try:
+            rows = load_traffic(args.file, args.format, args.limit)
+            archived = (import_traffic_archive(rows, args.archive)
+                        if args.archive else None)
+            replay_rows = (replay_traffic(rows, args.allow_domain, rate=args.rate,
+                                          limit=min(args.limit or 20, 50), timeout=args.timeout)
+                           if args.replay else None)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f'import-traffic failed: {exc}') from exc
+        output_rows = replay_rows if replay_rows is not None else rows
+        text = ''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in output_rows)
+        if args.output:
+            try:
+                Path(args.output).write_text(text, encoding='utf-8')
+            except OSError as exc:
+                raise SystemExit(f'import-traffic failed: {type(exc).__name__}') from exc
+        else:
+            sys.stdout.write(text)
+        summary = f'import-traffic: {len(rows)} endpoint(s)'
+        if archived:
+            summary += f"; archive +{archived['added']} / skipped {archived['skipped']}"
+        if replay_rows is not None:
+            sent = sum(1 for row in replay_rows if 'status' in row)
+            summary += f'; replayed {sent}'
+        print(summary, file=sys.stderr)
+        return
+    if args.cmd == "screenshots":
+        from . import screenshots
+
+        try:
+            if args.shots_cmd == "groups":
+                root = Path(args.root).expanduser() if args.root else data_root() / "screenshots"
+                result = screenshots.group_screenshot_files(root)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    print(f"screenshots: {result['capture_count']} capture(s), "
+                          f"{result['group_count']} visual group(s), "
+                          f"{result['duplicate_groups']} duplicate group(s)")
+                    for group in result["groups"]:
+                        print(f"  {group['count']}x {group['image_sha256'][:16]} "
+                              f"jobs={','.join(group['jobs'])}")
+                return
+            threshold = args.threshold
+            if not 0 <= threshold <= 765:
+                raise ValueError('threshold must be from 0 to 765')
+            result = screenshots.compare_images(args.first, args.second, threshold=threshold)
+            if args.output:
+                if not result.get("diff_png"):
+                    raise ValueError('no visual diff image is available for these files')
+                Path(args.output).write_bytes(result["diff_png"])
+            public = screenshots.public_comparison(result)
+            if args.json:
+                print(json.dumps(public, indent=2))
+            elif result["identical"]:
+                print("screenshots: identical")
+            elif result.get("comparable"):
+                print(f"screenshots: changed_pixels={result['changed_pixels']} "
+                      f"ratio={result['changed_ratio']} bbox={result['bbox']}")
+            else:
+                print(f"screenshots: differ ({result['method']}); "
+                      f"digests {result['first_sha256'][:12]} != {result['second_sha256'][:12]}")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f'screenshots failed: {exc}') from exc
+        return
+    if args.cmd == "external":
+        from .external_sources import SourceError, query_source
+
+        try:
+            rows = query_source(args.source, args.query, args.limit)
+        except SourceError as exc:
+            raise SystemExit(f'external lookup failed: {exc}') from exc
+        for row in rows:
+            print(json.dumps(row, separators=(',', ':'), ensure_ascii=False))
+        return
+    if args.cmd == "mcp":
+        from .mcp_server import main as mcp_main
+
+        raise SystemExit(mcp_main(["--archive", args.archive]))
+    if args.cmd == "skill":
+        from .agent_export import write_agent_skill
+
+        try:
+            result = write_agent_skill(args.output, archive=args.archive, force=args.force)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"skill export failed: {exc}") from exc
+        print(json.dumps(result, indent=2))
+        return
+    if args.cmd == "results":
+        from . import results_view
+
+        try:
+            if args.results_cmd == "view":
+                results_view.serve_archive(args.archive, port=args.port, host=args.host,
+                                           open_browser=args.open)
+                return
+            if args.results_cmd == "export":
+                result = results_view.export_archive(
+                    args.archive, args.output, args.format_name, kind=args.kind,
+                    params_only=args.params_only, job=args.job, run=args.run,
+                    force=args.force)
+                print(json.dumps(result, indent=2))
+                return
+            if args.results_cmd == "report":
+                result = results_view.write_archive_sidecars(args.archive)
+                print(json.dumps(result, indent=2))
+                return
+            if args.results_cmd == "prune":
+                from .workspaces import WorkspaceManager
+
+                if args.workspace:
+                    record = WorkspaceManager().records().get(args.workspace)
+                    if record is None:
+                        raise SystemExit(f"unknown managed workspace: {args.workspace}")
+                    root = Path(record["data"]) / "warden" / "results"
+                else:
+                    root = data_root() / "results"
+                result = results_view.prune_archives(root, args.keep, dry_run=args.dry_run)
+                print(json.dumps(result, indent=2))
+                return
+            raise SystemExit(f"unknown results action: {args.results_cmd}")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"results failed: {exc}") from exc
     if args.cmd == "results-sessions":
         # data_root comes from the module-level import: a local one here would
         # shadow it for the rest of main() (Cython rejects, Python unbinds).
@@ -740,10 +1034,13 @@ def main():
             root = Path(record["data"]) / "warden" / "results"
         else:
             root = data_root() / "results"
-        if args.file:
-            print(json.dumps(read_candidates(root, args.file, args.offset, args.limit), indent=2))
-        else:
-            print(json.dumps(list_sessions(root), indent=2))
+        try:
+            if args.file:
+                print(json.dumps(read_candidates(root, args.file, args.offset, args.limit), indent=2))
+            else:
+                print(json.dumps(list_sessions(root), indent=2))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"results-sessions failed: {exc}") from exc
         return
     if args.cmd == "workspaces":
         from .workspaces import WorkspaceManager
@@ -864,6 +1161,61 @@ def main():
             socket = next(iter(profiles.values()))
         WardenApp(socket, profiles).run()
         return
+    if args.cmd == "xss":
+        # A short entry point for the one question "is this page XSS-vulnerable?".
+        # The tool itself finds the GET parameters and the POST form fields.
+        options = {"timeout": args.timeout}
+        for key in ("params", "max_params", "max_payloads", "request_timeout", "proxy", "rate"):
+            value = getattr(args, key)
+            if value is not None:
+                options[key] = value
+        for key in ("stop_after_first", "skip_forms", "insecure"):
+            if getattr(args, key):
+                options[key] = True
+        submitted = asyncio.run(request(args.socket, {"cmd": "run", "tool": "xss-chrome",
+                                                    "target": args.target, "options": options}))
+        if not submitted.get("ok"):
+            print(json.dumps(submitted, indent=2))
+            raise SystemExit(1)
+        job_id = submitted["result"]["id"]
+        print(f"warden: job {job_id} submitted; waiting for the scan to finish",
+              file=sys.stderr, flush=True)
+        job = follow_job(args.socket, job_id, args.timeout)
+        if job is None:
+            print(json.dumps(submitted["result"], indent=2))
+            raise SystemExit(1)
+        confirmed = []
+        # A confirmed candidate can reach the store a moment after the job
+        # state flips to succeeded, so give the log a short grace period.
+        deadline = time.monotonic() + 5
+        while True:
+            reply = asyncio.run(request(args.socket, {"cmd": "candidates", "job": job_id,
+                                                      "limit": 200}))
+            if not reply.get("ok"):
+                print("warden: could not read candidates: "
+                      f"{reply.get('error', 'candidates failed')}", file=sys.stderr, flush=True)
+                break
+            rows = (reply.get("result") or {}).get("rows") or []
+            confirmed = []
+            for row in rows:
+                record = row.get("raw")
+                if isinstance(record, str):
+                    try:
+                        record = json.loads(record)
+                    except ValueError:
+                        record = None
+                if isinstance(record, dict) and record.get("confidence") == "confirmed":
+                    confirmed.append(record)
+            if confirmed or rows or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        for record in confirmed:
+            print(json.dumps(record, separators=(",", ":")), flush=True)
+        print(f"warden: job {job_id} {job.get('state')}; {len(confirmed)} confirmed finding(s)",
+              file=sys.stderr, flush=True)
+        if job.get("reason"):
+            print(f"warden: reason: {job['reason']}", file=sys.stderr, flush=True)
+        raise SystemExit(0 if job.get("state") == "succeeded" else 1)
     # The parser spells this one with a hyphen before the noun; the IPC command
     # has always been session-import. Sending the parser name made the daemon
     # answer "unknown command" for the documented escape hatch.
@@ -876,7 +1228,7 @@ def main():
             options["attempt_timeout"] = args.attempt_timeout
         if args.native_args is not None:
             options['native_args'] = args.native_args
-        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "proxy", "upstream_ca", "rotation", "profile", "verb", "threads", "rate", "fingerprints", "scheme", 'fuzz_url', 'request_body', 'headers', 'exact_args'):
+        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "proxy", "upstream_ca", "rotation", "profile", "verb", "threads", "rate", "fingerprints", "scheme", 'fuzz_url', 'request_body', 'headers', 'exact_args', 'dmarc_db', 'openintel_db'):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
@@ -936,7 +1288,7 @@ def main():
         options = {"timeout": args.timeout}
         if args.native_args is not None:
             options['native_args'] = args.native_args
-        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "rate", "threads", "proxy", "upstream_ca", "fingerprints", "scheme"):
+        for key in ("wordlist", "resolvers", "trusted_resolvers", "templates", "ports", "rate", "threads", "proxy", "upstream_ca", "fingerprints", "scheme", "dmarc_db", "openintel_db"):
             value = getattr(args, key)
             if value is not None:
                 options[key] = value
@@ -998,6 +1350,8 @@ def main():
                     reviewer=args.reviewer)
     elif args.cmd == "finding-groups":
         data.update(state=args.state, limit=args.limit)
+    elif args.cmd == "tracking":
+        data.update(limit=args.limit, shared_only=args.shared_only)
     elif args.cmd == "coverage":
         data["target"] = args.target
     elif args.cmd == "coverage-mark":
@@ -1063,6 +1417,8 @@ def main():
             for node in data['spec'].get('nodes', []):
                 if isinstance(node, dict) and isinstance(node.get('options'), dict):
                     resolve_tool_files(node['options'], args.spec.absolute().parent)
+        if args.cmd == 'run-pipeline' and getattr(args, 'confirm_repairs', False) and isinstance(data.get('spec'), dict):
+            data['spec']['confirm_attack_repairs'] = True
     elif args.cmd == "run-recipe":
         data.update(name=args.name, target=args.target, max_hosts=args.max_hosts,
                     tools=args.tools, timeout=args.timeout)
@@ -1089,11 +1445,10 @@ def main():
         data["run"] = args.run
     elif args.cmd == "resume-plan":
         data.update(run=args.run, fresh_budget=args.fresh_budget,
-                    retry_failed=args.retry_failed, timeout=args.timeout,
-                    max_jobs=args.max_jobs)
+                    retry_failed=args.retry_failed, timeout=args.timeout)
     elif args.cmd == "resume-run":
         data.update(run=args.run, fresh_budget=args.fresh_budget,
-                    timeout=args.timeout, max_jobs=args.max_jobs)
+                    timeout=args.timeout)
     elif args.cmd == "wordlists":
         data.update(search=args.search, limit=args.limit)
     elif args.cmd == "notify-enable":
@@ -1112,7 +1467,15 @@ def main():
     try:
         result = asyncio.run(request(args.socket, data))
     except (ConnectionError, OSError) as exc:
-        raise SystemExit(f"daemon unavailable: {exc}") from exc
+        raise SystemExit(f"daemon unavailable: {daemon_unavailable(args.socket, exc)}") from exc
+    if result.get("ok") and args.cmd in {"run-pipeline", "run-dag"}:
+        # A stage whose tool cannot launch is known before the run starts. Say
+        # it on stderr so an operator sees the gap without reading the report
+        # below: a whole urlfinder stage once died this way, 100 jobs at a time.
+        run = result.get("result") if isinstance(result.get("result"), dict) else {}
+        for row in run.get("warnings") or ():
+            print(f"warning: stage {row.get('node')} will be skipped: {row.get('reason')}",
+                  file=sys.stderr)
     if (args.cmd == "run-recipe" and result.get("ok") and not args.no_wait
             and isinstance(result.get("result"), dict)
             and isinstance(result["result"].get("id"), str)):

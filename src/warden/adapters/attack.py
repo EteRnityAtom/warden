@@ -8,14 +8,18 @@ guard in :mod:`warden.core` applies before launch.
 
 from __future__ import annotations
 
+import csv
 import ipaddress
+import json
 import re
 import shutil
 import subprocess
+import sys
 from functools import lru_cache
 from pathlib import Path
 
 from .base import ParsedLine
+from .options import OptionMeta
 from .spec import (
     ToolSpec,
     host_port,
@@ -32,9 +36,10 @@ SSLSCAN_ENDPOINT = re.compile(r"Testing SSL server (\S+) on port (\d{1,5})")
 # Dalfox prints one POC per confirmed XSS, URL last:
 #   [POC][V][GET][inHTML-URL] http://host/echo?q=%22%3E%3Csvg...
 DALFOX_POC = re.compile(r"\[POC\].*?(https?://\S+)")
-GRAPHQL_HIT = re.compile(r"\[!\]\s+Found GraphQL at\s+(\S+)")
+GRAPHQL_HIT = re.compile(r"(?:\[!\]\s*)?Found GraphQL at\s+(https?://\S+)", re.IGNORECASE)
 # "[+] The site http://x is behind Cloudflare (Cloudflare Inc.) WAF."
-WAF_HIT = re.compile(r"\[\+\]\s+The site\s+\S+\s+is behind\s+(.+)", re.IGNORECASE)
+WAF_HIT = re.compile(r"(?:\[\+\]\s*)?The site\s+\S+\s+is behind\s+(.+)", re.IGNORECASE)
+ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\([A-Za-z0-9]|[=>])")
 # Hit-only tools report a finding about the URL they were given, so the candidate
 # is that URL. A negative sentence must never look like a hit (sqlmap's
 # "might not be injectable" is not "is vulnerable").
@@ -79,16 +84,137 @@ def dalfox_line(line: str) -> ParsedLine | None:
     return ParsedLine(match[1], {"url": match[1]}, "VULNERABILITY")
 
 
-def graphw00f_line(line: str) -> ParsedLine | None:
-    match = GRAPHQL_HIT.search(line)
-    return ParsedLine(match[1]) if match else None
+def attack_noise(line: str) -> bool:
+    """Expected banner and progress lines from hit-only injection scanners."""
+    text = ANSI.sub("", line)
+    # Drop any terminal control residue and timestamps sqlmap/commix add to
+    # their progress lines ("[00:59:22] [INFO] testing connection").
+    text = "".join(character for character in text
+                   if ord(character) >= 32 and ord(character) != 127).strip()
+    if not text:
+        return True
+    text = re.sub(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*", "", text)
+    # Interactive prompts sqlmap/commix print and then answer from the batch
+    # stdin (redirect confirmation, cookie question, OS/tamper/404 questions).
+    # They are normal scan narration, never a candidate or a parser gap.
+    if re.search(r"\[(?:Y/n|y/N|Y/N|yes/no)\]\s*[YyNn]?\s*$", text):
+        return True
+    if re.search(r"\bdo you (?:want to|recognize|use|merge|follow|ignore)\b", text,
+                 re.IGNORECASE) and "?" in text:
+        return True
+    if text.startswith(("got a 3", "you have not declared", "you declared some cookie",
+                        "the value appears to be base64-encoded", "continuing in such cases")):
+        if text.startswith("got a 3"):
+            return bool(re.match(r"got a \d{3} redirect to ", text))
+        return True
+    if text.endswith((" > Y", " > N", "> Y", "> N")) and "?" in text:
+        return True
+    if text.startswith(("[INFO]", "[info]", "[WARNING]", "[warning]", "[WARN]", "[warn]",
+                        "[CRITICAL]", "[critical]", "[ERROR]", "[error]", "[DEBUG]",
+                        "[debug]", "[*]", "[+]", "[!]", "[.]", "[-]", "(!)")):
+        return True
+    # sqlmap prints an aggregated summary of HTTP error retries at exit, such
+    # as "429 (Too Many Requests) - 7 times" or a comma-separated list of codes.
+    # It narrates throttling; it is not a candidate or a parser gap.
+    if re.fullmatch(
+            r"\d{3}\s+\([^)]*\)\s+-\s+\d+\s+times"
+            r"(?:\s*,\s*\d{3}\s+\([^)]*\)\s+-\s+\d+\s+times)*",
+            text):
+        return True
+    if "sqlmap.org" in text or "commixproject.com" in text:
+        return True
+    if text.startswith(("Automated All-in-One", "An advanced SQL injection",
+                        "Copyright ", "It is the end user's responsibility",
+                        "Developers assume no liability")):
+        return True
+    if re.match(r"^(?:___|__H__|\|_|sqlmap)", text):
+        return True
+    if any(character in text for character in "╔╗╚╝║═╦╩╣╠╬▀█│┌┐└┘├┤┬┴┼─━"):
+        return True
+    if set(text) <= set("_|\\/.,'\"`[](){}<>:;+*#=~- "):
+        return True
+    return text.startswith(("/", "\\"))
+
+
+def graphw00f_line(line: str, target: str | None = None) -> ParsedLine | None:
+    text = ANSI.sub("", line).strip()
+    match = GRAPHQL_HIT.search(text)
+    if match:
+        return ParsedLine(match[1].rstrip(".,;)]}"))
+    # "[!] Found GraphQL." has no URL; the probed target is the endpoint.
+    if target and re.search(r"\[!\]\s*Found GraphQL\.?\s*$", text):
+        return ParsedLine(target)
+    return None
+
+
+def graphw00f_ignored(line: str) -> bool:
+    """graphw00f's banner, endpoint checks and negative verdict are not gaps."""
+    text = ANSI.sub("", line).strip()
+    if not text:
+        return True
+    if text.startswith(("[*] Checking ", "[x] Could not find GraphQL", "{'User-Agent':")):
+        return True
+    if re.match(r"^(?:graphw00f - v|The fingerprinting tool for GraphQL|Dolev Farhi\b)", text):
+        return True
+    if text[0] in "+|*" and text[-1] in "+|*" and "Found GraphQL" not in text:
+        return True
+    return bool(re.search(r"\bNode [XYZ]\b", text) or set(text) <= {"*", " "})
 
 
 def wafw00f_line(line: str, target: str) -> ParsedLine | None:
-    match = WAF_HIT.search(line)
+    text = ANSI.sub("", line).strip()
+    if not text:
+        return None
+    # wafw00f -f csv -o - prints one row per target after this header.
+    if text.startswith("url,"):
+        return None
+    try:
+        row = next(csv.reader([text]))
+    except (csv.Error, StopIteration):
+        row = []
+    if len(row) >= 5 and row[0].startswith(("http://", "https://")):
+        # Two wafw00f CSV column orders exist: the reviewed build emits
+        # url,detected,trigger_url,firewall,manufacturer while older builds
+        # emitted url,trigger_url,detected,firewall,manufacturer. Locate the
+        # boolean column instead of assuming one position.
+        detected = row[1].strip().lower()
+        if detected in {"true", "false"}:
+            trigger, firewall, manufacturer = row[2].strip(), row[3].strip(), row[4].strip()
+        elif row[2].strip().lower() in {"true", "false"}:
+            detected = row[2].strip().lower()
+            trigger, firewall, manufacturer = row[1].strip(), row[3].strip(), row[4].strip()
+        else:
+            return None
+        if detected != "true" or not firewall or firewall.lower() in {"none", "no waf detected"}:
+            return None
+        return ParsedLine(target or row[0], {"waf": firewall,
+                                            "manufacturer": manufacturer,
+                                            "trigger_url": trigger})
+    match = WAF_HIT.search(text)
     if not match:
         return None
-    return ParsedLine(target, {"waf": match[1].strip()})
+    waf = match[1].strip().rstrip(".")
+    if waf.lower() in {"none", "no waf detected"}:
+        return None
+    return ParsedLine(target, {"waf": waf})
+
+
+def wafw00f_ignored(line: str) -> bool:
+    """CSV header and ``detected=False`` rows are expected, not parse gaps."""
+    text = ANSI.sub("", line).strip()
+    if not text or text.startswith("url,"):
+        return True
+    try:
+        row = next(csv.reader([text]))
+    except (csv.Error, StopIteration):
+        return False
+    if not (len(row) >= 5 and row[0].startswith(("http://", "https://"))):
+        return False
+    for index in (1, 2):
+        flag = row[index].strip().lower()
+        if flag in {"true", "false"}:
+            return flag != "true"
+    return False
 
 
 def testssl_openssl() -> str:
@@ -107,8 +233,8 @@ def _testssl_flags(path: str, mtime_ns: int, size: int) -> frozenset[str]:
     is the same argv-drift class of bug the dalfox adapter already guards.
     """
     try:
-        result = subprocess.run([path, "--help"], capture_output=True, text=True,
-                                timeout=10, check=False)
+        result = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
         return frozenset()
     text = (result.stdout or "") + (result.stderr or "")
@@ -167,9 +293,21 @@ def sslscan_line(line: str) -> ParsedLine | None:
     return _service_line(match[1], match[2]) if match else None
 
 
+def sslscan_ignored(line: str) -> bool:
+    return sslscan_line(line) is None
+
+
+def sslyze_ignored(line: str) -> bool:
+    return sslyze_line(line) is None
+
+
 def sslyze_line(line: str) -> ParsedLine | None:
     match = HOST_PORT.search(line)
     return _service_line(match[1], match[2]) if match else None
+
+
+def testssl_ignored(line: str) -> bool:
+    return testssl_line(line) is None
 
 
 def kite_wordlist(values: dict, tool: str) -> str:
@@ -207,8 +345,8 @@ def _dalfox_major_version(path: str, mtime_ns: int, size: int) -> int:
     """
     for probe in (["version"], ["--version"]):
         try:
-            result = subprocess.run([path, *probe], capture_output=True, text=True,
-                                    timeout=5, check=False)
+            result = subprocess.run([path, *probe], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.TimeoutExpired, UnicodeError):
             continue
         match = re.search(r"\bv(\d+)\.", (result.stdout or "") + (result.stderr or ""))
@@ -231,15 +369,79 @@ def dalfox_major_version() -> int:
     return _dalfox_major_version(str(Path(path).resolve()), info.st_mtime_ns, info.st_size)
 
 
-def dalfox_argv(target: str, _options: dict, _rate: int) -> list[str]:
+def dalfox_argv(target: str, options: dict, _rate: int) -> list[str]:
     url = parameterized_url(target, "dalfox")
-    subcommand = "scan" if dalfox_major_version() >= 3 else "url"
-    return ["dalfox", subcommand, url, "--silence"]
+    major = dalfox_major_version()
+    subcommand = "scan" if major >= 3 else "url"
+    command = ["dalfox", subcommand, url, "--silence"]
+    # v2's headless verification needs a Chrome runtime and panics (exit 2)
+    # inside chromedp when it cannot allocate one. Request scanning still runs
+    # without it; v3 has no such switch. An explicit false keeps the old path.
+    if major < 3 and options.get("skip_headless", True) is not False:
+        command.append("--skip-headless")
+    return command
 
 
 def dalfox_ok_codes() -> frozenset[int]:
     """v2 exits 0 with or without a finding; v3 exits 1 when it found one."""
     return frozenset({0, 1}) if dalfox_major_version() >= 3 else frozenset({0})
+
+
+def _bounded(options: dict, key: str, default: int, ceiling: int) -> int:
+    from warden.core import positive_int
+
+    return positive_int(options.get(key, default), key, ceiling)
+
+
+def sstimap_argv(target: str, options: dict, _rate: int) -> list[str]:
+    return [sstimap_binary(), "-u", parameterized_url(target, "sstimap"),
+            "--no-color", "--level", str(_bounded(options, "level", 1, 5))]
+
+
+def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
+    command = [
+        sys.executable,
+        "-u",
+        "-m",
+        "warden.xss_chrome",
+        "--url",
+        # Forms on the page are a second injection surface, so a bare page URL
+        # is a valid target; the scanner needs a query parameter or a form.
+        http_url(target, "xss-chrome"),
+        "--max-params",
+        str(_bounded(options, "max_params", 20, 50)),
+        "--max-payloads",
+        str(_bounded(options, "max_payloads", 60, 200)),
+        "--timeout",
+        str(_bounded(options, "request_timeout", 15, 300)),
+    ]
+    extra = options.get("params")
+    if isinstance(extra, str) and extra.strip():
+        command += ["--params", extra.strip()[:500]]
+    for key, flag in (("stop_after_first", "--stop-after-first"),
+                      ("skip_forms", "--skip-forms"),
+                      ("insecure", "--insecure")):
+        if options.get(key):
+            command.append(flag)
+    return command
+
+
+def xss_chrome_line(line: str) -> ParsedLine | None:
+    """A confirmed popup record; a reflection-only line never reaches Warden."""
+    try:
+        record = json.loads(line)
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(record, dict) or record.get("type") != "FINDING":
+        return None
+    url = record.get("url")
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return None
+    kept = {key: record[key] for key in
+            ("parameter", "payload", "context", "encoding", "proof", "source", "confidence",
+             "method", "form_action")
+            if key in record}
+    return ParsedLine(url, {"url": url, **kept}, "FINDING")
 
 
 SPECS = (
@@ -265,21 +467,24 @@ SPECS = (
                    "skip_headless drops v2's headless verification step (v3 has no such switch)"),
     ToolSpec("sqlmap", "sqlmap",
              lambda t, o, r: ["sqlmap", "-u", parameterized_url(t, "sqlmap"), "--batch",
-                              "--level", "1", "--risk", "1", "--smart", "--flush-session"],
+                              "--level", "1", "--risk", "1", "--flush-session"],
              _target_hit(SQL_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
              # --smart is documented only in sqlmap's advanced help (-hh).
              verify_flags=True,
              help_probes=("-hh",),
-             notes="level 1 / risk 1 only; a confirmed injection reports the tested URL"),
+             notes="level/risk default to sqlmap's conservative values; set level 5 "
+                   "and risk 3 for full coverage; a confirmed injection reports the tested URL"),
     ToolSpec("ghauri", "ghauri",
              lambda t, o, r: ["ghauri", "-u", parameterized_url(t, "ghauri"), "--batch",
                               "--level", "1"],
              _target_hit(SQL_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
@@ -299,6 +504,7 @@ SPECS = (
                               "--batch", "--level=1", "--ignore-stdin", "--technique=C"],
              _target_hit(COMMIX_HIT, "VULNERABILITY"),
              parse_target=_target_hit(COMMIX_HIT, "VULNERABILITY"),
+             ignored_line=attack_noise,
              options=frozenset(),
              proxy_flag="--proxy",
              http=True,
@@ -308,11 +514,12 @@ SPECS = (
              hidden_flags=frozenset({"--ignore-stdin"}),
              notes="non-interactive, level 1; a confirmed injection reports the tested URL"),
     ToolSpec("sstimap", "sstimap",
-             lambda t, o, r: [sstimap_binary(), "-u", parameterized_url(t, "sstimap"),
-                              "--no-color", "--level", "1"],
+             sstimap_argv,
              _target_hit(SSTI_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SSTI_HIT, "VULNERABILITY"),
-             options=frozenset(),
+             ignored_line=attack_noise,
+             options=frozenset({"level"}),
+             option_meta={"level": OptionMeta("int", "Escaping level (1–5)", minimum=1, maximum=5)},
              proxy_flag="-p",
              http=True,
              verify_flags=True,
@@ -327,14 +534,17 @@ SPECS = (
     ToolSpec("graphw00f", "graphw00f",
              lambda t, o, r: ["graphw00f", "-d", "-t", http_url(t, "graphw00f")],
              graphw00f_line,
+             parse_target=graphw00f_line,
+             ignored_line=graphw00f_ignored,
              options=frozenset(),
              proxy_flag="-p",
              http=True,
              notes="[!] Found GraphQL at <url> is the one positive line"),
     ToolSpec("wafw00f", "wafw00f",
-             lambda t, o, r: ["wafw00f", http_url(t, "wafw00f")],
+             lambda t, o, r: ["wafw00f", "-f", "csv", "-o", "-", http_url(t, "wafw00f")],
              plain_line,
              parse_target=wafw00f_line,
+             ignored_line=wafw00f_ignored,
              options=frozenset(),
              proxy_flag="-p",
              http=True,
@@ -345,6 +555,7 @@ SPECS = (
     ToolSpec("testssl", "testssl",
              testssl_argv,
              testssl_line,
+             ignored_line=testssl_ignored,
              options=frozenset(),
              http=True,
              # A build that renamed a timeout switch must fail in the plan, not
@@ -358,6 +569,7 @@ SPECS = (
     ToolSpec("sslyze", "sslyze",
              lambda t, o, r: ["sslyze", host_port(t, "sslyze")],
              sslyze_line,
+             ignored_line=sslyze_ignored,
              options=frozenset(),
              nonzero_ok=frozenset({1}),
              http=True,
@@ -365,6 +577,7 @@ SPECS = (
     ToolSpec("sslscan", "sslscan",
              lambda t, o, r: ["sslscan", "--no-colour", host_port(t, "sslscan")],
              sslscan_line,
+             ignored_line=sslscan_ignored,
              options=frozenset(),
              http=True,
              notes="TLS scan of one host:port"),
@@ -387,6 +600,45 @@ SPECS = (
              long_running=True,
              notes="out-of-band collector; it registers a callback host rather than scanning, "
                    "and runs until the operator stops it"),
+    # Dalfox and other scanners infer XSS from a reflected payload. This tool
+    # drives headless Chromium instead and reports only a parameter where a
+    # dialog carried this run's token, so a row is execution, not a guess.
+    # The argv runs the module with this interpreter, so readiness must check
+    # this exact path. A bare "python" made the card report PATH's interpreter,
+    # which is not the one that imports playwright and launches Chromium.
+    ToolSpec("xss-chrome", sys.executable,
+             xss_chrome_argv,
+             xss_chrome_line,
+             options=frozenset({"params", "max_params", "max_payloads",
+                                "request_timeout", "stop_after_first", "skip_forms", "insecure"}),
+             option_meta={
+                 "params": OptionMeta(
+                     "str", "Extra parameter names to test",
+                     help="Comma separated. Names already in the URL are tested too; a name "
+                          "that is not present is added to the query string."),
+                 "max_params": OptionMeta(
+                     "int", "Maximum parameters tested", maximum=50,
+                     help="Each parameter costs one canary request, then one browser page per payload."),
+                 "max_payloads": OptionMeta(
+                     "int", "Maximum payload attempts in total", maximum=200,
+                     help="Hard cap on navigations. A confirmed parameter stops its own payload loop."),
+                 "request_timeout": OptionMeta(
+                     "int", "Page load timeout (seconds)", maximum=300),
+                 "stop_after_first": OptionMeta(
+                     "bool", "Stop after the first confirmed parameter"),
+                 "skip_forms": OptionMeta(
+                     "bool", "Do not test POST forms on the page",
+                     help="By default the page is read once, and every POST form field is "
+                          "tested like a query parameter."),
+                 "insecure": OptionMeta(
+                     "bool", "Skip TLS verification for the canary fetch",
+                     help="The browser still validates certificates; this only affects the "
+                          "reflection probe used to pick a payload context."),
+             },
+             http=True,
+             proxy_flag="--proxy",
+             notes="headless Chrome proof: a finding needs a real dialog that carries the run "
+                   "token; payloads and encodings come from the PortSwigger XSS material"),
 )
 
 __all__ = ["SPECS"]

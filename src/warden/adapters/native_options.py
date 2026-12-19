@@ -81,7 +81,9 @@ NATIVE_OPTIONS = {
               # These three are command-level presets rather than one native
               # switch. They are expanded in core's reviewed HTTPX builder.
               'haddix_preset': NativeOption('', OptionMeta('bool', 'Haddix wide-probe preset',
-                  help='Adds -sc -title -cl -server -asn -location -fr -pa, the common alternate web ports, and a 15-thread probe.'), style='preset'),
+                  help='Adds -sc -title -cl -server -asn -location -fr -pa and the selected ports (default: common alternate web ports).'), style='preset'),
+              'gate_probe': NativeOption('', OptionMeta('bool', 'Alive-gate wide probe',
+                  help='The wide probe without -pa all-IP dialing: -sc -title -cl -server -asn -location -fr and the selected ports (default: common alternate web ports).'), style='preset'),
               'body_hash': NativeOption('', OptionMeta('bool', 'Record SHA-256 body hash',
                   help='Adds native -hash sha256 so continuous monitoring can detect a changed JavaScript/HTML body at the same URL.'), style='preset'),
               'screenshot': NativeOption('', OptionMeta('bool', 'Capture headless screenshots',
@@ -158,7 +160,7 @@ NATIVE_OPTIONS = {
     'dnsgen': {'wordlist': NativeOption('-w', OPTION_META['wordlist']),
                'minimum_word_length': integer('-l', 'Minimum extracted word length', 100),
                'fast': boolean('-f', 'Fast permutation generation')},
-    'alterx': {'result_limit': integer('-limit', 'Maximum generated permutations', 100000),
+    'alterx': {'result_limit': integer('-limit', 'Maximum generated permutations', 100000, minimum=0),
                'enrich': boolean('-en', 'Enrich words from the input seed')},
     'asnmap': {'threads': threads('-t')},
     'tlsx': {'threads': threads('-c'), 'native_timeout': timeout('-timeout'), 'retries': retry('-retry'),
@@ -435,8 +437,10 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if key not in options:
             continue
         value = options[key]
-        if tool == 'dalfox' and key == 'skip_headless' and dalfox_major() >= 3:
-            # v3 dropped the switch; its argv must not grow one.
+        if tool == 'dalfox' and key == 'skip_headless':
+            # The dalfox argv builder owns this switch: v2 gets --skip-headless
+            # by default (headless chromedp panics when no browser exists), v3
+            # never gets it, and an explicit false stays respected.
             continue
         if tool == 'testssl' and key in {'native_timeout', 'openssl_timeout'}:
             # The installed build may predate these switches; omit rather than
@@ -463,6 +467,16 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
             extra.extend('-' + record for record in value.split(','))
             continue
         _remove(command, rule.flag)
+        if tool == 'httpx' and rule.grammar == 'status' and '-' in str(value):
+            # httpx's -mc/-fc parse integers only: a range such as 100-599 is a
+            # fatal error ("strconv.Atoi: invalid syntax"), while Warden's status
+            # grammar accepts ranges. Spell the range out for this tool.
+            codes = [str(code) for item in str(value).split(',')
+                     for code in range(int(item.split('-')[0]), int(item.split('-')[-1]) + 1)]
+            if len(codes) > 500:
+                from warden.core import Rejected
+                raise Rejected('Select at most 500 HTTP status codes for httpx')
+            value = ','.join(codes)
         if rule.style == 'repeat':
             values = value.split(',')
             if rule.grammar == 'status':
@@ -501,12 +515,22 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
             ipv6 = ' -6' if ipaddress.ip_address(host).version == 6 else ''
         except ValueError:
             ipv6 = ''
-        extra.extend(['-nmap-cli', f'nmap -sT -Pn -n -sV{ipv6} --version-intensity {intensity} --max-rate 50 --max-retries 2 --host-timeout 60s'])
+        extra.extend(['-nmap-cli', f'nmap -sT -Pn -n -sV{ipv6} --version-intensity {intensity}'])
     if tool == 'gobuster' and options.get('match_codes') and not options.get('filter_codes'):
         extra.extend(['--status-codes-blacklist', ''])
     # Go flag parsers stop at a positional target. Put options before it, and
-    # after a fixed subcommand where one exists.
-    insertion = 2 if tool in {'amass', 'puredns', 'gobuster', 'dalfox', 'subzy', 'kiterunner'} else 1
+    # after a fixed subcommand where one exists. amass runs through its Python
+    # passive launcher: python -m warden.amass_passive enum <flags>.
+    insertion = (4 if tool == 'amass' else
+                 2 if tool in {'puredns', 'gobuster', 'dalfox', 'subzy', 'kiterunner'} else 1)
+    if tool == 'arjun':
+        # Arjun may run under its own interpreter through the compatibility
+        # wrapper. Native flags belong to arjun, not to the Python interpreter.
+        from .enum import arjun_launch
+
+        prefix = arjun_launch()
+        if prefix and command[:len(prefix)] == prefix:
+            insertion = len(prefix)
     command[insertion:insertion] = extra
     if len(command) > 1000:
         from warden.core import Rejected

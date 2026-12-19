@@ -167,8 +167,10 @@ def _scoutsuite(payload) -> list[dict]:
                 for item in items:
                     if len(rows) >= MAX_FINDINGS:
                         raise Rejected("report exceeds 5000 findings; export a smaller report")
-                    value = (item if isinstance(item, str)
+                    value = (item[:4096] if isinstance(item, str)
                              else json.dumps(item, sort_keys=True)[:4096])
+                    if not value:
+                        continue
                     rows.append(_row("scoutsuite", label, value, severity,
                                      {"check": finding, "resource": item, "service": service}))
             else:
@@ -215,7 +217,6 @@ def _pacu(payload) -> list[dict]:
         if severity not in {'critical', 'high', 'medium', 'low', 'info', 'unknown'}:
             raise Rejected('Pacu finding has an invalid severity')
         row = _row('pacu', check, resource, severity, redact(finding))
-        row['record_sha256'] = hashlib.sha256(json.dumps(finding, sort_keys=True).encode()).hexdigest()
         rows.append(row)
     return rows
 

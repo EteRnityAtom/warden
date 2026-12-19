@@ -2,9 +2,73 @@
 
 import os
 import signal
+import sys
+import time
 from pathlib import Path
 
 import psutil
+
+
+_MEMORY_CACHE = {"checked": 0.0, "value": None}
+
+
+def lower_priority(process, adjustment: int = 10) -> bool:
+    """Run a tool below the daemon so heavy scans cannot starve IPC.
+
+    Children inherit niceness. This gives the daemon and Web UI CPU time while
+    keeping every host, time and URL budget unchanged.
+    """
+    if not hasattr(os, "setpriority") or not hasattr(os, "PRIO_PROCESS"):
+        return False
+    try:
+        pid = int(process.pid)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, adjustment)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def memory_snapshot() -> tuple[int, int] | None:
+    """Return (total, available) memory bytes, cached briefly; None if unknown."""
+    if not sys.platform.startswith("linux"):
+        return None
+    now = time.monotonic()
+    if now - _MEMORY_CACHE["checked"] < 0.25:
+        return _MEMORY_CACHE["value"]
+    values = None
+    try:
+        rows = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            parts = rest.split()
+            if parts and key in {"MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"}:
+                rows[key] = int(parts[0]) * 1024
+        total = rows.get("MemTotal", 0)
+        available = rows.get("MemAvailable")
+        if available is None:
+            available = sum(rows.get(key, 0) for key in ("MemFree", "Buffers", "Cached"))
+        if total and available:
+            values = (total, available)
+    except (OSError, ValueError):
+        values = None
+    _MEMORY_CACHE["checked"] = now
+    _MEMORY_CACHE["value"] = values
+    return values
+
+
+def memory_headroom(fraction: float = 0.10, minimum: int = 512 * 1024 * 1024,
+                    reserved: int = 0) -> bool:
+    """True while free RAM can absorb a job and its committed reserve."""
+    snapshot = memory_snapshot()
+    if snapshot is None:
+        return True
+    total, available = snapshot
+    return available - max(0, int(reserved)) >= max(minimum, int(total * fraction))
 
 
 def process_identity(pid: int) -> int | None:

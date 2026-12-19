@@ -34,8 +34,21 @@ def capture(controller):
     snapshot._candidate_source = (source.snapshot_view()
                                   if hasattr(source, "snapshot_view")
                                   else copy.deepcopy(source))
-    for name in ("events", "tool_coverage", "failures"):
-        setattr(snapshot, name, copy.deepcopy(getattr(controller, name)))
+    # Events are append-only immutable dictionaries; freeze the bounded ring
+    # with a shallow ordered dict instead of deep-copying every retained
+    # event on each periodic archive save. Coverage/failure counters are flat.
+    from .core import EventLog
+
+    source_events = controller.events
+    events = EventLog(max_output=source_events.max_output,
+                      max_total=source_events.max_total)
+    events._events.update(source_events._events)
+    events._output_seqs.extend(source_events._output_seqs)
+    events.evicted = source_events.evicted
+    snapshot.events = events
+    snapshot.tool_coverage = {key: dict(value)
+                              for key, value in controller.tool_coverage.items()}
+    snapshot.failures = dict(controller.failures)
     surface_max = getattr(snapshot._candidate_source, "_max_id", None)
     for name in ("assets", "endpoints", "parameters", "services"):
         surface = getattr(controller, name)

@@ -16,7 +16,13 @@ def test_service_flags_go_through_form_cli_and_tui_commands():
     command = get('nmap').build_cmd('127.0.0.1', form, 5)
     assert '-sV' in command and '-Pn' in command
     assert command[command.index('--version-intensity') + 1] == '0'
-    assert '--host-timeout' in command and '--max-rate' in command
+    # No hidden throttle or timeout is injected; explicit native controls still apply.
+    assert '--host-timeout' not in command and '--max-rate' not in command
+    tuned = get('nmap').build_cmd('127.0.0.1', {'service_detection': True, 'packet_rate': 500,
+                                                'native_host_timeout': 120, 'max_retries': 1}, 5)
+    assert tuned[tuned.index('--max-rate') + 1] == '500'
+    assert tuned[tuned.index('--host-timeout') + 1] == '120s'
+    assert tuned[tuned.index('--max-retries') + 1] == '1'
     assert parser().parse_args(['run', 'nmap', '127.0.0.1', '--service-detection']).service_detection
     assert WardenApp._parse_command('run nmap 127.0.0.1 service_detection=true')['options']['service_detection']
     for invalid in ({'version_intensity': 2}, {'service_detection': True, 'version_intensity': 10},
@@ -44,7 +50,7 @@ def test_native_traffic_is_not_reported_as_measured_http():
     view = Job('native', 'nmap', '127.0.0.1', command).view()
     assert view['traffic']['mode'] == 'native-protocol'
     assert view['traffic']['http_requests'] is None and not view['traffic']['http_requests_measured']
-    assert view['traffic']['limits']['port_scan_packets_per_second'] == '50'
+    assert 'port_scan_packets_per_second' not in view['traffic']['limits']
 
 
 def test_nmap_hostname_is_pinned_and_ipv6_gets_required_flag():

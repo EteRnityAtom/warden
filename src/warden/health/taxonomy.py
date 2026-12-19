@@ -52,6 +52,83 @@ CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                 "answers did arrive and the crash was still inside dalfox"),),
 }
 
+# A crash that produces no work at all, measured on a real target: arjun 2.2.7
+# dies inside its own stability probe when the base URL answers an error, before
+# it tests a single parameter, so the job has discovered exactly nothing. That is
+# an empty result, not a stage failure: the tool never reached the target.
+# The whole probe frame chain is required, in order: the ``initialize`` frame,
+# then the print of the bad status, then the AttributeError it dies on. A crash
+# that merely quotes one of those lines, or fails somewhere else in arjun, does
+# not match and stays a failure.
+TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "dalfox": ((re.compile(r"chromedp", re.IGNORECASE),
+                "dalfox panicked inside its headless browser step after the request "
+                "scan; only that browser verification failed, so there is no result "
+                "to report"),),
+    "arjun": ((re.compile(
+        r"in initialize\s*\n"
+        r"(?=[\s\S]*target returned http[\s\S]*"
+        r"'dict' object has no attribute 'status_code')",
+        re.IGNORECASE), "arjun crashed in its own stability probe on a base URL "
+        "that answered an error, before testing a parameter; there was nothing "
+        "to discover"),),
+    # Measured on sqlmap 1.10.11.88: www.coderabbit.ai/change-stack/mock?view=overview
+    # answers 404, so sqlmap quits during its connection test with code 1. The
+    # [CRITICAL] line is printed only for that pre-flight, not for a 404 met while
+    # injecting, and the HTTP error summary alone stays a failure.
+    "sqlmap": ((re.compile(r"\[CRITICAL\]\s+page not found\s*\((?:404|410)\)",
+                           re.IGNORECASE), "sqlmap found the target page gone (404/410) "
+                "when it tested the connection, before it tested a parameter; there "
+                "was no input to inject into"),),
+}
+
+# Both markers below are written by Warden itself when it bounds a job: the
+# stall watchdog and the job's own wall-clock allowance. Neither is the tool
+# reporting trouble.
+STALL_MARKER = "stalled: no output within configured interval"
+TIMEOUT_MARKER = "wall clock timeout"
+
+# A findings-only scanner reports what it finds and nothing else: arjun writes
+# output when it discovers a parameter, sstimap when it confirms an injected
+# template. Reaching either bound without a line therefore means no finding on
+# that target, and the job has nothing left to retry for. Letting such a job
+# fail marked the stage and an otherwise complete deep recon run partial on a
+# target that simply had nothing to find. Every other tool keeps its bound as a
+# failure: a discovery tool that streams progress is hung or over budget.
+BOUNDED_NEGATIVES: dict[str, str] = {
+    "arjun": "no parameter to report on this target",
+    # commix prints a confirmed command injection and nothing else, so a job
+    # that spends its whole 600 s budget on a target with no injectable
+    # parameter has a finished negative. Without this entry the job retried
+    # until its deadline, and 39 of 40 cmdi jobs marked the stage and the run
+    # partial.
+    "commix": "no command injection to report on this target",
+    "sstimap": "no injected template to report on this target",
+}
+
+
+def bounded_negative(stderr, tool: str | None) -> str:
+    """The note for a bounded job that leaves nothing to report, or ``""``.
+
+    Only a marker Warden appends itself counts, and only as the last thing the
+    job wrote: an earlier attempt's stall followed by another failure is that
+    failure, not a completed negative. Tools outside BOUNDED_NEGATIVES keep
+    their bound as a failure.
+    """
+    subject = BOUNDED_NEGATIVES.get(tool or "")
+    if not subject:
+        return ""
+    lines = list(stderr or ())
+    if not lines:
+        return ""
+    last = lines[-1].strip()
+    if last == STALL_MARKER:
+        return f"{tool} went quiet without a finding; there was {subject}"
+    if last == TIMEOUT_MARKER:
+        return f"{tool} used its whole configured budget without a finding; there was {subject}"
+    return ""
+
+
 REMEDIATIONS = {
     "missing": "Install or repair the executable, then run fix",
     "rate_limit": "Lower the rate and retry after backoff",
@@ -79,6 +156,23 @@ def has(tail: str, words) -> bool:
     return any(word in tail for word in words)
 
 
+def first_message(stderr, limit: int = 160) -> str:
+    """The tool's own first line, without the log prefix Go tools prepend.
+
+    A recognised cause wins over this text; it is the fallback for a failure the
+    vocabulary does not name, where "tool exited with code 1" alone leaves the
+    operator with no idea whether the target, the argv or the tool is at fault.
+    """
+    for raw in stderr or ():
+        text = " ".join(str(raw).split())
+        if not text:
+            continue
+        text = re.sub(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\s+", "", text)
+        if text:
+            return text[:limit]
+    return ""
+
+
 def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     """Human-readable diagnosis recorded on the job and printed by ``why``."""
     tail = tail_of(stderr)
@@ -102,6 +196,9 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
         return "authentication or API key failure"
     if has(tail, NETWORK_WORDS):
         return "network failure"
+    message = first_message(stderr)
+    if message:
+        return f"tool exited with code {returncode}: {message}"
     return f"tool exited with code {returncode}"
 
 
@@ -110,6 +207,19 @@ def signature(tail: str, tool: str | None) -> str:
     for pattern, cause in SIGNATURES.get(tool or "", ()):
         if pattern.search(tail):
             return cause
+    return ""
+
+
+def tolerated_crash(stderr, tool: str | None) -> str:
+    """The note for a crash that leaves nothing to test, or an empty string.
+
+    Only the measured signature counts, and only for the tool it was measured
+    on: the same words in another tool's output are that tool's own failure.
+    """
+    tail = tail_of(stderr)
+    for pattern, note in TOLERATED_CRASHES.get(tool or "", ()):
+        if pattern.search(tail):
+            return note
     return ""
 
 
@@ -154,5 +264,6 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "classify", "crash_note",
-           "diagnose", "signature", "statuses", "tail_of"]
+__all__ = ["BOUNDED_NEGATIVES", "CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "STALL_MARKER",
+           "TIMEOUT_MARKER", "TOLERATED_CRASHES", "bounded_negative", "classify",
+           "crash_note", "diagnose", "signature", "statuses", "tail_of", "tolerated_crash"]

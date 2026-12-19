@@ -43,6 +43,7 @@ COMMANDS = frozenset({
     'run-trickest', 'run-urls', 'runs', 'save', 'smoke', 'status', 'stop-jobs', 'surface',
     'tool-install',
     'tool-list', 'tool-output', 'tool-reload', 'tool-remove', 'tool-save', 'tool-schema',
+    'tracking',
     'trickest-inspect', 'why', 'wordlists', 'workflow-import', 'workflow-inspect',
     'workflow-run', 'workspace-prepare-stop',
 })
@@ -57,7 +58,12 @@ async def run_service(*args, **kwargs):
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     previous = signal.getsignal(signal.SIGTERM)
-    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+
+    def cancel_once():
+        if not task.done() and not task.cancelling():
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, cancel_once)
     try:
         await serve(*args, **kwargs)
     except asyncio.CancelledError:
@@ -180,7 +186,10 @@ def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
                 if exc.errno not in (errno.EADDRINUSE, errno.EEXIST):
                     raise
             else:
-                info = os.fstat(bound.fileno())
+                # The path's own filesystem inode is what shutdown compares
+                # with os.lstat(path). fstat on an AF_UNIX fd reports the
+                # sockfs inode, which never matches the path on Linux.
+                info = os.lstat(path)
                 return bound, (info.st_dev, info.st_ino)
             try:
                 existing = os.lstat(path)
@@ -198,6 +207,53 @@ def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+
+
+def remove_stale_socket(path: Path) -> bool:
+    """Unlink a socket file that nothing accepts on, else leave it alone.
+
+    A daemon that died without unlinking its socket leaves the file behind, and
+    every later CLI command then reports a dead daemon until someone removes
+    it. The CLI calls this on a refused connection so the next ``daemon`` start
+    is clean. Only a socket path with no listener is removed: the daemon's own
+    ``.lock`` file is taken first, so a start that already holds it (and has
+    bound the path but not yet accepted) is never pulled out from under it.
+    """
+    import fcntl
+
+    lock_fd = None
+    try:
+        try:
+            lock_fd = os.open(str(path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            # No lock means no proof that the socket is safe to remove. The
+            # caller is already reporting a dead daemon, so a removal failure
+            # must not replace that report with a traceback.
+            return False
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # a daemon is starting on this path right now
+        try:
+            current = os.lstat(path)
+        except OSError:
+            return False  # already gone, so there is nothing to remove
+        if not stat.S_ISSOCK(current.st_mode):
+            return False
+        if _socket_accepts(path):
+            return False
+        try:
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
 
 
 async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int, rate: int,
@@ -376,7 +432,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             if controller.closing and cmd not in {
                     'status', 'jobs', 'why', 'events', 'candidates', 'surface', 'candidate-get', 'candidate-handoff',
                     'evidence-list', 'evidence-get', 'tool-output', 'tool-list', 'tool-schema', 'save', 'export', 'workspace-prepare-stop', 'key-list',
-                    'profile-list', 'coverage', 'health', 'monitors', 'pipeline-schedules', 'runs', 'run-get', 'run-results', 'readiness', 'pipeline-preview', 'run-progress', 'resume-plan', 'checkpoint-runs', 'diff', 'finding-groups'}:
+                    'profile-list', 'coverage', 'health', 'monitors', 'pipeline-schedules', 'runs', 'run-get', 'run-results', 'readiness', 'pipeline-preview', 'run-progress', 'resume-plan', 'checkpoint-runs', 'diff', 'finding-groups', 'tracking'}:
                 raise Rejected('workspace is stopping; only inspection and saving are available')
             if cmd == 'tool-reload':
                 from .adapters.registry import read_custom, reload_custom
@@ -432,9 +488,23 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 adapter = get(name)
                 if adapter is None:
                     raise Rejected('unknown tool')
-                result = {'tool': name, 'options': {key: asdict(meta) for key, meta in
-                    tool_schema(name, None if controller.native_mode else controller.rate_cap).items()},
-                    'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {}}
+                from .inputs import default_input
+                from .prefix_flags import (DIRECTORY_BRUTEFORCE_TOOLS, default_prefix_flags,
+                                           pinned_prefix_flags)
+
+                schema = tool_schema(name, None if controller.native_mode else controller.rate_cap)
+                default_inputs = {}
+                for key, meta in schema.items():
+                    if meta.required:
+                        value = default_input(name, key)
+                        if value:
+                            default_inputs[key] = value
+                result = {'tool': name, 'options': {key: asdict(meta) for key, meta in schema.items()},
+                    'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {},
+                    'default_prefix_flags': default_prefix_flags(name),
+                    'pinned_prefix_flags': pinned_prefix_flags(name),
+                    'default_inputs': default_inputs,
+                    'directory_bruteforce': name in DIRECTORY_BRUTEFORCE_TOOLS}
             elif cmd == 'tool-output':
                 result = controller.tool_reports.get(request['job'], request.get('offset', 0), request.get('limit', 240000))
             elif cmd == "prepare-run":
@@ -601,7 +671,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await asyncio.to_thread(
                     controller.surface_snapshot, request.get("limit", 1000),
                     request.get("search", ""), background=True, max_age=60,
-                    refresh=bool(request.get("refresh")))
+                    refresh=bool(request.get("refresh")),
+                    endpoint_limit=request.get("endpoint_limit", 200),
+                    endpoint_offset=request.get("endpoint_offset", 0),
+                    endpoint_search=request.get("endpoint_search", ""),
+                    parameter_limit=request.get("parameter_limit", 0))
             elif cmd == "db":
                 result = await asyncio.to_thread(controller.database_view)
             elif cmd == "db-prune":
@@ -657,6 +731,10 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             elif cmd == "finding-groups":
                 result = controller.finding_groups_view(request.get("state"),
                                                         request.get("limit", 200))
+            elif cmd == "tracking":
+                result = await asyncio.to_thread(
+                    controller.tracking_view, request.get("limit", 200),
+                    request.get("shared_only", False))
             elif cmd == "evidence-list":
                 result = controller.evidence.summaries(request.get("job"))
             elif cmd == "evidence-get":
@@ -875,13 +953,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                     controller.resume_plan,
                     request["run"], fresh_budget=request.get("fresh_budget", False),
                     retry_failed=request.get("retry_failed", False),
-                    timeout=request.get("timeout"),
-                    max_jobs=request.get("max_jobs"))
+                    timeout=request.get("timeout"))
             elif cmd == "resume-run":
                 result = await controller.resume_run(
                     request["run"], fresh_budget=request.get("fresh_budget", False),
-                    timeout=request.get("timeout"),
-                    max_jobs=request.get("max_jobs"))
+                    timeout=request.get("timeout"))
             elif cmd == "checkpoint-runs":
                 result = controller.checkpoint_runs(limit=request.get("limit", 100))
             elif cmd == "checkpoint-run-delete":
@@ -1031,16 +1107,32 @@ async def request(socket: Path, data: dict) -> dict:
     problem = socket_path_problem(socket)
     if problem:
         raise ConnectionError(problem)
-    reader, writer = await asyncio.open_unix_connection(str(socket), limit=2_000_000)
+    reader, writer = await asyncio.open_unix_connection(str(socket))
+
+    async def read_reply() -> bytes:
+        # Surface replies grow with the endpoint inventory and can exceed a
+        # fixed StreamReader line limit. Read chunks until the daemon's single
+        # newline-terminated JSON reply is complete; memory is already bounded
+        # by the response object the daemon built.
+        buffer = bytearray()
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if b"\n" in chunk:
+                break
+        return bytes(buffer)
+
     try:
         writer.write(encoded)
         await writer.drain()
         try:
-            line = await asyncio.wait_for(reader.readline(), timeout)
+            line = await asyncio.wait_for(read_reply(), timeout)
         except TimeoutError as exc:
             raise ConnectionError(f"daemon did not reply within {timeout} seconds") from exc
-        except (ValueError, asyncio.LimitOverrunError) as exc:
-            raise ConnectionError("daemon reply exceeded the IPC size limit") from exc
+        if b"\n" in line:
+            line = line.split(b"\n", 1)[0] + b"\n"
         if not line or not line.endswith(b"\n"):
             raise ConnectionError("daemon closed the connection without a complete reply")
         try:

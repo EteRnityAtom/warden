@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
+import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+LOGGER = logging.getLogger(__name__)
 MAX_FILE_BYTES = 512 * 1024 * 1024
 MAX_CANDIDATES = 100_000
 MAX_JOBS = 10_000
@@ -42,13 +45,22 @@ def _json_value(value, kind):
 
 
 def _number(value, default=0):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
+    return value
+
+
+def _optional_number(value):
+    return _number(value, None)
 
 
 def _scope_allows(scope, value: str) -> bool:
     try:
         return bool(value) and scope.allows(value)
     except Exception:  # noqa: BLE001 - a malformed row must not abort the restore
+        LOGGER.warning("restore row failed scope validation", exc_info=True)
         return False
 
 
@@ -58,6 +70,7 @@ def _verify(path: Path) -> dict:
     try:
         return verify(str(path))
     except Exception as exc:  # noqa: BLE001 - verification is the trust boundary
+        LOGGER.warning("restore snapshot verification failed", exc_info=True)
         return {"ok": False, "error": str(exc)}
 
 
@@ -177,8 +190,11 @@ def read_snapshot(path: str, scope) -> dict:
                 jobs.append({
                     "id": row["id"], "tool": row["tool"], "target": row["target"],
                     "profile": row["profile"] or "unauth", "state": state,
-                    "started": row["started"], "ended": row["ended"], "last_output": row["last_output"],
-                    "returncode": row["returncode"], "lines": max(0, int(_number(row["lines"]))),
+                    "started": _optional_number(row["started"]),
+                    "ended": _optional_number(row["ended"]),
+                    "last_output": _optional_number(row["last_output"]),
+                    "returncode": _optional_number(row["returncode"]),
+                    "lines": max(0, int(_number(row["lines"]))),
                     "dropped": max(0, int(_number(row["dropped"]))),
                     "attempts": max(0, int(_number(row["attempts"]))),
                     "rss_bytes": max(0, int(_number(row["rss_bytes"]))),

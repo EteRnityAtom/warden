@@ -21,14 +21,16 @@ from pathlib import Path
 
 from ..source_jobs import TOOLS as SOURCE_TOOLS
 from ..verification import file_hash as _file_hash
-from . import attack, cloud, deep_crawler, enum, extra, plugins, recon
+from . import attack, cloud, deep_crawler, enum, extra, framework_playbooks, git_exposure, js_analyzer, plugins, recon, ws_fuzzer
 from .base import Adapter
 from .legacy import ADAPTERS as LEGACY_ADAPTERS
 from .mvp import ADAPTERS as MVP_ADAPTERS
 from .spec import SpecAdapter, ToolSpec
 
 BUILTIN_SPECS: tuple[ToolSpec, ...] = (*recon.SPECS, *enum.SPECS, *attack.SPECS,
-                                       *cloud.SPECS, *extra.SPECS, *deep_crawler.SPECS)
+                                       *cloud.SPECS, *extra.SPECS, *deep_crawler.SPECS,
+                                       *js_analyzer.SPECS, *framework_playbooks.SPECS,
+                                       *git_exposure.SPECS, *ws_fuzzer.SPECS)
 # Drop-in specs load after the built-ins and may not reuse their names, so a
 # plugin can extend the toolkit but never silently replace a reviewed adapter.
 RESERVED_NAMES = ({spec.name for spec in BUILTIN_SPECS} | set(MVP_ADAPTERS) | SOURCE_TOOLS |
@@ -50,6 +52,19 @@ _FINGERPRINT_CACHE: dict[tuple, dict] = {}
 
 
 @lru_cache(maxsize=1)
+def _capability_groups() -> dict[str, dict[str, set[Path]]]:
+    """Each adapter's capability inputs, resolved once for this process."""
+    from ..verification import capability_paths
+
+    package = Path(__file__).resolve().parents[1]
+    # Reuse shared path checks within this inventory only. /mnt/c stat/resolve
+    # calls are costly; a process-wide existence cache would hide later edits.
+    existing_cache = {}
+    return {name: capability_paths(package, name, ADAPTERS.get(name), existing_cache)
+            for name in set(ADAPTERS) | SOURCE_TOOLS}
+
+
+@lru_cache(maxsize=1)
 def _code_paths() -> frozenset[Path]:
     """Files that can change an adapter's command or its parsed output.
 
@@ -58,15 +73,8 @@ def _code_paths() -> frozenset[Path]:
     tool/native catalogs, the shipped native-flag data) or interprets output
     (core) is included, so a real behaviour change still invalidates the pass.
     """
-    from ..verification import capability_paths
-
-    package = Path(__file__).resolve().parents[1]
-    # Reuse shared path checks within this inventory only. /mnt/c stat/resolve
-    # calls are costly; a process-wide existence cache would hide later edits.
-    existing_cache = {}
-    paths = set().union(*(paths for name in set(ADAPTERS) | SOURCE_TOOLS
-                         for paths in capability_paths(package, name, ADAPTERS.get(name), existing_cache).values()))
-    return frozenset(paths)
+    return frozenset(path for groups in _capability_groups().values()
+                     for paths in groups.values() for path in paths)
 
 
 _FINGERPRINT_PATHS = _code_paths()
@@ -189,6 +197,7 @@ def register(spec: ToolSpec) -> None:
     core.TOOLS.add(spec.name)
     if spec.http:
         core.HTTP_TOOLS.add(spec.name)
+    _capability_groups.cache_clear()
     _code_paths.cache_clear()
     for path in _code_paths():
         if path not in _LOADED_SOURCE_HASHES:
@@ -233,6 +242,7 @@ def reload_custom(loaded=None):
         if adapter.http:
             core.HTTP_TOOLS.add(adapter.name)
     definitions = {adapter.definition_path for adapter in incoming}
+    _capability_groups.cache_clear()
     _code_paths.cache_clear()
     for path in _code_paths():
         if path not in _LOADED_SOURCE_HASHES or path in definitions:
@@ -277,6 +287,88 @@ def smoke_results(path: Path | str) -> dict:
     return {name: row for name, row in data.items() if isinstance(row, dict)} if isinstance(data, dict) else {}
 
 
+SMOKE_KINDS = frozenset({"asset", "endpoint", "service", "finding_candidate"})
+
+
+def _smoke_verdict(result: dict | None, blocked: str) -> bool:
+    """The recorded verdict itself, before asking which build it describes."""
+    if not result or blocked or result.get("schema") != 2:
+        return False
+    if result.get("state") != "succeeded" or result.get("produced_expected_output") is not True:
+        return False
+    if result.get("expected_kind") not in SMOKE_KINDS:
+        return False
+    return not result.get("meter_required") or bool(result.get("requests_sent", 0))
+
+
+def _smoke_passed(name: str, result: dict | None, blocked: str) -> bool:
+    """A recorded smoke counts only for the build installed right now."""
+    if not _smoke_verdict(result, blocked):
+        return False
+    current = _fingerprint(name)
+    return current is not None and result.get("fingerprint") == current
+
+
+def _tool_code_matches(name: str, result: dict) -> bool:
+    """Whether the recorded code digests describe this tool on this build.
+
+    Each tool is compared with its own capability files, so an edit to one
+    adapter leaves the other tools' cards alone. Hashes come from the code this
+    process loaded at startup, so a card costs no disk reads.
+    """
+    groups = _capability_groups().get(name)
+    recorded = (result.get("fingerprint") or {}).get("capabilities")
+    if not groups or not isinstance(recorded, dict):
+        return False
+    from ..verification import digest_paths
+
+    package = Path(__file__).resolve().parents[1]
+    for kind, paths in groups.items():
+        loaded = {path: _LOADED_SOURCE_HASHES.get(path) for path in paths}
+        if None in loaded.values() or recorded.get(kind) != digest_paths(paths, package, loaded):
+            return False
+    return True
+
+
+def _build_matches(name: str, result: dict) -> bool:
+    """The cheap build check a card can afford to run.
+
+    Compares the recorded executable bytes with the installed ones, and the
+    recorded capability digests for this tool's own files. The full adapter
+    fingerprint is left to :func:`compatibility`, which a card cannot pay for
+    once per tool.
+    """
+    recorded = result.get("fingerprint") or {}
+    binary = recorded.get("binary")
+    if not isinstance(binary, str) or not binary:
+        return False
+    spec = SPEC_BY_NAME.get(name)
+    executable = shutil.which(spec.binary if spec is not None else name)
+    if executable is None:
+        return False
+    try:
+        installed = Path(executable).resolve(strict=True)
+        recorded_path = Path(binary).resolve(strict=True)
+    except OSError:
+        return False
+    return (recorded_path == installed
+            and _file_hash(installed) == recorded.get("binary_sha256")
+            and _tool_code_matches(name, result))
+
+
+def execution_state(name: str, path: Path | str | None = None, *, native_mode=False) -> str:
+    """``verified`` only after a smoke run on this build passed.
+
+    ``path`` is the smoke evidence file; ``None`` means no evidence is
+    readable, so the answer is ``unverified``. A recorded smoke for another
+    build, or one without a recorded build identity, stays ``unverified``.
+    """
+    result = smoke_results(path).get(name) if path is not None else None
+    blocked = SPEC_BY_NAME[name].blocked_reason if name in SPEC_BY_NAME and not native_mode else ''
+    verified = _smoke_verdict(result, blocked) and _build_matches(name, result)
+    return "verified" if verified else "unverified"
+
+
 def compatibility(path: Path | None = None, *, native_mode=False) -> list[dict]:
     """Adapter coverage with the evidence behind each verdict."""
     recorded = smoke_results(path) if path is not None else {}
@@ -284,13 +376,7 @@ def compatibility(path: Path | None = None, *, native_mode=False) -> list[dict]:
     for name in sorted(set(names()) | SOURCE_TOOLS):
         result = recorded.get(name)
         reason = SPEC_BY_NAME[name].blocked_reason if name in SPEC_BY_NAME and not native_mode else ''
-        current = _fingerprint(name) if result and result.get("compatible") is True else None
-        compatible = bool(not reason and result and result.get("schema") == 2 and current is not None and
-                          result.get("fingerprint") == current and
-                          result.get("state") == "succeeded" and
-                          result.get("produced_expected_output") is True and
-                          (not result.get("meter_required") or result.get("requests_sent", 0) > 0) and
-                          result.get("expected_kind") in {"asset", "endpoint", "service", "finding_candidate"})
+        compatible = _smoke_passed(name, result, reason)
         rows.append({"name": name, "adapter": "implemented",
                      "job_kind": "source" if name in SOURCE_TOOLS else "target",
                      "compatibility": "verified" if compatible else "unverified",
@@ -348,7 +434,7 @@ def _record_smoke(path: Path, results: list[dict]) -> dict:
                 history.append({key: previous.get(key) for key in
                     ('recorded_at', 'compatible', 'expected_kind', 'progress_observed', 'requests_sent', 'state', 'scenario')})
             merged[name] = {"schema": 2, "compatible": passed, "recorded_at": time.time(),
-                            "fingerprint": fingerprint,
+                            "fingerprint": fingerprint, "package_sha256": _LOADED_PACKAGE_SHA256,
                             "expected_kind": result.get("expected_kind"),
                             "progress_observed": result.get("progress_observed", False),
                             "meter_required": result.get("meter_required", False),
@@ -377,6 +463,7 @@ __all__ = [
     "SPECS",
     "SPEC_BY_NAME",
     "compatibility",
+    "execution_state",
     "get",
     "http_tools",
     "names",

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import math
+import sqlite3
 
 import pytest
 
@@ -73,6 +75,43 @@ def test_session_import_reopens_candidates_and_osint(tmp_path):
             assert len(target.candidates) == 2
             assert again["osint"] == 0
             assert len(target.osint.records) == 1
+        finally:
+            await target.close()
+
+    asyncio.run(scenario())
+
+
+def test_session_import_skips_hostless_archived_osint_under_enforced_scope(tmp_path):
+    async def scenario():
+        archive = await archived_session(tmp_path / "session.sqlite")
+        with sqlite3.connect(archive) as db:
+            db.execute("UPDATE osint_records SET host=''")
+            db.commit()
+        target = Controller(Scope(["lab.invalid", "*.lab.invalid"]), True)
+        try:
+            result = await target.session_import(str(archive))
+            assert result["osint"] == 0
+            assert target.osint.records == {}
+        finally:
+            await target.close()
+
+    asyncio.run(scenario())
+
+
+def test_session_import_sanitizes_bad_osint_numbers(tmp_path):
+    async def scenario():
+        archive = await archived_session(tmp_path / "session.sqlite")
+        with sqlite3.connect(archive) as db:
+            db.execute("UPDATE osint_records SET first_seen='bad', last_seen=?, count=?",
+                       (float("inf"), "many"))
+            db.commit()
+        target = Controller(Scope(["lab.invalid", "*.lab.invalid"]), True)
+        try:
+            result = await target.session_import(str(archive))
+            assert result["osint"] == 1
+            row = next(iter(target.osint.records.values()))
+            assert row["count"] == 0
+            assert math.isfinite(row["first_seen"]) and math.isfinite(row["last_seen"])
         finally:
             await target.close()
 

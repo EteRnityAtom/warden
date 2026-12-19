@@ -6,7 +6,6 @@ import http.server
 import json
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import ClassVar
 from urllib.parse import unquote
@@ -22,7 +21,9 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     hits: ClassVar[list[float]] = []
 
     def do_GET(self):
-        Fixture.hits.append(time.monotonic())
+        # Warden fetches each new endpoint once for its own enrichment; that
+        # request is not the tool's traffic and must not hide a meter gap.
+        Fixture.hits.append(self.headers.get("User-Agent", ""))
         body = ("<html>" + unquote(self.path) + "</html>").encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -47,14 +48,17 @@ async def main():
         run = controller.runs[result["id"]]
         await run["task"]
         count = sum(job.requests_sent for job in controller.jobs.values())
-        passed = run["state"] == "succeeded" and len(controller.candidates) == 2 and count == len(Fixture.hits) > 0
+        tool_hits = [agent for agent in Fixture.hits if not agent.startswith("Warden-")]
+        passed = (run["state"] == "succeeded" and len(controller.candidates) == 2
+                  and count == len(tool_hits) > 0)
         from warden.environment import data_root
         record_smoke(data_root() / "smoke.json", [{"tool": "kxss", "state": run["state"],
             "execution_fingerprint": fingerprint, "compatible": passed, "expected_kind": "endpoint",
             "produced_expected_output": len(controller.candidates) == 2,
             "meter_required": True, "requests_sent": count}])
         print(json.dumps({"state": run["state"], "candidates": len(controller.candidates),
-                          "metered_requests": count, "origin_hits": len(Fixture.hits),
+                          "metered_requests": count, "tool_origin_hits": len(tool_hits),
+                          "daemon_enrichment_hits": len(Fixture.hits) - len(tool_hits),
                           "passed": passed, "reasons": [job.reason for job in controller.jobs.values()]}))
         return 0 if passed else 1
     finally:

@@ -21,7 +21,7 @@ TRACKING_KEYS = frozenset({
     "mc_eid", "msclkid", "wbraid", "yclid",
 })
 UNIQUE_MODES = frozenset({"url", "endpoint", "param", "host"})
-DEFAULT_PORTS = {"http": 80, "https": 443}
+DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 # Static assets sometimes carry an opaque base64 path/query fragment. It is not
 # a parameter name, and indexing it as one polluted the review buckets.
 _OPAQUE_PARAMETER = re.compile(r"^[A-Za-z0-9+/_-]{24,}={0,2}$")
@@ -33,7 +33,9 @@ def valid_parameter_name(name: str) -> bool:
         return False
     if not name or len(name) > 64:
         return False
-    if any(character in name for character in "/\\?#") or name.startswith("-"):
+    if (any(character in name for character in "\\?#")
+            or name.startswith(("-", "/"))
+            or any(ord(character) < 32 or ord(character) == 127 for character in name)):
         return False
     if _OPAQUE_PARAMETER.fullmatch(name):
         token = name.rstrip("=")
@@ -115,6 +117,14 @@ BUCKET_PARAMS = {name: frozenset(set(BUCKET_PARAMS.get(name, ())) |
 EXTENSION_GROUPS = extension_suffixes()
 EXTENSION_TO_FAMILY = {suffix: family for family, suffixes in EXTENSION_GROUPS.items()
                        for suffix in suffixes}
+# Asset-serving routes carry query parameters that are transform instructions,
+# not injectable inputs. The Next.js image optimizer answers
+# /_next/image?url=…&w=…&q=… with a resized image, and a validator pointed at
+# it burns its whole budget: one sstimap job spent 3,600 s on such a URL before
+# its wall-clock timeout killed it.
+ASSET_ROUTES = ("/_next/image", "/_next/static/", "/_vercel/image", "/_ipx/",
+                "/cdn-cgi/image/", "/imgproxy/", "/image_proxy", "/resize-image",
+                "/.netlify/images", "/thumbor/")
 
 
 def _split(value):
@@ -153,7 +163,7 @@ def _split(value):
 
 
 def normalize(value: str, *, drop_tracking: bool = False) -> str | None:
-    """Return an http(s) URL without fragment, default port or query disorder."""
+    """Return an http(s)/ws(s) URL without fragment, default port or query disorder."""
     split = _split(value)
     if split is None:
         return None
@@ -218,6 +228,20 @@ def extension_group(normalized: str) -> str:
     return extension_family(extension_of(normalized))
 
 
+def asset_route(path: str) -> bool:
+    """True when a URL path is an asset-transformer route, not an endpoint."""
+    lowered = path.casefold()
+    return any(lowered == route or lowered.startswith(route) for route in ASSET_ROUTES)
+
+
+def static_asset(normalized: str) -> bool:
+    """True for a static file or an asset-transforming route with parameters."""
+    suffix = extension_of(normalized)
+    if suffix and extension_family(suffix):
+        return True
+    return asset_route(urlsplit(normalized).path)
+
+
 def triage(values, *, unique: str = "url", params_only: bool = False,
            drop_tracking: bool = False, bucket: str | None = None,
            extension: str | None = None, exclude_static: bool = False,
@@ -275,7 +299,7 @@ def triage(values, *, unique: str = "url", params_only: bool = False,
         names = parameters(normalized)
         suffix = extension_of(normalized)
         family = extension_family(suffix) if suffix else ""
-        is_static = bool(family)
+        is_static = bool(family) or asset_route(parts.path)
         if suffix:
             extension_counts[suffix] = extension_counts.get(suffix, 0) + 1
             samples = extension_samples.setdefault(suffix, [])
@@ -283,6 +307,7 @@ def triage(values, *, unique: str = "url", params_only: bool = False,
                 samples.append(normalized)
         if family:
             extension_family_counts[family] = extension_family_counts.get(family, 0) + 1
+        if is_static:
             static_count += 1
         if not names:
             without_params += 1
@@ -354,7 +379,8 @@ def triage(values, *, unique: str = "url", params_only: bool = False,
 
 
 __all__ = [
-    "BUCKETS", "BUCKET_ORDER", "BUCKET_PARAMS", "DEFAULT_PORTS", "TRACKING_KEYS",
-    "EXTENSION_GROUPS", "EXTENSION_TO_FAMILY", "UNIQUE_MODES", "classify", "classify_url",
-    "extension_group", "extension_of", "normalize", "parameters", "triage",
+    "ASSET_ROUTES", "BUCKETS", "BUCKET_ORDER", "BUCKET_PARAMS", "DEFAULT_PORTS",
+    "TRACKING_KEYS", "EXTENSION_GROUPS", "EXTENSION_TO_FAMILY", "UNIQUE_MODES",
+    "asset_route", "classify", "classify_url", "extension_group", "extension_of",
+    "normalize", "parameters", "static_asset", "triage",
 ]

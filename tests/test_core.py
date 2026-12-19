@@ -60,9 +60,14 @@ class ScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             template = Path(directory) / "safe.yaml"
             template.write_text("id: local-template\n")
-            self.assertIn("-ni", command_for("nuclei", "https://example.com",
-                                              {"templates": str(template),
-                                               "templates_approved": True}, 5))
+            nuclei = command_for("nuclei", "https://example.com",
+                                 {"templates": str(template),
+                                  "templates_approved": True}, 5)
+            self.assertIn("-ni", nuclei)
+            # A finding-only scan prints nothing for minutes: the stats line
+            # keeps the stall watchdog fed while the scan is alive.
+            self.assertIn("-stats", nuclei)
+            self.assertEqual(nuclei[nuclei.index("-si") + 1], "10")
             wordlist = Path(directory) / "words.txt"
             wordlist.write_text("public\nreset-password\n")
             self.assertEqual(scan_wordlist(str(wordlist)), 2)
@@ -150,8 +155,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(event.get("covered_hosts") == 1 for event in pruned))
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
-    async def test_sequential_probe_run_prunes_once_when_it_finishes(self):
-        """Coverage belongs to the run, not the job: two sequential probes scan once."""
+    async def test_sequential_probe_run_prunes_covered_hosts(self):
+        """Each finished probe queues its host; debounced scans prune both."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "httpx"
             binary.write_text(
@@ -188,11 +193,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://seen.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             last = ctrl.database_view()["auto_prune"]
-            self.assertEqual(last["removed"], 2)
-            self.assertEqual(last["covered_hosts"], 2)
+            self.assertEqual(last["removed"], pruned[-1]["removed"])
+            self.assertEqual(last["covered_hosts"], pruned[-1]["covered_hosts"])
             self.assertIsInstance(last["time"], float)
 
     async def test_last_auto_prune_survives_a_store_reopen(self):
@@ -325,8 +331,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                  for event in ctrl.events))
             self.assertIsNone(ctrl.database_view()["auto_prune"])
 
-    async def test_pipeline_finalizer_prunes_run_coverage_once(self):
-        """The pipeline finalizer, not the job hook, performs the run scan."""
+    async def test_pipeline_probe_coverage_prunes_run_hosts(self):
+        """A pipeline run queues probe coverage and prunes dead hosts promptly."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "httpx"
             binary.write_text(
@@ -368,12 +374,13 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://seen.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
-    async def test_recipe_finalizer_prunes_run_coverage_once(self):
-        """The recipe finalizer is the third run kind and scans once per run."""
+    async def test_recipe_probe_coverage_prunes_run_hosts(self):
+        """A recipe run queues probe coverage from every probe stage."""
         with tempfile.TemporaryDirectory() as directory:
             binaries = {
                 "subfinder": "#!/bin/sh\necho a.recipe.example.com\n",
@@ -413,8 +420,9 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://live.recipe.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
     async def test_failed_httpx_probe_prunes_nothing(self):
@@ -523,6 +531,28 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([(c["tool"], c["kind"]) for c in ctrl.candidates],
                              [("sqlmap", "finding_candidate"),
                               ("crlfuzz", "finding_candidate")])
+
+    async def test_sqlmap_on_a_page_that_is_gone_is_an_empty_result(self):
+        """A stale bucket URL answers 404, and sqlmap quits with code 1 before it
+        tests a parameter. Failing that job marked the stage and the whole deep
+        recon run partial, though there was nothing left to inject into."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sqlmap"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "echo '[11:30:14] [INFO] testing connection to the target URL'\n"
+                "echo '[11:30:16] [CRITICAL] page not found (404)'\n"
+                "exit 1\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["127.0.0.1/32"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("sqlmap", "http://127.0.0.1:8080/mock?id=1", {})
+                job = ctrl.jobs[submitted["id"]]
+                await job.task
+        self.assertEqual(job.state, "succeeded")
+        self.assertIn("page gone", job.reason)
+        self.assertEqual(job.cause, "")
+        self.assertEqual(ctrl.candidates, [])
 
     async def test_long_running_collector_is_not_stalled_out(self):
         """interactsh-client never exits on its own, so the stall watchdog would
@@ -1052,6 +1082,64 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Rejected):
                 await ctrl.attach("subfinder", str(path), "evil.example.net")
 
+    async def test_bbot_launch_primes_dependency_cache_before_warmup(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
+            binary = Path(directory) / "bbot"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  --help) grep -q '\"ansible:community.general\": true' "
+                "\"$HOME/.bbot/cache/depsinstaller/setup_status.json\" || exit 9; exit 0;;\n"
+                "esac\n"
+                "echo '{\"type\":\"DNS_NAME\",\"data\":\"example.com\"}'\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True)
+            environment = {"PATH": directory + os.pathsep + os.environ["PATH"],
+                           "XDG_DATA_HOME": data}
+            with patch.dict(os.environ, environment):
+                submitted = await ctrl.launch_bbot("example.com", timeout=0)
+                job = ctrl.jobs[submitted["id"]]
+                await asyncio.wait_for(job.task, 30)
+            self.assertEqual(job.state, "succeeded", job.reason)
+            self.assertEqual(job.candidates, 1)
+            self.assertEqual(job.options["timeout"], 0)
+
+    async def test_alterx_has_no_implicit_limit(self):
+        ctrl = Controller(Scope(["example.com"]), True)
+        _options, command = ctrl._prepare("alterx", "example.com", {})
+        self.assertNotIn("-limit", command)
+        _options, command = ctrl._prepare("alterx", "example.com", {"result_limit": 0})
+        self.assertEqual(command[command.index("-limit") + 1], "0")
+
+    def test_zero_depth_and_full_port_scan_are_unlimited(self):
+        ctrl = Controller(Scope(["example.com"]), True)
+        _options, command = ctrl._prepare("katana", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "2147483647")
+        _options, command = ctrl._prepare("gospider", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "0")
+        _options, command = ctrl._prepare("hakrawler", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "0")
+        _options, command = ctrl._prepare("naabu", "example.com", {"top_ports": 0})
+        self.assertEqual(command[command.index("-top-ports") + 1], "full")
+        _options, command = ctrl._prepare("naabu", "example.com", {"ports": "1-65535"})
+        self.assertEqual(command[command.index("-p") + 1], "1-65535")
+
+    async def test_zero_timeout_and_stall_timeout_are_accepted_as_unlimited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "subfinder"
+            binary.write_text("#!/bin/sh\nsleep 0.3\necho www.example.com\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("subfinder", "example.com",
+                                              {"timeout": 0, "stall_timeout": 0})
+                job = ctrl.jobs[submitted["id"]]
+                await asyncio.wait_for(job.task, 10)
+            self.assertEqual(job.state, "succeeded", job.reason)
+            self.assertEqual(job.options["timeout"], 0)
+            self.assertEqual(job.options["stall_timeout"], 0)
+            self.assertTrue(job.command)
+
     async def test_bbot_launch_passive_and_strict_scope(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "bbot"
@@ -1319,6 +1407,21 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 2.5)
         self.assertEqual(job.state, "failed")
         self.assertIn("deadline", job.reason)
+
+    async def test_queue_wait_does_not_consume_the_job_timeout(self):
+        """A job queued behind a full scheduler keeps its full execution budget."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "subfinder"
+            binary.write_text("#!/bin/sh\nsleep 1.2\necho www.example.com\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True, parallel=1)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                first = await ctrl.submit("subfinder", "example.com", {"timeout": 2})
+                second = await ctrl.submit("subfinder", "example.com", {"timeout": 2})
+                await asyncio.gather(ctrl.jobs[first["id"]].task,
+                                     ctrl.jobs[second["id"]].task)
+            self.assertEqual(ctrl.jobs[first["id"]].state, "succeeded")
+            self.assertEqual(ctrl.jobs[second["id"]].state, "succeeded")
 
     async def test_attempt_timeout_cannot_exceed_the_job_timeout(self):
         ctrl = Controller(Scope(["127.0.0.1/32"]), True)

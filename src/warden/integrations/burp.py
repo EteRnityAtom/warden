@@ -157,7 +157,7 @@ async def push_candidate(controller, index: int, approved: bool,
     """Gate, then hand one endpoint candidate to Burp Repeater."""
     from ..core import Rejected
 
-    if not controller.native_mode and approved is not True:
+    if approved is not True:
         raise Rejected("pushing to Burp Repeater requires explicit approval")
     if not controller.authorized:
         raise Rejected("authorization gate is closed")

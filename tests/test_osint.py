@@ -1,7 +1,8 @@
 import asyncio
+import time
 
 from warden.core import Scope
-from warden.osint import OsintCrawler, extract
+from warden.osint import BRIDGE_FEED_TOOLS, OsintCrawler, extract
 
 
 def test_extract_finds_contacts_addresses_socials_documents_and_buckets():
@@ -147,6 +148,70 @@ def test_crawler_admits_before_fetching_and_shares_the_request_gate():
     assert view["records_total"] == 1
 
 
+def test_stop_keeps_auto_feed_and_restart_gets_a_fresh_run_timer():
+    async def fetch(_url):
+        return 200, "text/html", "<p>ops@lab.invalid</p>"
+
+    class Job:
+        target = "https://lab.invalid/next"
+        observed = set()
+        id = "job-next"
+
+    async def scenario():
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, workers=1)
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        for _ in range(200):
+            if crawler.stats["pages"] >= 1:
+                break
+            await asyncio.sleep(0.01)
+        await crawler.stop(keep_auto=True)
+        assert crawler.auto is True and crawler.state == "stopped"
+
+        # An old timestamp must not carry into the next auto-fed run.
+        crawler.stats["started_at"] = time.time() - 120
+        assert crawler.feed_job(Job(), include_observed=False) == 1
+        started_at = crawler.stats["started_at"]
+        for _ in range(200):
+            if crawler.stats["pages"] >= 2:
+                break
+            await asyncio.sleep(0.01)
+        view = await crawler.stop()
+        return view, started_at
+
+    view, started_at = asyncio.run(scenario())
+    assert view["pages"] >= 2
+    assert started_at > time.time() - 5
+
+
+def test_crawler_defaults_are_unlimited_and_feed_all_observed_values():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: (404, "text/html", ""))
+    assert crawler.max_pages == 0 and crawler.per_host_pages == 0
+    assert crawler.max_hosts == 0 and crawler.max_seconds == 0
+    limits = crawler.view()["limits"]
+    assert limits["max_pages"] == limits["per_host_pages"] == 0
+    assert limits["max_hosts"] == limits["max_seconds"] == limits["max_records"] == 0
+
+    class Job:
+        target = "https://lab.invalid/"
+        observed = {f"https://lab.invalid/page-{index}" for index in range(5105)}
+        id = "job-unlimited"
+
+    async def scenario():
+        added = crawler.feed_job(Job())
+        await crawler.stop()
+        return added
+
+    assert asyncio.run(scenario()) == 5106
+
+
+def test_clear_resets_the_run_timer():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+    crawler.stats["started_at"] = 123.0
+    crawler.clear()
+    assert crawler.stats["started_at"] is None
+
+
 def test_feed_job_can_queue_only_the_target_at_recon_start():
     crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
 
@@ -180,3 +245,29 @@ def test_crawler_feed_only_when_automatic_mode_is_enabled():
         await crawler.stop()
 
     asyncio.run(scenario())
+
+
+def test_feed_job_skips_bridge_jobs_so_bridge_meters_stay_isolated():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+    assert BRIDGE_FEED_TOOLS == {"js-analyze", "framework-playbooks", "git-dumper",
+                                 "githack", "deep-crawler", "ws-fuzz"}
+
+    for tool in sorted(BRIDGE_FEED_TOOLS):
+        class Job:
+            target = "https://lab.invalid/"
+            observed = {"https://lab.invalid/team"}
+            id = "job-" + tool
+
+        Job.tool = tool
+        assert crawler.feed_job(Job()) == 0, tool
+    assert not crawler.queue and crawler.stats["queued_total"] == 0
+    assert crawler.state == "idle"
+
+    class ReconJob:
+        tool = "httpx"
+        target = "https://lab.invalid/"
+        observed = {"https://lab.invalid/team"}
+        id = "job-httpx"
+
+    assert crawler.feed_job(ReconJob()) == 2
+    assert "https://lab.invalid/" in crawler.queue

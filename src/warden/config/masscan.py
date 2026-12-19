@@ -88,8 +88,8 @@ def install():
         patch_source(root)
         engine._command(['make', '-C', str(root), '-j2'], timeout=180)
         binary = root / 'bin/masscan'
-        check = subprocess.run([str(binary), '--version'], capture_output=True, text=True,
-                               timeout=10, check=False)
+        check = subprocess.run([str(binary), '--version'], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10, check=False)
         if check.returncode not in {0, 1} or BUILD_VERSION not in check.stdout + check.stderr:
             raise Rejected('Masscan nonblocking build verification failed')
         destination = managed_bin() / 'masscan'

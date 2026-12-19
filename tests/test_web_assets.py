@@ -72,8 +72,12 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'syncClearButtons' in script and 'domain-clear' in script and 'subdomain-clear' in script
     assert 'tech-rows' in markup.ids and 'tech-note' in markup.ids
     assert 'groupTechnologies' in script and 'lookupGroupCell' in script
-    assert 'sizeLabel' in script and "host + '|size:' + Number(size)" in script
-    assert 'unique endpoint(s) per host by response size' in script
+    assert 'sizeLabel' in script and 'function activeEndpoint(endpoint)' in script
+    assert 'status >= 200 && status <= 500' in script
+    assert "host + '|size:'" not in script
+    assert 'Same-size endpoints stay listed' in script
+    assert 'Never substitute another host' in script
+    assert 'const statusOrder = Number(left.status) - Number(right.status);' in script
     for control in ('archetype-cards', 'archetype-note', 'wf-mode', 'wf-interval',
                     'wf-bind', 'wf-bound-load', 'wf-unbind', 'wf-binding-note',
                     'wf-schedule', 'wf-schedules-rows', 'wf-schedule-note', 'wf-msg'):
@@ -139,9 +143,10 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Auto-resume off · explicit confirmation required' in script
     assert 'Fresh budget ' in script and 'fits_budget' in script
     assert 'critical_path_seconds' in script and 'estimate_samples' in script
-    assert "'resume-run', { run: plan.run_id || run?.id, fresh_budget: true, max_jobs: Number(budgetInput.value) || 0 }" in script
-    assert 'Max jobs for this resume (0 = unlimited)' in script
-    assert 'stops at the same cap' in script
+    assert "'resume-run', { run: plan.run_id || run?.id, fresh_budget: true }" in script
+    assert 'wf-max-jobs' not in markup.ids and 'wf-max-jobs' not in script
+    assert 'resume-max-jobs' not in script and 'Max jobs' not in script
+    assert 'job budget applies' not in script and 'stops at the same cap' not in script
     assert 'Checkpoint-only run' in script and 'Checkpointing was not enabled for this run' in script
     assert "selectedLive ? get('/api/run-progress" in script
     assert "liveRun\n      ? get('/api/run-progress" in script
@@ -156,6 +161,15 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert "$('run-detail-log').hidden = !Boolean(run && runJob(run)?.report)" in script
     assert '.btn[hidden]{display:none}' in html
     assert 'No options selected; nothing to save as default.' in script
+    assert 'Prefix flags (native tool syntax)' in html
+    assert 'DIRECTORY_BRUTEFORCE_TOOLS' in script and 'tool-wordlist-save' in script
+    assert 'function needsToolOptions(tool)' in script
+    assert "(tool.required_options || []).length" in script
+    assert 'if (needsToolOptions(tool)) {' in script
+    assert 'function readinessLabel(tool)' in script
+    assert 'Enter the wordlist file path for ' in script
+    assert 'prefix-managed' in markup.ids and 'pinned_prefix_flags' in script
+    assert 'Warden-managed flags (not editable): ' in script
     assert 'already exists. Replace it with this builder graph?' in script
     assert "if (page === 'database') await loadDatabase()" in script
     assert 'warden-key-names' in markup.ids and 'list="warden-key-names"' in html
@@ -163,6 +177,9 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Owned by you, mode 0600.' in html
     assert 'job.output_capped' in script and 'output truncated' in script
     assert 'capped.reason' in script and "tag('output truncated', 'amber')" in script
+    assert 'pipeline-preview-cards' in markup.ids
+    assert 'renderPipelinePreview' in script and 'skip_reason' in script
+    assert "tag('skipped', 'amber')" in script and 'preview-card' in html
 
 
 def test_settings_key_datalist_matches_the_session_key_allowlist():

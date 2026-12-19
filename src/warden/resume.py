@@ -18,7 +18,6 @@ from .store.checkpoints import (
     CheckpointError,
     CheckpointStore,
     RESUMABLE_RUN_STATES,
-    sanitize_options,
     unsafe_option_keys,
 )
 
@@ -33,9 +32,9 @@ MAX_PLAN_ROWS = 200
 JOB_SCAN_PAGE = 2000
 SUCCESS_NODE_STATES = frozenset({"succeeded", "empty", "skipped"})
 RESUMABLE_EXECUTION_STATES = RESUMABLE_RUN_STATES | {"failed", "killed"}
-# Older built-in workflows shipped with these caps. A resumed run must use the
-# unlimited semantics now in force instead of replaying the legacy budget.
-LEGACY_LIMITS = {"max_jobs": 50, "timeout": 1800}
+# Older built-in workflows shipped with this time cap. A resumed run must use
+# the unlimited semantics now in force instead of replaying the legacy budget.
+LEGACY_LIMITS = {"timeout": 1800}
 
 
 def scope_fingerprint(scope) -> str:
@@ -89,10 +88,11 @@ def _preserved_node_ids(nodes) -> set[str]:
 
 
 def drop_legacy_limits(spec):
-    """Copy a checkpoint spec with the retired 50-job/1800s caps removed."""
+    """Copy a checkpoint spec with retired limits removed."""
     if not isinstance(spec, dict):
         return spec
     value = dict(spec)
+    value.pop("max_jobs", None)
     for key, legacy in LEGACY_LIMITS.items():
         if value.get(key) == legacy:
             value[key] = 0
@@ -108,19 +108,6 @@ def _resume_budget(spec, timeout: int | None) -> int:
     value = spec.get("timeout", 3600) if isinstance(spec, dict) else 3600
     if type(value) is not int or not 0 <= value <= MAX_RESUME_BUDGET:
         return 3600
-    return value
-
-
-def _resume_job_budget(spec, max_jobs: int | None) -> int:
-    """The job budget a resumed run will use: an explicit override or the spec."""
-    if max_jobs is not None:
-        if type(max_jobs) is not int or not 0 <= max_jobs <= 10**9:
-            raise CheckpointError(
-                "resume max_jobs must be from 0 to 1000000000 (0 = no limit)")
-        return max_jobs
-    value = spec.get("max_jobs", 0) if isinstance(spec, dict) else 0
-    if type(value) is not int or not 0 <= value <= 10**9:
-        return 0
     return value
 
 
@@ -256,8 +243,7 @@ def build_resume_plan(store: CheckpointStore, run_id: str, *, scope,
                       authorized: bool = True, profile_exists=None,
                       now: float | None = None, fresh_budget: bool = False,
                       retry_failed: bool = False,
-                      timeout: int | None = None,
-                      max_jobs: int | None = None) -> dict:
+                      timeout: int | None = None) -> dict:
     """Build a deterministic, side-effect-free resume plan.
 
     ``profile_exists`` is a callable taking a profile name.  Tests and the
@@ -274,7 +260,6 @@ def build_resume_plan(store: CheckpointStore, run_id: str, *, scope,
     run = loaded["run"]
     nodes = loaded["nodes"]
     budget = _resume_budget(drop_legacy_limits(run.get("spec")), timeout)
-    job_budget = _resume_job_budget(run.get("spec"), max_jobs)
     current_scope_sha256 = scope_fingerprint(scope)
 
     # A stage can hold six figures of inputs and jobs.  The counts come from
@@ -433,8 +418,6 @@ def build_resume_plan(store: CheckpointStore, run_id: str, *, scope,
         "fresh_budget": bool(fresh_budget),
         "retry_failed": bool(retry_failed),
         "budget_source": "override" if timeout is not None else "spec",
-        "max_jobs": job_budget,
-        "max_jobs_source": "override" if max_jobs is not None else "spec",
         "auto_resume": AUTO_RESUME,
         "requires_confirmation": True,
         "resumable": resumable,
@@ -449,8 +432,7 @@ def build_resume_plan(store: CheckpointStore, run_id: str, *, scope,
 
 def build_resume_execution(store: CheckpointStore, run_id: str, *, scope,
                            authorized: bool = True, fresh_budget: bool = False,
-                           timeout: int | None = None,
-                           max_jobs: int | None = None) -> dict:
+                           timeout: int | None = None) -> dict:
     """Validate a resume and return the success subtree to preserve.
 
     A stage is preserved only when it succeeded and every upstream stage is also
@@ -478,9 +460,6 @@ def build_resume_execution(store: CheckpointStore, run_id: str, *, scope,
     if not _scope_allows(scope, str(spec.get("target", ""))):
         raise CheckpointError("run target is outside the current scope")
     budget = _resume_budget(spec, timeout)
-    # A run that spent its job budget cannot make progress by resuming with the
-    # same cap, so an explicit override replaces it.
-    spec["max_jobs"] = _resume_job_budget(spec, max_jobs)
 
     jobs_by_node = {}
     for job in jobs:
@@ -501,7 +480,6 @@ def build_resume_execution(store: CheckpointStore, run_id: str, *, scope,
     return {
         "spec": spec,
         "timeout": budget,
-        "max_jobs": spec["max_jobs"],
         "preserved": {
             node_id: {"state": states[node_id],
                       "outputs": sorted(outputs.get(node_id, ()))}
@@ -611,8 +589,3 @@ def reconcile_orphans(store: CheckpointStore, *, process_identity=None,
 
     return {"actions": actions, "runs": sorted(affected_runs),
             "blocked_runs": sorted(blocked_runs)}
-
-
-def parse_launch_options(job: dict) -> dict:
-    """Read a stored job manifest without ever returning unsafe keys."""
-    return sanitize_options(_json(job.get("options_json"), {}))

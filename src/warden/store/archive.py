@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .model import verify
-from .restore import _json_value, _scope_allows, _text
+from .restore import _json_value, _number, _scope_allows, _text
 
 # Far above a normal session but still a bound.  The archive is written by this
 # daemon, so the cap only guards against a damaged or foreign file.
@@ -150,7 +150,7 @@ def read_osint_hosts(path: Path, scope, *, limit: int = MAX_OSINT_HOSTS,
                 pages = row["pages"]
                 hosts.append({
                     "host": host,
-                    "status": code if type(code) is int and 100 <= code <= 599 else None,
+                    "status": code if type(code) is int and 200 <= code <= 500 else None,
                     "pages": pages if type(pages) is int and pages > 0 else 0,
                 })
     except sqlite3.Error as exc:
@@ -178,16 +178,24 @@ def read_osint(path: Path, scope, *, limit: int = MAX_OSINT, stats=None) -> list
                         or not _text(host, 253)):
                     stats["skipped"] += 1
                     continue
-                if getattr(scope, "enforce", False) and host:
-                    if not _scope_allows(scope, "https://" + host + "/"):
+                if getattr(scope, "enforce", False):
+                    if not host or not _scope_allows(scope, "https://" + host + "/"):
                         stats["skipped"] += 1
                         continue
+                sources = _text_list(row["sources"], MAX_SOURCES, sources=True)
+                hosts_list = _text_list(row["hosts"], MAX_SOURCES)
+                if getattr(scope, "enforce", False):
+                    sources = [source for source in sources
+                               if _scope_allows(scope, source["url"])]
+                    hosts_list = [name for name in hosts_list
+                                  if _scope_allows(scope, "https://" + name + "/")]
                 records.append({
                     "kind": kind, "value": value, "host": host,
-                    "first_seen": row["first_seen"], "last_seen": row["last_seen"],
-                    "count": row["count"],
-                    "sources": _text_list(row["sources"], MAX_SOURCES, sources=True),
-                    "hosts": _text_list(row["hosts"], MAX_SOURCES),
+                    "first_seen": _number(row["first_seen"], 0),
+                    "last_seen": _number(row["last_seen"], 0),
+                    "count": _number(row["count"], 0),
+                    "sources": sources,
+                    "hosts": hosts_list,
                 })
     except sqlite3.Error as exc:
         raise ValueError(f"session archive could not be read: {exc}") from exc
