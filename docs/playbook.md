@@ -1516,9 +1516,9 @@ Proven by the repository's own runs (recorded in the git history):
   priority score is risk.
 
 Recorded totals differ by run (1,257 / 1,272 / 1,429 tests; the current
-collection has 2,335 tests). Treat them as historical observations and a fresh
-`pytest` as the current answer. The latest focused recheck passed 396 tests
-across the changed modules after the final edits.
+collection has 2,336 tests). Treat the older totals as historical observations
+and a fresh `pytest` as the current answer. The latest full run with the normal
+Kali WSL PATH passed all 2,336 tests, with 0 skipped and 24 subtests passed.
 
 ---
 
