@@ -164,7 +164,8 @@ def command(tool: str, snapshot: Snapshot, report: Path, timeout: int) -> list[s
             raise Rejected("remote Semgrep/OpenGrep configs require "
                            "WARDEN_SOURCE_ALLOW_NETWORK=1; set WARDEN_SEMGREP_CONFIG to a "
                            "local file or directory")
-        return [tool, "scan", "--json", "--quiet", "--metrics=off", "--config", config,
+        flags = ["--metrics=off"] if tool == "semgrep" else []
+        return [tool, "scan", "--json", "--quiet", *flags, "--config", config,
                 "--output", str(report), str(snapshot.root)]
     if tool in {"npm-audit", "yarn-audit"}:
         from .core import Rejected

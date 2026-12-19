@@ -43,7 +43,9 @@ def test_semgrep_and_npm_audit_source_commands_are_bounded(tmp_path, monkeypatch
         monkeypatch.setenv("WARDEN_SEMGREP_CONFIG", str(rules))
         argv = command("opengrep", snapshot, report, 60)
         assert argv[0] == "opengrep"
+        assert "--metrics=off" not in argv
         assert argv[argv.index("--config") + 1] == str(rules.resolve())
+        assert argv[argv.index("--output") + 1] == str(report)
         with pytest.raises(Rejected, match="WARDEN_SOURCE_ALLOW_NETWORK"):
             command("npm-audit", snapshot, report, 60)
         monkeypatch.setenv("WARDEN_SOURCE_ALLOW_NETWORK", "1")
