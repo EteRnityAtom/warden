@@ -76,9 +76,13 @@ class EvictionMixin:
         for job in jobs:
             if job.tool != "httpx" or job.state != "succeeded":
                 continue
-            host = _surface_host_of(job.target)
-            if host:
-                hosts.add(host)
+            # Batched probes carry every input on the job; target alone is
+            # only the first batch member. Standalone jobs use target.
+            targets = getattr(job, "stdin_targets", None) or [job.target]
+            for target in targets:
+                host = _surface_host_of(target)
+                if host:
+                    hosts.add(host)
         if not hosts:
             return
         self._prune_hosts_pending.update(hosts)
@@ -94,6 +98,9 @@ class EvictionMixin:
 
         async def prune() -> None:
             try:
+                # Let a burst of batched probe jobs finish before one scan.
+                # This keeps pruning prompt without scanning the log per job.
+                await asyncio.sleep(1.0)
                 while True:
                     hosts, self._prune_hosts_pending = self._prune_hosts_pending, set()
                     if not hosts:
@@ -141,7 +148,7 @@ class EvictionMixin:
                    if hosts is not None else None)
         live = {host for host, code in dict(self.osint.host_status or {}).items()
                 if (covered is None or host in covered)
-                and type(code) is int and 200 <= code <= 599}
+                and type(code) is int and 200 <= code <= 500}
         for candidate in self.candidates:
             if candidate.get("kind") not in {"endpoint", "finding_candidate"}:
                 continue
@@ -152,7 +159,7 @@ class EvictionMixin:
             if host is None or (covered is not None and host not in covered):
                 continue
             status, _size = _surface_endpoint_probe(candidate)
-            if status is not None and 200 <= status <= 599:
+            if status is not None and 200 <= status <= 500:
                 live.add(host)
 
         def dead(candidate: dict) -> bool:
@@ -203,7 +210,7 @@ class EvictionMixin:
         self._candidate_store.delete_meta("last_auto_prune")
         self.osint.clear()
         self._forget_candidate_indexes()
-        self._invalidate_surface()
+        self._invalidate_surface(drop=True)
         self._archive_dirty = True
         return {"removed": removed, "candidates": len(self._candidate_store),
                 "assets": len(self.assets), "endpoints": len(self.endpoints)}

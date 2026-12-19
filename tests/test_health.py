@@ -77,8 +77,12 @@ class SupervisorTests(unittest.TestCase):
         self.assertFalse(supervisor.stalled(None, None))
         self.assertLessEqual(supervisor.interval(), 0.5)
         self.assertEqual(supervisor.next_timeout(), 2.0)
+        unlimited = Supervisor(0)
+        self.assertFalse(unlimited.stalled(now - 5000, now - 5000))
+        self.assertEqual(unlimited.next_timeout(), 0.0)
+        self.assertEqual(unlimited.interval(), 0.5)
         with self.assertRaises(ValueError):
-            Supervisor(0)
+            Supervisor(-1)
 
     def test_sampling_a_live_process_returns_cpu_and_rss(self):
         sample = Supervisor.sample(psutil.Process())

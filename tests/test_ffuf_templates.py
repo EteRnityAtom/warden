@@ -76,3 +76,57 @@ def test_body_inputs_are_distinct_candidates_and_held_virtual_hosts_are_not_resu
     controller._candidate(job, json.dumps({'url': job.target, 'status': 403,
         'input': {'FUZZ': base64.b64encode(b'outside.invalid/').decode()}}))
     assert len(controller.candidates) == 2 and controller.dropped == 1
+
+
+def test_reflected_path_input_dedups_with_other_tools():
+    controller = Controller(Scope(['127.0.0.1']), True)
+    spider = Job('spider', 'gospider', 'http://127.0.0.1/', [])
+    controller._candidate(spider, 'http://127.0.0.1/admin/')
+    job = Job('fuzz', 'ffuf', 'http://127.0.0.1/', [])
+    controller._candidate(job, json.dumps({
+        'url': 'http://127.0.0.1/admin/', 'status': 200, 'length': 120,
+        'input': {'FUZZ': base64.b64encode(b'admin').decode()}}))
+    assert len(controller.candidates) == 1
+    observations = controller.candidates[0].get('observations', [])
+    assert any(row.get('job') == job.id for row in observations)
+
+
+def test_ffuf_wildcard_flush_drops_all_copies_and_keeps_distinct_response():
+    controller = Controller(Scope(['127.0.0.1']), True)
+    job = Job('wild', 'ffuf', 'http://127.0.0.1/', [])
+    for index in range(26):
+        controller._candidate(job, json.dumps({
+            'url': f'http://127.0.0.1/page-{index}', 'status': 403,
+            'length': 4576, 'words': 656, 'lines': 90,
+            'input': {'FUZZ': base64.b64encode(f'page-{index}'.encode()).decode()}}))
+    controller._candidate(job, json.dumps({
+        'url': 'http://127.0.0.1/real', 'status': 200, 'length': 900,
+        'words': 100, 'lines': 20,
+        'input': {'FUZZ': base64.b64encode(b'real').decode()}}))
+    assert len(controller.candidates) == 0
+    controller._flush_deferred_candidates(job)
+    assert [row['value'] for row in controller.candidates] == ['http://127.0.0.1/real']
+    assert job.dropped == 26
+
+
+def test_body_input_matching_a_url_part_stays_distinct():
+    controller = Controller(Scope(['127.0.0.1']), True)
+    spider = Job('spider', 'gospider', 'http://127.0.0.1/', [])
+    controller._candidate(spider, 'http://127.0.0.1/admin')
+    job = Job('body', 'ffuf', 'http://127.0.0.1/admin', [],
+              options={'request_body': 'q=FUZZ'})
+    controller._candidate(job, json.dumps({
+        'url': 'http://127.0.0.1/admin', 'status': 200, 'length': 120,
+        'input': {'FUZZ': base64.b64encode(b'admin').decode()}}))
+    assert len(controller.candidates) == 2
+
+
+def test_ffuf_host_fuzz_reflected_in_url_dedups_with_other_tools():
+    controller = Controller(Scope(['*.lab.invalid']), True)
+    job = Job('host-fuzz', 'ffuf', 'http://lab.invalid/', [])
+    controller._candidate(job, json.dumps({
+        'url': 'http://api.lab.invalid/', 'status': 200,
+        'input': {'FUZZ': base64.b64encode(b'api').decode()}}))
+    other = Job('other', 'gospider', 'http://lab.invalid/', [])
+    controller._candidate(other, 'http://api.lab.invalid/')
+    assert len(controller.candidates) == 1

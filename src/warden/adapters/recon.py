@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from urllib.parse import urlsplit
 
 from .base import ParsedLine
@@ -103,6 +104,14 @@ def nmap_line(line: str) -> ParsedLine | None:
     return records[0] if records else None
 
 
+def nmap_ignored(line: str) -> bool:
+    """Greppable nmap headers, host-status rows and footers are normal noise."""
+    text = line.strip()
+    if not text or text.startswith(("#", "Starting Nmap", "Nmap done", "Nmap scan report")):
+        return True
+    return bool(re.match(r"^Host:\s+\S+\s+\([^)]*\)\s+Status:", text))
+
+
 def nmap_records(line: str) -> list[ParsedLine]:
     match = NMAP.search(line)
     if not match:
@@ -121,9 +130,14 @@ def nmap_records(line: str) -> list[ParsedLine]:
     return records
 
 
+def gospider_ignored(line: str) -> bool:
+    """Gospider writes progress/control lines as well as URLs; only URLs matter."""
+    return url_line(line) is None
+
+
 def rustscan_argv(target: str, options: dict, rate_cap: int) -> list[str]:
     command = ["rustscan", "-a", bare_host(target, "rustscan"),
-               "-b", str(threads(options))]
+               "-b", str(threads(options, default=100))]
     command += ["-p", ports(options)]
     return [*command, "--greppable"]
 
@@ -147,10 +161,10 @@ GOBUSTER_PROGRESS = re.compile(r"Progress:\s*(\d+)\s*/\s*(\d+)")
 def puredns_command(target: str, options: dict, cap: int) -> list[str]:
     from warden.core import Rejected
 
-    selected_rate = str(rate(options, cap))
+    selected_rate = str(rate(options, cap, cap))
     command = ["puredns", "bruteforce", wordlist(options, "puredns"), bare_host(target, "puredns"),
                "--resolvers", resolver_list(options, "puredns"), "--rate-limit", selected_rate,
-               "--rate-limit-trusted", selected_rate, "--threads", str(threads(options, default=1)), "-q"]
+               "--rate-limit-trusted", selected_rate, "--threads", str(threads(options, default=100)), "-q"]
     if options.get("trusted_resolvers") is not None:
         command.extend(["--resolvers-trusted", resolver_list(options, "puredns", "trusted_resolvers")])
     if type(options.get("trusted_only", False)) is not bool:
@@ -167,7 +181,12 @@ def shuffledns_command(target: str, options: dict, cap: int) -> list[str]:
 
     command = ["shuffledns", "-d", bare_host(target, "shuffledns"), "-mode", "bruteforce",
                "-w", wordlist(options, "shuffledns"), "-r", resolver_list(options, "shuffledns"),
-               "-t", str(threads(options, default=1)), "-wt", "1", "-duc", "-silent"]
+               "-duc", "-silent"]
+    # shuffledns defaults to 10,000 concurrent resolves and 250 wildcard
+    # checks. Forcing -t 1 -wt 1 throttled a 5,000-word run to zero output
+    # after three minutes. Only pass an explicit operator value.
+    if "threads" in options:
+        command.extend(["-t", str(threads(options, default=1))])
     if options.get("trusted_resolvers") is not None:
         command.extend(["-tr", resolver_list(options, "shuffledns", "trusted_resolvers")])
     if os.geteuid() == 0:
@@ -185,7 +204,6 @@ def nmap_command(target: str, options: dict, cap: int) -> list[str]:
     scan = OPTION_META['scan_type'].validate(options.get('scan_type', 'connect'))
     command = ['nmap', '-sT' if scan == 'connect' else '-sS', '-Pn', '-n',
                *(['-p', ports(options)] if 'ports' in options else ['--top-ports', '100']),
-               '--max-rate', '50', '--max-retries', '2', '--host-timeout', '300s',
                '-oG', '-', bare_host(target, 'nmap')]
     if 'timing' in options:
         command.append('-T' + str(OPTION_META['timing'].validate(options['timing'])))
@@ -202,6 +220,15 @@ def nmap_command(target: str, options: dict, cap: int) -> list[str]:
 # is an IP that must not become a host candidate.
 AMASS_RECORD = re.compile(r"^(?P<host>[A-Za-z0-9_.-]+) \(([A-Za-z]+)\) --> ")
 AMASS_EDGE = re.compile(r"--> (?P<target>[A-Za-z0-9_.-]+) \((?:FQDN|IPAddress|Netblock)\)\s*$")
+
+
+AMASS_CONTEXT = re.compile(r"^\S.*? \(([A-Za-z]+)\) --> ")
+
+
+def amass_ignored(line: str) -> bool:
+    """Context edges for ASN/Netblock/org nodes are not host findings."""
+    match = AMASS_CONTEXT.match(line.strip())
+    return bool(match and match[1] != "FQDN")
 
 
 def amass_reference(line: str) -> str:
@@ -238,13 +265,13 @@ _AMASS_VERSION: dict[str, tuple[tuple[float, int], str]] = {}
 
 
 def amass_preflight() -> str | None:
-    """Refuse amass 5.x, whose CLI streams no findings to a batch job.
+    """Refuse amass builds that cannot run the reviewed passive collector.
 
     amass v5's ``enum`` wrapper hands collection to a separate ``amass engine``
-    process. The CLI then prints nothing the parser can read and exits only with
-    the engine, so a Warden job looked like a silent stall and was killed at the
-    no-output limit with zero candidates. v4 prints the graph lines the parser
-    reads (``host (FQDN) --> a_record --> IP``), so only v4 is usable here.
+    process and streams no findings. amass v4.2.0 parses ``-passive`` but never
+    applies it (so its active Reverse DNS and DNS SRV sources flood DNS) and
+    removed the ``db`` command. v4.1.0 applies passive mode and provides
+    ``db -names``, which Warden's launcher reads for the job's stdout.
     """
     binary = shutil.which("amass")
     if binary is None:
@@ -261,61 +288,67 @@ def amass_preflight() -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     text = cached[1]
-    match = re.search(r"v?(\d+)\.", text)
-    if match is None or int(match.group(1)) < 5:
+    match = re.search(r"v?(\d+)\.(\d+)", text)
+    if match is None:
         return None
-    first_line = text.splitlines()[0][:40] if text else "5.x"
-    return (f"amass {first_line} streams no findings: v5 hands collection to a separate "
-            "'amass engine' process, so the job would show silence until its stall limit. "
-            "Install 4.x with 'warden tool-install amass' (or: go install "
-            "github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0), or use subfinder/bbot "
-            "for passive subdomains.")
+    major, minor = int(match.group(1)), int(match.group(2))
+    first_line = text.splitlines()[0][:40] if text else f"{major}.{minor}"
+    if major >= 5:
+        return (f"amass {first_line} streams no findings: v5 hands collection to a separate "
+                "'amass engine' process, so the job would show silence until its stall limit. "
+                "Install the pinned v4.1.0 with 'warden tool-install amass' (or: go install "
+                "github.com/owasp-amass/amass/v4/cmd/amass@v4.1.0), or use subfinder/bbot "
+                "for passive subdomains.")
+    if major == 4 and minor >= 2:
+        return (f"amass {first_line} ignores -passive and removed the db command, so it "
+                "cannot run Warden's passive collector. Install the pinned v4.1.0 with "
+                "'warden tool-install amass' (or: go install "
+                "github.com/owasp-amass/amass/v4/cmd/amass@v4.1.0).")
+    return None
 
 
-def amass_command(target: str, _options, _rate) -> list[str]:
-    """Read the resolver pool from a file instead of harvesting it live.
+def amass_command(target: str, options, _rate) -> list[str]:
+    """Run the pinned amass v4.1.0 in true passive-only mode.
 
-    amass v4 builds its pool of untrusted resolvers by fetching public lists
-    when a job starts. One deep recon job failed 18 s in with "the system was
-    unable to build the pool of untrusted resolvers", which marked its stage
-    and the whole run partial, while the same binary printed host lines in
-    other runs. ``-rf`` names a file of untrusted resolvers, so the pool is
-    read rather than harvested. The host's own nameservers come first because
-    public resolvers are filtered on some networks, and Warden's reviewed
-    resolver list is the fallback.
+    v4.1.0 applies ``-passive`` and skips all DNS tasks (its active mode's
+    resolver pool, Reverse DNS and SRV sources never start). Passive findings
+    go only to its graph database, so ``warden.amass_passive`` runs the enum
+    with a private empty HOME and prints the stored names with ``amass db
+    -names`` for Warden's parser.
+
+    amass's built-in DNS rate flags require a positive integer, so Warden's
+    unlimited ceiling is passed even though passive mode sends no DNS queries.
+    No -timeout is passed: the job timeout owns the run budget (0 = unlimited),
+    and an explicit max_time option can still add amass's own -timeout.
     """
-    command = ["amass", "enum", "-d", bare_host(target, "amass"),
-               "-norecursive", "-timeout", "5"]
-    from warden.inputs import default_resolvers, system_resolvers
-
-    resolvers = system_resolvers() or default_resolvers()
-    if resolvers:
-        command += ["-rf", resolvers]
-    return command
+    options = options or {}
+    return [sys.executable, "-m", "warden.amass_passive", "enum",
+            "-d", bare_host(target, "amass"), "-norecursive", "-passive",
+            "-rqps", "100000", "-trqps", "100000", "-dns-qps", "100000"]
 
 
 SPECS = (
-    # amass passive is the executable's default: its own help says -passive is
-    # "Deprecated since passive is the default setting", while -active (zone
-    # transfers, certificate grabs) and -brute are opt-in. We never pass either,
-    # and -norecursive pins recursion off in case a future default changes.
-    # amass v4 prints its findings as "HOST (FQDN) --> a_record --> IP" and its
-    # -silent flag suppresses that stream entirely (a run then records names in
-    # the database but prints nothing), so -silent is not passed and the parser
-    # reads both this graph format and plain host lines. -timeout bounds the
-    # per-domain collection in minutes: amass defaults to no limit, which
-    # outlives the stall check on a domain with many sources.
+    # v4.1.0 is the pinned build because v4.2.0 ignores -passive (running active
+    # Reverse DNS and DNS SRV floods) and removed the db subcommand. amass
+    # v4.1.0's passive enum only writes its graph database; warden.amass_passive
+    # runs it with an empty per-job HOME and prints `amass db -names` to stdout.
+    # -active (zone transfers, certificate grabs) and -brute are never passed;
+    # -norecursive is pinned off in case a future default changes. The parser
+    # reads the graph format (`HOST (FQDN) --> a_record --> IP`) and plain host
+    # lines. No -timeout is passed by default: the job timeout (0 = unlimited)
+    # owns the run budget, while max_time can still map to amass's -timeout.
     ToolSpec("amass", "amass",
              amass_command,
              amass_line,
              options=frozenset(),
              references=amass_reference,
+             ignored_line=amass_ignored,
              preflight=amass_preflight,
-             notes="passive by the tool's own default; -active/-brute never passed, "
-                   "-norecursive pinned, collection bounded to 5 minutes; the resolver "
-                   "pool is read from a local file so a failed harvest cannot fail the "
-                   "job; amass 5.x is refused because its engine-based CLI streams no "
-                   "findings"),
+             notes="passive-only mode with no active DNS queries; -active/-brute "
+                   "never passed, -norecursive pinned, no implicit collection "
+                   "timeout; native resolver QPS throttles raised to the unlimited "
+                   "ceiling; findings printed from the per-job graph database; "
+                   "amass 4.2+ and 5.x are refused with install guidance"),
     ToolSpec("puredns", "puredns",
              puredns_command,
              plain_line,
@@ -325,17 +358,16 @@ SPECS = (
              shuffledns_command,
              plain_line,
              options=frozenset({"wordlist", "resolvers", "trusted_resolvers", "threads"}),
-             notes="explicit bruteforce mode and bounded native concurrency; this binary has no DNS requests-per-second flag"),
+             notes="explicit bruteforce mode; native concurrency (10000 resolves, 250 wildcard checks) unless the operator sets threads"),
     ToolSpec("dnsgen", "dnsgen",
              lambda t, o, r: ["dnsgen", "-"], plain_line,
              options=frozenset(), stdin=True,
              notes="reads the seed host on stdin"),
     ToolSpec("alterx", "alterx",
-             lambda t, o, r: (["alterx", "-silent"] +
-                              ([] if "result_limit" in o else ["-limit", "100"])),
+             lambda t, o, r: ["alterx", "-silent"],
              plain_line,
              options=frozenset(), stdin=True,
-             notes="reads the seed host on stdin; -limit defaults to 100 per seed"),
+             notes="reads the seed host on stdin; no implicit limit unless result_limit is set"),
     ToolSpec("asnmap", "asnmap",
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,
@@ -345,10 +377,7 @@ SPECS = (
                    "prompt: the API still needs PDCP_API_KEY in the environment, so a "
                    "missing key makes the launch unready instead of prompting"),
     ToolSpec("tlsx", "tlsx",
-             # -timeout 5 is tlsx's own default and too tight for a CDN edge:
-             # a measured host finished inside 15 s and returned nothing at 5,
-             # so the stage reported "empty" for a certificate that exists.
-             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc', '-c', '1', '-timeout', '15', '-retry', '1'],
+             lambda t, o, r: ["tlsx", "-u", http_url(t, "tlsx"), "-silent", "-json", '-duc'],
              tlsx_line,
              options=frozenset(),
              http=True,
@@ -357,7 +386,7 @@ SPECS = (
     # environment, so an operator-supplied proxy is passed here.
     ToolSpec("urlfinder", "urlfinder",
              lambda t, o, r: ["urlfinder", "-d", bare_host(t, "urlfinder"),
-                              "-rl", str(rate(o, r)), "-duc", "-silent"],
+                              "-rl", str(rate(o, r, r)), "-duc", "-silent"],
              plain_line,
              options=frozenset({"rate"}),
              proxy_flag="-proxy",
@@ -367,7 +396,9 @@ SPECS = (
     # continues a previous run's output file and replays its URLs.
     ToolSpec("waymore", "waymore",
              lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
-                              "-oU", "/dev/stdout", "-ow", "-r", "2"],
+                              "-oU", "/dev/stdout", "-ow",
+                              "--providers",
+                              "wayback,commoncrawl,otx,urlscan,virustotal,intelx,ghostarchive"],
              waymore_line,
              options=frozenset(),
              stdin=True,
@@ -375,20 +406,23 @@ SPECS = (
                    "and the process exits 0 even when every provider failed"),
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
-                              "-t", "1", "-c", str(threads(o)), "-d", "1",
-                              "-k", "1", "--no-redirect", "--whitelist-domain",
+                              "-t", str(threads(o, default=100)), "-c", str(threads(o, default=100)),
+                              "-d", str(o.get("depth", 0)), "-k", str(o.get("delay_seconds", 0)),
+                              "--no-redirect", "--whitelist-domain",
                               urlsplit(t).hostname or ""],
              url_line,
+             ignored_line=gospider_ignored,
              options=frozenset({"threads"}),
              proxy_flag="-p",
              http=True,
-             notes="crawler; crawls only the submitted in-scope URL"),
+             notes="crawler; unlimited depth (0) and 100 workers by default; crawls only the submitted in-scope URL"),
     # The maintained hakrawler has no -i/-dr: TLS verification is -insecure and
     # source display is -s, so -u (unique URLs only) replaces them.
     ToolSpec("hakrawler", "hakrawler",
-             lambda t, o, r: ["hakrawler", "-d", "1", "-t", "1", "-u"], url_line,
-             options=frozenset(), stdin=True, http=True, proxy_flag="-proxy",
-             notes="depth pinned to 1 so the crawl cannot wander off-scope"),
+             lambda t, o, r: ["hakrawler", "-d", str(o.get("depth", 0)),
+                              "-t", str(threads(o, default=100)), "-u"], url_line,
+             options=frozenset(), stdin=True, stdin_kind="url", http=True, proxy_flag="-proxy",
+             notes="unlimited depth (0) and 100 workers by default; stdin takes full URLs"),
     # masscan understands socket addresses only: a hostname is resolved once here
     # instead of being handed to the scanner (which would fail and quarantine).
     ToolSpec("masscan", "masscan",
@@ -405,6 +439,7 @@ SPECS = (
     ToolSpec("nmap", "nmap",
              nmap_command,
              nmap_line,
+             ignored_line=nmap_ignored,
              parse_many=nmap_records,
              options=frozenset({"ports", 'scan_type', 'timing'}),
              notes="greppable output only; top-100 TCP unless --ports is supplied"),

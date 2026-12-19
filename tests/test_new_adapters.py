@@ -7,6 +7,7 @@ from warden.adapters.extra import (
     host_line,
     nomore403_line,
     nomore403_target,
+    subzy_ignored,
     subzy_line,
     subzy_target,
 )
@@ -29,6 +30,24 @@ class SubzyParserTests(unittest.TestCase):
     def test_not_vulnerable_and_noise_never_match(self):
         self.assertIsNone(subzy_line("[ NOT VULNERABLE ] safe.example.com"))
         self.assertIsNone(subzy_line("checking 1 target"))
+
+    def test_real_banner_and_config_lines_are_ignored_not_parse_failures(self):
+        noise = (
+            "[ * ] Loaded 1 targets",
+            "[ * ] Loaded 76 fingerprints",
+            "[ No ] HTTPS by default (--https)",
+            "[ 1 ] Concurrent requests (--concurrency)",
+            "[ Yes ] Check target only if SSL is valid (--verify_ssl)",
+            "[ 10 ] HTTP request timeout (in seconds) (--timeout)",
+            "[ Yes ] Show only potentially vulnerable subdomains (--hide_fails)",
+            "-----------------",
+            "[ DISCUSSION ]  -  [Issue #154](https://github.com/EdOverflow/can-i-take-over-xyz/issues/154)",
+            "[ DOCUMENTATION ]  -  [Article](https://khaledibnalwalid.wordpress.com/2020/06/25/gemfury-subdomain-takeover/)",
+        )
+        for line in noise:
+            self.assertIsNone(subzy_line(line))
+            self.assertTrue(subzy_ignored(line), line)
+        self.assertFalse(subzy_ignored("[ VULNERABLE ] - takeover.example.com"))
 
 
 class NoMore403ParserTests(unittest.TestCase):
@@ -99,8 +118,7 @@ class RegistryWiringTests(unittest.TestCase):
             argv = ADAPTERS[name].build_cmd("example.com", {"rate": 1, "timeout": 30}, 5)
             # A managed install is a Python launcher, so build_cmd prefixes its
             # interpreter. The reviewed part is the tool's own arguments.
-            tail = (['-c', '1', '-t', '5', '-d', 'example.com'] if name == 'cero'
-                    else ['-d', 'example.com'])
+            tail = ['-d', 'example.com']
             self.assertEqual(argv[-len(tail):], tail)
 
     def test_extra_band_adapters_are_registered(self):
@@ -198,6 +216,14 @@ class NonInteractiveSpecTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed.record["parameters"], ["q"])
 
+    def test_dirsearch_keeps_a_result_merged_after_its_progress_prefix(self):
+        from warden.adapters.enum import dirsearch_line
+
+        line = "[######              ] 33% 2/6 errors:0[23:37:39] 200 - 66B - https://lab.invalid/robots.txt"
+        parsed = dirsearch_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.value, "https://lab.invalid/robots.txt")
+
 
 class ArjunLaunchTests(unittest.TestCase):
     def test_arjun_runs_through_the_probe_fix_under_its_own_interpreter(self):
@@ -226,6 +252,16 @@ class ArjunLaunchTests(unittest.TestCase):
             self.assertEqual(launch_prefix(str(native), wrapper), ["arjun"])
             self.assertEqual(launch_prefix(None, wrapper), ["arjun"])
             self.assertEqual(launch_prefix(str(binary), root / "gone.py"), ["arjun"])
+
+    def test_native_timeout_goes_after_the_compatibility_wrapper(self):
+        from unittest.mock import patch
+
+        prefix = ["/usr/bin/python3", "-u", "-I", "/tmp/arjun_compat.py"]
+        with patch("warden.adapters.enum.arjun_launch", return_value=prefix):
+            command = ADAPTERS["arjun"].build_cmd(
+                "https://lab.invalid/", {"threads": 2, "native_timeout": 25}, 5)
+        self.assertEqual(command[:len(prefix)], prefix)
+        self.assertEqual(command[len(prefix):len(prefix) + 4], ["-T", "25", "-u", "https://lab.invalid/"])
 
 
 class PythonLaunchTests(unittest.TestCase):

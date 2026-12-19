@@ -113,8 +113,13 @@ def test_daemon_readiness_merges_saved_defaults_so_the_tool_deck_is_not_blocked(
                     break
                 await asyncio.sleep(.02)
             assert not server.done(), 'daemon failed before opening its socket'
+            from warden import inputs as warden_inputs
+
+            real_default = warden_inputs.default_input
             with patch('warden.planning.shutil.which',
-                       side_effect=lambda name: '/fixture/ffuf' if name == 'ffuf' else None):
+                       side_effect=lambda name: '/fixture/ffuf' if name == 'ffuf' else None), \
+                 patch('warden.inputs.default_input',
+                       side_effect=lambda tool, key: None if tool == 'ffuf' else real_default(tool, key)):
                 saved = await request(socket, {'cmd': 'readiness', 'tool': 'ffuf'})
                 ToolDefaultStore().remove('ffuf')
                 bare = await request(socket, {'cmd': 'readiness', 'tool': 'ffuf'})
@@ -153,7 +158,7 @@ def test_prefix_flags_and_directory_wordlists_persist_without_losing_each_other(
     # The web dialog pre-fills the editable built-in prefix flags. Leaving
     # them untouched must not override a saved structured option.
     store.save('feroxbuster', {'wordlist': str(first), 'depth': 2})
-    merged = apply_defaults('feroxbuster', {'native_args': '--depth 1'})
+    merged = apply_defaults('feroxbuster', {'native_args': '--json --silent --depth 1'})
     assert merged == {'wordlist': str(first), 'depth': 2}
     # A custom prefix does override a saved control for that run; an explicit
     # empty prefix clears it.
@@ -168,33 +173,33 @@ def test_prefix_flags_and_directory_wordlists_persist_without_losing_each_other(
         'wordlist': str(first), 'native_args': '--depth 1'}
 
 
-def test_builtin_prefix_flags_are_not_pinned_into_saved_defaults(monkeypatch, tmp_path):
+def test_builtin_prefix_flags_are_editable_and_defaults_still_save(monkeypatch, tmp_path):
     from warden.prefix_flags import default_prefix_flags, pinned_prefix_flags
 
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
-    assert default_prefix_flags('ffuf') == ''
-    assert pinned_prefix_flags('ffuf') == '-json -noninteractive'
-    assert default_prefix_flags('feroxbuster') == '--depth 1'
-    assert pinned_prefix_flags('feroxbuster') == '--json --silent'
+    assert default_prefix_flags('ffuf') == '-json -noninteractive'
+    assert pinned_prefix_flags('ffuf') == ''
+    assert default_prefix_flags('feroxbuster') == '--json --silent --depth 1'
+    assert pinned_prefix_flags('feroxbuster') == ''
     store = ToolDefaultStore()
-    assert store.save('feroxbuster', {'prefix_flags': '--depth 1'})['options'] == {}
+    assert store.save('feroxbuster', {'prefix_flags': '--json --silent --depth 1'})['options'] == {}
     assert store.save('feroxbuster', {'prefix_flags': '--depth 2'})['options'] == {
         'prefix_flags': '--depth 2'}
-    for value in ('-json -noninteractive', '-json -mc 200', '-json,-s'):
-        with pytest.raises(Rejected, match='Warden-pinned flags are fixed'):
-            store.save('ffuf', {'prefix_flags': value})
+    for value in ('-json -noninteractive -mc 200', '-json -mc 200', '-json,-s'):
+        saved = store.save('ffuf', {'prefix_flags': value})
+        assert saved['options']['prefix_flags'] == value
 
 
-def test_legacy_saved_pinned_prefix_flags_are_migrated_to_editable_ones(tmp_path):
+def test_legacy_saved_prefix_flags_are_preserved_for_editing(tmp_path):
     root = tmp_path / 'defaults'
     root.mkdir(mode=0o700)
     path = root / 'ffuf.json'
     path.write_text(json.dumps({'prefix_flags': '-json -noninteractive -mc 200'}))
     os.chmod(path, 0o600)
-    assert ToolDefaultStore(root).get('ffuf') == {'prefix_flags': '-mc 200'}
+    assert ToolDefaultStore(root).get('ffuf') == {'prefix_flags': '-json -noninteractive -mc 200'}
     path.write_text(json.dumps({'prefix_flags': '-json -noninteractive'}))
     assert ToolDefaultStore(root).get('ffuf') == {}
-    path.write_text(json.dumps({'prefix_flags': '-json,-s -mc 200'}))
+    path.write_text(json.dumps({'prefix_flags': '-mc 200'}))
     assert ToolDefaultStore(root).get('ffuf') == {'prefix_flags': '-mc 200'}
 
 

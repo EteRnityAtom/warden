@@ -75,7 +75,7 @@ class AuditRegressions(unittest.TestCase):
         command = registry.get("nomore403").build_cmd("http://127.0.0.1/", {
             "rate": 2, "proxy": "http://127.0.0.1:8888"}, 5)
         self.assertEqual(command[command.index("--delay") + 1], "500")
-        self.assertEqual(command[command.index("--max-goroutines") + 1], "1")
+        self.assertEqual(command[command.index("--max-goroutines") + 1], "100")
         self.assertEqual(command[command.index("--proxy") + 1], "http://127.0.0.1:8888")
 
     def test_active_injection_tools_are_not_automatically_retried(self):

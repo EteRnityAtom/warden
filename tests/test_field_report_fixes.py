@@ -260,23 +260,22 @@ def test_nuclei_uses_the_provisioned_template_directory(tmp_path):
     (templates / "http").mkdir(parents=True)
     with patch("warden.environment.nuclei_templates_dir", return_value=templates):
         command = command_for("nuclei", "https://lab.invalid", {}, 5)
-    assert command[command.index("-t") + 1] == str(templates)
+    assert command[command.index("-t") + 1] == str(templates / "http")
 
 
-def test_nuclei_defaults_to_the_curated_subset(tmp_path):
+def test_nuclei_defaults_to_every_http_template(tmp_path):
     templates = tmp_path / "nuclei"
     for name in environment.NUCLEI_DEFAULT_TEMPLATE_DIRS:
         (templates / name).mkdir(parents=True)
-    # The whole checkout exists but is never the default: it is ~14.5k
-    # templates, far longer than a job timeout at the default meter.
+    # The complete HTTP tree, including CVEs and technologies, is the default;
+    # no family of HTTP templates is silently omitted.
     (templates / "http" / "cves").mkdir(parents=True)
     with patch("warden.environment.nuclei_templates_dir", return_value=templates):
         command = command_for("nuclei", "https://lab.invalid", {}, 5)
     selection = command[command.index("-t") + 1]
     chosen = selection.split(",")
-    assert len(chosen) == len(environment.NUCLEI_DEFAULT_TEMPLATE_DIRS)
+    assert chosen == [str(templates / "http")]
     assert all(Path(item).is_dir() for item in chosen)
-    assert "cves" not in selection
 
 
 def test_template_bundle_accepts_a_curated_selection(tmp_path):
@@ -625,7 +624,7 @@ def test_deep_recon_bounds_expansion_and_marks_asn_optional():
 
     nodes = {node["id"]: node for node in list_archetypes()[0]["pipeline"]["nodes"]}
     assert "max_targets" not in nodes["permutations"]
-    assert nodes["permutations"]["options"]["result_limit"] == 100
+    assert "result_limit" not in nodes["permutations"].get("options", {})
     assert "max_targets" not in nodes["dns"]
     # An unreachable ASNmap API must not fail the whole run.
     assert nodes["asn"]["on_upstream_failure"] == "skip"

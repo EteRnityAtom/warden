@@ -77,6 +77,49 @@ def expand_native(tool, options):
 POSITIONAL = {'assetfinder', 'gau', 'whatweb', 'nmap', 'rustscan', 'sslscan', 'testssl', 'cero'}
 
 
+def strip_absent_prefix_flags(tool, command, raw_tokens):
+    """Remove reviewed default flags omitted from a replacement prefix.
+
+    Only flags named by REVIEWED_PREFIX_FLAGS for this tool are considered.
+    Value-taking defaults (for example ``--wait 10``) remove their value with
+    the flag; inline ``--flag=value`` tokens remove as one token.
+    """
+    from .prefix_flags import PROTECTED_PREFIX_FLAGS, REVIEWED_PREFIX_FLAGS
+
+    default = raw_arguments(REVIEWED_PREFIX_FLAGS.get(tool, ""))
+    protected = PROTECTED_PREFIX_FLAGS.get(tool, frozenset())
+    present = {token.partition('=')[0] for token in raw_tokens if token.startswith('-')}
+    groups = []
+    index = 0
+    while index < len(default):
+        token = default[index]
+        if not token.startswith('-'):
+            index += 1
+            continue
+        flag = token.partition('=')[0]
+        takes_value = ('=' not in token and index + 1 < len(default)
+                      and not default[index + 1].startswith('-'))
+        groups.append((flag, takes_value))
+        index += 2 if takes_value else 1
+    result = list(command)
+    for flag, takes_value in groups:
+        if flag in present or flag in protected:
+            continue
+        output, index = [result[0]], 1
+        while index < len(result):
+            token = result[index]
+            if token.partition('=')[0] == flag:
+                inline = '=' in token
+                index += 1
+                if takes_value and not inline and index < len(result) and not result[index].startswith('-'):
+                    index += 1
+                continue
+            output.append(token)
+            index += 1
+        result = output
+    return result
+
+
 def compose(tool, command, extra, target, keep_rate=True):
     from .adapters.native_args import PINNED, bindings
 

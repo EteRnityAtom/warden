@@ -55,6 +55,8 @@ def test_parameter_index_rejects_static_path_and_base64_noise():
     assert parameters(normalize(encoded)) == ["real"]
     assert valid_parameter_name("query") and not valid_parameter_name("-eJyNjcEJgDAQBP1it0CQhq1C")
     assert not valid_parameter_name("_static/?-eJyNjcEJgDAQBP1it0CQhq1C")
+    assert valid_parameter_name("context/language") and valid_parameter_name("ucp/version")
+    assert not valid_parameter_name("/path/fragment")
 
 
 def test_triage_groups_endpoints_and_parameter_signatures():

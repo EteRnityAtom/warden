@@ -203,12 +203,17 @@ def test_pipeline_finalizer_skips_stop_when_osint_is_already_idle(tmp_path):
 
 
 def test_amass_reference_separates_external_targets_from_hosts():
-    from warden.adapters.recon import amass_reference
+    from warden.adapters.recon import amass_ignored, amass_line, amass_reference
 
     assert amass_reference('api.urs.eosdis.nasa.gov (FQDN) --> cname_record --> '
                            'd1wlucd3hrtoa2.cloudfront.net (FQDN)') == 'd1wlucd3hrtoa2.cloudfront.net'
     assert amass_reference('ksc.nasa.gov (FQDN) --> a_record --> 131.182.80.206 (IPAddress)') == ''
     assert amass_reference('plain.host.nasa.gov') == ''
+    context = '133296 (ASN) --> managed_by --> WEBWERKS-AS-IN (RIROrganization)'
+    netblock = '103.102.234.0/24 (Netblock) --> contains --> 103.102.234.15 (IPAddress)'
+    assert amass_ignored(context) and amass_ignored(netblock)
+    assert amass_line(context) is None and amass_line(netblock) is None
+    assert not amass_ignored('ksc.nasa.gov (FQDN) --> a_record --> 131.182.80.206 (IPAddress)')
 
 
 def test_cancel_updates_waiting_and_running_stage_states_and_reaps_children(tmp_path):

@@ -86,15 +86,19 @@ async def _run(tmp_path, **overrides):
 
 
 def test_batch_size_is_a_stage_knob_not_a_tool_option():
-    assert stage_batch_size("dnsx", {}) == 100
+    assert stage_batch_size("dnsx", {}) == 1000
     assert stage_batch_size("dnsx", {"batch_size": 40}) == 40
     # A JavaScript stage fetched one page per job; batching keeps its job count
     # and its metered page fetches per batch small.
     assert stage_batch_size("subjs", {}) == 10
     assert stage_batch_size("subjs", {"batch_size": 3}) == 3
+    # HTTPX batches URLs on stdin too, so a large verification stage is a few
+    # jobs instead of one process per endpoint.
+    assert stage_batch_size("httpx", {}) == 100
+    assert stage_batch_size("httpx", {"batch_size": 4}) == 4
     assert launch_options({"batch_size": 40, "threads": 3}) == {"threads": 3}
     with pytest.raises(Rejected, match="batch_size"):
-        stage_batch_size("httpx", {"batch_size": 4})
+        stage_batch_size("subfinder", {"batch_size": 4})
     with pytest.raises(Rejected, match="batch_size"):
         stage_batch_size("dnsx", {"batch_size": 0})
 
@@ -102,10 +106,45 @@ def test_batch_size_is_a_stage_knob_not_a_tool_option():
 def test_validate_rejects_batch_size_on_an_unbatched_tool():
     controller = Controller(Scope(["example.com"]), True)
     spec = {"version": 1, "target": TARGET, "nodes": [
-        {"id": "probe", "tool": "httpx", "input": "target",
+        {"id": "seeds", "tool": "subfinder", "input": "target",
          "options": {"batch_size": 4}}]}
     with pytest.raises(Rejected, match="batch_size"):
         validate_pipeline(controller, spec)
+
+
+def test_httpx_batches_urls_over_stdin_without_target_flag(tmp_path):
+    binary = tmp_path / "httpx"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    url = line.strip()\n"
+        "    if url:\n"
+        "        print(json.dumps({'url': url, 'input': url, 'status_code': 200, "
+        "'title': 'lab', 'a': ['127.0.0.1']}), flush=True)\n",
+        encoding="utf-8")
+    binary.chmod(0o700)
+
+    async def scenario():
+        controller = Controller(Scope(["127.0.0.1"]), True, native_mode=True)
+        try:
+            with patch.dict(os.environ, {
+                    "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}):
+                submitted = await controller.submit(
+                    "httpx", "http://127.0.0.1/", {},
+                    stdin_values=["http://127.0.0.1/", "http://127.0.0.1/a"])
+                job = controller.jobs[submitted["id"]]
+                await job.task
+                assert job.state == "succeeded", job.reason
+                assert "-u" not in job.command
+                assert job.stdin_data == "http://127.0.0.1/\nhttp://127.0.0.1/a\n"
+                values = {row["value"] for row in controller.candidates
+                          if row["kind"] == "endpoint"}
+                assert values == {"http://127.0.0.1/", "http://127.0.0.1/a"}
+        finally:
+            await controller.close()
+
+    asyncio.run(scenario())
 
 
 def test_a_pipeline_without_a_target_names_the_missing_field():

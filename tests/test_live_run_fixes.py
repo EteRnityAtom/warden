@@ -89,7 +89,7 @@ class StageBounds(unittest.TestCase):
 
         nodes = {node["id"]: node for node in get_archetype("haddix-deep-recon")["pipeline"]["nodes"]}
         self.assertNotIn("max_targets", nodes["permutations"])
-        self.assertEqual(nodes["permutations"]["options"]["result_limit"], 100)
+        self.assertNotIn("result_limit", nodes["permutations"].get("options", {}))
 
     def test_an_uncapped_stored_preset_is_not_rewritten_at_run_time(self):
         from warden.pipelines import repair_stage_budgets

@@ -40,10 +40,11 @@ GO_MODULES: dict[str, str] = {
     "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@v0.1.0",
     "asnmap": "github.com/projectdiscovery/asnmap/cmd/asnmap@v1.2.0",
     # Kali packages amass 5.1.1, whose passive enum loads no datasource and
-    # returns no names however its configuration is written. Only v4 collects
-    # anything against real domains, so the pinned v4 build is the declared
-    # source and _probe() refuses a v5 launcher instead of shipping it.
-    "amass": "github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0",
+    # returns no names however its configuration is written. amass 4.2.0 ignores
+    # -passive (running active Reverse DNS/DNS SRV floods) and removed the db
+    # subcommand. The pinned 4.1.0 build truly applies passive mode and exposes
+    # `amass db -names`, which Warden's passive launcher reads.
+    "amass": "github.com/owasp-amass/amass/v4/cmd/amass@v4.1.0",
     "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.5",
     "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@v0.0.3",
     "shuffledns": "github.com/projectdiscovery/shuffledns/cmd/shuffledns@v1.2.1",
@@ -110,6 +111,12 @@ MANUAL_SOURCES: dict[str, str] = {
                 "metered and scope-gated",
     "httpx-waf": "build the TBHM httpx-waf fork and put it on PATH: "
                  "cd httpx-waf && go build -o ~/.local/bin/httpx-waf ./cmd/httpx",
+    "semgrep": "install the Semgrep CLI (pipx install semgrep or the official binary) "
+               "and optionally set WARDEN_SEMGREP_CONFIG to a reviewed local rules file",
+    "opengrep": "install the Opengrep CLI and put it on PATH; optionally set "
+                "WARDEN_SEMGREP_CONFIG to a reviewed local rules file",
+    "npm-audit": "install Node.js/npm on PATH; run-source scans package-lock.json snapshots",
+    "yarn-audit": "install Yarn on PATH; run-source scans yarn.lock snapshots",
 }
 # Implemented but deliberately unlaunchable. Doctor separates "cannot" from
 # "not installed" so an operator does not hunt for a package that must not exist.
@@ -156,6 +163,10 @@ def shipped_tools() -> dict[str, str]:
     mapping.setdefault("testssl-openssl", "warden-testssl-openssl")
     mapping.setdefault("gitleaks", "gitleaks")
     mapping.setdefault("trufflehog", "trufflehog")
+    mapping.setdefault("semgrep", "semgrep")
+    mapping.setdefault("opengrep", "opengrep")
+    mapping.setdefault("npm-audit", "npm")
+    mapping.setdefault("yarn-audit", "yarn")
     return mapping
 
 
@@ -255,9 +266,9 @@ def _probe(name: str, binary: str) -> dict:
             result = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, timeout=10, check=False)
             text = result.stdout + result.stderr
-            good = "v4." in text
+            good = "v4.1." in text
             return {"state": "ready" if good else "incompatible", "path": path,
-                    'detail': '' if good else 'amass v4 is required; Kali\'s v5 loads no datasource and returns no names'}
+                    'detail': '' if good else 'amass v4.1.0 is required; v4.2 ignores -passive and removed db, and Kali\'s v5 loads no datasource'}
         if name == "graphw00f":
             with Path(path).open("rb") as stream:
                 prefix = stream.read(8192)
@@ -381,11 +392,75 @@ def _prefer_working_apt_launcher(binary: str) -> None:
 
 
 def _go_install(name: str, module: str) -> None:
+    if name == "amass":
+        _install_amass(module)
+        return
     env = os.environ.copy()
     env["GOBIN"] = str(managed_bin())
     env["GOTOOLCHAIN"] = "auto"
     env["CGO_ENABLED"] = "1"
     engine._command(["go", "install", module], env=env, timeout=1800)
+
+
+def _install_amass(module_source: str) -> None:
+    """Build pinned amass 4.1.0 with its passive CT source and idle wait fixed.
+
+    The upstream crt.sh Lua script queries only the exact domain, and the enum
+    loop stops after ten seconds without a new source result. On a slow crt.sh
+    response or a rate-limited secondary source, passive enumeration ended with
+    only the apex and www names. Warden can own a reviewed source patch, as it
+    already does for the metered kxss and subzy builds; the original module
+    cache stays untouched.
+    """
+    import json
+    from .core import Rejected
+
+    package, _, version = module_source.rpartition("@")
+    if not package or not version:
+        raise Rejected("amass source must be a pinned Go module")
+    module_path = package.rsplit("/cmd/", 1)[0]
+    result = subprocess.run(["go", "mod", "download", "-json", module_path + "@" + version],
+                            capture_output=True, text=True, timeout=180, check=False)
+    if result.returncode or len(result.stdout) > 100_000:
+        raise Rejected("cannot obtain pinned amass source")
+    downloaded = json.loads(result.stdout)
+    if downloaded.get("Error") or not downloaded.get("Dir"):
+        raise Rejected("cannot obtain pinned amass source")
+    source = Path(downloaded["Dir"])
+    input_path = source / "enum" / "input.go"
+    crtsh_path = source / "resources" / "scripts" / "cert" / "crtsh.ads"
+    if not input_path.is_file() or not crtsh_path.is_file():
+        raise Rejected("pinned amass source lacks the reviewed files")
+    old_wait = "const waitForDuration = 10 * time.Second"
+    old_crtsh = '    local url = "https://crt.sh/?q=" .. domain .. "&output=json"'
+    new_crtsh = '    local url = "https://crt.sh/?q=%25." .. domain .. "&output=json"'
+    input_text = input_path.read_text()
+    crtsh_text = crtsh_path.read_text()
+    if input_text.count(old_wait) != 1 or crtsh_text.count(old_crtsh) != 1:
+        raise Rejected("pinned amass source no longer matches the reviewed patch")
+    input_text = input_text.replace(old_wait, "const waitForDuration = 35 * time.Second", 1)
+    crtsh_text = crtsh_text.replace(old_crtsh, new_crtsh, 1)
+    with tempfile.TemporaryDirectory(prefix="warden-amass-build-",
+                                     dir=engine._private_root()) as temporary:
+        build = Path(temporary) / "source"
+        shutil.copytree(source, build, copy_function=shutil.copyfile)
+        build.chmod(0o700)
+        for path in build.rglob("*"):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        (build / "enum" / "input.go").write_text(input_text)
+        (build / "resources" / "scripts" / "cert" / "crtsh.ads").write_text(crtsh_text)
+        binary = Path(temporary) / "amass"
+        env = {**os.environ, "GOTOOLCHAIN": "auto", "CGO_ENABLED": "1"}
+        engine._command(["go", "-C", str(build), "build", "-trimpath", "-o", str(binary),
+                         "./cmd/amass"], env=env, timeout=1800)
+        probe = subprocess.run([str(binary), "-version"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10, check=False)
+        if "v4.1." not in probe.stdout + probe.stderr:
+            raise Rejected("built amass does not report the reviewed v4.1 version")
+        binary.chmod(0o700)
+        target = managed_bin() / "amass"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
 
 
 def _pipx_install(module: str) -> None:

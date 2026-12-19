@@ -14,7 +14,7 @@ Warden asset-discovery stage already reads, so the generic parser picks them
 up with no extra wiring. The file is opened read-only, nothing is written, and
 no socket is opened. An empty result is a completed, empty lookup.
 
-Usage: openintel_subs.py <domain> --db <path-to-subs.db> [--limit 20000]
+Usage: openintel_subs.py <domain> --db <path-to-subs.db> [--limit N]
 """
 from __future__ import annotations
 
@@ -24,28 +24,33 @@ import sqlite3
 import sys
 
 DOMAIN_PATTERN = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9_])?")
-DEFAULT_LIMIT = 20_000
-MAX_LIMIT = 50_000
-
-
 def open_readonly(path: str) -> sqlite3.Connection:
     """Open the operator's snapshot without any chance of writing to it."""
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
 
 
-def lookup(path: str, domain: str, limit: int = DEFAULT_LIMIT) -> list[str]:
-    """Subdomains recorded under ``domain`` in the snapshot, in name order."""
+def lookup(path: str, domain: str, limit: int | None = None) -> list[str]:
+    """Every subdomain recorded under ``domain``, in name order.
+
+    ``limit`` is optional. When omitted (the adapter default), the full result
+    set is returned; an explicit positive integer can still cap one lookup.
+    """
     host = domain.strip().lower().rstrip(".")
     if not DOMAIN_PATTERN.fullmatch(host):
         raise ValueError(f"invalid domain: {domain!r}")
-    if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
-        raise ValueError(f"limit must be an integer from 1 to {MAX_LIMIT}")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("limit must be a positive integer")
     connection = open_readonly(path)
     try:
         # The table is the snapshot's own contract, not something the caller
         # picks: a missing table means this file is not an OpenINTEL subs.db.
-        cursor = connection.execute(
-            "SELECT sub FROM domains WHERE domain = ? ORDER BY sub LIMIT ?", (host, limit))
+        if limit is None:
+            cursor = connection.execute(
+                "SELECT sub FROM domains WHERE domain = ? ORDER BY sub", (host,))
+        else:
+            cursor = connection.execute(
+                "SELECT sub FROM domains WHERE domain = ? ORDER BY sub LIMIT ?",
+                (host, limit))
         return [name for (name,) in cursor.fetchall() if isinstance(name, str) and name]
     finally:
         connection.close()
@@ -55,8 +60,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("domain", help="registrable root domain to look up")
     parser.add_argument("--db", required=True, help="path to the operator's subs.db")
-    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
-                        help=f"maximum subdomains to print (default: {DEFAULT_LIMIT})")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="optional maximum subdomains to print (default: all)")
     arguments = parser.parse_args()
 
     try:

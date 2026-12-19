@@ -10,6 +10,7 @@ listener out from under it -- producing exactly the "listening on an
 unlinked warden.sock" / repeated-503 symptom this guards against.
 """
 import asyncio
+import json
 import os
 import signal
 import socket as socket_module
@@ -199,5 +200,34 @@ def test_second_daemon_refuses_without_touching_a_live_first_daemons_socket(tmp_
         finally:
             first.cancel()
             await asyncio.gather(first, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_request_reads_surface_replies_larger_than_the_old_two_megabyte_limit(tmp_path):
+    """A full surface payload is multi-megabyte once the 500-row cap is gone."""
+    async def scenario():
+        path = tmp_path / 'big.sock'
+        payload = {'ok': True, 'result': {
+            'endpoints': [{'url': f'https://lab.invalid/p{index:05d}', 'status': 200}
+                          for index in range(45000)]}}
+        encoded = (json.dumps(payload) + '\n').encode()
+        assert len(encoded) > 2_000_000
+
+        async def handle(reader, writer):
+            await reader.readline()
+            writer.write(encoded)
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_unix_server(handle, path=str(path))
+        try:
+            reply = await request(path, {'cmd': 'surface'})
+            assert reply['ok']
+            assert len(reply['result']['endpoints']) == 45000
+        finally:
+            server.close()
+            await server.wait_closed()
 
     asyncio.run(scenario())

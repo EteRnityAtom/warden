@@ -10,10 +10,12 @@ leaving the tool unverified.
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 
 from .base import ParsedLine
-from .spec import ToolSpec, bare_host, dmarc_db, http_url, json_line, openintel_db, rate
+from .spec import ToolSpec, bare_host, dmarc_db, http_url, json_line, openintel_db, rate, threads
 
 # httpx-waf tunes exactly the same probe as httpx, so its adapter option set and
 # the argv filter below read one definition instead of drifting apart.
@@ -28,10 +30,10 @@ NOMORE403_OK = {200, 201, 202, 204, 301, 302, 307, 308}
 def nomore403_command(target: str, options: dict, cap: int) -> list[str]:
     from warden.config.nomore403 import payload_folder
 
-    selected_rate = rate(options, cap)
+    selected_rate = rate(options, cap, cap)
     command = ["nomore403", "-u", http_url(target, "nomore403"), "--json",
                '--folder', payload_folder(), '--technique', 'headers,endpaths,midpaths,double-encoding,unicode,path-case',
-               "--no-banner", "--unique", "--max-goroutines", "1",
+               "--no-banner", "--unique", "--max-goroutines", str(threads(options, default=100)),
                "--delay", str((1000 + selected_rate - 1) // selected_rate),
                "--rate-limit"]
     if options.get("proxy"):
@@ -59,6 +61,27 @@ def nomore403_line(line: str) -> ParsedLine | None:
     return ParsedLine(value, record, "FINDING")
 
 
+ANSI_TEXT = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\([A-Za-z0-9]|[=>])")
+
+
+def nomore403_ignored(line: str) -> bool:
+    text = ANSI_TEXT.sub("", line).strip()
+    if not text:
+        return True
+    try:
+        record = json.loads(text)
+    except (ValueError, TypeError):
+        match = re.fullmatch(r"(\d{3})\s+\d+\s+bytes\s+(.+)", text)
+        if not match:
+            return True
+        if int(match[1]) not in NOMORE403_OK:
+            return True
+        # The baseline request echoes the target itself and is never a hit.
+        payload = match[2].strip()
+        return bool(re.fullmatch(r"https?://[^/?#]+/?(?:[?#].*)?", payload))
+    return not isinstance(record, dict)
+
+
 def nomore403_target(line: str, target: str) -> ParsedLine | None:
     parsed = nomore403_line(line)
     if parsed is not None:
@@ -75,6 +98,10 @@ def nomore403_target(line: str, target: str) -> ParsedLine | None:
 
 
 SMUGGLER_HIT = ("[potential]", "[vulnerable]", "vulnerable", "desync", "smuggling")
+
+
+def smuggler_ignored(line: str) -> bool:
+    return smuggler_line(line) is None
 
 
 def smuggler_line(line: str) -> ParsedLine | None:
@@ -97,6 +124,19 @@ def subzy_line(line: str) -> ParsedLine | None:
         return None
     match = re.search(r"\[\s*VULNERABLE\s*\]\s*-\s*(\S+)", text, re.IGNORECASE)
     return ParsedLine(match[1], {"line": text[:2000]}, "FINDING") if match else None
+
+
+def subzy_ignored(line: str) -> bool:
+    """Subzy's config table, finding metadata and status rows are not failures."""
+    text = line.strip()
+    if not text or re.fullmatch(r"-{3,}", text):
+        return True
+    if SUBZY_VULN.search(text):
+        return False
+    if re.match(r"^\[\s*(?:discussion|documentation)\s*\]", text, re.IGNORECASE):
+        return True
+    return bool(re.match(r"^\[\s*(?:\*|-|\d+|no|yes|info|warn|warning|error|debug)\s*\]",
+                         text, re.IGNORECASE))
 
 
 def subzy_target(line: str, target: str) -> ParsedLine | None:
@@ -126,7 +166,7 @@ def subzy_command(target: str, options: dict, cap: int) -> list[str]:
     if not isinstance(scheme, str) or scheme not in {'http', 'https'}:
         raise Rejected('Subzy scheme must be http or https')
     command = ['warden-subzy', 'run', '--target', f'[{host}]' if ':' in host else host,
-               '--hide_fails', '--concurrency', '1', '--timeout', '10', '--verify_ssl']
+               '--hide_fails', '--verify_ssl']
     if scheme == 'https':
         command.append('--https')
     return command
@@ -155,6 +195,24 @@ def ctfr_line(line: str) -> ParsedLine | None:
     return host_line(value[3:].strip() if value.startswith("[-]") else value)
 
 
+def ctfr_ignored(line: str) -> bool:
+    return ctfr_line(line) is None
+
+
+def ctfr_command(target: str, options: dict, cap: int) -> list[str]:
+    """Use Warden's CT bridge so a crt.sh 502 falls back to Cert Spotter."""
+    return [sys.executable, "-u", "-m", "warden.ctfr_bridge",
+            "-d", bare_host(target, "ctfr")]
+
+
+def github_subdomains_command(target: str, options: dict, cap: int) -> list[str]:
+    command = ["github-subdomains", "-d", bare_host(target, "github-subdomains")]
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        command.extend(["-t", token])
+    return command
+
+
 def httpx_waf_command(target: str, options: dict, cap: int) -> list[str]:
     """The reviewed HTTPX argv, run against the patched build.
 
@@ -181,20 +239,23 @@ SPECS = (
              lambda line: ParsedLine(match[1], {"parameter": match[2], "unfiltered": match[3]})
              if (match := re.fullmatch(r"URL: (https?://\S+) Param: (\S+) Unfiltered: (\[.*\])", line.strip())) else None,
              stdin=True, stdin_kind="url", http=True, proxy_env=True,
+             requires_meter=True,
              notes="URL-list reflection leads; reviewed proxy-enabled build, not the direct-only upstream executable"),
     ToolSpec(
         "nomore403", "nomore403",
         nomore403_command,
         nomore403_line,
         parse_target=nomore403_target,
-        options=frozenset({"rate", "proxy"}),
+        ignored_line=nomore403_ignored,
+        options=frozenset({"rate", "threads", "proxy"}),
         http=True,
-        notes="403/401 probes; live status/payload rows with a permissive status become finding candidates",
+        notes="403/401 probes; live status/payload rows with a permissive status become finding candidates; 100 workers by default",
     ),
     ToolSpec(
         "smuggler", "smuggler",
         lambda t, o, r: ["smuggler", "-u", http_url(t, "smuggler"), "-q", "--no-color"],
         smuggler_line,
+        ignored_line=smuggler_ignored,
         parse_target=lambda line, target: (
             ParsedLine(target, parsed.record, "FINDING")
             if (parsed := smuggler_line(line)) is not None else None),
@@ -208,6 +269,7 @@ SPECS = (
         subzy_command,
         subzy_line,
         parse_target=subzy_target,
+        ignored_line=subzy_ignored,
         options=frozenset({'fingerprints', 'scheme'}),
         http=True,
         proxy_env=True,
@@ -224,7 +286,7 @@ SPECS = (
     # bare host; out-of-scope SANs are dropped by the controller's scope filter.
     ToolSpec(
         "cero", "cero",
-        lambda t, o, r: ["cero", '-c', '1', '-t', '5', "-d", bare_host(t, "cero")],
+        lambda t, o, r: ["cero", "-d", bare_host(t, "cero")],
         host_line,
         options=frozenset(),
         http=False,
@@ -236,12 +298,13 @@ SPECS = (
     # http=False and no meter route is needed.
     ToolSpec(
         "ctfr", "ctfr",
-        lambda t, o, r: ["ctfr", "-d", bare_host(t, "ctfr")],
+        ctfr_command,
         ctfr_line,
+        ignored_line=ctfr_ignored,
         options=frozenset(),
         http=False,
-        notes="passive CT-log subdomain enumeration via crt.sh; each in-scope subdomain "
-              "is an asset candidate (the tool's banner lines are skipped by the parser)",
+        notes="passive CT-log subdomain enumeration via crt.sh with a Cert Spotter "
+              "fallback when crt.sh errors; each in-scope subdomain is an asset candidate",
     ),
     # dmarc-recon issues one DNS TXT query against the target's own
     # _dmarc.<domain> name, then a read-only lookup in the operator's own
@@ -269,6 +332,17 @@ SPECS = (
         notes="offline passive subdomains from the operator's OpenINTEL subs.db "
               "snapshot (five years of Umbrella-toplist forward DNS); each in-scope "
               "name is an asset candidate",
+    ),
+    # github-subdomains queries GitHub's code search index (passive toward the
+    # target); the token comes from the daemon environment and is never stored
+    # in job options. Missing token still allows unauthenticated attempts.
+    ToolSpec(
+        "github-subdomains", "github-subdomains", github_subdomains_command,
+        host_line,
+        options=frozenset(),
+        http=False,
+        notes="passive GitHub code-search subdomain discovery; reads GITHUB_TOKEN or "
+              "GH_TOKEN from the environment, never from job options",
     ),
     # httpx-waf is the same executable as httpx plus one addition: on a 403 page
     # it fingerprints the WAF and emits waf_name, which Warden already keeps as

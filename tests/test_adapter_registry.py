@@ -45,8 +45,13 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(stdin, {"dnsgen", "alterx", "hakrawler", "subjs", "kxss", "dnsx", "naabu", "waybackurls", "waymore"})
 
     def test_cloud_enum_does_not_pass_a_log_file_flag_for_stdout(self):
+        from pathlib import Path
+
         command = registry.get("cloud_enum").build_cmd("example.com", {}, 5)
-        self.assertEqual(command, ["cloud_enum", "-k", "example.com"])
+        self.assertEqual(Path(command[-3]).name, "cloud_enum")
+        self.assertEqual(command[-2:], ["-k", "example.com"])
+        # A Python launcher may be wrapped under its interpreter to force
+        # unbuffered output; the cloud_enum arguments still start at the tool.
         self.assertNotIn("-l", command)
         self.assertNotIn("--logfile", command)
         self.assertNotIn("/dev/stdout", command)

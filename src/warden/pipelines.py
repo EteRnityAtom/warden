@@ -110,7 +110,7 @@ def stage_deadline(run, spec, node):
 # run, so a stage hands several names to one job unless the operator sets
 # batch_size. subjs is smaller because every URL in a batch is first fetched
 # through the job's meter to build its local document.
-BATCH_STDIN_TOOLS = {"dnsx": 100, "subjs": 10, "naabu": 25}
+BATCH_STDIN_TOOLS = {"dnsx": 1000, "httpx": 100, "subjs": 10, "naabu": 25}
 # Options that configure a stage rather than one job. They are removed before
 # an adapter validates a launch, so they never reach prepare() or submit().
 STAGE_ONLY_OPTIONS = frozenset({"batch_size", "rank_params"})
@@ -200,7 +200,7 @@ def bounded_job_options(options: dict, deadline_at: float | None) -> dict:
     budget = max(1, math.ceil(remaining - 1.0))
     configured = capped.get("timeout", 3600)
     if isinstance(configured, int) and not isinstance(configured, bool):
-        capped["timeout"] = min(configured, budget)
+        capped["timeout"] = budget if configured == 0 else min(configured, budget)
     return capped
 
 
@@ -413,11 +413,11 @@ def validate(controller, specification: dict, *, check_tools=True,
             if source.get('transform', 'identity') != 'identity':
                 raise Rejected('url-triage cannot transform its input twice')
             options = node['options']
-            if set(options) - {'unique', 'params_only', 'drop_tracking', 'bucket', 'extension', 'exclude_static'}:
-                raise Rejected('url-triage options are unique, params_only, drop_tracking, bucket, extension and exclude_static')
+            if set(options) - {'unique', 'params_only', 'drop_tracking', 'bucket', 'extension', 'exclude_static', 'archive_fallback'}:
+                raise Rejected('url-triage options are unique, params_only, drop_tracking, bucket, extension, exclude_static and archive_fallback')
             if options.get('unique', 'url') not in UNIQUE_MODES:
                 raise Rejected('url-triage unique must be url, endpoint, param or host')
-            if any(type(options.get(field, False)) is not bool for field in ('params_only', 'drop_tracking')):
+            if any(type(options.get(field, False)) is not bool for field in ('params_only', 'drop_tracking', 'archive_fallback')):
                 raise Rejected('url-triage switches must be booleans')
             if type(options.get('exclude_static', False)) is not bool:
                 raise Rejected('url-triage exclude_static must be a boolean')
@@ -438,7 +438,7 @@ def validate(controller, specification: dict, *, check_tools=True,
 
     def visit(identity):
         if identity not in graph:
-            raise Rejected("pipeline references an unknown node")
+            raise Rejected(f"pipeline references an unknown node: {identity}")
         if identity in visiting:
             raise Rejected("pipeline contains a cycle")
         if identity in done:
@@ -567,7 +567,7 @@ GENERATED_STAGE_TOOLS = frozenset({"alterx", "dnsgen", "gotator"})
 # collapsing duplicate paths first, a site with thousands of discovered pages
 # queued thousands of identical jobs.
 ORIGIN_STAGE_TOOLS = frozenset({"whatweb", "wafw00f", "graphw00f", "tlsx",
-                                "katana", "deep-crawler", "dirsearch"})
+                                "katana", "deep-crawler", "dirsearch", "ffuf"})
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
@@ -606,13 +606,17 @@ def url_params(target: str, tools: list[str], options=None, max_targets=0, timeo
     from .core import Rejected
 
     seeds = {"subfinder", "amass", "assetfinder"}
-    crawlers = {"katana", "deep-crawler", "gau", "waybackurls", "waymore", "urlfinder", "gospider", "hakrawler"}
+    crawlers = {"katana", "deep-crawler", "gau", "waybackurls", "waymore", "urlfinder", "gospider", "hakrawler", "ffuf"}
     parameters = {"arjun", "x8"}
     tech = {"whatweb"}
-    validation = {"dalfox", "sqlmap", "ghauri", "commix", "sstimap", "nuclei", "crlfuzz"}
+    validation = {"dalfox", "sqlmap", "ghauri", "commix", "sstimap", "nuclei", "crlfuzz", "xss-chrome"}
     permitted = seeds | crawlers | parameters | tech | validation | {"httpx"}
-    if not isinstance(tools, list) or not tools or any(not isinstance(tool, str) or tool not in permitted for tool in tools):
+    if not isinstance(tools, list) or not tools:
         raise Rejected("url-params needs explicitly selected discovery/crawl/tech/parameter/validation tools")
+    unknown = [tool for tool in tools if not isinstance(tool, str) or tool not in permitted]
+    if unknown:
+        raise Rejected("url-params does not accept: " + ", ".join(str(tool) for tool in unknown)
+                       + ". Select discovery, crawl, technology, parameter or validation tools.")
     selected = list(dict.fromkeys(tools))
     if not set(selected) & (crawlers | parameters | tech):
         raise Rejected("select a crawler, technology or parameter tool for url-params")
@@ -673,6 +677,15 @@ def url_params(target: str, tools: list[str], options=None, max_targets=0, timeo
             source = {"from": refs, "kind": "endpoint" if parameter_refs or "httpx" in selected else "asset", "transform": "url"} if refs else "target"
             nodes.append({"id": tool, "tool": tool, "input": source, "options": options.get(tool, {}), "output": "endpoint"})
             parameter_ids.append(tool)
+    if "httpx" in selected:
+        probe_refs = collector_ids + parameter_ids + tech_ids
+        if probe_refs:
+            # Final status check over everything the selected discovery and
+            # parameter tools produced; HTTPX batches the URLs on stdin.
+            nodes.append({"id": "active", "tool": "httpx",
+                          "input": {"from": probe_refs, "kind": "endpoint", "transform": "url"},
+                          "options": {"match_codes": "200-500"},
+                          "output": "endpoint"})
     for tool in selected:
         if tool not in validation:
             continue
@@ -796,8 +809,31 @@ async def start(controller, specification, *, resume=None, resume_of=None):
 def as_url(value: str) -> str:
     if '://' in value:
         return value
+    if value.startswith('//'):
+        return 'https:' + value
     authority = '[' + value + ']' if value.count(':') > 1 and not value.startswith('[') else value
     return 'https://' + authority
+
+
+def _stored_endpoint_values(controller) -> list[str]:
+    """Stored endpoint URLs for the archive-probe fallback."""
+    store = getattr(controller, "_candidate_store", None)
+    getter = getattr(store, "endpoint_values", None)
+    if callable(getter):
+        try:
+            return getter()
+        except Exception:
+            pass
+    values = []
+    seen = set()
+    for row in getattr(controller, "candidates", ()) or ():
+        if not isinstance(row, dict) or row.get("kind") != "endpoint":
+            continue
+        value = row.get("value")
+        if isinstance(value, str) and value and value not in seen:
+            seen.add(value)
+            values.append(value)
+    return values
 
 
 def adapt_input(tool: str, value: str) -> str:
@@ -815,8 +851,15 @@ def adapt_input(tool: str, value: str) -> str:
 
     if tool == 'url-triage' or not isinstance(value, str) or not value:
         return value
+    if tool == 'subzy':
+        # Subzy is flagged as an HTTP adapter because it makes HTTP probes, but
+        # its command contract takes a bare host. Turning an asset into a URL
+        # here made the preview and every pipeline run reject the handoff.
+        return host_of(value)
     if '://' in value:
         return value if tool in HTTP_TOOLS else host_of(value)
+    if value.startswith('//'):
+        return as_url(value) if tool in HTTP_TOOLS else host_of(value)
     if tool in HTTP_TOOLS:
         return as_url(value)
     # A service row (host:port) is a host for DNS/port adapters.
@@ -936,6 +979,22 @@ async def execute(controller, run, spec, *, resume=None):
             transformed.add(value)
             if reported in generated_raw:
                 generated.add(value)
+        if (tool == 'url-triage' and isinstance(source, dict)
+                and node.get('options', {}).get('archive_fallback')):
+            # Archive providers rate-limit or go offline, and a partial provider
+            # can return a handful of URLs while the stored archive still holds
+            # tens of thousands. Merge the stored endpoint pool into this early
+            # triage stage so those URLs are probed now instead of waiting
+            # behind long crawl stages or never being verified at all.
+            added = 0
+            for value in _stored_endpoint_values(controller):
+                if (isinstance(value, str) and controller.scope.allows(value)
+                        and value not in transformed):
+                    transformed.add(value)
+                    added += 1
+            if added:
+                controller.event("pipeline_archive_fallback", run=run["id"],
+                                 node=identity, stored=added, inputs=len(transformed))
         if tool in ORIGIN_STAGE_TOOLS and transformed:
             from .triage import normalize as normalize_url
 
@@ -1204,10 +1263,12 @@ async def execute(controller, run, spec, *, resume=None):
             # "succeeded" hides that from the stage board; "empty" does not.
             view["state"] = "empty"
             if archive_errors:
-                # No URLs plus provider errors is a failed archive query, not an
-                # archive that legitimately holds nothing for this target.
-                view["reason"] = "archive providers failed: " + "; ".join(archive_errors)
-                stage_failures.append(f"{tool}: {view['reason']}")
+                # An external archive outage is observable and named, but it
+                # must not fail the run: other archive and crawl stages still
+                # run, and waymore's own exit code was clean.
+                view["reason"] = "archive providers unavailable: " + "; ".join(archive_errors)
+                controller.event("pipeline_stage_empty", run=run["id"], node=identity,
+                                 tool=node["tool"], reason=view["reason"])
             elif view["jobs"]:
                 # A clean exit with no usable rows is not coverage. Name the
                 # stage so an empty result (an archive API timeout, a probe

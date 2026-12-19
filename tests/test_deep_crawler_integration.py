@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import io
 import json
 import os
 import subprocess
@@ -19,11 +20,17 @@ def test_deep_crawler_is_a_bounded_http_adapter():
     assert adapter.http is True
     command = adapter.build_cmd("https://lab.test", {}, 5)
     assert "warden.deep_crawler_bridge" in command
-    assert command[command.index("--rate-limit") + 1] == "1"
-    assert "--max-urls" in command and command[command.index("--max-urls") + 1] == "2000"
-    assert "--max-runtime" in command and command[command.index("--max-runtime") + 1] == "10"
+    assert command[command.index("--rate-limit") + 1] == "5"
+    assert command[command.index("--concurrency") + 1] == "100"
+    assert "--max-urls" in command and command[command.index("--max-urls") + 1] == "0"
+    assert "--max-runtime" in command and command[command.index("--max-runtime") + 1] == "0"
     assert "--param-max-endpoints" in command
-    assert command[command.index("--param-max-endpoints") + 1] == "25"
+    assert command[command.index("--param-max-endpoints") + 1] == "0"
+    # Native per-request timeout (10s) applies when request_timeout is 0; a
+    # literal --timeout 0 would disable it and let one socket stall forever.
+    assert "--timeout" not in command
+    timed = adapter.build_cmd("https://lab.test", {"request_timeout": 15}, 5)
+    assert timed.count("--timeout") == 1 and timed[timed.index("--timeout") + 1] == "15"
     assert "--method-probe" not in command
     active = adapter.build_cmd("https://lab.test", {"method_probe": True}, 5)
     assert "--method-probe" in active
@@ -35,11 +42,13 @@ def test_deep_crawler_is_a_bounded_http_adapter():
     assert proxied[proxied.index("--proxy") + 1] == "http://127.0.0.1:8080"
 
 
-def test_deep_crawler_parameter_discovery_is_opt_in():
+def test_deep_crawler_parameter_discovery_is_on_by_default_and_can_be_skipped():
     adapter = registry.get("deep-crawler")
-    assert "--no-params" in adapter.build_cmd("https://lab.test", {}, 5)
-    opted_in = adapter.build_cmd("https://lab.test", {"params_discovery": True}, 5)
-    assert "--no-params" not in opted_in
+    assert "--no-params" not in adapter.build_cmd("https://lab.test", {}, 5)
+    opted_out = adapter.build_cmd("https://lab.test", {"no_params": True}, 5)
+    assert "--no-params" in opted_out
+    disabled = adapter.build_cmd("https://lab.test", {"params_discovery": False}, 5)
+    assert "--no-params" in disabled
 
 
 def test_deep_crawler_is_pinned_to_the_exact_host_for_an_exact_scope():
@@ -59,11 +68,14 @@ def test_deep_crawler_is_pinned_to_the_exact_host_for_an_exact_scope():
     assert "--no-subdomains" in command
 
 
-def test_deep_crawler_defaults_to_one_request_per_second_in_native_mode():
+def test_deep_crawler_rate_defaults_to_the_native_cap_and_allows_explicit_rates():
     controller = Controller(Scope(["lab.test"]), True, native_mode=True)
     options, command = controller._prepare("deep-crawler", "https://lab.test/", {})
-    assert options["rate"] == 1
-    assert command[command.index("--rate-limit") + 1] == "1"
+    from warden.capacity import MAX_RATE_CAP
+
+    assert options["rate"] == MAX_RATE_CAP
+    assert command[command.index("--rate-limit") + 1] == str(options["rate"])
+    assert "--timeout" not in command
     # An explicit rate remains an operator choice within the native cap.
     _options, command = controller._prepare("deep-crawler", "https://lab.test/", {"rate": 3})
     assert command[command.index("--rate-limit") + 1] == "3"
@@ -82,7 +94,8 @@ def test_cli_omits_stall_timeout_so_the_controller_can_derive_it():
 def test_deep_crawler_silent_bridge_gets_a_stall_budget_past_its_crawl_window():
     controller = Controller(Scope(["lab.test"]), True, native_mode=True)
     options, _command = controller._prepare("deep-crawler", "https://lab.test/", {})
-    assert options["stall_timeout"] >= 10 * 60 + 600
+    # 0 max_runtime is unbounded; the bridge still heartbeats every 10 s.
+    assert options["stall_timeout"] >= 600
     options, _command = controller._prepare("deep-crawler", "https://lab.test/", {"max_runtime": 4})
     assert options["stall_timeout"] >= 4 * 60 + 600
     # An explicit operator value still wins.
@@ -133,24 +146,34 @@ def test_readiness_finds_a_home_source_build_the_same_way_the_bridge_does(tmp_pa
     assert result["path"] == str(binary)
 
 
+class _FakeProcess:
+    def __init__(self, returncode, command=None):
+        self.returncode = returncode
+        self.command = command
+        self.stdout = io.StringIO()
+        self.stderr = io.StringIO()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        pass
+
+
 def test_bridge_keeps_artifacts_written_before_a_native_timeout(tmp_path, monkeypatch):
     output = tmp_path / "out"
     domain = output / "lab.test"
     domain.mkdir(parents=True)
     (domain / "endpoints_1.txt").write_text("https://lab.test/a\n", encoding="utf-8")
-
-    def timeout_run(*_args, **_kwargs):
-        raise bridge.subprocess.TimeoutExpired(cmd="deep_crawler", timeout=1)
-
-    monkeypatch.setattr(bridge.subprocess, "run", timeout_run)
+    monkeypatch.setattr(bridge.subprocess, "Popen", lambda *a, **k: _FakeProcess(124))
     assert bridge._run(_bridge_args(), "/nonexistent/deep_crawler", output) == 0
 
 
 def test_bridge_fails_only_when_a_native_timeout_wrote_no_artifacts(tmp_path, monkeypatch):
-    def timeout_run(*_args, **_kwargs):
-        raise bridge.subprocess.TimeoutExpired(cmd="deep_crawler", timeout=1)
-
-    monkeypatch.setattr(bridge.subprocess, "run", timeout_run)
+    monkeypatch.setattr(bridge.subprocess, "Popen", lambda *a, **k: _FakeProcess(124))
     assert bridge._run(_bridge_args(), "/nonexistent/deep_crawler", tmp_path / "empty") == 124
 
 
@@ -159,13 +182,64 @@ def test_bridge_keeps_artifacts_when_native_exits_124_after_runtime_limit(tmp_pa
     domain = output / "lab.test"
     domain.mkdir(parents=True)
     (domain / "endpoints_1.txt").write_text("https://lab.test/a\n", encoding="utf-8")
-
-    def runtime_limit_run(*_args, **_kwargs):
-        return bridge.subprocess.CompletedProcess([], 124, stdout="", stderr="86.2% (493/572 known)")
-
-    monkeypatch.setattr(bridge.subprocess, "run", runtime_limit_run)
+    monkeypatch.setattr(bridge.subprocess, "Popen", lambda *a, **k: _FakeProcess(124))
     assert bridge._run(_bridge_args(), "/nonexistent/deep_crawler", output) == 0
     assert "native runtime limit reached" in capsys.readouterr().err
+
+
+def test_deep_crawler_passes_authorized_scope_domains_to_the_go_crawler():
+    wildcard = Controller(Scope(["lab.test", "*.lab.test"]), True, native_mode=True)
+    options, command = wildcard._prepare("deep-crawler", "https://www.lab.test/", {})
+    assert options["allow_domains"] == "lab.test"
+    assert "--no-subdomains" not in command
+    assert command[command.index("--allow-domain") + 1] == "lab.test"
+
+    exact = Controller(Scope(["lab.test"]), True, native_mode=True)
+    options, command = exact._prepare("deep-crawler", "https://lab.test/", {})
+    assert options["allow_domains"] == "lab.test"
+    assert "--no-subdomains" in command
+    assert command[command.index("--allow-domain") + 1] == "lab.test"
+
+
+def test_bridge_passes_allow_domain_and_emits_unbounded_records(tmp_path, monkeypatch, capsys):
+    output = tmp_path / "out"
+    domain = output / "lab.test"
+    domain.mkdir(parents=True)
+    (domain / "endpoints_1.txt").write_text(
+        "https://lab.test/a\nhttps://lab.test/b\n", encoding="utf-8")
+    captured = {}
+
+    def fake_popen(command, **_kwargs):
+        captured["command"] = command
+        return _FakeProcess(0, command)
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", fake_popen)
+    args = _bridge_args(max_urls=0, max_runtime=0, allow_domain=["lab.test"])
+    assert bridge._run(args, "/nonexistent/deep_crawler", output) == 0
+    command = captured["command"]
+    assert command[command.index("--allow-domain") + 1] == "lab.test"
+    emitted = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert {row["url"] for row in emitted if row["type"] == "ENDPOINT"} == {
+        "https://lab.test/a", "https://lab.test/b"}
+
+
+def test_bridge_omits_timeout_zero_so_the_native_request_timeout_applies(
+        tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_popen(command, **_kwargs):
+        captured["command"] = command
+        return _FakeProcess(0, command)
+
+    monkeypatch.setattr(bridge.subprocess, "Popen", fake_popen)
+    output = tmp_path / "out"
+    assert bridge._run(_bridge_args(timeout=0, max_urls=0, max_runtime=0),
+                       "/nonexistent/deep_crawler", output) == 0
+    assert "--timeout" not in captured["command"]
+    assert bridge._run(_bridge_args(timeout=15, max_urls=0, max_runtime=0),
+                       "/nonexistent/deep_crawler", output) == 0
+    command = captured["command"]
+    assert command[command.index("--timeout") + 1] == "15"
 
 
 def test_deep_crawler_bridge_emits_endpoints_and_sorted_parameter_candidates(tmp_path):
@@ -377,6 +451,19 @@ def test_websocket_urls_strip_default_ports_in_normalization():
             == "https://lab.test/a")
     assert (Controller._normalized_candidate_value("http://lab.test:80/a")
             == "http://lab.test/a")
+
+
+def test_deep_crawler_artifact_helpers_emit_every_record_by_default(tmp_path):
+    path = tmp_path / "sensitive_findings.json"
+    rows = [{"type": "Token", "value": f"secret-{index}", "severity": "high",
+             "locations": [{"url": "https://lab.test/app.js"}]} for index in range(520)]
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    assert len(bridge.secret_findings(path)) == 520
+    probes = tmp_path / "http_probe.json"
+    probes.write_text(json.dumps([
+        {"url": f"https://lab.test/p{index}", "status_code": 200} for index in range(10050)
+    ], separators=(",", ":")), encoding="utf-8")
+    assert len(bridge.http_probe_records(probes)) == 10050
 
 
 def test_deep_crawler_bridge_reports_findings_without_the_secret(tmp_path):

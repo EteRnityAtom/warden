@@ -58,7 +58,7 @@ from .core_surface import (SurfaceMixin, _surface_endpoint_probe as _surface_end
 # Compatibility re-exports for callers that imported these private helpers
 # from this module before the ingestion and surface mixins were split out.
 __all__ = ["_body_asn", "_body_hash", "_body_waf", "_merge_tracking_ids",
-           "_surface_endpoint_probe"]
+           "_surface_endpoint_probe", "_surface_host_of"]
 
 
 # gau 2.2.4 supports exactly these providers.  Keep the full set available:
@@ -82,8 +82,9 @@ class EventLog:
     kept as a rolling tail.
     """
 
-    def __init__(self, max_output: int = 2000):
+    def __init__(self, max_output: int = 2000, max_total: int = 20000):
         self.max_output = max_output
+        self.max_total = max_total
         self._events: OrderedDict = OrderedDict()
         self._output_seqs: deque = deque()
         self.evicted = 0
@@ -97,6 +98,9 @@ class EventLog:
                 if old in self._events and self._events[old].get("kind") == "output":
                     del self._events[old]
                     self.evicted += 1
+        while len(self._events) > self.max_total:
+            self._events.popitem(last=False)
+            self.evicted += 1
 
     def __iter__(self):
         return iter(self._events.values())
@@ -123,12 +127,23 @@ def host_of(value: str) -> str:
     if not isinstance(value, str):
         raise Rejected("target must be text")
     # Strip first: tool output and piped files arrive with a trailing CR or
-    # space, which is padding, not a malformed target. Embedded whitespace and
-    # control characters still reject.
+    # space, which is padding, not a malformed target. Control characters
+    # always reject; whitespace is valid inside a URL path or query but never
+    # in the authority (or a bare hostname). Protocol-relative URLs are valid
+    # HTTP references too, so read their authority instead of prepending //.
     value = value.strip()
-    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value):
-        raise Rejected("empty or malformed target")
     if not value or len(value) > 4096:
+        raise Rejected("empty or malformed target")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise Rejected("empty or malformed target")
+    if "://" in value or value.startswith("//"):
+        try:
+            authority = urlsplit(value).netloc
+        except ValueError as exc:
+            raise Rejected("malformed target authority") from exc
+    else:
+        authority = value.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if any(c.isspace() for c in authority):
         raise Rejected("empty or malformed target")
     try:
         ip = ipaddress.ip_address(value)
@@ -140,7 +155,7 @@ def host_of(value: str) -> str:
     except ValueError:
         pass
     try:
-        parsed = urlsplit(value if "://" in value else "//" + value)
+        parsed = urlsplit(value if ("://" in value or value.startswith("//")) else "//" + value)
     except ValueError as exc:
         raise Rejected("malformed target authority") from exc
     if parsed.scheme and parsed.scheme not in URL_SCHEMES:
@@ -266,6 +281,21 @@ class Scope:
                 for rule in self.rules if isinstance(rule, str) and not rule.startswith("*.")
                 and f"*.{rule}" not in self.rules]
 
+    def crawler_allow_domains(self, include_subdomains: bool) -> list[str]:
+        """Extra domains a scoped crawler may follow without widening scope."""
+        if not self.enforce:
+            return []
+        domains = []
+        for rule in self.rules:
+            if not isinstance(rule, str):
+                continue
+            if rule.startswith("*."):
+                if include_subdomains:
+                    domains.append(rule[2:])
+            elif not include_subdomains:
+                domains.append(rule)
+        return sorted(dict.fromkeys(domains))
+
     def allows(self, target: str) -> bool:
         if not self.enforce:
             return isinstance(target, str) and bool(target) and '\x00' not in target
@@ -306,9 +336,9 @@ SENSITIVE_TOKENS = ("otp|verify|verification|confirm|activate|reset|unlock|resen
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 URL_SCHEMES = frozenset(DEFAULT_PORTS)
 LOGGER = logging.getLogger(__name__)
-SENSITIVE = re.compile(rf"(?:^|[/_.-])(?:{SENSITIVE_TOKENS})(?:$|[/_.-])", re.IGNORECASE)
-KATANA_EXCLUDE = (rf"(?i)^https?://[^/?#]+(?:.*[/_.?&=;-](?:{SENSITIVE_TOKENS})"
-                  r"(?:$|[/_.?&#=;-])|.*%[0-9a-f]{2})")
+SENSITIVE = re.compile(rf"(?:^|[/_.])(?:{SENSITIVE_TOKENS})(?:$|[/_.])", re.IGNORECASE)
+KATANA_EXCLUDE = (rf"(?i)^https?://[^/?#]+(?:.*[/_.?&=;](?:{SENSITIVE_TOKENS})"
+                  r"(?:$|[/_.?&#=;])|.*%[0-9a-f]{2})")
 HTTP_TOOLS = {"httpx", "ffuf", "nuclei", "katana", "whatweb"}
 # Tools that must reach the network through the job's meter even in native mode.
 # None of them takes a proxy flag: subjs is a static Go binary whose only
@@ -316,7 +346,8 @@ HTTP_TOOLS = {"httpx", "ffuf", "nuclei", "katana", "whatweb"}
 # proxy from the environment. Native mode ran all three direct, so they fetched
 # pages and bundles outside the scope-gated meter and returned nothing behind
 # Cloudflare.
-ALWAYS_METERED_TOOLS = frozenset({"subjs", "linkfinder", "secretfinder"})
+ALWAYS_METERED_TOOLS = frozenset({"subjs", "linkfinder", "secretfinder", "js-analyze",
+                                   "framework-playbooks", "git-dumper", "githack"})
 SENSITIVE_OVERRIDABLE = {"ffuf", "nuclei", "katana", "httpx", "whatweb"}
 TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx", "ffuf", "nuclei", "katana", "whatweb", "naabu"}
 TOOL_OPTIONS = {
@@ -325,11 +356,11 @@ TOOL_OPTIONS = {
     "gau": {"rate", "threads", "proxy"},
     "waybackurls": {"rate", "threads"},
     "dnsx": {"rate", "threads"},
-    "httpx": {"rate", "threads", "proxy", "haddix_preset", "gate_probe", "body_hash", "screenshot"},
+    "httpx": {"rate", "threads", "ports", "proxy", "haddix_preset", "gate_probe", "body_hash", "screenshot"},
     "ffuf": {"rate", "threads", "wordlist", "verb", "unsafe_verb_approved", "sensitive_approved", "proxy", "recursion", "recursion_depth", "recursion_strategy", "fuzz_url", "request_body", "headers"},
     "nuclei": {"rate", "threads", "templates", "templates_approved", "sensitive_approved", "proxy", "profile", "severity", "tags"},
     "katana": {"rate", "threads", "sensitive_approved", "proxy", "profile", "depth", "js_crawl"},
-    "whatweb": {"rate", "threads", "proxy"},
+    "whatweb": {"rate", "threads", "proxy", "aggression"},
     "naabu": {"rate", "threads", "ports", "top_ports", "scan_type"},
 }
 # Tools whose candidates are host:port records. The TLS scanners belong here:
@@ -593,7 +624,6 @@ def scan_wordlist(path: str, allow_sensitive: bool = False, cancelled=None,
 def validated_ports(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9,-]{1,100}", value):
         raise Rejected("ports must be a short comma-separated TCP port list")
-    total = 0
     for item in value.split(","):
         parts = item.split("-")
         if len(parts) > 2 or any(not part for part in parts):
@@ -602,9 +632,6 @@ def validated_ports(value: str) -> str:
         last = int(parts[-1])
         if not 1 <= first <= last <= 65535:
             raise Rejected("TCP ports must be from 1 to 65535")
-        total += last - first + 1
-    if total > 1000:
-        raise Rejected("at most 1000 TCP ports may be scanned per job")
     return value
 
 
@@ -702,23 +729,22 @@ def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int
     ))
     if not providers:
         raise Rejected("gau requires at least one provider")
-    raw_threads = options.get("threads", 4)
+    raw_threads = options.get("threads", 100)
     if isinstance(raw_threads, bool) or not isinstance(raw_threads, (int, str)):
-        raise Rejected("gau threads must be an integer from 1 to 4")
+        raise Rejected("gau threads must be an integer from 1 to 100")
     try:
         threads = int(raw_threads)
     except ValueError as error:
-        raise Rejected("gau threads must be an integer from 1 to 4") from error
+        raise Rejected("gau threads must be an integer from 1 to 100") from error
     if isinstance(raw_threads, str) and str(threads) != raw_threads.strip():
-        raise Rejected("gau threads must be an integer from 1 to 4")
-    if not 1 <= threads <= 4:
-        raise Rejected("gau threads must be between 1 and 4")
+        raise Rejected("gau threads must be an integer from 1 to 100")
+    if not 1 <= threads <= 100:
+        raise Rejected("gau threads must be between 1 and 100")
     concurrency = max(1, min(threads, len(providers)))
-    batches = (len(providers) + concurrency - 1) // concurrency
-    provider_timeout = min(GAU_PROVIDER_TIMEOUT, max(1, total_timeout // max(1, batches)))
+    provider_timeout = 0 if total_timeout == 0 else max(1, total_timeout)
     base_options = {key: value for key, value in options.items()
                     if key not in {"providers", "threads"}}
-    base_options["threads"] = 1
+    base_options["threads"] = threads
     base_command = command_for("gau", target, base_options, cap)
     if base_command and base_command[-1] == target:
         base_command = base_command[:-1]
@@ -746,14 +772,14 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     for name in {'recursion', 'recursion_depth', 'recursion_strategy', 'depth', 'js_crawl', 'severity', 'tags', 'fuzz_url', 'request_body', 'headers'} & opts.keys():
         OPTION_META[name].validate(opts[name])
     fixed_slot = tool in {"assetfinder", "gau", "waybackurls", "whatweb"}
-    default_threads = 4 if tool == "gau" else (1 if fixed_slot else 5)
+    default_threads = 1 if tool in {"assetfinder", "waybackurls"} else 100
     threads = positive_int(opts.get("threads", default_threads), "threads", 100)
     if tool == "naabu":
         # Naabu's -rate is packets/second, not HTTP requests/second. It has
         # its own band and does not inherit the small HTTP rate ceiling.
-        rate = positive_int(opts.get("rate", 1000), "packet rate", 100_000)
+        rate = positive_int(opts.get("rate", 100_000), "packet rate", 100_000)
     else:
-        rate = rate_int(opts.get("rate", 1 if fixed_slot else min(5, rate_cap)), rate_cap)
+        rate = rate_int(opts.get("rate", 1 if fixed_slot else rate_cap), rate_cap)
     proxy = validated_proxy(opts.get("proxy")) if "proxy" in TOOL_OPTIONS[tool] else None
     host = host_of(target)
     if "://" in target:
@@ -783,16 +809,14 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if tool == "gau":
         if not is_bare_host(target, host) or rate != 1:
             raise Rejected("gau requires a bare domain and rate=1")
-        if not 1 <= threads <= 4:
-            raise Rejected("gau threads must be between 1 and 4")
+        if not 1 <= threads <= 100:
+            raise Rejected("gau threads must be between 1 and 100")
         try:
             ipaddress.ip_address(host)
         except ValueError:
-            # gau runs one worker per provider lane. One worker serialized four
-            # providers and exceeded a wide run's job budget; a small pool
-            # completes the same set of providers in well under a minute. The
-            # per-request timeout stays bounded too.
-            command = ["gau", "--json", "--threads", str(threads), "--timeout", "20"]
+            # gau runs one worker per provider lane. Every configured worker
+            # is kept; a per-request timeout is only added when requested.
+            command = ["gau", "--json", "--threads", str(threads)]
             if proxy:
                 command += ["--proxy", proxy]
             # The bridge appends the target, and the fanout strips a trailing
@@ -821,10 +845,10 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         if "top_ports" in opts and "ports" in opts:
             raise Rejected("naabu accepts ports or top_ports, not both")
         if "top_ports" in opts:
-            top = positive_int(opts["top_ports"], "top ports", 1000)
-            if top not in (100, 1000):
-                raise Rejected("naabu top_ports must be 100 or 1000")
-            port_flags = ["-top-ports", str(top)]
+            top = opts["top_ports"]
+            if type(top) is not int or top not in (0, 100, 1000):
+                raise Rejected("naabu top_ports must be 0 (all ports), 100 or 1000")
+            port_flags = ["-top-ports", "full" if top == 0 else str(top)]
         else:
             port_flags = ["-p", validated_ports(opts.get("ports", "80,443"))]
         # Connect scan by default. naabu's SYN default is blind under WSL
@@ -848,15 +872,17 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             # built command cannot disagree about the preset pair.
             raise Rejected(conflict)
         command = ["httpx", "-u", target, "-silent", "-duc", "-rl", str(rate),
-                   "-t", "15" if (wide or gate) else str(threads),
-                   "-td", "-json"]
+                   "-t", str(threads), "-td", "-json"]
         if wide or gate:
             # Haddix's default wide probe: response identity, host metadata,
-            # redirect location and the common alternate web ports. The target
+            # redirect location and the ports selected for the probe. The target
             # is still the single scoped URL/host; scope is enforced before and
             # after parsing.
+            port_list = opts.get("ports")
+            if port_list is not None:
+                port_list = validated_ports(port_list)
             flags = ["-sc", "-title", "-cl", "-server", "-asn", "-location", "-fr",
-                     "-ports", "80,8080,443,8443,4443,8888"]
+                     "-ports", port_list or "80,8080,443,8443,4443,8888"]
             if not gate:
                 # -pa dials every resolved address and emitted only per-IP
                 # duplicates of the same URL: on five coderabbit.ai hosts it
@@ -878,13 +904,18 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             raise Rejected("whatweb requires an HTTP(S) URL")
         if rate != 1:
             raise Rejected("whatweb has no native rate flag; use the shared HTTP meter limit")
+        aggression = opts.get("aggression", "4")
+        if isinstance(aggression, int) and not isinstance(aggression, bool):
+            aggression = str(aggression)
+        if aggression not in {"1", "3", "4"}:
+            raise Rejected("whatweb aggression must be 1 (stealthy), 3 (aggressive) or 4 (heavy)")
         # No --no-errors: WhatWeb's own "ERROR Opening: <url> - <cause>" line is
         # the only diagnostic a zero-result scan can carry. Suppressing it made a
         # page that could not be opened indistinguishable from a page with no
         # fingerprints, so the stage reported "empty" with no cause. The line is
         # not a URL, so the parser drops it as a candidate and the drop event
         # keeps the text.
-        command = ["whatweb", "--color=never", "--aggression=1",
+        command = ["whatweb", "--color=never", f"--aggression={aggression}",
                    f"--max-threads={threads}", "--follow-redirect=never", target]
         if proxy:
             address = urlsplit(proxy)
@@ -962,7 +993,9 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
                "-dr", "-duc", "-rl", str(rate),
                "-c", str(threads), "-silent"]
     if 'depth' in opts:
-        command.extend(['-d', str(opts['depth'])])
+        depth = opts['depth']
+        # Katana has no unlimited-depth sentinel: -d 0 stops after the seed.
+        command.extend(['-d', '2147483647' if depth == 0 else str(depth)])
     if opts.get('js_crawl'):
         command.append('-jc')
     return [*command, "-proxy", proxy] if proxy else command
@@ -1268,8 +1301,16 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
             self.journal = Journal(self.journal_path)
         self.reserved_rate = 0
+        self.reserved_memory_mb = 0
+        self.reserved_cpu_units = 0
+        self.cpu_budget_units = max(40, (os.cpu_count() or 4) * 10)
         self.host_reserved_rate: dict[str, int] = {}
         self.rate_condition = asyncio.Condition()
+        # Waiters are admitted by tool priority, then arrival order. A large
+        # fingerprint or crawl fan-out must not starve the probe and port scan
+        # stages that feed the rest of the pipeline.
+        self._slot_waiters: list[tuple[int, int, object]] = []
+        self._slot_seq = 0
         self.running_jobs = 0
         self.host_running_jobs: dict[str, int] = {}
         self.launch_gate = asyncio.Event()
@@ -1403,6 +1444,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             await asyncio.gather(self._prune_task, return_exceptions=True)
             self._prune_task = None
         self._candidate_store.close()
+        self.tool_reports.cleanup()
 
     async def resume(self) -> dict:
         async with self.rate_condition:
@@ -1634,6 +1676,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             options = {**{key: value for key, value in options.items()
                           if key not in {"proxy", "secure_proxy"}},
                        "proxy": proxy, "secure_proxy": secure}
+        prefix_override = None
+        raw_prefix = options.get('prefix_flags', options.get('native_args'))
+        if raw_prefix is not None and not options.get('exact_args'):
+            from .execution import raw_arguments
+            from .prefix_flags import prefix_mode
+
+            if prefix_mode(tool, raw_prefix) == 'custom':
+                prefix_override = raw_arguments(raw_prefix)
         from .execution import expand_native as expand
 
         options = expand(tool, options)
@@ -1655,7 +1705,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raise Rejected('tool input is outside the operator-configured scope filter')
             options.setdefault('rate', 1)
             for key, default in (('timeout', 3600), ('stall_timeout', 600)):
-                positive_int(options.get(key, default), key, 86400)
+                limit_int(options.get(key, default), key, 86400)
             return options, command
         if self.native_mode and options.get('exact_args'):
             from .execution import raw_arguments
@@ -1674,8 +1724,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             options = {key: value for key, value in options.items() if key in {'exact_args', 'timeout', 'stall_timeout', 'attempt_timeout'}}
             options['rate'] = 1
             for key, default in (('timeout', 3600), ('stall_timeout', 600), ('attempt_timeout', options.get('timeout', 3600))):
-                positive_int(options.get(key, default), key, 86400)
-            if options.get('attempt_timeout', 0) > options.get('timeout', 3600):
+                limit_int(options.get(key, default), key, 86400)
+            total_timeout = options.get('timeout', 3600)
+            attempt_timeout = options.get('attempt_timeout', total_timeout)
+            if total_timeout > 0 and attempt_timeout > total_timeout:
                 raise Rejected('attempt timeout must not exceed the job timeout')
             return options, [getattr(getattr(custom, 'spec', None), 'binary', tool), *tokens]
         native_extra = options.pop('native_extra', [])
@@ -1724,18 +1776,33 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if not self.native_mode and remediate.circuit_open(self.failures, tool, host):
             raise Rejected(f"{tool} circuit is open for {host}; inspect why and use fix after remediation")
         options = dict(options)
-        if tool == "deep-crawler":
-            # The adapter runs the user's Go crawler, whose own scope is the
-            # target host plus every subdomain of it. Those requests never pass
-            # through Warden's ingest gate, which only filters results after
-            # the fact, so pin the crawler to the exact target host unless this
-            # engagement's scope really does cover one of its subdomains. This
-            # is an enforcement, not a default: an explicit false from a form
-            # or saved default must not widen the crawl beyond the scope.
-            if not self.scope.allows("warden-deep-crawl-probe." + host):
+        if tool in {"deep-crawler", "js-analyze", "framework-playbooks", "git-dumper",
+                    "githack", "ws-fuzz"}:
+            # These adapters fetch linked pages/scripts themselves, so their own
+            # network client must be pinned to the active scope. Warden's ingest
+            # gate only filters results after the fact; a redirect or lazy chunk
+            # on another host would otherwise be requested out of scope. Pin to
+            # the exact target host unless this engagement's scope really covers
+            # one of its subdomains. This is an enforcement, not a default: an
+            # explicit false from a form or saved default must not widen scope.
+            probe_prefix = {"deep-crawler": "warden-deep-crawl-probe.",
+                            "js-analyze": "warden-js-analyze-probe.",
+                            "framework-playbooks": "warden-framework-playbooks-probe.",
+                            "git-dumper": "warden-git-dumper-probe.",
+                            "githack": "warden-githack-probe.",
+                            "ws-fuzz": "warden-ws-fuzz-probe."}[tool]
+            if not self.scope.allows(probe_prefix + host):
                 options["no_subdomains"] = True
             else:
                 options.setdefault("no_subdomains", False)
+            # Pass the engagement's authorized wildcard bases (or exact hosts
+            # when subdomains are pinned off) so same-engagement siblings and
+            # apex redirects stay inside the reviewed allow-list.
+            allowed_domains = self.scope.crawler_allow_domains(
+                not options.get("no_subdomains", False))
+            if not allowed_domains and self.scope.allows(host):
+                allowed_domains = [host]
+            options["allow_domains"] = ",".join(allowed_domains)
         if tool == 'ffuf':
             from .ffuf import scoped
 
@@ -1784,13 +1851,18 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             if urlsplit(target).scheme not in {'http', 'https'}:
                 raise Rejected('an auth profile requires a full HTTP(S) URL to bind its origin')
             self.profiles.headers(profile)
-        cap = MAX_RATE_CAP if self.native_mode and not self._metered(tool, options) else min(self.rate_cap, self.host_rate_cap)
-        fixed_rate = tool in {"assetfinder", "gau", "waybackurls", "whatweb", "deep-crawler"} or (
+        native_unmetered = self.native_mode and not self._metered(tool, options)
+        cap = MAX_RATE_CAP if native_unmetered else min(self.rate_cap, self.host_rate_cap)
+        fixed_rate = tool in {"assetfinder", "gau", "waybackurls", "whatweb"} or (
             spec is not None and "rate" not in spec.options)
         if self._metered(tool, options):
             fixed_rate = False
         supplied_rate = "rate" in options
+        # Native tools are not paced by the shared request governor, so the
+        # native cap is their default. Dividing it by parallel only applied a
+        # hidden per-job throttle (for example 390 instead of 100000).
         options.setdefault("rate", 1 if fixed_rate
+                           else cap if native_unmetered
                            else max(1, cap // self.parallel))
         # Packet-rate tools are not HTTP request streams: naabu and masscan
         # send packets/sec, and the HTTP rate cap would make a port scan
@@ -1803,7 +1875,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             elif supplied_rate:
                 raw_packet_rate = options["rate"]
             else:
-                raw_packet_rate = 1000
+                raw_packet_rate = 100_000
             options["rate"] = positive_int(raw_packet_rate, "packet rate", 100_000)
         else:
             # Reject an over-cap rate here instead of carrying it into the job: slot()
@@ -1815,8 +1887,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             learned = self.adaptive.get((tool, host_of(target)))
             if learned:
                 options["rate"] = max(1, min(learned, cap))
-        if tool in {"assetfinder", "waybackurls", "whatweb"}:
+        if tool in {"assetfinder", "waybackurls"}:
             options.setdefault("threads", 1)
+        elif tool == "whatweb":
+            options.setdefault("threads", 100)
         elif tool == "gau":
             # Keep every provider gau supports, including CommonCrawl and
             # URLScan when they return zero URLs on a particular target.  Their
@@ -1824,24 +1898,27 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             # not a reason to remove a source for every future site.  gau's
             # built-in fanout can still hang on wayback, so the all-provider
             # default goes through the bounded per-provider bridge.
-            options.setdefault("threads", 4)
+            options.setdefault("threads", 100)
             options.setdefault("providers", ",".join(ALL_GAU_PROVIDERS))
-        total_timeout = positive_int(options.get("timeout", 3600), "timeout", 86400)
+        total_timeout = limit_int(options.get("timeout", 3600), "timeout", 86400)
         stall_default = 600
         if tool == "deep-crawler":
             # The bridge stays silent until the crawler exits and writes its
-            # artifacts, so its only output is the final emit. The bridge's own
-            # subprocess cap is max_runtime + 5 minutes; add the same margin
-            # again so the controller never kills it as it times out and emits.
-            max_runtime = positive_int(options.get("max_runtime", 10), "max runtime", 1440)
-            stall_default = min(86400, max_runtime * 60 + 600)
-        options["stall_timeout"] = positive_int(options.get("stall_timeout", stall_default),
+            # artifacts, so its only output is the final emit. 0 means the
+            # crawler is unbounded; the bridge still heartbeats every 10 s.
+            max_runtime = options.get("max_runtime", 0)
+            if type(max_runtime) is not int or not 0 <= max_runtime <= 1440:
+                raise Rejected("max runtime must be an integer from 0 to 1440")
+            stall_default = (min(86400, max_runtime * 60 + 600)
+                             if max_runtime > 0 else 600)
+        options["stall_timeout"] = limit_int(options.get("stall_timeout", stall_default),
                                               "stall timeout", 86400)
         # ``timeout`` is the budget for the whole job, retries and backoff included.
-        # A shorter per-attempt cap may be supplied, never a longer one.
+        # A shorter per-attempt cap may be supplied, never a longer one. Zero
+        # disables the wall-clock or no-output limit.
         if "attempt_timeout" in options:
-            attempt_timeout = positive_int(options["attempt_timeout"], "attempt timeout", 86400)
-            if attempt_timeout > total_timeout:
+            attempt_timeout = limit_int(options["attempt_timeout"], "attempt timeout", 86400)
+            if total_timeout > 0 and attempt_timeout > total_timeout:
                 raise Rejected("attempt timeout must not exceed the job timeout")
         native_proxy = ("proxy" in TOOL_OPTIONS.get(tool, set()) or
                          (spec is not None and ("proxy" in spec.options or spec.proxy_flag is not None)))
@@ -1865,6 +1942,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             build_options.pop("proxy", None)
         if self._metered(tool, options) and ((spec is not None and "rate" not in spec.options) or tool == "whatweb"):
             build_options["rate"] = 1
+        if prefix_override is not None:
+            # A full custom prefix replaces reviewed defaults, not only adds to
+            # them. Compose below inserts these exact tokens; strip first.
+            native_extra = prefix_override
         # Route every structured gau run through the bounded bridge, including
         # explicit single-provider runs such as a Wayback-only job.  Raw native
         # argument runs are handled above and must keep their exact argv.
@@ -1874,6 +1955,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         else:
             command = (adapter.build_cmd(command_target or target, build_options, cap)
                        if adapter else command_for(tool, command_target or target, build_options, cap))
+            if prefix_override is not None:
+                from .execution import strip_absent_prefix_flags
+
+                command = strip_absent_prefix_flags(tool, command, prefix_override)
             if self.native_mode or native_extra:
                 from .execution import compose
 
@@ -1979,9 +2064,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if isinstance(options, dict) and options.get("rotate_ip") not in (None, True, False):
             raise Rejected("rotate_ip must be true or false")
         raw_timeout = options.get("timeout", 3600) if isinstance(options, dict) else 3600
-        guard = raw_timeout if type(raw_timeout) is int and 0 < raw_timeout <= 86400 else 3600
+        if raw_timeout == 0:
+            guard = None
+        else:
+            guard = raw_timeout if type(raw_timeout) is int and 0 < raw_timeout <= 86400 else 3600
         try:
-            async with asyncio.timeout(guard):
+            async with (asyncio.timeout(guard) if guard is not None else contextlib.nullcontext()):
                 options, command, resolved_ips = await self._prepare_target(tool, target, options)
                 await self._check_wordlist(tool, options)
                 if rotate_ip:
@@ -1998,12 +2086,23 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         # batch job; otherwise it spins on EOF forever. Adapters that take a
         # target list keep their own stdin contract instead.
         prompt_reply = getattr(adapter, "prompt_reply", None)
+        url_stdin = (tool in {"hakrawler", "subjs"}
+                     or getattr(adapter, "stdin_kind", "host") == "url")
+        stdin_target = target if not url_stdin else (
+            target if "://" in target else "https://" + target)
+        if not url_stdin:
+            try:
+                stdin_target = host_of(target)
+            except Rejected:
+                # Native exact_args may take a local file path instead of a
+                # host (for example nmap -iL); _prepare already accepted it.
+                if not options.get('exact_args'):
+                    raise
+                stdin_target = target
         job = Job(uuid.uuid4().hex[:12], tool, target, command,
                   run_id=run_id,
                   stdin_data=prompt_reply if prompt_reply else
-                  ((target if tool in {"hakrawler", "subjs"} or
-                    getattr(adapter, "stdin_kind", "host") == "url"
-                    else host_of(target)) + "\n"
+                  (stdin_target + "\n"
                    if tool in {"waybackurls", "dnsx"} | _adapter_stdin_tools() else None),
                   options=dict(options), rate=rate,
                   resolved_ips=resolved_ips,
@@ -2018,18 +2117,23 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             # A batched stage hands one job several targets. Only a tool whose
             # stdin contract is one independent target per line can batch, and
             # every extra target passes the same scope gate as the first.
-            if job.stdin_data is None:
+            # HTTPX reads a target list on stdin when -u is omitted.
+            if job.stdin_data is None and tool != "httpx":
                 raise Rejected(f"{tool} does not read a target list on stdin")
             values = [str(value) for value in stdin_values]
             if not 1 <= len(values) <= 1000:
                 raise Rejected("a batched job needs 1 to 1000 stdin targets")
-            url_stdin = tool in {"hakrawler", "subjs"} or getattr(adapter, "stdin_kind", "host") == "url"
+            url_stdin = (tool in {"hakrawler", "subjs", "httpx"}
+                         or getattr(adapter, "stdin_kind", "host") == "url")
             lines = []
             for value in values:
                 if not self.scope.allows(value):
                     self.event("scope_block", target=value)
                     raise Rejected("target is out of scope")
-                lines.append(value if url_stdin else host_of(value))
+                if url_stdin:
+                    lines.append(value if "://" in value else "https://" + value)
+                else:
+                    lines.append(host_of(value))
             unique_hosts = list(dict.fromkeys(lines))
             if tool == "naabu":
                 resolutions = {}
@@ -2056,6 +2160,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 job.batch_resolutions = resolutions
                 job.resolved_ips = (frozenset().union(*resolutions.values())
                                     if resolutions else resolved_ips)
+            if tool == "httpx":
+                command = list(job.command)
+                if "-u" in command:
+                    index = command.index("-u")
+                    del command[index:index + 2]
+                job.command = command
             job.stdin_data = "\n".join(unique_hosts) + "\n"
             job.stdin_targets = list(dict.fromkeys(values))
         from .routing import route_for
@@ -2070,7 +2180,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                                        checkpoint_input_id)
         self.event("queued", job=job.id, tool=tool, target=target)
         budget = options.get("timeout", 3600)
-        job.task = asyncio.create_task(self._run(job, budget, submitted_at + budget))
+        job.task = asyncio.create_task(self._run(
+            job, budget, None if budget == 0 else submitted_at + budget))
         return job.view()
 
     @staticmethod
@@ -2127,7 +2238,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("authorization gate is closed or daemon is shutting down")
         if tool not in source_jobs.TOOLS:
             raise Rejected("source jobs support gitleaks and trufflehog")
-        positive_int(timeout, "timeout", 3600)
+        if type(timeout) is not int or not 0 <= timeout <= 86400:
+            raise Rejected("timeout must be an integer from 0 to 86400")
         limit = self.state_limits["jobs"]
         if limit and len(self.jobs) >= limit:
             raise Rejected("job history is full; save and start a new daemon")
@@ -2179,10 +2291,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         # A collector runs until the operator stops it: a job budget would kill a
         # healthy listener, so it is exempt from the deadline like the stall timer.
         collector = (job.adapter.spec.long_running if hasattr(job.adapter, 'definition') else self._long_running(job.tool))
-        deadline = (time.monotonic() + timeout if deadline_at is None else deadline_at)
+        deadline = (float("inf") if timeout == 0 else
+                    time.monotonic() + timeout if deadline_at is None else deadline_at)
         if collector:
             deadline = float("inf")
-        attempt_cap = min(timeout, job.options.get("attempt_timeout", timeout))
+        attempt_cap = job.options.get("attempt_timeout") or timeout
 
         def exhausted() -> bool:
             return time.monotonic() >= deadline
@@ -2213,9 +2326,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 while True:
                     queue_started = time.monotonic()
                     try:
-                        async with asyncio.timeout(None if collector else
+                        async with asyncio.timeout(None if collector or timeout == 0 else
                                                    max(0.1, deadline - queue_started)):
-                            await admission.enter_async_context(self.slot(0 if self.native_mode else self._reservation(job.tool, {'rate': job.rate}), host))
+                            await admission.enter_async_context(self.slot(0 if self.native_mode else self._reservation(job.tool, {'rate': job.rate}), host, self._job_memory_mb(job.tool), self._job_cpu_units(job.tool), tool=job.tool))
                         if not collector:
                             deadline += max(0.0, time.monotonic() - queue_started)
                         break
@@ -2238,10 +2351,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     job.attempt_started = time.time()
                     self.event("running", job=job.id, attempt=attempt, rate=job.rate)
                     try:
-                        remaining = None if collector else min(attempt_cap, max(0.0, deadline - time.monotonic()))
+                        if collector:
+                            remaining = None
+                        elif timeout == 0:
+                            remaining = None if not attempt_cap else attempt_cap
+                        else:
+                            remaining = min(attempt_cap, max(0.0, deadline - time.monotonic()))
                         async with asyncio.timeout(remaining):
-                            await self._run_once(
-                                job, attempt_cap if collector else min(attempt_cap, remaining))
+                            await self._run_once(job, remaining)
                     except StallError:
                         job.returncode = -1
                         job.stderr.append(STALL_MARKER)
@@ -2440,17 +2557,13 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             if job.options.get("rotate_ip") and isinstance(proxy, str):
                 self.rotator.report(proxy, job.state == "succeeded")
             # A successful HTTP probe is the first point where the inventory
-            # can be separated into live hosts and dead names. A standalone
-            # job is its own batch and prunes now; a job that belongs to a run
-            # is covered by that run's finalizer, which turns a per-host probe
-            # stage into one scan instead of one scan per host.
+            # can be separated into live hosts and dead names. Schedule coverage
+            # from every probe, including run jobs, so a long crawl or deep
+            # stage cannot hold dead hosts in the store for hours. The prune
+            # task debounces rapid batches into one scan.
             if (self.auto_prune_dead and job.tool == "httpx"
-                    and job.state == "succeeded" and not self.closing
-                    and job.run_id is None):
-                covered = _surface_host_of(job.target)
-                if covered:
-                    self._prune_hosts_pending.add(covered)
-                    self._schedule_dead_prune()
+                    and job.state == "succeeded" and not self.closing):
+                self._finish_run_probe_coverage((job,))
 
     async def _cleanup_job(self, job: Job):
         """Release every resource even when one cleanup operation fails."""
@@ -2506,7 +2619,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         except asyncio.CancelledError:
             await cleanup
 
-    async def _run_once(self, job: Job, timeout: int):
+    async def _run_once(self, job: Job, timeout: int | None):
         if job.tool == 'naabu' and job.options.get('service_detection') and shutil.which('nmap') is None:
             raise FileNotFoundError('nmap is required for Naabu service detection')
         executable = shutil.which(job.command[0])
@@ -2525,6 +2638,21 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         command = job.command
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        # The runner executes tools in a private temporary workspace. Keep the
+        # package importable for Python bridge adapters even when the daemon was
+        # started from a checkout with a relative PYTHONPATH such as "src".
+        package_root = str(Path(__file__).resolve().parents[1])
+        python_entries = []
+        for entry in env.get("PYTHONPATH", "").split(os.pathsep):
+            if not entry:
+                continue
+            path = Path(entry)
+            if not path.is_absolute():
+                path = Path.cwd() / path
+            python_entries.append(str(path.resolve()))
+        if package_root not in python_entries:
+            python_entries.insert(0, package_root)
+        env["PYTHONPATH"] = os.pathsep.join(python_entries)
         if job.checkpoint_token:
             env["WARDEN_RESUME_JOB"] = job.checkpoint_token
             if self.checkpoints is not None:
@@ -2766,12 +2894,23 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             from .health.streams import records
 
             tee = None
-            if not is_error and hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'stdout':
+            output_is_file = hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'file'
+            if is_error and job.tool == 'interactsh-client':
                 from .tool_reports import Tee
 
-                tee = stream = Tee(stream)
+                stderr_capture = Tee(stream, self.tool_reports.new_path(job.id + '-stderr'))
+                stream = stderr_capture
+                job.parser_state['_stderr_capture'] = stderr_capture
+            if not is_error and not output_is_file:
+                from .tool_reports import Tee
+
+                tee = stream = Tee(stream, self.tool_reports.new_path(job.id))
                 job.parser_state['_stdout_capture'] = tee
+            consumed = 0
             async for line in records(stream):
+                consumed += 1
+                if consumed % 128 == 0:
+                    await asyncio.sleep(0)
                 if is_error:
                     # Stderr is diagnostics, not tool output: keep it out of
                     # the output-line accounting so every stdout line is
@@ -2849,8 +2988,6 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                                 if "\t->\t" in value else "[SecretFinder output withheld]")
                                if job.tool == "secretfinder" else value[:1000])
                     self.event("output", job=job.id, line=visible)
-            if tee is not None:
-                job.report = self.tool_reports.put(job.id, tee.data, tee.total, 'stdout')
             if not is_error and hasattr(adapter, 'definition'):
                 output = adapter.definition['output']
                 if output['format'] == 'csv' and job.parser_state.get('csv_pending'):
@@ -2902,8 +3039,6 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 except FileNotFoundError as error:
                     raise Rejected(f'tool exited {job.returncode} without creating its configured report file; check output arguments and stderr') from error
                 job.report = self.tool_reports.put(job.id, content, total, 'file')
-                if total > len(content) and adapter.definition['output']['format'] != 'raw':
-                    raise Rejected('structured tool report exceeds the 8 MB parser buffer; captured bytes are available with tool-output')
                 records = ([] if adapter.definition['output']['format'] == 'raw' else
                            await asyncio.to_thread(adapter.finish, job, content.decode('utf-8')))
                 for record in records:
@@ -2921,14 +3056,35 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 if not reader.done():
                     reader.cancel()
             await asyncio.gather(*readers, watcher, return_exceptions=True)
+            self._flush_deferred_candidates(job)
             capture = job.parser_state.pop('_stdout_capture', None)
             if capture is not None:
-                job.report = self.tool_reports.put(job.id, capture.data, capture.total, 'stdout')
+                capture.close()
+                if capture.path:
+                    job.report = self.tool_reports.add_file(job.id, capture.path, capture.total, 'stdout')
+                else:
+                    job.report = self.tool_reports.put(job.id, capture.data, capture.total, 'stdout')
+            stderr_capture = job.parser_state.pop('_stderr_capture', None)
+            if stderr_capture is not None:
+                stderr_capture.close()
+                if stderr_capture.total and (job.report is None or job.report.get('bytes', 0) == 0):
+                    if stderr_capture.path:
+                        job.report = self.tool_reports.add_file(job.id, stderr_capture.path, stderr_capture.total, 'stderr')
+                    else:
+                        job.report = self.tool_reports.put(job.id, stderr_capture.data, stderr_capture.total, 'stderr')
+                elif stderr_capture.path:
+                    try:
+                        Path(stderr_capture.path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _process_started(self, job):
         if self._scheduler is not None:
             self._scheduler._process_started(job)
             return
+        from .health.processes import lower_priority
+
+        lower_priority(job.process)
         self._checkpoint_process_started(job)
         job.child_pids = ()
         self.event('process_started', job=job.id, tool=job.tool, pid=job.process.pid)
@@ -2952,42 +3108,126 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     job.rss_bytes, job.cpu_seconds, job.child_pids = sample
             await asyncio.sleep(5 if len(snapshot) > 64 else 2 if len(snapshot) > 16 else .5)
 
+    @staticmethod
+    def _job_priority(tool: str) -> int:
+        """Lower number runs first; this is ordering, not a concurrency cap."""
+        if tool in {"naabu", "masscan", "nmap", "rustscan", "httpx", "dnsx",
+                    "tlsx", "cero", "sslyze", "testssl", "sslscan"}:
+            return 0
+        if tool in {"subfinder", "assetfinder", "amass", "ctfr", "alterx",
+                    "asnmap", "gau", "waybackurls", "urlfinder", "waymore"}:
+            return 1
+        if tool in {"whatweb", "wafw00f", "graphw00f", "subzy",
+                    "tracking-relations"}:
+            return 2
+        if tool in {"katana", "gospider", "hakrawler", "deep-crawler", "ffuf",
+                    "feroxbuster", "dirsearch", "gobuster", "wfuzz", "arjun",
+                    "x8", "nuclei", "subjs", "linkfinder", "secretfinder"}:
+            return 3
+        return 2
+
     @asynccontextmanager
-    async def slot(self, rate: int, host: str):
+    async def slot(self, rate: int, host: str, memory_mb: int = 0, cpu_units: int = 0,
+                   tool: str = ""):
         if self._scheduler is not None:
-            async with self._scheduler.slot(rate, host):
+            async with self._scheduler.slot(rate, host, memory_mb, cpu_units, tool=tool):
                 yield
             return
         if type(rate) is not int or not 0 <= rate <= min(self.rate_cap, self.host_rate_cap):
             raise Rejected("rate reservation must be an integer within the configured caps")
-        async with self.rate_condition:
-            await self.rate_condition.wait_for(
-                lambda: self.launch_gate.is_set() and
-                self.running_jobs < self.parallel and
-                self.host_running_jobs.get(host, 0) < self.host_parallel and
-                self.reserved_rate + rate <= self.rate_cap and
-                self.host_reserved_rate.get(host, 0) + rate <= self.host_rate_cap)
-            self.running_jobs += 1
-            self.host_running_jobs[host] = self.host_running_jobs.get(host, 0) + 1
-            self.reserved_rate += rate
-            self.host_reserved_rate[host] = self.host_reserved_rate.get(host, 0) + rate
+        if type(memory_mb) is not int or memory_mb < 0:
+            raise Rejected("memory reservation must be a non-negative integer")
+        if type(cpu_units) is not int or cpu_units < 0:
+            raise Rejected("CPU reservation must be a non-negative integer")
+        from .health.processes import memory_headroom
+
+        while self.launch_gate.is_set() and not memory_headroom(
+                reserved=(self.reserved_memory_mb + memory_mb) * 1024 * 1024):
+            await asyncio.sleep(0.5)
+        priority = self._job_priority(tool)
+        # Keep a small CPU reserve free for probe/port stages even when a
+        # fingerprint or crawl fan-out fills every other reservation. This is
+        # admission headroom, not a cap on how many jobs may run over time.
+        cpu_ceiling = (self.cpu_budget_units if priority <= 0 else
+                       self.cpu_budget_units - max(10, self.cpu_budget_units // 10))
+
+        def ready() -> bool:
+            return (self.launch_gate.is_set() and
+                    self.running_jobs < self.parallel and
+                    self.host_running_jobs.get(host, 0) < self.host_parallel and
+                    self.reserved_rate + rate <= self.rate_cap and
+                    self.host_reserved_rate.get(host, 0) + rate <= self.host_rate_cap and
+                    self.reserved_cpu_units + cpu_units <= cpu_ceiling and
+                    memory_headroom(reserved=(self.reserved_memory_mb + memory_mb) * 1024 * 1024))
+
+        self._slot_seq += 1
+        entry = (priority, self._slot_seq, ready)
+        self._slot_waiters.append(entry)
         try:
-            yield
-        finally:
             async with self.rate_condition:
-                self.running_jobs -= 1
-                host_count = self.host_running_jobs[host] - 1
-                if host_count:
-                    self.host_running_jobs[host] = host_count
-                else:
-                    self.host_running_jobs.pop(host)
-                self.reserved_rate -= rate
-                remaining = self.host_reserved_rate.get(host, 0) - rate
-                if remaining:
-                    self.host_reserved_rate[host] = remaining
-                else:
-                    self.host_reserved_rate.pop(host, None)
+                await self.rate_condition.wait_for(
+                    lambda: ready() and not any(
+                        waiting_priority < priority and waiting_ready()
+                        for waiting_priority, _seq, waiting_ready in self._slot_waiters))
+                self._slot_waiters.remove(entry)
+                entry = None
+                self.running_jobs += 1
+                self.host_running_jobs[host] = self.host_running_jobs.get(host, 0) + 1
+                self.reserved_rate += rate
+                self.reserved_memory_mb += memory_mb
+                self.reserved_cpu_units += cpu_units
+                self.host_reserved_rate[host] = self.host_reserved_rate.get(host, 0) + rate
                 self.rate_condition.notify_all()
+            try:
+                yield
+            finally:
+                async with self.rate_condition:
+                    self.running_jobs -= 1
+                    host_count = self.host_running_jobs[host] - 1
+                    if host_count:
+                        self.host_running_jobs[host] = host_count
+                    else:
+                        self.host_running_jobs.pop(host)
+                    self.reserved_rate -= rate
+                    self.reserved_memory_mb -= memory_mb
+                    self.reserved_cpu_units -= cpu_units
+                    remaining = self.host_reserved_rate.get(host, 0) - rate
+                    if remaining:
+                        self.host_reserved_rate[host] = remaining
+                    else:
+                        self.host_reserved_rate.pop(host, None)
+                    self.rate_condition.notify_all()
+        finally:
+            if entry is not None:
+                if entry in self._slot_waiters:
+                    self._slot_waiters.remove(entry)
+                async with self.rate_condition:
+                    self.rate_condition.notify_all()
+
+    @staticmethod
+    def _job_memory_mb(tool: str) -> int:
+        """Admission estimate only; jobs still have no host, time or URL cap."""
+        estimates = {
+            "whatweb": 128, "graphw00f": 128, "deep-crawler": 256,
+            "wafw00f": 96, "tracking-relations": 96, "katana": 128,
+            "gospider": 128, "hakrawler": 128, "ffuf": 96, "nuclei": 128,
+            "naabu": 128, "sqlmap": 160, "dalfox": 128, "arjun": 128,
+            "x8": 128, "commix": 96, "sstimap": 96, "crlfuzz": 96,
+        }
+        return estimates.get(str(tool), 96)
+
+    @staticmethod
+    def _job_cpu_units(tool: str) -> int:
+        """Admission estimate in tenths of a core; zero is not a scan limit."""
+        estimates = {
+            "deep-crawler": 40, "whatweb": 5, "graphw00f": 8,
+            "wafw00f": 8, "tracking-relations": 5, "katana": 10,
+            "gospider": 8, "hakrawler": 8, "ffuf": 8, "nuclei": 10,
+            "naabu": 8, "masscan": 10, "httpx": 5, "dnsx": 5,
+            "subfinder": 5, "amass": 8, "alterx": 2, "gau": 5,
+            "waymore": 5, "sqlmap": 10, "dalfox": 8, "arjun": 8, "x8": 8,
+        }
+        return estimates.get(str(tool), 5)
 
     @staticmethod
     def _long_running(tool: str) -> bool:
@@ -3101,6 +3341,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         from .adapters.registry import get
 
         adapter = get(tool)
+        spec = getattr(adapter, 'spec', None)
+        if getattr(spec, 'requires_meter', False):
+            return True
         if hasattr(adapter, 'definition') and not adapter.definition.get('proxy_flag'):
             return False
         return self._uses_meter(tool) and (not self.native_mode or self.default_meter_http
@@ -3541,7 +3784,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             value = candidate.get("value")
             if not value or normalize(value) not in values:
                 continue
-            metadata[value] = {key: candidate[key] for key in ("body_hash", "asn", "waf")
+            metadata[value] = {key: candidate[key]
+                               for key in ("body_hash", "asn", "waf", "screenshot_sha256")
                                if candidate.get(key)}
         return metadata
 
@@ -3550,7 +3794,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         changed = []
         for value in current.keys() & previous.keys():
             before, after = previous[value], current[value]
-            if any(before.get(key) != after.get(key) for key in ("body_hash", "asn", "waf")):
+            if any(before.get(key) != after.get(key)
+                   for key in ("body_hash", "asn", "waf", "screenshot_sha256")):
                 changed.append(value)
         return sorted(changed)
 
@@ -3581,14 +3826,24 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     else:
                         added, removed = sorted(current - previous), sorted(previous - current)
                         changed = self._metadata_changes(current_metadata, previous_metadata)
+                        screenshot_changed = [
+                            value for value in changed
+                            if (current_metadata.get(value, {}).get("screenshot_sha256")
+                                != previous_metadata.get(value, {}).get("screenshot_sha256"))
+                            and (current_metadata.get(value, {}).get("screenshot_sha256")
+                                 or previous_metadata.get(value, {}).get("screenshot_sha256"))]
                         diff_incomplete = incomplete or previous_incomplete
                         monitor["last_diff"] = {"added": len(added), "removed": len(removed),
-                                                "changed": len(changed), "incomplete": diff_incomplete}
+                                                "changed": len(changed),
+                                                "screenshots": len(screenshot_changed),
+                                                "incomplete": diff_incomplete}
                         self.event("monitor_diff", monitor=monitor["id"],
                                    added=added[:100], removed=removed[:100],
                                    changed=changed[:100],
+                                   screenshot_changed=screenshot_changed[:100],
                                    added_count=len(added), removed_count=len(removed),
                                    changed_count=len(changed),
+                                   screenshot_changed_count=len(screenshot_changed),
                                    incomplete=diff_incomplete)
                     previous = current
                     previous_metadata = current_metadata
@@ -4204,7 +4459,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if self._long_running(tool):
             raise Rejected("continuous collectors require an explicit run and cannot use a finite smoke")
         isolated = Controller(self.scope, True, 1, min(self.rate_cap, self.host_rate_cap, 5), 1,
-                              checklist_index=self.coverage.index_path, scheduler=self)
+                              checklist_index=self.coverage.index_path, scheduler=self,
+                              native_mode=self.native_mode, meter_http=self.default_meter_http)
         # Isolate engagement buffers, not the operator's selected credentials.
         # Session-only provider keys and named profiles must work in a smoke
         # exactly as they do in the normal runner.
@@ -4344,7 +4600,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     self._process_started(job)
 
                     async def consume(stream, is_error):
+                        consumed = 0
                         while line := await stream.readline():
+                            consumed += 1
+                            if consumed % 128 == 0:
+                                await asyncio.sleep(0)
                             value = self.secrets.redact(line.decode("utf-8", "replace").rstrip())[:20000]
                             job.lines += 1
                             job.last_output = time.time()
@@ -4354,7 +4614,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     readers = [asyncio.create_task(consume(job.process.stdout, False)),
                                asyncio.create_task(consume(job.process.stderr, True))]
                     try:
-                        await asyncio.wait_for(asyncio.gather(job.process.wait(), *readers), timeout)
+                        await asyncio.wait_for(
+                            asyncio.gather(job.process.wait(), *readers),
+                            None if timeout == 0 else timeout)
                         job.returncode = job.process.returncode
                     except BaseException:
                         await self._terminate(job)
@@ -4630,7 +4892,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("target is out of scope")
         if type(keep_raw) is not bool or type(skip_keyless) is not bool:
             raise Rejected("keep_raw and skip_keyless must be true or false")
-        positive_int(timeout, "timeout", 86400)
+        limit_int(timeout, "timeout", 86400)
         host = host_of(target)
         bare = is_bare_host(target, host)
         if profile == "passive-subdomains" and not bare:
@@ -4686,6 +4948,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         return job.view()
 
     async def _run_bbot(self, job: Job, timeout: int):
+        report_path = self.tool_reports.new_path(job.id)
+        report_stream = None
+        report_bytes = 0
         try:
             if shutil.which("bbot") is None:
                 raise FileNotFoundError("bbot")
@@ -4698,6 +4963,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 command = [*job.command, "-n", f"warden_{job.id}", "-o", output_dir]
                 env = os.environ.copy()
                 env.update(HOME=temp, XDG_CACHE_HOME=temp, TMPDIR=temp)
+                # BBOT 2.7.1 calls install_core_deps() before honoring
+                # --no-deps, and a fresh HOME makes it run ansible-galaxy.
+                # Mark the core collection installed so launch stays offline.
+                from .integrations import bbot as bbot_integration
+
+                bbot_integration.prime_deps_status(temp)
                 if job.rate:
                     from .meter import RequestMeter
 
@@ -4752,9 +5023,25 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                         raise
 
                     self._process_started(job)
+                    report_stream = open(report_path, "wb", buffering=262144)
+                    try:
+                        os.chmod(report_path, 0o600)
+                    except OSError:
+                        pass
 
                     async def consume(stream, is_error):
+                        nonlocal report_bytes
+                        consumed = 0
                         while line := await stream.readline():
+                            consumed += 1
+                            if consumed % 128 == 0:
+                                await asyncio.sleep(0)
+                            if not is_error and report_stream is not None:
+                                try:
+                                    report_stream.write(line)
+                                    report_bytes += len(line)
+                                except OSError:
+                                    pass
                             value = line.decode("utf-8", "replace").rstrip()
                             if is_error:
                                 job.stderr.append(value[:20000])
@@ -4767,7 +5054,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     readers = [asyncio.create_task(consume(job.process.stdout, False)),
                                asyncio.create_task(consume(job.process.stderr, True))]
                     try:
-                        await asyncio.wait_for(asyncio.gather(job.process.wait(), *readers), timeout)
+                        await asyncio.wait_for(
+                            asyncio.gather(job.process.wait(), *readers),
+                            None if timeout == 0 else timeout)
                         job.returncode = job.process.returncode
                     except BaseException:
                         await self._terminate(job)
@@ -4800,6 +5089,17 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             job.state, job.reason = "failed", f"BBOT runner error: {type(exc).__name__}: {exc}"
             job.cause, job.remediation = "runner", REMEDIATIONS["runner"]
         finally:
+            if report_stream is not None:
+                try:
+                    report_stream.close()
+                except OSError:
+                    pass
+                try:
+                    if Path(report_path).is_file():
+                        job.report = self.tool_reports.add_file(
+                            job.id, report_path, report_bytes, "stdout")
+                except OSError:
+                    pass
             await self._cleanup_job(job)
             job.ended = time.time()
             self._checkpoint_job_finished(job)

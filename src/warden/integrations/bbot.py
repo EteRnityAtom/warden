@@ -7,6 +7,7 @@ only this file.
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -55,6 +56,32 @@ def argv(profile: str, host: str, rate: int | None = None, *,
 
 def requires_rate(profile: str) -> bool:
     return profile == ACTIVE
+
+
+def prime_deps_status(home: str | Path) -> Path:
+    """Pre-seed BBOT's dependency cache for an isolated HOME.
+
+    BBOT 2.7.1 runs ``install_core_deps`` before it checks ``--no-deps``.
+    In a fresh HOME that invokes ``ansible-galaxy collection install``
+    and hangs the launch.  The core CLI dependencies are already present,
+    so record the Ansible collection as installed and keep launch offline.
+    """
+    path = Path(home) / ".bbot" / "cache" / "depsinstaller" / "setup_status.json"
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    status = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            status = loaded
+    except (OSError, ValueError):
+        pass
+    status.setdefault("ansible:community.general", True)
+    path.write_text(json.dumps(status), encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return path
 
 
 def output_root() -> Path:
@@ -164,4 +191,5 @@ def prune(*, keep: int = RAW_RUN_LIMIT, max_bytes: int = RAW_BYTE_LIMIT,
 
 __all__ = ["ACTIVE", "BASE", "KEYLESS_THROTTLED", "PASSIVE", "PROFILES",
            "RAW_BYTE_LIMIT", "RAW_RUN_LIMIT", "argv", "directory_bytes", "has_files",
-           "output_path", "output_root", "prune", "requires_rate", "scan_name"]
+           "output_path", "output_root", "prime_deps_status", "prune", "requires_rate",
+           "scan_name"]

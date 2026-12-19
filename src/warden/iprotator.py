@@ -374,7 +374,7 @@ class MubengGateway:
                 process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=5)
-            except (asyncio.TimeoutError, TimeoutError):
+            except TimeoutError:
                 with contextlib.suppress(ProcessLookupError, OSError):
                     process.kill()
                 with contextlib.suppress(Exception):
@@ -686,7 +686,7 @@ class IpRotator:
             candidates: list[str] = []
             seen: set[str] = set()
             by_source: list[set[str]] = []
-            for row, batch in zip(self.sources, batches):
+            for row, batch in zip(self.sources, batches, strict=True):
                 if isinstance(batch, BaseException):
                     row["error"] = f"{type(batch).__name__}: {batch}"[:300]
                     by_source.append(set())
@@ -720,7 +720,7 @@ class IpRotator:
                                    "keeping the previous validated pool")
                 self.event("ip_rotator_empty", candidates=self.candidates)
             live_keys = set(self.pool)
-            for row, owned in zip(self.sources, by_source):
+            for row, owned in zip(self.sources, by_source, strict=True):
                 row["added"] = len(owned & live_keys)
             self.last_refresh = time.time()
             self.event("ip_rotator_refreshed", pool=len(self.pool), candidates=self.candidates,

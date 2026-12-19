@@ -66,7 +66,7 @@ def test_go_flags_precede_positional_target_and_defaults_are_replaced():
     assert command[command.index('-d') + 1] == '3'
     assert '-u' in command and '-i' not in command and '-dr' not in command
     command = registry.get('gospider').build_cmd('http://127.0.0.1/', {'threads': 3, 'depth': 2}, 5)
-    assert command[command.index('-t') + 1] == '1'  # Exactly one scoped seed.
+    assert command[command.index('-t') + 1] == '3'
     assert command[command.index('-c') + 1] == '3'
     assert command[command.index('-d') + 1] == '2' and '--no-redirect' in command
     command = command_for('subfinder', 'lab.invalid', {'sources': 'crtsh,github', 'native_timeout': 8}, 5)
@@ -74,6 +74,7 @@ def test_go_flags_precede_positional_target_and_defaults_are_replaced():
     assert command[command.index('-s') + 1] == 'crtsh,github'
     command = command_for('gau', 'lab.invalid', {'native_timeout': 12}, 5)
     assert command.count('--timeout') == 1 and command[command.index('--timeout') + 1] == '12'
+    assert command[command.index('--threads') + 1] == '100'
 
 
 def test_units_repeat_values_and_conflicting_native_defaults(tmp_path):

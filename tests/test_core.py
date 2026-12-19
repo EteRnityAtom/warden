@@ -155,8 +155,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(event.get("covered_hosts") == 1 for event in pruned))
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
-    async def test_sequential_probe_run_prunes_once_when_it_finishes(self):
-        """Coverage belongs to the run, not the job: two sequential probes scan once."""
+    async def test_sequential_probe_run_prunes_covered_hosts(self):
+        """Each finished probe queues its host; debounced scans prune both."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "httpx"
             binary.write_text(
@@ -193,11 +193,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://seen.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             last = ctrl.database_view()["auto_prune"]
-            self.assertEqual(last["removed"], 2)
-            self.assertEqual(last["covered_hosts"], 2)
+            self.assertEqual(last["removed"], pruned[-1]["removed"])
+            self.assertEqual(last["covered_hosts"], pruned[-1]["covered_hosts"])
             self.assertIsInstance(last["time"], float)
 
     async def test_last_auto_prune_survives_a_store_reopen(self):
@@ -330,8 +331,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                  for event in ctrl.events))
             self.assertIsNone(ctrl.database_view()["auto_prune"])
 
-    async def test_pipeline_finalizer_prunes_run_coverage_once(self):
-        """The pipeline finalizer, not the job hook, performs the run scan."""
+    async def test_pipeline_probe_coverage_prunes_run_hosts(self):
+        """A pipeline run queues probe coverage and prunes dead hosts promptly."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "httpx"
             binary.write_text(
@@ -373,12 +374,13 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://seen.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
-    async def test_recipe_finalizer_prunes_run_coverage_once(self):
-        """The recipe finalizer is the third run kind and scans once per run."""
+    async def test_recipe_probe_coverage_prunes_run_hosts(self):
+        """A recipe run queues probe coverage from every probe stage."""
         with tempfile.TemporaryDirectory() as directory:
             binaries = {
                 "subfinder": "#!/bin/sh\necho a.recipe.example.com\n",
@@ -418,8 +420,9 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://live.recipe.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
     async def test_failed_httpx_probe_prunes_nothing(self):
@@ -1079,6 +1082,64 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Rejected):
                 await ctrl.attach("subfinder", str(path), "evil.example.net")
 
+    async def test_bbot_launch_primes_dependency_cache_before_warmup(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
+            binary = Path(directory) / "bbot"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  --help) grep -q '\"ansible:community.general\": true' "
+                "\"$HOME/.bbot/cache/depsinstaller/setup_status.json\" || exit 9; exit 0;;\n"
+                "esac\n"
+                "echo '{\"type\":\"DNS_NAME\",\"data\":\"example.com\"}'\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True)
+            environment = {"PATH": directory + os.pathsep + os.environ["PATH"],
+                           "XDG_DATA_HOME": data}
+            with patch.dict(os.environ, environment):
+                submitted = await ctrl.launch_bbot("example.com", timeout=0)
+                job = ctrl.jobs[submitted["id"]]
+                await asyncio.wait_for(job.task, 30)
+            self.assertEqual(job.state, "succeeded", job.reason)
+            self.assertEqual(job.candidates, 1)
+            self.assertEqual(job.options["timeout"], 0)
+
+    async def test_alterx_has_no_implicit_limit(self):
+        ctrl = Controller(Scope(["example.com"]), True)
+        _options, command = ctrl._prepare("alterx", "example.com", {})
+        self.assertNotIn("-limit", command)
+        _options, command = ctrl._prepare("alterx", "example.com", {"result_limit": 0})
+        self.assertEqual(command[command.index("-limit") + 1], "0")
+
+    def test_zero_depth_and_full_port_scan_are_unlimited(self):
+        ctrl = Controller(Scope(["example.com"]), True)
+        _options, command = ctrl._prepare("katana", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "2147483647")
+        _options, command = ctrl._prepare("gospider", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "0")
+        _options, command = ctrl._prepare("hakrawler", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "0")
+        _options, command = ctrl._prepare("naabu", "example.com", {"top_ports": 0})
+        self.assertEqual(command[command.index("-top-ports") + 1], "full")
+        _options, command = ctrl._prepare("naabu", "example.com", {"ports": "1-65535"})
+        self.assertEqual(command[command.index("-p") + 1], "1-65535")
+
+    async def test_zero_timeout_and_stall_timeout_are_accepted_as_unlimited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "subfinder"
+            binary.write_text("#!/bin/sh\nsleep 0.3\necho www.example.com\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("subfinder", "example.com",
+                                              {"timeout": 0, "stall_timeout": 0})
+                job = ctrl.jobs[submitted["id"]]
+                await asyncio.wait_for(job.task, 10)
+            self.assertEqual(job.state, "succeeded", job.reason)
+            self.assertEqual(job.options["timeout"], 0)
+            self.assertEqual(job.options["stall_timeout"], 0)
+            self.assertTrue(job.command)
+
     async def test_bbot_launch_passive_and_strict_scope(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "bbot"
@@ -1351,12 +1412,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         """A job queued behind a full scheduler keeps its full execution budget."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "subfinder"
-            binary.write_text("#!/bin/sh\nsleep 0.7\necho www.example.com\n")
+            binary.write_text("#!/bin/sh\nsleep 1.2\necho www.example.com\n")
             binary.chmod(0o755)
             ctrl = Controller(Scope(["example.com"]), True, parallel=1)
             with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
-                first = await ctrl.submit("subfinder", "example.com", {"timeout": 1})
-                second = await ctrl.submit("subfinder", "example.com", {"timeout": 1})
+                first = await ctrl.submit("subfinder", "example.com", {"timeout": 2})
+                second = await ctrl.submit("subfinder", "example.com", {"timeout": 2})
                 await asyncio.gather(ctrl.jobs[first["id"]].task,
                                      ctrl.jobs[second["id"]].task)
             self.assertEqual(ctrl.jobs[first["id"]].state, "succeeded")

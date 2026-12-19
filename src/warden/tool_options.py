@@ -61,7 +61,8 @@ def tool_schema(tool: str, rate_cap: int | None = None) -> dict[str, OptionMeta]
         schema['trusted_resolvers'] = replace(schema['trusted_resolvers'], help='This native build appends :53; use IPv4 or bracketed IPv6 addresses without port numbers.')
     if tool in {'gau', 'assetfinder', 'waybackurls'} and 'threads' in schema:
         schema['threads'] = replace(schema['threads'], maximum=1)
-    for retired in ('sensitive_approved', 'unsafe_verb_approved', 'templates_approved'):
+    for retired in ('sensitive_approved', 'unsafe_verb_approved', 'templates_approved',
+                    'allow_domains'):
         schema.pop(retired, None)
     schema.setdefault('exact_args', OPTION_META['exact_args'])
     return {'native_args': OptionMeta('str', 'Prefix flags (native tool syntax)', help='Use spaces or new lines between flags; quote text/path values. F2 shows native help.'), **schema}

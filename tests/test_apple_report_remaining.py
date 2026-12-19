@@ -348,7 +348,8 @@ def test_endpoint_rows_carry_first_and_last_seen_for_live_filtering():
 
     console = (Path(__file__).resolve().parents[1]
                / "src/warden/data/web-console.js").read_text(encoding="utf-8")
-    assert "filter === 'live'" in console
-    assert "['live', 'Live'" in console
+    assert 'function activeEndpoint(endpoint)' in console
+    assert 'status >= 200 && status <= 500' in console
+    assert 'Never substitute another host' in console
     assert "['First seen', timeValue(endpoint.first_seen)]" in console
     assert "['Last seen', timeValue(endpoint.last_seen)]" in console

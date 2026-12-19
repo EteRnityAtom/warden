@@ -67,6 +67,10 @@ FLAGS = {
     # empty plan is the reviewed answer rather than a missing entry.
     'deep-crawler': '', 'dmarc-recon': '', 'openintel-subs': '', 'sstimap': '',
     'tracking-relations': '', 'xss-chrome': '',
+    # Built-in bridges and token-driven tools: bounds are Warden options (or the
+    # daemon environment for github-subdomains), with no native flag text.
+    'framework-playbooks': '', 'git-dumper': '', 'githack': '',
+    'github-subdomains': '', 'js-analyze': '', 'ws-fuzz': '',
 }
 WEB = 'https://www.example.com'
 PARAM_TOOLS = {'sqlmap', 'ghauri', 'commix', 'dalfox', 'arjun', 'x8', 'kxss', 'crlfuzz',

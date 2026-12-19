@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -79,13 +78,23 @@ class ArchiveMixin:
                                       jobs=result.get("jobs", 0),
                                       candidates=result.get("candidates", 0),
                                       runs=len(self.runs), osint=len(osint_records))
+        if self.closing:
+            try:
+                from .results_view import write_archive_sidecars
+
+                sidecars = await asyncio.to_thread(write_archive_sidecars,
+                                                   Path(self.results_db_path))
+                self.results_db_status.update(manifest=sidecars.get("manifest", ""),
+                                              report=sidecars.get("report", ""))
+            except Exception:  # noqa: BLE001 - sidecar failure must not fail close
+                LOGGER.warning("results archive sidecar generation failed", exc_info=True)
 
     @staticmethod
     def _archive_osint(path: Path, records: list[dict], hosts=()) -> None:
         import sqlite3
 
         def status_of(value):
-            return value if type(value) is int and 100 <= value <= 599 else None
+            return value if type(value) is int and 200 <= value <= 500 else None
 
         def pages_of(value):
             return value if type(value) is int and value > 0 else 0
@@ -194,13 +203,17 @@ class ArchiveMixin:
         parsed = await asyncio.to_thread(read_snapshot, path, self.scope)
         return self._apply_restore(parsed, dry_run)
 
-    @staticmethod
-    def _restore_candidate_key(candidate: dict) -> tuple:
-        """Exact restore identity for non-findings, including kind and raw."""
-        raw = candidate.get("raw") or ""
-        return (candidate.get("tool"), candidate.get("profile", "unauth"),
-                candidate.get("kind"), candidate.get("value"),
-                hashlib.sha256(raw.encode()).hexdigest())
+    def _restore_candidate_key(self, candidate: dict) -> tuple:
+        """Canonical live identity for a non-finding restored candidate."""
+        from .ffuf import input_identity
+
+        value = str(candidate.get("value", ""))
+        evidence = candidate.get("evidence")
+        record = evidence.get("record") if isinstance(evidence, dict) else None
+        identity = (input_identity(record, value)
+                    if candidate.get("tool") == "ffuf" and isinstance(record, dict) else "")
+        return self._candidate_key(candidate.get("tool", ""),
+                                   candidate.get("profile", "unauth"), value, identity)
 
     def _restore_candidate_surface(self, candidate: dict) -> None:
         from .core import host_of
@@ -217,12 +230,46 @@ class ArchiveMixin:
         elif kind == "asset":
             self.assets.add(value.lower())
 
+    @staticmethod
+    def _legacy_wildcard_keys(candidates) -> set:
+        """Snapshot fingerprints that the old first-25 filter left behind."""
+        from collections import Counter
+
+        from .ffuf import WILDCARD_REPEAT_LIMIT, candidate_fingerprint
+
+        counts = Counter()
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                fingerprint = candidate_fingerprint(candidate)
+                if fingerprint is not None:
+                    counts[fingerprint] += 1
+        return {key for key, count in counts.items() if count >= WILDCARD_REPEAT_LIMIT}
+
     def _apply_restore(self, parsed: dict, dry_run: bool) -> dict:
         from .core import Job
+        from .ffuf import candidate_fingerprint
+        from .store.candidates import _candidate_surface_refs
 
         added = {name: 0 for name in
                  ("jobs", "candidates", "assets", "endpoints", "parameters", "services")}
-        skipped = {**parsed["skipped"], "duplicate": 0, "capacity": 0}
+        skipped = {**parsed["skipped"], "duplicate": 0, "capacity": 0,
+                   "legacy_wildcard": 0}
+        legacy_wildcards = self._legacy_wildcard_keys(parsed["candidates"])
+        excluded = {name: set() for name in added if name != "jobs" and name != "candidates"}
+        kept_surface = {name: set() for name in excluded}
+        for candidate in parsed["candidates"]:
+            if not isinstance(candidate, dict):
+                continue
+            refs = _candidate_surface_refs(candidate)
+            target = kept_surface
+            if candidate.get("kind") != "finding_candidate":
+                fingerprint = candidate_fingerprint(candidate)
+                if fingerprint is not None and fingerprint in legacy_wildcards:
+                    target = excluded
+            for name, values in refs.items():
+                target[name].update(values)
+        for name in excluded:
+            excluded[name] -= kept_surface[name]
         snapshot_sha = parsed.get("sha256", "")
         restored_at = time.time()
         provenance = {"origin": "restored", "snapshot_sha256": snapshot_sha,
@@ -252,12 +299,13 @@ class ArchiveMixin:
             self.jobs[identity] = job
 
         for name in ("assets", "endpoints", "services"):
-            incoming = set(parsed[name])
+            incoming = set(parsed[name]) - excluded[name]
             target = getattr(self, name)
             added[name] = len(incoming - target)
             if not dry_run:
                 target.update(incoming)
-        incoming = {tuple(pair) for pair in parsed["parameters"]}
+        incoming = ({tuple(pair) for pair in parsed["parameters"]}
+                    - excluded["parameters"])
         added["parameters"] = len(incoming - self.parameters)
         if not dry_run:
             self.parameters.update(incoming)
@@ -265,10 +313,15 @@ class ArchiveMixin:
         candidates_remaining = (None if self.max_candidates is None
                                 else self.max_candidates - len(self.candidates))
         seen_findings = set()
-        seen_restore = {self._restore_candidate_key(candidate) for candidate in self.candidates}
+        seen_restore = set()
         merged = 0
         for candidate in parsed["candidates"]:
             finding = candidate["kind"] == "finding_candidate"
+            if not finding:
+                fingerprint = candidate_fingerprint(candidate)
+                if fingerprint is not None and fingerprint in legacy_wildcards:
+                    skipped["legacy_wildcard"] += 1
+                    continue
             if finding:
                 self._prepare_finding(candidate, provenance=provenance)
                 marker = candidate["finding_id"]
@@ -281,7 +334,7 @@ class ArchiveMixin:
                     continue
             else:
                 marker = self._restore_candidate_key(candidate)
-                if marker in seen_restore:
+                if marker in seen_restore or self.candidate_index.get(marker) is not None:
                     skipped["duplicate"] += 1
                     continue
             if (candidates_remaining is not None
@@ -295,7 +348,12 @@ class ArchiveMixin:
             added["candidates"] += 1
             if dry_run:
                 continue
-            self.candidates.append(candidate)
+            if finding:
+                self.candidates.append(candidate)
+            else:
+                self.candidates.append(
+                    candidate, key=marker,
+                    normalized=self._normalized_candidate_value(str(candidate["value"])))
             job = self.jobs.get(candidate["job"])
             if job is not None:
                 job.candidates += 1
@@ -303,10 +361,8 @@ class ArchiveMixin:
                 self._register_finding(candidate)
                 self.candidates.persist(candidate)
             else:
-                key = self._candidate_key(candidate["tool"], candidate.get("profile", "unauth"),
-                                          candidate["value"])
-                self.candidate_index[key] = candidate
-                self.seen_candidates.add(key)
+                self.candidate_index[marker] = candidate
+                self.seen_candidates.add(marker)
             self._restore_candidate_surface(candidate)
 
         if not dry_run and (any(added.values()) or merged):

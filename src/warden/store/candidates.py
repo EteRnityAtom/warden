@@ -183,6 +183,16 @@ def _job_values(candidate: dict) -> list[str]:
                               if isinstance(value, str) and value))
 
 
+def _key_owner(encoded) -> str:
+    if not encoded:
+        return ""
+    try:
+        value = json.loads(encoded)
+    except (TypeError, ValueError):
+        return ""
+    return value[0] if isinstance(value, list) and value and isinstance(value[0], str) else ""
+
+
 class CandidateStore(Sequence):
     """Append-only candidate log implementing enough of ``list`` for clients.
 
@@ -234,6 +244,8 @@ class CandidateStore(Sequence):
         self._refresh_counts()
         self._backfill_surfaces()
         self._backfill_surface_owners()
+        self.prune_legacy_ffuf_wildcards()
+        self.deduplicate_non_findings()
 
     # -- internal -----------------------------------------------------
     def _refresh_counts(self) -> None:
@@ -375,6 +387,168 @@ class CandidateStore(Sequence):
                         "(table_name,value,name,candidate_id) VALUES(?,?,?,?)",
                         pending)
 
+    def prune_legacy_ffuf_wildcards(self) -> dict:
+        """Delete FFUF wildcard leftovers kept by the old first-25 filter.
+
+        Older logs stored 25 copies of each repeated wildcard response, and
+        earlier logs stored every copy. One pass removes non-finding FFUF
+        fingerprints repeated at least ``WILDCARD_REPEAT_LIMIT`` times in one
+        job. A meta marker makes the scan one-time; fresh empty logs are marked
+        at creation so new workspaces are never pruned.
+        """
+        meta_key = 'legacy_ffuf_wildcards_pruned'
+        if self.get_meta(meta_key):
+            return {'removed': 0, 'skipped': True}
+        if not self._total:
+            self.set_meta(meta_key, {'version': 1, 'removed': 0, 'fresh': True})
+            return {'removed': 0, 'skipped': True}
+        from ..ffuf import WILDCARD_REPEAT_LIMIT, candidate_fingerprint
+
+        groups: dict[tuple, list[int]] = {}
+        with self._lock:
+            cursor = self._db.execute(
+                "SELECT id,job,payload FROM candidates"
+                " WHERE tool='ffuf' AND kind!='finding_candidate'")
+            while True:
+                rows = cursor.fetchmany(2000)
+                if not rows:
+                    break
+                for rowid, job, payload in rows:
+                    candidate = _decode(payload)
+                    if candidate is None:
+                        continue
+                    fingerprint = candidate_fingerprint(candidate, job)
+                    if fingerprint is not None:
+                        groups.setdefault(fingerprint, []).append(int(rowid))
+        doomed = {rowid for ids in groups.values()
+                  if len(ids) >= WILDCARD_REPEAT_LIMIT for rowid in ids}
+        if not doomed:
+            self.set_meta(meta_key, {'version': 1, 'removed': 0})
+            return {'removed': 0, 'skipped': False}
+        affected = {
+            "surface_assets": set(), "surface_endpoints": set(),
+            "surface_parameters": set(), "surface_services": set(),
+        }
+        ordered = sorted(doomed)
+        removed = 0
+        for start in range(0, len(ordered), 2000):
+            chunk = ordered[start:start + 2000]
+            marks = ",".join("?" * len(chunk))
+            with self._lock:
+                with self._transaction():
+                    for table, keys in self._owned_surface_keys(chunk).items():
+                        affected[table].update(keys)
+                    self._db.execute(
+                        f"DELETE FROM surface_owners WHERE candidate_id IN ({marks})", chunk)
+                    self._db.execute(
+                        f"DELETE FROM candidate_jobs WHERE candidate_id IN ({marks})", chunk)
+                    self._db.execute(
+                        f"DELETE FROM candidates WHERE id IN ({marks})", chunk)
+                removed += len(chunk)
+        with self._lock:
+            for rowid in list(self._cache):
+                if rowid in doomed:
+                    candidate = self._cache.pop(rowid)
+                    self._stored.pop(rowid, None)
+                    if self._rowids.get(id(candidate)) == rowid:
+                        self._rowids.pop(id(candidate), None)
+            self._refresh_counts()
+            self._reconcile_surfaces(affected)
+            self._version += 1
+        self.set_meta(meta_key, {'version': 1, 'removed': removed})
+        return {'removed': removed, 'skipped': False}
+
+    def rekey_non_findings(self) -> int:
+        """Point legacy tool-owned non-finding rows at their shared keys.
+
+        Older logs stored FFUF path/query/host discoveries under a tool-owned
+        key, so a later crawler or FFUF run could insert the same URL again.
+        Reflected FFUF inputs and other tools now use the shared key; body and
+        header fuzz inputs keep their request-input identity.
+        """
+        from ..ffuf import input_identity
+
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id,dedup_key,norm,payload FROM candidates"
+                " WHERE kind IS NOT NULL AND kind!='finding_candidate'"
+                " AND dedup_key IS NOT NULL AND dedup_key NOT LIKE '[\"\",%'"
+            ).fetchall()
+        updates = []
+        for rowid, encoded, norm, payload in rows:
+            candidate = _decode(payload) or {}
+            if candidate.get("tool") != "ffuf":
+                continue
+            value = str(candidate.get("value", ""))
+            if not value:
+                continue
+            evidence = candidate.get("evidence")
+            record = evidence.get("record") if isinstance(evidence, dict) else None
+            if not isinstance(record, dict) or input_identity(record, value):
+                continue
+            key = ("", candidate.get("profile") or "unauth",
+                   norm if isinstance(norm, str) and norm else value, "", "")
+            new_encoded = _dedup_key(key)
+            if new_encoded != encoded:
+                updates.append((new_encoded, int(rowid)))
+        if updates:
+            with self._lock, self._transaction():
+                self._db.executemany("UPDATE candidates SET dedup_key=? WHERE id=?", updates)
+            self._version += 1
+        return len(updates)
+
+    def deduplicate_non_findings(self) -> dict:
+        """Merge duplicate endpoint, asset and service rows left by old logs.
+
+        Legacy tool-owned keys are rekeyed first. FFUF body/header inputs stay
+        separate because they are distinct requests on the same URL. Deleted
+        rows' jobs move to the surviving shared row.
+        """
+        self.rekey_non_findings()
+        with self._lock:
+            groups = self._db.execute(
+                "SELECT kind,norm,GROUP_CONCAT(id) FROM candidates"
+                " WHERE kind IS NOT NULL AND kind!='finding_candidate'"
+                " GROUP BY kind,norm HAVING COUNT(*)>1").fetchall()
+        merged = removed = 0
+        for _kind, _norm, ids_text in groups:
+            ids = [int(part) for part in str(ids_text).split(",") if part]
+            rows = []
+            for start in range(0, len(ids), FETCH_CHUNK):
+                chunk = ids[start:start + FETCH_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                rows.extend(self._db.execute(
+                    f"SELECT id,dedup_key,payload FROM candidates WHERE id IN ({marks})",
+                    chunk).fetchall())
+            rows.sort(key=lambda row: int(row[0]))
+            if len(rows) < 2:
+                continue
+
+            shared_rows = [row for row in rows if not _key_owner(row[1])]
+            if len(shared_rows) < 2:
+                continue
+            survivor_id = int(shared_rows[0][0])
+            duplicates = [int(row[0]) for row in shared_rows[1:]]
+            jobs = set()
+            for row in shared_rows[1:]:
+                candidate = _decode(row[2])
+                if candidate is not None:
+                    jobs.update(_job_values(candidate))
+            for start in range(0, len(duplicates), FETCH_CHUNK):
+                chunk = duplicates[start:start + FETCH_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                jobs.update(row[0] for row in self._db.execute(
+                    f"SELECT job FROM candidate_jobs WHERE candidate_id IN ({marks})",
+                    chunk).fetchall() if isinstance(row[0], str))
+            removed += self.delete_ids(duplicates)["removed"]
+            if jobs:
+                with self._lock, self._transaction():
+                    self._db.executemany(
+                        "INSERT OR IGNORE INTO candidate_jobs(candidate_id,job) VALUES(?,?)",
+                        [(survivor_id, job) for job in sorted(jobs)])
+            merged += 1
+        return {"groups": merged, "removed": removed}
+
     @contextmanager
     def _transaction(self):
         """Make the candidate row and its job index commit atomically."""
@@ -509,6 +683,31 @@ class CandidateStore(Sequence):
         for _rowid, candidate in self._iter_query_with_ids(sql, params, use_cache=use_cache):
             yield candidate
 
+    def endpoint_values(self) -> list[str]:
+        """Return stored endpoint URLs for the archive-probe fallback."""
+        values = []
+        seen = set()
+        connection = self._reader()
+        try:
+            cursor = connection.execute(
+                "SELECT payload FROM candidates WHERE kind='endpoint'")
+            while True:
+                rows = cursor.fetchmany(FETCH_CHUNK)
+                if not rows:
+                    break
+                for (payload,) in rows:
+                    candidate = _decode(payload)
+                    if not candidate or candidate.get("kind") != "endpoint":
+                        continue
+                    value = candidate.get("value")
+                    if isinstance(value, str) and value and value not in seen:
+                        seen.add(value)
+                        values.append(value)
+        finally:
+            if connection is not self._db:
+                connection.close()
+        return values
+
     def _page_query(self, sql: str, params=(), offset: int = 0,
                     limit: int = 100, *, use_cache: bool = True) -> list[tuple[int, dict]]:
         connection = self._reader()
@@ -580,7 +779,7 @@ class CandidateStore(Sequence):
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
             if len(self) != len(other):
                 return False
-            return all(left == right for left, right in zip(self, other))
+            return all(left == right for left, right in zip(self, other, strict=True))
         return NotImplemented
 
     def __repr__(self) -> str:
@@ -1187,7 +1386,7 @@ class CandidateStore(Sequence):
         with self._lock:
             rows = self._db.execute(sql, params).fetchall()
         keys = ("job", "tool", "reason", "category", "cause", "remediation", "value", "time")
-        return [dict(zip(keys, row)) for row in rows]
+        return [dict(zip(keys, row, strict=True)) for row in rows]
 
     def get_meta(self, key: str):
         """Read a small JSON value stored beside the log, or ``None``."""
@@ -1272,7 +1471,7 @@ class CandidateView(Sequence):
         if isinstance(other, Sequence) and not isinstance(other, (str, bytes)):
             if len(self) != len(other):
                 return False
-            return all(left == right for left, right in zip(self, other))
+            return all(left == right for left, right in zip(self, other, strict=True))
         return NotImplemented
 
 

@@ -31,10 +31,10 @@ def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrid
     assert "warden.gau_bridge" in command
     assert command[command.index("--providers") + 1] == "wayback,commoncrawl,otx,urlscan"
     assert command[command.index("--concurrency") + 1] == "4"
-    assert command[command.index("--provider-timeout") + 1] == "45"
+    assert command[command.index("--provider-timeout") + 1] == "3600"
     base = json.loads(command[command.index("--base-json") + 1])
-    assert "--threads" in base and base[base.index("--threads") + 1] == "1"
-    assert base[base.index("--timeout") + 1] == "20"
+    assert "--threads" in base and base[base.index("--threads") + 1] == "100"
+    assert "--timeout" not in base and "--retries" not in base
 
     options, command = controller._prepare("gau", "lab.test", {"providers": "wayback"})
     assert options["providers"] == "wayback"
@@ -241,13 +241,15 @@ def test_uncapped_preparams_and_params_launch_past_the_old_4000_job_budget():
             async def kill(self, job_id):
                 pass
 
-            async def submit(self, tool, target, options, **kwargs):
+            async def submit(self, tool, target, options, *, stdin_values=None, **kwargs):
                 self.submitted.append((tool, target))
                 job = Job(f'j{len(self.submitted)}', tool, target, [], options=dict(options))
                 self.jobs[job.id] = job
                 if tool == 'seed-fixture':
                     job.outputs.update(('endpoint', f'https://lab.test/item{index}?id={index}')
                                        for index in range(4100))
+                elif stdin_values:
+                    job.outputs.update(('endpoint', value) for value in stdin_values)
                 else:
                     job.outputs.add(('endpoint', target))
                 job.state = 'succeeded'
@@ -278,15 +280,17 @@ def test_uncapped_preparams_and_params_launch_past_the_old_4000_job_budget():
         await execute(controller, run, spec)
         assert run['state'] == 'succeeded'
         assert 'capped' not in run['summary']
-        assert run['summary']['submitted'] == 1 + 4100 + 4100
+        # HTTPX batches 100 URLs per job; arjun is still one job per URL.
+        assert run['summary']['submitted'] == 1 + 41 + 4100
         for identity in ('preparams', 'params'):
             node = run['nodes'][identity]
             assert node['state'] == 'succeeded'
             assert node['input_count'] == 4100
             assert node['output_count'] == 4100
-            assert len(node['jobs']) == 4100
             assert 'job budget' not in node['reason']
-        assert sum(1 for tool, _target in controller.submitted if tool == 'httpx') == 4100
+        assert len(run['nodes']['preparams']['jobs']) == 41
+        assert len(run['nodes']['params']['jobs']) == 4100
+        assert sum(1 for tool, _target in controller.submitted if tool == 'httpx') == 41
         assert sum(1 for tool, _target in controller.submitted if tool == 'arjun') == 4100
 
     asyncio.run(scenario())
@@ -347,7 +351,7 @@ def test_pipeline_stage_bounds_concurrent_launches():
                 'nodes': [
                     {'id': 'seed', 'tool': 'katana', 'input': 'target',
                      'output': 'endpoint', 'options': {}},
-                    {'id': 'probe', 'tool': 'httpx',
+                    {'id': 'probe', 'tool': 'arjun',
                      'input': {'from': ['seed'], 'kind': 'endpoint'},
                      'output': 'endpoint', 'options': {}},
                 ], '_deadline_at': None}

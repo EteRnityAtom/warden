@@ -83,7 +83,7 @@ def load_payloads(path: str | None = None) -> dict[str, list[dict]]:
     try:
         document = json.loads(source.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise SystemExit(f"xss-chrome: cannot read payload file {source}: {exc}")
+        raise SystemExit(f"xss-chrome: cannot read payload file {source}: {exc}") from exc
     contexts = document.get("contexts")
     if not isinstance(contexts, dict):
         raise SystemExit("xss-chrome: payload file has no contexts object")

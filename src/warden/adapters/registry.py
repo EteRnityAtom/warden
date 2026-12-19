@@ -21,14 +21,16 @@ from pathlib import Path
 
 from ..source_jobs import TOOLS as SOURCE_TOOLS
 from ..verification import file_hash as _file_hash
-from . import attack, cloud, deep_crawler, enum, extra, plugins, recon
+from . import attack, cloud, deep_crawler, enum, extra, framework_playbooks, git_exposure, js_analyzer, plugins, recon, ws_fuzzer
 from .base import Adapter
 from .legacy import ADAPTERS as LEGACY_ADAPTERS
 from .mvp import ADAPTERS as MVP_ADAPTERS
 from .spec import SpecAdapter, ToolSpec
 
 BUILTIN_SPECS: tuple[ToolSpec, ...] = (*recon.SPECS, *enum.SPECS, *attack.SPECS,
-                                       *cloud.SPECS, *extra.SPECS, *deep_crawler.SPECS)
+                                       *cloud.SPECS, *extra.SPECS, *deep_crawler.SPECS,
+                                       *js_analyzer.SPECS, *framework_playbooks.SPECS,
+                                       *git_exposure.SPECS, *ws_fuzzer.SPECS)
 # Drop-in specs load after the built-ins and may not reuse their names, so a
 # plugin can extend the toolkit but never silently replace a reviewed adapter.
 RESERVED_NAMES = ({spec.name for spec in BUILTIN_SPECS} | set(MVP_ADAPTERS) | SOURCE_TOOLS |

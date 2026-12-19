@@ -13,9 +13,9 @@ RUNTIME_REQUIRED = TOOLS | {"bbot", "trickest-cli", "notify"}
 GROUPS = {
     "asset-discovery": "subfinder assetfinder amass bbot puredns massdns dnsgen gotator alterx shuffledns dnsx httpx naabu masscan nmap rustscan gowitness subzy subjack subdominator gau waybackurls waymore urlfinder katana deep-crawler gospider hakrawler gitleaks trufflehog github-subdomains metabigor asnmap shosubgo cero tlsx certstream ctfr mapcidr cdncheck dnsvalidator vhostscan git-dumper githack dmarc-recon openintel-subs httpx-waf".split(),  # noqa: SIM905
     "cloud": "aws az gcloud prowler scout pacu cloud_enum cloudlist trickest-cli".split(),  # noqa: SIM905
-    "enumeration": "whatweb ffuf feroxbuster dirsearch gobuster wfuzz kiterunner jsluice linkfinder secretfinder subjs arjun x8 paramspider nomore403 400ok byp4xx tracking-relations".split(),  # noqa: SIM905
-    "candidate-testing": "xss-chrome dalfox kxss Gxss sqlmap ghauri nosqlmap commix sstimap jwt_tool graphql-cop clairvoyance graphw00f graphqlmap tplmap crlfuzz interactsh-client gopherus testssl sslyze sslscan wafw00f nuclei phpggc ysoserial".split(),  # noqa: SIM905
-    "pipeline": "anew gf qsreplace unfurl uro notify proxychains4".split(),  # noqa: SIM905
+    "enumeration": "whatweb ffuf feroxbuster dirsearch gobuster wfuzz kiterunner jsluice linkfinder secretfinder subjs js-analyze framework-playbooks arjun x8 paramspider nomore403 400ok byp4xx tracking-relations".split(),  # noqa: SIM905
+    "candidate-testing": "xss-chrome dalfox kxss Gxss sqlmap ghauri nosqlmap commix sstimap jwt_tool graphql-cop clairvoyance graphw00f graphqlmap tplmap crlfuzz interactsh-client gopherus testssl sslyze sslscan wafw00f nuclei phpggc ysoserial ws-fuzz".split(),  # noqa: SIM905
+    "pipeline": "anew gf qsreplace unfurl uro notify proxychains4 semgrep opengrep npm-audit yarn-audit".split(),  # noqa: SIM905
 }
 
 

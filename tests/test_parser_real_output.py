@@ -6,8 +6,9 @@ import os
 import sys
 
 from warden.adapters.attack import graphw00f_line, wafw00f_line
-from warden.adapters.enum import (arjun_line, arjun_records, linkfinder_ignored,
-                                  linkfinder_line, secretfinder_line, subjs_line)
+from warden.adapters.enum import (arjun_line, arjun_records, linkfinder_external,
+                                  linkfinder_ignored, linkfinder_line, secretfinder_line,
+                                  subjs_line, x8_ignored, x8_line)
 from warden.adapters.recon import tlsx_line
 from warden.adapters.registry import get
 from warden.core import Controller, Job, Scope
@@ -162,6 +163,35 @@ def test_linkfinder_usage_and_traceback_frames_are_ignored():
         assert linkfinder_ignored(line) is True
 
 
+def test_x8_ignores_config_progress_and_keeps_only_parameter_urls():
+    finding = "http://127.0.0.1:18091/?id=k48n2p"
+    parsed = x8_line(finding)
+    assert parsed is not None and parsed.value == finding
+    assert x8_ignored(finding) is False
+    noise = (
+        "urls:",
+        "  - https://coderabbit.ai/",
+        "methods:\n  - GET",
+        "wordlist len: 6453",
+        "[info] Amount of parameters per request - 256",
+        "GET http://127.0.0.1:18091/?%s (200) [42] {0}",
+        "id: page 155 -> 1547 (-1,1 +1,1)",
+        "https://coderabbit.ai/",
+        "http://127.0.0.1:44735/",
+    )
+    for line in noise:
+        for part in line.splitlines():
+            assert x8_line(part) is None, part
+            assert x8_ignored(part) is True, part
+
+
+def test_linkfinder_external_javascript_urls_are_ignored_references():
+    assert linkfinder_external("Found: https://github.com/zloirock/core-js", SCRIPT)
+    assert linkfinder_external("http://www.w3.org/2000/svg", SCRIPT)
+    assert not linkfinder_external("Found: /api/v2/items", SCRIPT)
+    assert not linkfinder_external("Found: http://127.0.0.1:18089/app.js", SCRIPT)
+
+
 def test_arjun_parameters_found_table_and_json_record():
     parsed = arjun_line("[+] Parameters found: debug, token", "https://lab.invalid/search")
     assert parsed.record["parameters"] == ["debug", "token"]
@@ -171,6 +201,55 @@ def test_arjun_parameters_found_table_and_json_record():
         "https://lab.invalid/search?q=1")
     assert len(records) == 1
     assert records[0].value == "https://lab.invalid/search?q=1&debug="
+
+
+def test_ignored_real_noise_lines_do_not_count_as_parse_failures(tmp_path):
+    controller = Controller(Scope(["coderabbit.ai", "*.coderabbit.ai"]), True,
+                            candidate_store=CandidateStore(tmp_path / "candidates.sqlite"))
+    subzy = Job("subzy", "subzy", "coderabbit.ai", [])
+    banners = (
+        "[ * ] Loaded 1 targets",
+        "[ * ] Loaded 76 fingerprints",
+        "[ No ] HTTPS by default (--https)",
+        "[ 1 ] Concurrent requests (--concurrency)",
+        "[ Yes ] Check target only if SSL is valid (--verify_ssl)",
+        "[ 10 ] HTTP request timeout (in seconds) (--timeout)",
+        "[ Yes ] Show only potentially vulnerable subdomains (--hide_fails)",
+    )
+    for line in banners:
+        controller._candidate(subzy, line)
+    assert subzy.parse_failed == 0 and subzy.ignored == len(banners)
+
+    x8 = Job("x8", "x8", "https://coderabbit.ai/", [])
+    finding = "https://coderabbit.ai/?id=k48n2p"
+    noise = (
+        "urls:", "  - https://coderabbit.ai/", "methods:\n  - GET",
+        "wordlist len: 6453", "[info] Amount of parameters per request - 256",
+        "GET https://coderabbit.ai/?%s (200) [42] {0}",
+        "id: page 155 -> 1547 (-1,1 +1,1)",
+        "https://coderabbit.ai/", "http://127.0.0.1:44735/",
+    )
+    for line in noise:
+        for part in line.splitlines():
+            controller._candidate(x8, part)
+    controller._candidate(x8, finding)
+    assert x8.parse_failed == 0 and x8.candidates == 1
+    assert x8.ignored == 10
+
+    linkfinder = Job("linkfinder", "linkfinder", "https://coderabbit.ai/app.js", [])
+    external = (
+        "Found: http://www.w3.org/2000/svg",
+        "Found: https://react.dev/errors/",
+        "Found: http://www.w3.org/1998/Math/MathML",
+        "Found: https://base-ui.com/production-error",
+        "Found: https://github.com/syntax-tree/hast-util-to-jsx-runtime",
+        "Found: https://github.com/zloirock/core-js/blob/v3.38.1/LICENSE",
+        "Found: https://github.com/zloirock/core-js",
+    )
+    for line in external:
+        controller._candidate(linkfinder, line)
+    assert linkfinder.parse_failed == 0 and linkfinder.ignored == len(external)
+    assert linkfinder.view()["drop_categories"] == {}
 
 
 def test_dropped_rows_save_reason_cause_fix_and_unparsed_sample(tmp_path):

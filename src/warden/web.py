@@ -243,21 +243,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 host = str(row.get("host") or "").strip().lower().rstrip(".")
                 code = row.get("status")
-                if host:
-                    observed[host] = code if type(code) is int and 100 <= code <= 599 else None
-        if not observed:
-            # Daemons built before host_rows still prove reachability: a record
-            # exists only for a page that was fetched with a successful status.
-            for record in result.get("records") or []:
-                if not isinstance(record, dict):
-                    continue
-                names = record.get("hosts")
-                if not isinstance(names, list):
-                    names = [record.get("host")]
-                for name in names:
-                    host = str(name or "").strip().lower().rstrip(".")
-                    if host:
-                        observed.setdefault(host, None)
+                if host and type(code) is int and 200 <= code <= 500:
+                    observed[host] = code
         self.dashboard._osint_host_cache = (time.time(), observed)
         return observed
 
@@ -370,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
                     code = record.get("status_code")
                     if host:
                         endpoint_counts[host] = endpoint_counts.get(host, 0) + 1
-                        if type(code) is int and 100 <= code <= 599:
+                        if type(code) is int and 200 <= code <= 500:
                             statuses.setdefault(host, set()).add(code)
             finally:
                 db.close()
@@ -558,7 +545,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             reply = self._fetch({"cmd": "status"})
         elif path == "/api/jobs":
-            reply = self._fetch({"cmd": "jobs", "limit": _int(query, "limit", 200, 1, 500)})
+            payload = {"cmd": "jobs", "limit": _int(query, "limit", 200, 1, 500),
+                       "offset": _int(query, "offset", 0, 0, 10_000_000)}
+            state = _text(query, "state")
+            if state:
+                payload["state"] = state
+            if _bool(query, "active_first"):
+                payload["active_first"] = True
+            reply = self._fetch(payload)
         elif path == "/api/candidates":
             payload = {"cmd": "candidates", "offset": _int(query, "offset", 0, 0, 10_000_000),
                        "limit": _int(query, "limit", 100, 1, 200),
@@ -570,11 +564,27 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("invalid candidate kind")
                 payload["kind"] = kind
             reply = self._fetch(payload)
+        elif path == "/api/screenshots":
+            from .screenshots import group_screenshot_rows
+
+            reply = self._fetch({"cmd": "candidates", "offset": 0, "limit": 200,
+                                 "kind": "endpoint"})
+            if reply.get("ok") and isinstance(reply.get("result"), dict):
+                rows = (reply["result"].get("candidates")
+                        or reply["result"].get("rows") or [])
+                if rows:
+                    root = screenshot_root(self.dashboard, _text(query, "workspace"),
+                                           getattr(self, "bound_socket", None))
+                    reply = {**reply, "result": group_screenshot_rows(rows, root)}
         elif path == "/api/surface":
             surface_limit = _int(query, "limit", 1000, 1, 10000)
             surface_search = _text(query, "search")
             reply = self._fetch({"cmd": "surface", "limit": surface_limit,
                                  "search": surface_search,
+                                 "endpoint_limit": _int(query, "endpoint_limit", 200, 1, 10_000),
+                                 "endpoint_offset": _int(query, "endpoint_offset", 0, 0, 10_000_000),
+                                 "endpoint_search": _text(query, "endpoint_search"),
+                                 "parameter_limit": _int(query, "parameter_limit", 0, 0, 1_000_000),
                                  "refresh": _bool(query, "refresh")})
             if reply.get("ok") and isinstance(reply.get("result"), dict):
                 reply["result"] = self._surface_statuses(reply["result"], surface_search, surface_limit)
@@ -601,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
             if not job:
                 raise ValueError("job is required")
             reply = self._fetch({"cmd": "tool-output", "job": job,
-                                          "offset": _int(query, "offset", 0, 0, 100_000_000)})
+                                          "offset": _int(query, "offset", 0, 0, 10**15)})
             if reply.get("ok"):
                 result = dict(reply["result"])
                 result["text"] = base64.b64decode(result.pop("base64", "")).decode("utf-8", "replace")
@@ -877,7 +887,7 @@ class Handler(BaseHTTPRequestHandler):
         if action in {"prepare", "run", "smoke"}:
             tool = _text_field(payload, "tool", limit=64)
             command = {"prepare": "prepare-run", "run": "run", "smoke": "smoke"}[action]
-            options = {**options, "timeout": _int_field(payload, "timeout", 3600, 1, 86400)}
+            options = {**options, "timeout": _int_field(payload, "timeout", 3600, 0, 86400)}
             body = {"cmd": command, "tool": tool,
                     "target": _text_field(payload, "target", limit=4096),
                     "options": options}
@@ -905,7 +915,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "resume-run":
             body = {"cmd": "resume-run", "run": _text_field(payload, "run", limit=64),
                     "fresh_budget": _bool_field(payload, "fresh_budget"),
-                    "timeout": _int_field(payload, "timeout", None, 1, 86400)}
+                    "timeout": _int_field(payload, "timeout", None, 0, 86400)}
             timeout = 120
         elif action == "save":
             body = {"cmd": "save", "path": _text_field(payload, "path", limit=4096),
@@ -943,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
             body = {"cmd": "run-recipe", "name": name,
                     "target": _text_field(payload, "target", limit=4096),
                     "max_hosts": _int_field(payload, "max_hosts", 0, 0, 10**9),
-                    "timeout": _int_field(payload, "timeout", 3600, 1, 86400),
+                    "timeout": _int_field(payload, "timeout", 3600, 0, 86400),
                     "options": options}
             if tools:
                 body["tools"] = tools
@@ -1105,7 +1115,7 @@ class Handler(BaseHTTPRequestHandler):
             body = {"cmd": "run-source", "tool": _text_field(payload, "tool", limit=64),
                     "path": _text_field(payload, "path", limit=4096),
                     "source_root": _text_field(payload, "source_root", limit=4096),
-                    "timeout": _int_field(payload, "timeout", 300, 1, 86400)}
+                    "timeout": _int_field(payload, "timeout", 300, 0, 86400)}
             timeout = 120
         elif action == "run-urls":
             urls = _string_list(payload, "urls", 4096, count=100)
@@ -1126,7 +1136,7 @@ class Handler(BaseHTTPRequestHandler):
 
             body = {'cmd': action, 'target': _text_field(payload, 'target'),
                     'profile': _choice_field(payload, 'profile', set(PROFILES), 'passive-subdomains'),
-                    'timeout': _int_field(payload, 'timeout', 3600, 1, 86400),
+                    'timeout': _int_field(payload, 'timeout', 3600, 0, 86400),
                     'keep_raw': _bool_field(payload, 'keep_raw'),
                     'skip_keyless': _bool_field(payload, 'skip_keyless', True)}
             if payload.get('rate') is not None:
@@ -1544,7 +1554,8 @@ LOCAL_ACTIONS = frozenset({'workspace-new', 'workspace-switch', 'workspace-inspe
                            'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run'})
 ACTIONS = frozenset(ACTION_COMMANDS) | LOCAL_ACTIONS
 GET_COMMANDS = {path: frozenset({command}) for path, command in {
-    '/api/status': 'status', '/api/jobs': 'jobs', '/api/candidates': 'candidates', '/api/surface': 'surface', '/api/candidate': 'candidate-get',
+    '/api/status': 'status', '/api/jobs': 'jobs', '/api/candidates': 'candidates',
+    '/api/screenshots': 'candidates', '/api/surface': 'surface', '/api/candidate': 'candidate-get',
     '/api/finding-groups': 'finding-groups', '/api/tracking': 'tracking',
     '/api/job-output': 'tool-output', '/api/events': 'events', '/api/runs': 'runs', '/api/monitors': 'monitors',
     '/api/recipes': 'recipes', '/api/wordlists': 'wordlists', '/api/tool-schema': 'tool-schema',

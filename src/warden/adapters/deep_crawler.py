@@ -23,18 +23,23 @@ def deep_crawler_argv(target: str, options: dict, rate_cap: int) -> list[str]:
         "--target",
         http_url(target, "deep-crawler"),
         "--max-urls",
-        str(options.get("max_urls", 2000)),
+        str(options.get("max_urls", 0)),
         "--max-runtime",
-        str(options.get("max_runtime", 10)),
+        str(options.get("max_runtime", 0)),
         "--param-max-endpoints",
-        str(options.get("param_max_endpoints", 25)),
+        str(options.get("param_max_endpoints", 0)),
         "--concurrency",
-        str(threads(options, default=5, ceiling=50)),
+        str(threads(options, default=100, ceiling=100)),
         "--rate-limit",
-        str(rate(options, rate_cap)),
-        "--timeout",
-        str(options.get("request_timeout", 10)),
+        str(rate(options, rate_cap, rate_cap)),
     ]
+    # The crawler's native per-request timeout is 10s. Passing "--timeout 0"
+    # disables it, so one stalled connection can block an unbounded probe
+    # phase forever. Keep the native default unless the operator requests a
+    # positive per-request timeout; job timeout/stall stay separate and 0.
+    request_timeout = options.get("request_timeout", 0)
+    if isinstance(request_timeout, int) and request_timeout > 0:
+        command.extend(["--timeout", str(request_timeout)])
     for key, flag in (
         ("no_passive", "--no-passive"),
         ("no_subdomains", "--no-subdomains"),
@@ -44,11 +49,15 @@ def deep_crawler_argv(target: str, options: dict, rate_cap: int) -> list[str]:
         if options.get(key):
             command.append(flag)
     # The crawler's own parameter phase tests a 146-name wordlist against
-    # EVERY discovered endpoint after the crawl; it is unbounded in the number
-    # of endpoints and duplicates the bounded arjun/x8 stages, so it is
-    # opt-in rather than on by default.
-    if options.get("no_params") or not options.get("params_discovery"):
+    # every discovered endpoint after the crawl. It is on by default so a
+    # direct deep-crawl run does not silently miss hidden parameters; set
+    # no_params (or params_discovery=false) to skip it.
+    if options.get("no_params") or options.get("params_discovery") is False:
         command.append("--no-params")
+    for domain in str(options.get("allow_domains") or "").split(","):
+        domain = domain.strip()
+        if domain:
+            command.extend(["--allow-domain", domain])
     return command
 
 
@@ -61,31 +70,39 @@ SPECS = (
         options=frozenset({
             "max_urls", "max_runtime", "request_timeout", "threads",
             "no_passive", "no_params", "params_discovery", "param_max_endpoints",
-            "no_subdomains", "render_js", "method_probe", "rate",
+            "no_subdomains", "render_js", "method_probe", "rate", "allow_domains",
         }),
         option_meta={
             "max_urls": OptionMeta(
-                "int", "Maximum URLs crawled", maximum=100000,
-                help="Hard cap passed to the crawler; the default is 2000, not unbounded.",
+                "int", "Maximum URLs crawled", minimum=0, maximum=10**9,
+                help="0 crawls to a fixpoint with no URL cap.",
             ),
             "max_runtime": OptionMeta(
-                "int", "Maximum crawl runtime (minutes)", maximum=1440,
-                help="The crawler stops itself after this many minutes; Warden's job timeout still applies.",
+                "int", "Maximum crawl runtime (minutes)", minimum=0, maximum=10**9,
+                help="0 runs without a crawler runtime cap; use job timeout 0 for no time limit.",
+            ),
+            "allow_domains": OptionMeta(
+                "str", "Authorized scope domains",
+                help="Set automatically by Warden from the active scope filter.",
             ),
             "request_timeout": OptionMeta(
-                "int", "Native request timeout (seconds)", maximum=300,
-                help="Per-request timeout inside the crawler.",
+                "int", "Native request timeout (seconds; 0 = native 10s default)", minimum=0,
+                maximum=86400,
+                help="Per-request socket timeout inside the crawler. 0 uses the native 10s "
+                     "default so a stalled socket cannot block the unbounded crawl; job "
+                     "timeout/stall remain separate.",
             ),
             "no_passive": OptionMeta("bool", "Skip passive archive discovery"),
             "no_params": OptionMeta("bool", "Skip hidden-parameter discovery"),
             "params_discovery": OptionMeta(
                 "bool", "Probe every endpoint for hidden parameters",
-                help="Opt-in. The crawler tests 146 parameter names against endpoints that "
-                     "answered; arjun/x8 remain available as separate bounded stages.",
+                help="On by default. The crawler tests its 146-name list against every "
+                     "discovered endpoint; set to false or set no_params to skip. "
+                     "arjun/x8 remain separate stages.",
             ),
             "param_max_endpoints": OptionMeta(
-                "int", "Maximum endpoints probed for hidden parameters", maximum=10000,
-                help="0 probes every endpoint. Only used when params_discovery is enabled.",
+                "int", "Maximum endpoints probed for hidden parameters", minimum=0,
+                maximum=10**9, help="0 probes every endpoint (the default).",
             ),
             "no_subdomains": OptionMeta("bool", "Restrict crawling to the target host"),
             "render_js": OptionMeta(
@@ -103,9 +120,10 @@ SPECS = (
         # Warden choose a verified native proxy route instead of proxychains.
         proxy_flag="--proxy",
         notes=(
-            "local Go crawler: HTML, JavaScript, source-map and passive URL recon; output is "
-            "capped and every emitted URL is scope-checked by Warden. Hidden-parameter probing "
-            "is opt-in; arjun/x8 are the bounded route"
+            "local Go crawler: recursive HTML/JavaScript/source-map crawl and passive URL recon; "
+            "unbounded by default (set max_urls, max_runtime or a positive job timeout to cap it) "
+            "and every emitted URL is scope-checked by Warden. Hidden-parameter probing runs by "
+            "default against every endpoint; set no_params to skip. arjun/x8 remain separate stages"
         ),
     ),
 )

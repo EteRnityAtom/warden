@@ -72,8 +72,12 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'syncClearButtons' in script and 'domain-clear' in script and 'subdomain-clear' in script
     assert 'tech-rows' in markup.ids and 'tech-note' in markup.ids
     assert 'groupTechnologies' in script and 'lookupGroupCell' in script
-    assert 'sizeLabel' in script and "host + '|size:' + Number(size)" in script
-    assert 'unique endpoint(s) per host by response size' in script
+    assert 'sizeLabel' in script and 'function activeEndpoint(endpoint)' in script
+    assert 'status >= 200 && status <= 500' in script
+    assert "host + '|size:'" not in script
+    assert 'Same-size endpoints stay listed' in script
+    assert 'Never substitute another host' in script
+    assert 'const statusOrder = Number(left.status) - Number(right.status);' in script
     for control in ('archetype-cards', 'archetype-note', 'wf-mode', 'wf-interval',
                     'wf-bind', 'wf-bound-load', 'wf-unbind', 'wf-binding-note',
                     'wf-schedule', 'wf-schedules-rows', 'wf-schedule-note', 'wf-msg'):
@@ -159,6 +163,10 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'No options selected; nothing to save as default.' in script
     assert 'Prefix flags (native tool syntax)' in html
     assert 'DIRECTORY_BRUTEFORCE_TOOLS' in script and 'tool-wordlist-save' in script
+    assert 'function needsToolOptions(tool)' in script
+    assert "(tool.required_options || []).length" in script
+    assert 'if (needsToolOptions(tool)) {' in script
+    assert 'function readinessLabel(tool)' in script
     assert 'Enter the wordlist file path for ' in script
     assert 'prefix-managed' in markup.ids and 'pinned_prefix_flags' in script
     assert 'Warden-managed flags (not editable): ' in script

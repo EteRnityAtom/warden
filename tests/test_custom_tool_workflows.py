@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -19,6 +20,28 @@ from warden.custom_tools import CustomAdapter, validate
 from warden.daemon import request, serve
 from warden.tui import WardenApp
 from warden.tui_dialogs import OptionsDialog
+
+
+def test_builtin_stdout_tool_captures_full_report(tmp_path):
+    async def scenario():
+        binary = tmp_path / 'assetfinder'
+        binary.write_text('#!/bin/sh\nprintf "a.lab.invalid\\nb.lab.invalid\\n"\n')
+        binary.chmod(0o755)
+        controller = Controller(Scope(['lab.invalid', '*.lab.invalid']), True, native_mode=True)
+        try:
+            with patch.dict(os.environ, {'PATH': str(tmp_path) + os.pathsep + os.environ['PATH']}):
+                result = await controller.submit('assetfinder', 'lab.invalid', {'timeout': 15})
+                job = controller.jobs[result['id']]
+                await asyncio.wait_for(job.task, 30)
+            assert job.state == 'succeeded', job.view()
+            assert job.report is not None
+            report = controller.tool_reports.get(job.id)
+            assert report['source'] == 'stdout' and not report['truncated']
+            assert base64.b64decode(report['base64']) == b'a.lab.invalid\nb.lab.invalid\n'
+            assert len(controller.candidates) == 2
+        finally:
+            await controller.close()
+    asyncio.run(scenario())
 
 
 def test_file_jsonl_raw_bytes_and_saved_report_are_preserved(tmp_path):

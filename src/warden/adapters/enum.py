@@ -45,28 +45,44 @@ DIRSEARCH_URL = re.compile(r"https?://[^\s\"'<>\\]+")
 GOBUSTER_HIT = re.compile(r"^\s*(/\S+|[A-Za-z0-9._~-][^\s]*)\s+\(Status:\s*\d{3}\)")
 
 
+DIRSEARCH_NOISE_PREFIXES = (
+    "Extensions:", "Wordlist size:", "Output File:", "Log File:", "Target:",
+    "Threads:", "HTTP method:", "Prefixes:", "Suffixes:",
+    "Cannot ", "Couldn't ", "SSL ", "Too many ", "Error with ", "Invalid ",
+    "Request timeout:", "Failed to ", "There was a problem in the request to:",
+    "Could not ", "CTRL+C detected:", "Added to the queue:",
+    "Skipped the target due to ", "Runtime for target exceeded",
+    "Pickle session files",
+)
+
+
 def dirsearch_line(line: str):
     from .base import ParsedLine
 
     match = DIRSEARCH_URL.search(line)
-    return ParsedLine(match.group(0)) if match else None
+    if match is None or dirsearch_ignored(line):
+        return None
+    return ParsedLine(match.group(0))
 
 
 def dirsearch_ignored(line: str) -> bool:
-    """Banner and run metadata lines are expected non-results."""
+    """Banner, progress and network-error lines are expected non-results."""
     text = line.strip()
     if not text:
         return True
     if text.startswith(("_|.", "(_|||")):
         return True
-    if re.match(r"^\[\d{2}:\d{2}:\d{2}\]\s+Starting:", text):
+    if re.match(r"^\[\d{2}:\d{2}:\d{2}\]\s+(Starting|Scanning):", text):
         return True
-    if text == "Task Completed" or re.match(r"^\[[#\s.]*\]\s*\d+%", text):
+    if text == "Task Completed":
         return True
-    if text.startswith("Cannot connect to:"):
+    if re.match(r"^\[[#\s.]*\]\s*\d+%", text):
+        # dirsearch writes progress with carriage returns; when stdout is a
+        # pipe a result can share the same line after the progress prefix.
+        return DIRSEARCH_URL.search(text) is None
+    if text == "Force quit!":
         return True
-    return text.startswith(("Extensions:", "Wordlist size:", "Output File:",
-                            "Target:", "Threads:", "HTTP method:"))
+    return text.startswith(DIRSEARCH_NOISE_PREFIXES)
 
 
 def arjun_ignored(line: str) -> bool:
@@ -166,6 +182,24 @@ def linkfinder_line(line: str, target: str):
     return None
 
 
+def linkfinder_external(line: str, target: str) -> bool:
+    """True when LinkFinder copied an external URL from JavaScript text."""
+    parsed = linkfinder_line(line, target)
+    if parsed is None:
+        return False
+    try:
+        source = urlsplit(parsed.value)
+        base = urlsplit(target)
+    except ValueError:
+        return False
+    if (source.scheme not in {"http", "https"} or not source.hostname
+            or not base.hostname):
+        return False
+    from warden.domains import registrable_domain
+
+    return registrable_domain(source.hostname) != registrable_domain(base.hostname)
+
+
 def subjs_line(line: str, target: str):
     """Accept full script URLs and relative paths from subjs or its batches."""
     from .base import ParsedLine
@@ -185,16 +219,29 @@ def subjs_line(line: str, target: str):
 
 
 def x8_line(line: str):
-    """Keep concrete x8 URLs; its status line uses %s as a fuzz placeholder."""
-    parsed = url_line(line)
-    if parsed is None or re.search(r"(?i)(?:%s|FUZZ|FUZ\d+Z)", parsed.value):
+    """Keep concrete parameterized x8 results only.
+
+    x8 mixes its config header (``urls:``, ``proxy:``), a fuzz status row
+    with ``%s``, a per-parameter progress row and a bare target URL into the
+    output stream. None of those are discovered parameters.
+    """
+    value = line.strip()
+    if (not value.startswith(("http://", "https://"))
+            or any(char.isspace() for char in value)
+            or re.search(r"(?i)(?:%s|FUZZ|FUZ\d+Z)", value)):
+        return None
+    parsed = url_line(value)
+    if parsed is None:
+        return None
+    query = urlsplit(parsed.value).query
+    if not any(name for name, _value in parse_qsl(query, keep_blank_values=True)):
         return None
     return parsed
 
 
 def wfuzz_command(target: str, options: dict, cap: int) -> list[str]:
     command = ["wfuzz", "-u", http_url(target, "wfuzz").rstrip("/") + "/FUZZ",
-               "-w", wordlist(options, "wfuzz"), "--hc", "404", "-t", str(threads(options)),
+               "-w", wordlist(options, "wfuzz"), "--hc", "404", "-t", str(threads(options, default=100)),
                '-o', 'field', '--field', 'url']
     if options.get("proxy"):
         from warden.core import Rejected
@@ -204,6 +251,36 @@ def wfuzz_command(target: str, options: dict, cap: int) -> list[str]:
             raise Rejected("wfuzz native route requires an HTTP or SOCKS5 proxy")
         command.extend(["-p", f"{proxy.hostname}:{proxy.port}:{proxy.scheme.upper()}"])
     return command
+
+
+def wfuzz_ignored(line: str) -> bool:
+    return wfuzz_line(line) is None
+
+
+def feroxbuster_ignored(line: str) -> bool:
+    text = line.strip()
+    return not text or not text.startswith("{")
+
+
+def x8_ignored(line: str) -> bool:
+    text = line.strip()
+    if not text:
+        return True
+    if x8_line(text) is not None:
+        return False
+    if text.startswith(("urls:", "methods:", "wordlist len:", "proxy:", "[info]", "GET ")):
+        return True
+    if re.match(r"^\S[^:]*:\s+page\s+\d+\s*->\s*\d+", text):
+        return True
+    # YAML list rows from the printed configuration (urls/methods) are noise.
+    if text.startswith("- "):
+        return True
+    # x8 echoes the bare target (sometimes as a YAML list item) when no
+    # parameter was found.
+    bare = text.lstrip("- ").strip()
+    if bare.startswith(("http://", "https://")) and not any(c.isspace() for c in bare):
+        return True
+    return False
 
 
 def wfuzz_line(line: str):
@@ -259,8 +336,8 @@ def arjun_launch() -> list[str]:
 
 
 def arjun_command(target: str, options: dict, cap: int) -> list[str]:
-    command = [*arjun_launch(), "-u", http_url(target, "arjun"), "-t", str(threads(options, default=1)),
-               "--disable-redirects", "--rate-limit", str(rate(options, cap))]
+    command = [*arjun_launch(), "-u", http_url(target, "arjun"), "-t", str(threads(options, default=100)),
+               "--disable-redirects", "--rate-limit", str(rate(options, cap, cap))]
     if options.get("wordlist"):
         command.extend(["-w", wordlist(options, "arjun")])
     return command
@@ -338,8 +415,10 @@ SPECS = (
     ToolSpec("feroxbuster", "feroxbuster",
              lambda t, o, r: ["feroxbuster", "-u", http_url(t, "feroxbuster"),
                               "-w", wordlist(o, "feroxbuster"), "--json", "--silent",
-                              "-t", str(threads(o)), "--rate-limit", str(rate(o, r)), "--depth", "1"],
+                              "-t", str(threads(o, default=100)), "--rate-limit", str(rate(o, r, r)),
+                              "--depth", "1"],
              json_line,
+             ignored_line=feroxbuster_ignored,
              options=frozenset({"wordlist", "rate", "threads"}),
              proxy_flag="--proxy",
              progress_re=re.compile(r"Progress:\s*(\d+)\s*/\s*(\d+)"),
@@ -348,7 +427,7 @@ SPECS = (
     ToolSpec("dirsearch", "dirsearch",
              lambda t, o, r: ["dirsearch", "-u", http_url(t, "dirsearch"),
                               "-w", wordlist(o, "dirsearch"), "--full-url", "--no-color",
-                              "-t", str(threads(o)), "--max-rate", str(rate(o, r))],
+                              "-t", str(threads(o, default=100)), "--max-rate", str(rate(o, r, r))],
              dirsearch_line,
              ignored_line=dirsearch_ignored,
              options=frozenset({"wordlist", "threads", "rate"}),
@@ -357,7 +436,7 @@ SPECS = (
              notes="path lines are extracted from the plain table"),
     ToolSpec("gobuster", "gobuster",
              lambda t, o, r: ["gobuster", "dir", "-u", http_url(t, "gobuster"),
-                              "-w", wordlist(o, "gobuster"), "-t", str(threads(o)),
+                              "-w", wordlist(o, "gobuster"), "-t", str(threads(o, default=100)),
                               "--no-error", "-q"],
              url_line,
              parse_target=gobuster_line,
@@ -369,6 +448,7 @@ SPECS = (
     ToolSpec("wfuzz", "wfuzz",
              wfuzz_command,
              wfuzz_line,
+             ignored_line=wfuzz_ignored,
              options=frozenset({"wordlist", "threads", "proxy"}),
              http=True,
              notes="the FUZZ marker is appended by Warden, never supplied by the operator"),
@@ -385,10 +465,11 @@ SPECS = (
              notes="parameter discovery; results remain endpoint candidates"),
     ToolSpec("x8", "x8",
              lambda t, o, r: ["x8", "-u", http_url(t, "x8"),
-                              "-w", wordlist(o, "x8"), "-c", str(threads(o)),
+                              "-w", wordlist(o, "x8"), "-c", str(threads(o, default=100)),
                               "--disable-colors", "--disable-progress-bar", "--disable-custom-parameters",
                               "-O", "url", "-o", "/dev/stdout"],
              x8_line,
+             ignored_line=x8_ignored,
              options=frozenset({"wordlist", "threads"}),
              proxy_flag="-x",
              http=True,
@@ -398,6 +479,7 @@ SPECS = (
              url_line,
              parse_target=linkfinder_line,
              ignored_line=linkfinder_ignored,
+             ignored_target=linkfinder_external,
              options=frozenset(),
              proxy_env=True,
              http=True,

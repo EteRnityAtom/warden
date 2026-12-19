@@ -13,15 +13,16 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-MAX_EMIT = 100_000
-MAX_ARTIFACT_RECORDS = 10_000
 # The crawler's entropy scanner is a catch-all with no signature or severity;
 # its hits stay in the artifact for manual review instead of flooding the
 # finding queue and hiding typed signatures.
@@ -97,7 +98,7 @@ def _location_url(value) -> str:
     return ""
 
 
-def secret_findings(path: Path | None) -> list[dict]:
+def secret_findings(path: Path | None, limit: int | None = None) -> list[dict]:
     """Turn the crawler's secret hits into findings that carry no secret value."""
     items = json_artifact(path)
     if not isinstance(items, list):
@@ -124,7 +125,7 @@ def secret_findings(path: Path | None) -> list[dict]:
             "rule": f"deep-crawler:{item['type']}:{digest}",
             "source": "deep-crawler-go",
         })
-        if len(records) == 500:
+        if limit is not None and len(records) >= limit:
             break
     if generic:
         print(f"deep-crawler: {generic} generic high-entropy hit(s) stay in the "
@@ -132,7 +133,7 @@ def secret_findings(path: Path | None) -> list[dict]:
     return records
 
 
-def form_records(path: Path | None, limit: int = MAX_ARTIFACT_RECORDS) -> list[dict]:
+def form_records(path: Path | None, limit: int | None = None) -> list[dict]:
     """Translate discovered HTML forms into records with action, method and inputs."""
     data = json_artifact(path)
     if not isinstance(data, list):
@@ -170,13 +171,13 @@ def form_records(path: Path | None, limit: int = MAX_ARTIFACT_RECORDS) -> list[d
             "action": raw_action[:1024], "method": method, "inputs": inputs,
             "source": "deep-crawler-go",
         })
-        if len(records) >= limit:
+        if limit is not None and len(records) >= limit:
             break
     return records
 
 
 def technology_records(path: Path | None, target: str,
-                       limit: int = MAX_ARTIFACT_RECORDS) -> list[dict]:
+                       limit: int | None = None) -> list[dict]:
     """Translate the native host-to-technologies map into endpoint records."""
     data = json_artifact(path)
     if not isinstance(data, dict):
@@ -214,12 +215,12 @@ def technology_records(path: Path | None, target: str,
             url = urlunsplit((scheme, parts.netloc, "/", "", ""))
         records.append({"type": "TECHNOLOGY", "url": url[:131_072],
                         "technologies": technologies, "source": "deep-crawler-go"})
-        if len(records) >= limit:
+        if limit is not None and len(records) >= limit:
             break
     return records
 
 
-def logic_flaw_findings(path: Path | None, limit: int = 500) -> list[dict]:
+def logic_flaw_findings(path: Path | None, limit: int | None = None) -> list[dict]:
     """Translate deduped native logic-flaw and security-header hints."""
     data = json_artifact(path)
     if not isinstance(data, list):
@@ -263,13 +264,13 @@ def logic_flaw_findings(path: Path | None, limit: int = 500) -> list[dict]:
         if isinstance(seen_count, int) and not isinstance(seen_count, bool) and seen_count >= 0:
             record["seen_count"] = seen_count
         records.append(record)
-        if len(records) >= limit:
+        if limit is not None and len(records) >= limit:
             break
     return records
 
 
 def http_probe_records(path: Path | None,
-                       limit: int = MAX_ARTIFACT_RECORDS) -> list[dict]:
+                       limit: int | None = None) -> list[dict]:
     """Translate native HTTP probe rows, including method-bypass candidates."""
     data = json_artifact(path)
     if not isinstance(data, list):
@@ -302,13 +303,13 @@ def http_probe_records(path: Path | None,
             continue
         seen.add(key)
         records.append(record)
-        if len(records) >= limit:
+        if limit is not None and len(records) >= limit:
             break
     return records
 
 
 def fetch_error_records(path: Path | None,
-                       limit: int = MAX_ARTIFACT_RECORDS) -> list[dict]:
+                       limit: int | None = None) -> list[dict]:
     """Translate native fetch errors into diagnostic records."""
     data = json_artifact(path)
     if not isinstance(data, dict):
@@ -321,7 +322,7 @@ def fetch_error_records(path: Path | None,
         records.append({"type": "FETCH_ERROR", "url": url[:131_072],
                         "error": message or "fetch failed",
                         "source": "deep-crawler-go"})
-        if len(records) >= limit:
+        if limit is not None and len(records) >= limit:
             break
     return records
 
@@ -389,8 +390,12 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
         "--param-max-endpoints", str(args.param_max_endpoints),
         "--concurrency", str(args.concurrency),
         "--rate-limit", str(args.rate_limit),
-        "--timeout", str(args.timeout),
     ]
+    # Omitting --timeout keeps the crawler's native 10s request timeout.
+    # Passing --timeout 0 disables it and can leave a socket stalled forever.
+    timeout = getattr(args, "timeout", 0)
+    if isinstance(timeout, int) and timeout > 0:
+        command.extend(["--timeout", str(timeout)])
     if args.no_passive:
         command.append("--no-passive")
     if args.no_params:
@@ -403,33 +408,77 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
         command.append("--method-probe")
     if args.proxy:
         command.extend(["--proxy", args.proxy])
+    for domain in getattr(args, "allow_domain", None) or []:
+        command.extend(["--allow-domain", domain])
     # Go's flag package stops at the first positional argument. Keep the
     # target last or every option after it is silently ignored by the crawler.
     command.append(args.target)
 
     timed_out = False
-    stderr = ""
+    stderr_chunks = []
     returncode = 0
+    started = time.monotonic()
+    deadline = (started + max(120, args.max_runtime * 60 + 300)
+                if args.max_runtime > 0 else None)
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             command,
             text=True,
-            capture_output=True,
-            # The crawler bounds its own crawl loop with --max-runtime, then
-            # still runs bounded post-crawl probes and writes its artifacts.
-            # Give that phase room, and never throw away artifacts that were
-            # already written just because the process outlived the wait.
-            timeout=max(120, args.max_runtime * 60 + 300),
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=1,
         )
-        stderr, returncode = result.stderr or "", result.returncode
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        stderr = exc.stderr or ""
-        returncode = 124
     except OSError as exc:
         print(f"deep-crawler: could not launch: {exc}", file=sys.stderr)
         return 126
+    # The crawler may fork before Warden's event loop gets scheduled under load.
+    # Set its priority here so it cannot starve the daemon or Web UI.
+    try:
+        pid = getattr(process, "pid", None)
+        if pid and hasattr(os, "setpriority"):
+            os.setpriority(os.PRIO_PROCESS, pid, 10)
+    except (OSError, ValueError):
+        pass
+
+    def drain(stream, keep):
+        for line in stream:
+            if keep:
+                stderr_chunks.append(line.rstrip("\r\n"))
+                if len(stderr_chunks) > 400:
+                    del stderr_chunks[:200]
+
+    threads = [
+        threading.Thread(target=drain, args=(process.stdout, False), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, True), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    next_heartbeat = started + 10
+    while process.poll() is None:
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            timed_out = True
+            returncode = 124
+            process.kill()
+            break
+        if now >= next_heartbeat:
+            # The native crawler may print nothing until it exits. A periodic
+            # stderr line keeps Warden's stall watchdog informed and shows the
+            # job is alive in Activity.
+            runtime = f"{args.max_runtime}m" if args.max_runtime > 0 else "unbounded"
+            print(f"deep-crawler: running ({int(now - started)}s elapsed; "
+                  f"max_runtime={runtime})", file=sys.stderr, flush=True)
+            next_heartbeat = now + 10
+        time.sleep(0.5)
+    try:
+        returncode = process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        timed_out = True
+        returncode = 124
+    for thread in threads:
+        thread.join(timeout=2)
+    stderr = "\n".join(stderr_chunks) + ("\n" if stderr_chunks else "")
 
     if stderr:
         # Keep diagnostics out of stdout, where Warden expects only records.
@@ -481,16 +530,17 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
                     if parameterized:
                         emit(records, parameterized, name)
 
-    # --max-urls is the documented emit cap; multiplying it here let a
-    # 1,500-URL crawl emit 1,835 records and flood downstream stages.
-    limit = max(1, min(MAX_EMIT, args.max_urls))
-    emitted = sorted(records)[:limit]
+    # A positive --max-urls caps emitted candidates; 0 emits everything the
+    # crawl found to its fixpoint. No hidden ceiling truncates a requested cap.
+    limit = args.max_urls if args.max_urls > 0 else None
+    emitted = sorted(records) if limit is None else sorted(records)[:limit]
     for url, parameter in emitted:
         record = {"type": "ENDPOINT", "url": url, "source": "deep-crawler-go"}
         if parameter:
             record["parameter"] = parameter
         print(json.dumps(record, separators=(",", ":")))
-    for url in sorted(websockets)[:limit]:
+    websocket_rows = sorted(websockets) if limit is None else sorted(websockets)[:limit]
+    for url in websocket_rows:
         print(json.dumps({"type": "WEBSOCKET", "url": url,
                           "source": "deep-crawler-go"}, separators=(",", ":")))
     for finding in finding_records:
@@ -499,7 +549,7 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
                          key=lambda row: (row["type"], row.get("url", ""),
                                           json.dumps(row, sort_keys=True))):
         print(json.dumps(record, separators=(",", ":")))
-    if len(records) > limit:
+    if limit is not None and len(records) > limit:
         print(f"deep-crawler: {len(records) - limit} candidates beyond the "
               f"{limit}-record cap were not emitted", file=sys.stderr)
 
@@ -528,23 +578,29 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Warden bridge for deep-crawler-go")
     parser.add_argument("--target", required=True)
-    parser.add_argument("--max-urls", type=int, default=2000)
-    parser.add_argument("--max-runtime", type=int, default=10)
-    parser.add_argument("--param-max-endpoints", type=int, default=25)
+    parser.add_argument("--max-urls", type=int, default=0)
+    parser.add_argument("--max-runtime", type=int, default=0)
+    parser.add_argument("--param-max-endpoints", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument("--rate-limit", type=int, default=1)
-    parser.add_argument("--timeout", type=int, default=10)
+    parser.add_argument("--timeout", type=int, default=0)
     parser.add_argument("--proxy")
+    parser.add_argument("--allow-domain", action="append", default=[])
     parser.add_argument("--no-passive", action="store_true")
     parser.add_argument("--no-params", action="store_true")
     parser.add_argument("--no-subdomains", action="store_true")
     parser.add_argument("--render-js", action="store_true")
     parser.add_argument("--method-probe", action="store_true")
     args = parser.parse_args(argv)
-    if (not 1 <= args.max_urls <= 100000 or not 1 <= args.max_runtime <= 1440
-            or not 0 <= args.param_max_endpoints <= 10000):
+    if (args.max_urls < 0 or args.max_runtime < 0 or args.param_max_endpoints < 0
+            or args.timeout < 0):
         print("deep-crawler: invalid output/runtime bound", file=sys.stderr)
         return 2
+    for domain in args.allow_domain:
+        if (not isinstance(domain, str) or len(domain) > 253
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", domain)):
+            print("deep-crawler: invalid allow-domain", file=sys.stderr)
+            return 2
     return run(args)
 
 

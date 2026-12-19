@@ -155,6 +155,15 @@ fail the run.
 The separate **Haddix Application Deep Dive** archetype applies the deep half
 of the loop to one authorized application without running apex discovery.
 
+**Deep Recon 2026 (Research-Backed)** (`deep-recon-2026`) is the extended
+full-surface archetype. On top of the Haddix chain it adds CT-log discovery
+(`ctfr`), takeover screening (`subzy`), certificate SAN scraping (`cero`),
+tracking-ID correlation (`tracking-relations`), a fast `@quick-hits` FFUF
+pass before `big.txt`, a second parameter engine (`x8`) and curated Nuclei
+exposure checks. Optional stages skip with a readiness reason when their tool
+is not ready. See [recon-2026-methodology.md](recon-2026-methodology.md) for
+the stage map and sources.
+
 ## Deliberately not implemented here
 
 These need an external API, a separate data set, a browser/runtime dependency,
@@ -187,6 +196,10 @@ Workflows -> Haddix Deep Recon -> Load
   Save + preview
   Save + run
 ```
+
+For the wider research-backed chain, load **Deep Recon 2026 (Research-Backed)**
+and add stage caps in the builder for the engagement's time budget. Review the
+preview; a tool that is not ready is reported or skipped with its reason.
 
 For one application, load **Haddix Application Deep Dive** instead. Use its
 authorized application URL and auth profile; remove any stage whose tool or

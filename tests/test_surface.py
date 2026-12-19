@@ -94,6 +94,26 @@ def test_surface_carries_response_size_for_endpoint_deduplication():
     assert [row.get('size') for row in result['endpoints']] == [49, 49, 0]
 
 
+def test_surface_returns_all_endpoints_past_the_old_500_cap():
+    controller = Controller(Scope(['lab.invalid']), True)
+    controller.candidates = [
+        {'job': 'j', 'tool': 'httpx', 'kind': 'endpoint',
+         'value': f'https://lab.invalid/p{i:04d}',
+         'raw': json.dumps({'content_length': 49,
+                            'status_code': 500 if i == 0 else 200 if i % 2 else 404})}
+        for i in range(650)
+    ]
+    result = controller.surface_view()
+    assert result['endpoints_total'] == 650
+    assert result['endpoints_truncated'] is False
+    assert len(result['endpoints']) == 650
+    # Same response sizes stay distinct and rows sort by status (200-500).
+    assert len({row['url'] for row in result['endpoints']}) == 650
+    codes = [row.get('status') for row in result['endpoints']]
+    assert codes == sorted(codes)
+    assert codes[-1] == 500
+
+
 def test_surface_keeps_a_technology_stack_per_host_and_per_page():
     controller = Controller(Scope(['lab.invalid']), True)
     controller.candidates = [

@@ -155,14 +155,26 @@ def _surface_endpoint_probe(candidate: dict) -> tuple[int | None, int | None]:
         except (TypeError, ValueError):
             record = None
     if not isinstance(record, dict):
-        evidence = candidate.get("evidence")
-        record = evidence.get("record") if isinstance(evidence, dict) else None
-    if not isinstance(record, dict):
-        return None, None
-    size = record.get("content_length")
+        record = {}
+    evidence = candidate.get("evidence")
+    stored = evidence.get("record") if isinstance(evidence, dict) else None
+    if not isinstance(stored, dict):
+        stored = {}
+
+    def pick(name):
+        value = record.get(name)
+        return value if value is not None else stored.get(name)
+
+    size = pick("content_length")
+    if isinstance(size, str) and size.isdigit():
+        size = int(size)
     size = size if type(size) is int and size >= 0 else None
-    status = record.get("status_code")
-    status = status if type(status) is int and 100 <= status <= 599 else None
+    status = pick("status_code")
+    if status is None:
+        status = pick("status")
+    if isinstance(status, str) and status.isdigit():
+        status = int(status)
+    status = status if type(status) is int and 200 <= status <= 500 else None
     return status, size
 
 
@@ -280,12 +292,28 @@ def _surface_host_of(value: str) -> str | None:
 class SurfaceMixin:
     """Controller surface view and snapshot cache."""
 
-    def surface_view(self, limit: int = 1000, search: str = "", *, _cache_all: bool = False) -> dict:
+    def surface_view(self, limit: int = 1000, search: str = "", *, _cache_all: bool = False,
+                     endpoint_limit: int | None = None, endpoint_offset: int = 0,
+                     endpoint_search: str = "", parameter_limit: int | None = None) -> dict:
         """Read-only host relationship summary built from candidates only."""
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise Rejected("surface limit must be from 1 to 10000")
         if not isinstance(search, str) or len(search) > 256:
             raise Rejected("surface search must be short text")
+        if endpoint_limit is not None and (type(endpoint_limit) is not int
+                                           or not 0 <= endpoint_limit <= 100_000):
+            raise Rejected("surface endpoint_limit must be from 0 to 100000")
+        if type(endpoint_offset) is not int or not 0 <= endpoint_offset <= 10_000_000:
+            raise Rejected("surface endpoint_offset must be a nonnegative integer")
+        if not isinstance(endpoint_search, str) or len(endpoint_search) > 256:
+            raise Rejected("surface endpoint_search must be short text")
+        if parameter_limit is not None and (type(parameter_limit) is not int
+                                            or not 0 <= parameter_limit <= 1_000_000):
+            raise Rejected("surface parameter_limit must be from 0 to 1000000")
+        if endpoint_limit is None:
+            endpoint_limit = limit
+        if parameter_limit is None:
+            parameter_limit = 0
         from .domains import registrable_domain
         from .tech import from_candidate as candidate_technologies
         from .triage import normalize, parameters
@@ -304,6 +332,8 @@ class SurfaceMixin:
         tech_text: dict[str, str] = {}
         tech_items: dict[tuple[str, str, str], dict] = {}
         endpoint_rows: dict[str, _SurfaceEndpoint] = {}
+        parameter_index: dict[str, dict] = {}
+        parameter_pairs: set[tuple[str, str]] = set()
         technology_pairs = 0
 
         def shared_tech(item: dict) -> dict:
@@ -401,6 +431,23 @@ class SurfaceMixin:
                             if shared_name is None:
                                 shared_name = param_names[name] = name
                             row.parameters = add_param(row.parameters, shared_name)
+                            # Every URL-bearing candidate feeds the parameter
+                            # index, not only endpoint rows: otherwise a name
+                            # shown on a host row from a finding URL vanished
+                            # from the Parameters page.
+                            pair = (normalized, shared_name)
+                            if pair not in parameter_pairs:
+                                parameter_pairs.add(pair)
+                                stat = parameter_index.get(shared_name)
+                                if stat is None:
+                                    stat = parameter_index[shared_name] = {
+                                        "name": shared_name, "endpoints": 0,
+                                        "hosts": set(), "examples": []}
+                                stat["endpoints"] += 1
+                                if len(stat["hosts"]) < 25:
+                                    stat["hosts"].add(shared_host)
+                                if len(stat["examples"]) < 3:
+                                    stat["examples"].append(normalized)
                     if kind == "endpoint":
                         entry = endpoint_rows.get(normalized)
                         if entry is None:
@@ -433,7 +480,7 @@ class SurfaceMixin:
         if isinstance(osint_hosts, dict):
             for name, code in osint_hosts.items():
                 if (not isinstance(name, str) or not name or type(code) is not int
-                        or not 100 <= code <= 599):
+                        or not 200 <= code <= 500):
                     continue
                 row = host_entry(name.lower().rstrip("."))
                 row.status = _surface_preferred_status(row.status, code)
@@ -450,7 +497,7 @@ class SurfaceMixin:
             domain = registrable_domain(name)
             if not domain:
                 continue
-            if row.status is None or not 200 <= row.status <= 599:
+            if row.status is None or not 200 <= row.status <= 500:
                 if name != domain:
                     hidden_subdomains += 1
                 continue
@@ -521,13 +568,52 @@ class SurfaceMixin:
             if row.status is not None:
                 bucket = str(row.status // 100)
                 status_counts[bucket] = status_counts.get(bucket, 0) + 1
-        endpoint_keys = sorted(endpoint_rows,
-                               key=lambda key: (endpoint_rows[key].host, key))
+        def endpoint_active(entry: _SurfaceEndpoint) -> bool:
+            return entry.status is not None and 200 <= entry.status <= 500
+
+        params_cache = {key: parameters(key) for key in endpoint_rows}
+        all_endpoint_keys = sorted(endpoint_rows,
+                                   key=lambda key: (
+                                       not endpoint_active(endpoint_rows[key]),
+                                       0 if params_cache[key] else 1,
+                                       (_surface_status_key(endpoint_rows[key].status)
+                                        if endpoint_rows[key].status is not None else (9, 0)),
+                                       endpoint_rows[key].host, key))
+        endpoint_needle = endpoint_search.strip().casefold()
+        if endpoint_needle:
+            endpoint_keys = [
+                key for key in all_endpoint_keys
+                if endpoint_needle in key.casefold()
+                or endpoint_needle in endpoint_rows[key].host.casefold()
+                or any(endpoint_needle in name.casefold() for name in params_cache[key])]
+        else:
+            endpoint_keys = all_endpoint_keys
+        endpoints_active = sum(1 for entry in endpoint_rows.values() if endpoint_active(entry))
+        endpoints_active_with_params = sum(
+            1 for key, entry in endpoint_rows.items()
+            if endpoint_active(entry) and params_cache[key])
+        active_examples: dict[str, list[str]] = {}
+        for key in all_endpoint_keys:
+            if not endpoint_active(endpoint_rows[key]):
+                continue
+            for name in params_cache[key]:
+                shared_name = param_names.get(name)
+                if shared_name is None or shared_name not in parameter_index:
+                    continue
+                bucket = active_examples.setdefault(shared_name, [])
+                if len(bucket) < 3 and key not in bucket:
+                    bucket.append(key)
+        if endpoint_limit == 0:
+            page_keys = endpoint_keys[endpoint_offset:]
+            applied_limit = len(page_keys)
+        else:
+            page_keys = endpoint_keys[endpoint_offset:endpoint_offset + endpoint_limit]
+            applied_limit = endpoint_limit
         endpoint_page = []
-        for key in endpoint_keys[:500]:
+        for key in page_keys:
             entry = endpoint_rows[key]
             row = {"url": key, "host": entry.host,
-                   "params": sorted(parameters(key))[:20],
+                   "params": sorted(params_cache[key])[:20],
                    "technologies": _sorted_technologies(entry.technologies, 20)}
             if entry.size is not None:
                 row["size"] = entry.size
@@ -539,13 +625,28 @@ class SurfaceMixin:
                 row["last_seen"] = round(entry.last_seen, 3)
             endpoint_page.append(row)
         technology_rows = []
-        for key in endpoint_keys:
+        for key in all_endpoint_keys:
             if len(technology_rows) >= 1000:
                 break
             entry = endpoint_rows[key]
             for item in _sorted_technologies(entry.technologies, 20):
                 technology_rows.append({"host": entry.host, "url": key,
                                         "status": entry.status, **item})
+        parameter_rows = []
+        for item in sorted(parameter_index.values(),
+                           key=lambda row: (-row["endpoints"], row["name"].casefold())):
+            examples = list(active_examples.get(item["name"], []))
+            if len(examples) < 3:
+                examples.extend(example for example in item["examples"]
+                                if example not in examples)
+            parameter_rows.append({
+                "name": item["name"], "endpoints": item["endpoints"],
+                "hosts": sorted(item["hosts"]), "examples": examples[:3]})
+        parameters_total = len(parameter_rows)
+        if parameter_limit:
+            parameter_page = parameter_rows[:parameter_limit]
+        else:
+            parameter_page = parameter_rows
         open_port_rows = sorted(
             open_ports.values(),
             key=lambda item: (item["host"], item["port"], item["protocol"]))
@@ -553,7 +654,15 @@ class SurfaceMixin:
         return {"total": len(hosts), "truncated": len(hosts) > limit,
                 "hosts": hosts_page, "endpoints": endpoint_page,
                 "endpoints_total": len(endpoint_rows),
-                "endpoints_truncated": len(endpoint_rows) > 500,
+                "endpoints_active": endpoints_active,
+                "endpoints_active_with_params": endpoints_active_with_params,
+                "endpoints_matched": len(endpoint_keys),
+                "endpoints_offset": endpoint_offset,
+                "endpoints_limit": applied_limit,
+                "endpoints_truncated": endpoint_offset + len(page_keys) < len(endpoint_keys),
+                "parameters": parameter_page,
+                "parameters_total": parameters_total,
+                "parameters_truncated": parameters_total > len(parameter_page),
                 "open_ports": open_ports_page,
                 "open_ports_total": len(open_port_rows),
                 "open_ports_truncated": len(open_port_rows) > len(open_ports_page),
@@ -591,7 +700,11 @@ class SurfaceMixin:
         """The surface envelope before a cold build has produced any rows."""
         surface = {
             "total": 0, "truncated": False, "hosts": [],
-            "endpoints": [], "endpoints_total": 0, "endpoints_truncated": False,
+            "endpoints": [], "endpoints_total": 0, "endpoints_active": 0,
+            "endpoints_active_with_params": 0,
+            "endpoints_matched": 0, "endpoints_offset": 0, "endpoints_limit": 0,
+            "endpoints_truncated": False,
+            "parameters": [], "parameters_total": 0, "parameters_truncated": False,
             "technologies": [], "technologies_total": 0, "technologies_truncated": False,
             "domains": [], "domains_total": 0, "domains_truncated": False,
             "open_ports": [], "open_ports_total": 0, "open_ports_truncated": False,
@@ -608,7 +721,9 @@ class SurfaceMixin:
         return surface
 
     @staticmethod
-    def _surface_for_limit(surface: dict, limit: int, search: str = "") -> dict:
+    def _surface_for_limit(surface: dict, limit: int, search: str = "", *,
+                           endpoint_limit: int = 1000, endpoint_offset: int = 0,
+                           endpoint_search: str = "", parameter_limit: int = 0) -> dict:
         """Project a cached unfiltered surface onto one page and search."""
         needle = search.strip().casefold()
         rows = [row for row in surface.get("subdomains") or []
@@ -625,9 +740,35 @@ class SurfaceMixin:
             matched_count = int(surface.get("subdomains_matched")
                                 or surface.get("subdomains_total") or len(rows))
         total = int(surface.get("subdomains_total") or len(rows))
+        endpoints = list(surface.get("endpoints") or [])
+        endpoint_needle = endpoint_search.strip().casefold()
+        if endpoint_needle:
+            endpoints = [
+                row for row in endpoints if isinstance(row, dict)
+                and (endpoint_needle in str(row.get("url", "")).casefold()
+                     or endpoint_needle in str(row.get("host", "")).casefold()
+                     or any(endpoint_needle in str(name).casefold()
+                            for name in row.get("params") or ()))]
+        endpoint_total = int(surface.get("endpoints_total") or len(endpoints))
+        endpoint_page = (endpoints[endpoint_offset:endpoint_offset + endpoint_limit]
+                         if endpoint_limit else endpoints[endpoint_offset:])
+        parameters = list(surface.get("parameters") or [])
+        parameter_total = int(surface.get("parameters_total") or len(parameters))
+        if parameter_limit:
+            parameters = parameters[:parameter_limit]
         return {
             **surface,
             "hosts": list(surface.get("hosts") or [])[:limit],
+            "endpoints": endpoint_page,
+            "endpoints_total": endpoint_total,
+            "endpoints_active": int(surface.get("endpoints_active") or 0),
+            "endpoints_matched": len(endpoints),
+            "endpoints_offset": endpoint_offset,
+            "endpoints_limit": endpoint_limit,
+            "endpoints_truncated": endpoint_offset + len(endpoint_page) < len(endpoints),
+            "parameters": parameters,
+            "parameters_total": parameter_total,
+            "parameters_truncated": parameter_total > len(parameters),
             "subdomains": [row.as_response() for row in matched[:limit]],
             "subdomains_matched": matched_count,
             "subdomains_truncated": (len(matched) > limit if needle else total > limit),
@@ -636,25 +777,43 @@ class SurfaceMixin:
 
     def surface_snapshot(self, limit: int = 1000, search: str = "", *,
                          max_age: float = 60.0, background: bool = False,
-                         refresh: bool = False) -> dict:
+                         refresh: bool = False, endpoint_limit: int = 200,
+                         endpoint_offset: int = 0, endpoint_search: str = "",
+                         parameter_limit: int = 0) -> dict:
         """Return a cached surface view, rebuilding it at most every ``max_age``."""
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise Rejected("surface limit must be from 1 to 10000")
         if not isinstance(search, str) or len(search) > 256:
             raise Rejected("surface search must be short text")
+        if type(endpoint_limit) is not int or not 1 <= endpoint_limit <= 10_000:
+            raise Rejected("surface endpoint_limit must be from 1 to 10000")
+        if type(endpoint_offset) is not int or not 0 <= endpoint_offset <= 10_000_000:
+            raise Rejected("surface endpoint_offset must be a nonnegative integer")
+        if not isinstance(endpoint_search, str) or len(endpoint_search) > 256:
+            raise Rejected("surface endpoint_search must be short text")
+        if type(parameter_limit) is not int or not 0 <= parameter_limit <= 1_000_000:
+            raise Rejected("surface parameter_limit must be from 0 to 1000000")
         cache_limit = 10_000
         key = ("surface",)
         version = self.candidates_version
         now = time.monotonic()
         with self._surface_lock:
             entry = self._surface_cache.get(key)
-            if entry is not None and not refresh and now - entry[1] < max_age:
-                result = self._surface_for_limit(entry[2], limit, search)
+            fresh_age = entry is not None and now - entry[1] < max_age
+            changed_recent = entry is not None and entry[0] != version and now - entry[1] < 2.0
+            if entry is not None and not refresh and fresh_age and (entry[0] == version or changed_recent):
+                result = self._surface_for_limit(
+                    entry[2], limit, search, endpoint_limit=endpoint_limit,
+                    endpoint_offset=endpoint_offset, endpoint_search=endpoint_search,
+                    parameter_limit=parameter_limit)
                 return self._surface_freshness(result, entry, max_age, version)
             if key in self._surface_building:
                 if entry is not None:
                     return self._surface_freshness(
-                        self._surface_for_limit(entry[2], limit, search), entry,
+                        self._surface_for_limit(
+                            entry[2], limit, search, endpoint_limit=endpoint_limit,
+                            endpoint_offset=endpoint_offset, endpoint_search=endpoint_search,
+                            parameter_limit=parameter_limit), entry,
                         max_age, version, building=True)
                 return self._empty_surface(building=True, max_age=max_age)
             self._surface_building.add(key)
@@ -662,7 +821,8 @@ class SurfaceMixin:
         if background:
             def build() -> None:
                 try:
-                    built = self.surface_view(cache_limit, "", _cache_all=True)
+                    built = self.surface_view(cache_limit, "", _cache_all=True,
+                                              endpoint_limit=0, parameter_limit=0)
                 except Exception as exc:  # keep a failed worker from wedging the cache
                     LOGGER.warning("background surface build failed", exc_info=True)
                     built = self._empty_surface(error=str(exc))
@@ -674,12 +834,16 @@ class SurfaceMixin:
             threading.Thread(target=build, name="warden-surface", daemon=True).start()
             if entry is not None:
                 return self._surface_freshness(
-                    self._surface_for_limit(entry[2], limit, search), entry,
+                    self._surface_for_limit(
+                        entry[2], limit, search, endpoint_limit=endpoint_limit,
+                        endpoint_offset=endpoint_offset, endpoint_search=endpoint_search,
+                        parameter_limit=parameter_limit), entry,
                     max_age, version, building=True)
             return self._empty_surface(building=True, max_age=max_age)
 
         try:
-            result = self.surface_view(cache_limit, "", _cache_all=True)
+            result = self.surface_view(cache_limit, "", _cache_all=True,
+                                       endpoint_limit=0, parameter_limit=0)
         finally:
             with self._surface_lock:
                 self._surface_building.discard(key)
@@ -687,9 +851,23 @@ class SurfaceMixin:
         with self._surface_lock:
             self._surface_cache[key] = built_entry
         return self._surface_freshness(
-            self._surface_for_limit(result, limit, search), built_entry, max_age, version)
+            self._surface_for_limit(
+                result, limit, search, endpoint_limit=endpoint_limit,
+                endpoint_offset=endpoint_offset, endpoint_search=endpoint_search,
+                parameter_limit=parameter_limit), built_entry, max_age, version)
 
-    def _invalidate_surface(self) -> None:
-        """Drop the cached surface after the candidate log changed."""
+    def _invalidate_surface(self, *, drop: bool = False) -> None:
+        """Mark the cached surface stale after the candidate log changed.
+
+        Keep the last built rows available while the background rebuild runs so
+        the UI does not flash zero rows on every prune or eviction. A full drop
+        is reserved for operations that delete all data.
+        """
         with self._surface_lock:
-            self._surface_cache.clear()
+            if drop:
+                self._surface_cache.clear()
+                return
+            now = time.monotonic()
+            for key, entry in list(self._surface_cache.items()):
+                self._surface_cache[key] = (
+                    None, min(entry[1], now - 3.0), entry[2], entry[3])

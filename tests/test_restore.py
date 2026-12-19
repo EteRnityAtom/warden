@@ -204,6 +204,60 @@ def test_restore_replaces_non_finite_numbers_with_safe_defaults(tmp_path):
     assert job.requests_sent == 0 and job.rate == 1
 
 
+def test_restore_dedups_legacy_duplicate_endpoints(tmp_path):
+    source = Controller(Scope(["example.com"]), True)
+    job = Job("multi", "gospider", "example.com", [], state="succeeded")
+    source.jobs[job.id] = job
+    for tool in ("gospider", "ffuf"):
+        source.candidates.append({
+            "job": job.id, "tool": tool, "profile": "unauth", "kind": "endpoint",
+            "value": "https://example.com/admin/", "raw": tool, "anomalies": [],
+            "verified": False, "proof": None, "evidence": {},
+        })
+        job.candidates += 1
+    path = tmp_path / "dupes.sqlite"
+    source.save(str(path))
+
+    fresh = Controller(Scope(["example.com"]), True)
+    result = asyncio.run(fresh.restore_async(str(path)))
+    assert result["restored"]["candidates"] == 1
+    assert result["skipped"]["duplicate"] == 1
+    assert len(fresh.candidates) == 1
+    assert fresh.candidates[0]["value"] == "https://example.com/admin/"
+
+
+def test_restore_drops_legacy_ffuf_wildcard_leftovers(tmp_path):
+    source = Controller(Scope(["example.com"]), True)
+    job = Job("legacy-ffuf", "ffuf", "https://example.com", [], state="succeeded")
+    source.jobs[job.id] = job
+    for index in range(25):
+        source.candidates.append({
+            "job": job.id, "tool": "ffuf", "profile": "unauth", "kind": "endpoint",
+            "value": f"https://example.com/wild-{index}", "raw": "{}",
+            "anomalies": [], "verified": False, "proof": None,
+            "evidence": {"record": {"status": 403, "length": 4576,
+                                   "words": 656, "lines": 90}},
+        })
+    source.candidates.append({
+        "job": job.id, "tool": "ffuf", "profile": "unauth", "kind": "endpoint",
+        "value": "https://example.com/real", "raw": "{}",
+        "anomalies": [], "verified": False, "proof": None,
+        "evidence": {"record": {"status": 200, "length": 120,
+                               "words": 10, "lines": 2}},
+    })
+    job.candidates = 26
+    path = tmp_path / "legacy-wildcards.sqlite"
+    source.save(str(path))
+
+    fresh = Controller(Scope(["example.com"]), True)
+    result = asyncio.run(fresh.restore_async(str(path)))
+    assert result["restored"]["candidates"] == 1
+    assert result["skipped"]["legacy_wildcard"] == 25
+    assert [row["value"] for row in fresh.candidates] == ["https://example.com/real"]
+    assert "https://example.com/real" in fresh.endpoints
+    assert "https://example.com/wild-0" not in fresh.endpoints
+
+
 def test_restore_command_is_exposed_by_the_cli_and_daemon():
     from warden.daemon import COMMANDS
 

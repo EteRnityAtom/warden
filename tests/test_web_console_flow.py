@@ -106,24 +106,18 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
                     await page.goto(dashboard.url, wait_until='domcontentloaded')
                     await page.wait_for_selector('button.nav-item[data-nav="tools"]')
                     await open_ffuf()
-                    # Pinned switches are shown as fixed and are not placed in
-                    # the editable Prefix flags field.
-                    await wait_for(lambda: page.locator('#prefix-managed').is_visible(),
-                                   'pinned prefix note')
-                    assert await page.locator('#a-native').input_value() == ''
-                    assert (await page.locator('#prefix-managed').text_content()
-                            == 'Warden-managed flags (not editable): -json -noninteractive')
+                    # All reviewed prefix flags are editable now; no pinned note.
+                    async def editable_prefix_default():
+                        return await page.locator('#a-native').input_value() == '-json -noninteractive'
+
+                    await wait_for(editable_prefix_default, 'editable prefix default')
+                    assert await page.locator('#prefix-managed').is_hidden()
 
                     async def schema_note_contains(fragment):
                         return fragment in (await page.locator('#schema-note').text_content() or '')
 
-                    async def wordlist_focused():
-                        return await page.evaluate('document.activeElement.id') == 'tool-option-wordlist'
-
-                    await wait_for(lambda: schema_note_contains(
-                        'Enter the wordlist file path for ffuf'), 'wordlist prompt')
-                    await wait_for(wordlist_focused, 'wordlist focus')
-
+                    # The default big.txt path is prefilled when it exists; the
+                    # operator can still type another wordlist and auto-save it.
                     await page.locator('#tool-option-wordlist').fill(str(words))
                     await page.locator('#tool-option-wordlist').press('Tab')
                     await wait_for(lambda: saved_has('wordlist', saved_wordlist),
@@ -135,8 +129,8 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
                                    'prefix save')
                     saved = await api('/api/tool-defaults?tool=ffuf')
                     assert saved['options']['wordlist'] == saved_wordlist
-                    assert saved['default_prefix_flags'] == ''
-                    assert saved['pinned_prefix_flags'] == '-json -noninteractive'
+                    assert saved['default_prefix_flags'] == '-json -noninteractive'
+                    assert saved['pinned_prefix_flags'] == ''
 
                     await page.reload(wait_until='domcontentloaded')
                     await page.wait_for_selector('button.nav-item[data-nav="tools"]')
@@ -166,18 +160,18 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
                     await page.locator('#tool-default-save').click()
                     await wait_for(lambda: options_are({'wordlist': saved_wordlist}),
                                    'prefix reset while keeping wordlist')
-                    assert await page.locator('#a-native').input_value() == ''
 
-                    async def wordlist_is_empty():
-                        return await page.locator('#tool-option-wordlist').input_value() == ''
+                    async def wordlist_restored_or_cleared():
+                        value = await page.locator('#tool-option-wordlist').input_value()
+                        return value in ('', '/usr/share/seclists/Discovery/Web-Content/big.txt')
 
                     page.once('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
                     await page.locator('#tool-default-clear').click()
                     await wait_for(lambda: options_are({}), 'clear saved defaults')
-                    await wait_for(wordlist_is_empty, 'cleared wordlist field')
-                    assert 'Enter the wordlist file path for ffuf' in (
-                        await page.locator('#schema-note').text_content() or '')
-                    assert await page.locator('#prefix-managed').is_visible()
+                    await wait_for(wordlist_restored_or_cleared, 'cleared wordlist field')
+                    note = await page.locator('#schema-note').text_content() or ''
+                    assert 'Enter the wordlist file path for ffuf' in note or 'Wordlist:' in note
+                    assert await page.locator('#prefix-managed').is_hidden()
 
                     # Clearing the tool hides the previous tool's pinned note.
                     await page.locator('#a-tool').fill('')

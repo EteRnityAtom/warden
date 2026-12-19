@@ -26,13 +26,16 @@ def test_amass_is_pinned_to_the_v4_module_not_kali_package():
     assert "/v4/" in plan["source"]
 
 
-def test_probe_rejects_amass_v5_and_accepts_v4(tmp_path):
+def test_probe_rejects_amass_v5_and_v4_2_and_accepts_v4_1(tmp_path):
     binary = tmp_path / "amass"
     binary.write_text("#!/bin/sh\necho v5.1.1\n")
     binary.chmod(0o755)
     with patch.object(install, "_binary_path", return_value=str(binary)):
         assert install._probe("amass", "amass")["state"] == "incompatible"
     binary.write_text("#!/bin/sh\necho v4.2.0\n")
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("amass", "amass")["state"] == "incompatible"
+    binary.write_text("#!/bin/sh\necho v4.1.0\n")
     with patch.object(install, "_binary_path", return_value=str(binary)):
         assert install._probe("amass", "amass")["state"] == "ready"
 

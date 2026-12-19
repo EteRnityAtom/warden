@@ -6,7 +6,7 @@ import base64
 import hashlib
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 KEYWORD = 'FUZZ'
 FORBIDDEN_HEADERS = {'content-length', 'transfer-encoding', 'connection', 'proxy-authorization',
@@ -124,8 +124,108 @@ def candidate_allowed(job, record, url, scope):
     return True
 
 
-def input_identity(record):
+WILDCARD_REPEAT_LIMIT = 25
+
+
+def response_fingerprint(record):
+    """Return the status/size fingerprint shared by wildcard responses."""
+    values = []
+    for field in ("status", "length", "words", "lines"):
+        value = record.get(field)
+        if type(value) is not int or value < 0:
+            return None
+        values.append(value)
+    return tuple(values)
+
+
+def candidate_fingerprint(candidate, job=None):
+    """Return ``(job, metrics)`` for a non-finding FFUF candidate, or None."""
+    if candidate.get("tool") != "ffuf" or candidate.get("kind") == "finding_candidate":
+        return None
+    evidence = candidate.get("evidence")
+    record = evidence.get("record") if isinstance(evidence, dict) else None
+    if not isinstance(record, dict):
+        return None
+    fingerprint = response_fingerprint(record)
+    if fingerprint is None:
+        return None
+    return (job or candidate.get("job"), fingerprint)
+
+
+def defer_wildcard(job, record, line):
+    """Buffer one FFUF result until the job ends.
+
+    Returns ``(handled, dropped_lines)``. When a fingerprint repeats more than
+    ``WILDCARD_REPEAT_LIMIT`` times, every buffered and later copy is dropped,
+    because a WAF block page or catch-all route is not a discovered path.
+    Other buffered results are returned by ``flush_deferred_wildcards``.
+    """
+    fingerprint = response_fingerprint(record)
+    if fingerprint is None:
+        return False, ()
+    state = job.parser_state.setdefault('ffuf_response_fingerprints', {})
+    if not state:
+        state.update({'pending': [], 'counts': {}, 'wildcards': set()})
+    counts = state['counts']
+    counts[fingerprint] = counts.get(fingerprint, 0) + 1
+    if fingerprint in state['wildcards']:
+        return True, (line,)
+    if counts[fingerprint] > WILDCARD_REPEAT_LIMIT:
+        state['wildcards'].add(fingerprint)
+        dropped = [pending for tag, pending in state['pending'] if tag == fingerprint]
+        state['pending'] = [(tag, pending) for tag, pending in state['pending']
+                            if tag != fingerprint]
+        dropped.append(line)
+        return True, tuple(dropped)
+    state['pending'].append((fingerprint, line))
+    return True, ()
+
+
+def flush_deferred_wildcards(job):
+    """Return buffered FFUF results whose fingerprints stayed below the limit."""
+    state = job.parser_state.pop('ffuf_response_fingerprints', None)
+    if not isinstance(state, dict):
+        return []
+    return [line for _fingerprint, line in state.get('pending') or ()]
+
+
+def _url_reflects(url: str, word: str) -> bool:
+    """True when ``word`` fills a host, path or query part of ``url``."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or '').casefold()
+    if host == word.casefold() or host.startswith(word.casefold() + '.'):
+        return True
+    segments = [part for part in unquote(parts.path).split('/') if part]
+    wanted = [part for part in unquote(word).strip('/').split('/') if part]
+    if wanted and any(segments[index:index + len(wanted)] == wanted
+                      for index in range(len(segments) - len(wanted) + 1)):
+        return True
+    query = unquote(parts.query)
+    if query == word or query.startswith(word + '&') or query.endswith('&' + word):
+        return True
+    for pair in query.split('&'):
+        key, _equals, value = pair.partition('=')
+        if word in (key, value):
+            return True
+    return False
+
+
+def input_identity(record, url="", *, url_fuzzed=True):
+    """Return a request-input hash only when FUZZ is not reflected in the URL.
+
+    Path, query and host fuzzing already names the discovered URL, so it keeps
+    the same shared key as other tools. Body and header fuzzing can produce
+    distinct requests on one URL and keeps the input hash in its key.
+    """
     value = record.get('input')
-    if isinstance(value, dict):
-        value = {key: content for key, content in value.items() if key != 'FFUFHASH'}
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode()).hexdigest() if isinstance(value, dict) else ''
+    if not isinstance(value, dict):
+        return ''
+    word = input_value(record)
+    if url and url_fuzzed and word and _url_reflects(url, word):
+        return ''
+    value = {key: content for key, content in value.items() if key != 'FFUFHASH'}
+    return (hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+            if value else '')

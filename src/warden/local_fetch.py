@@ -49,7 +49,7 @@ class LocalDocument:
         if not self.documents:
             raise ValueError("a local document needs at least one document")
         self.paths = ["/" + secrets.token_urlsafe(32) for _ in self.documents]
-        self.by_path = dict(zip(self.paths, self.documents))
+        self.by_path = dict(zip(self.paths, self.documents, strict=True))
         self.skipped: list[tuple[str, str]] = []
         self.server = None
         self.tasks = set()

@@ -52,12 +52,14 @@ const GUIDED_GROUPS = [
   { label: 'Host discovery', tools: ['subfinder'] },
   { label: 'Live HTTP probe & technology', tools: ['httpx'] },
   { label: 'URL history / passive discovery', tools: ['gau', 'waybackurls', 'waymore', 'urlfinder'] },
+  { label: 'Directory brute force (FFUF only)', tools: ['ffuf'] },
   { label: 'Crawl and JavaScript recon', tools: ['katana', 'deep-crawler', 'gospider', 'hakrawler'] },
   { label: 'Page technology fingerprint', tools: ['whatweb'] },
   { label: 'Parameter discovery', tools: ['arjun', 'x8'] },
   { label: 'Validation — parameter URLs, or any page for XSS', tools: ['xss-chrome', 'dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap'] }
 ];
-const GUIDED_DEFAULTS = new Set(['subfinder', 'httpx', 'gau', 'katana', 'deep-crawler', 'whatweb']);
+const GUIDED_DEFAULTS = new Set(['subfinder', 'httpx', 'gau', 'waybackurls', 'waymore', 'urlfinder',
+  'katana', 'deep-crawler', 'gospider', 'hakrawler', 'whatweb', 'ffuf', 'arjun']);
 const MANUAL_BUCKETS = ['idor', 'traversal', 'xxe', 'nosql', 'ssrf', 'redirect', 'generic'];
 const BUCKET_FALLBACK = {
   idor: 'IDOR / object access', traversal: 'Path traversal', xxe: 'XXE', nosql: 'NoSQL injection',
@@ -67,10 +69,22 @@ const VALIDATOR_TOOLS = ['xss-chrome', 'dalfox', 'sqlmap', 'ghauri', 'commix', '
 const TRIAGE_STATES = ['new', 'triaged', 'retest', 'accepted', 'rejected', 'duplicate'];
 const RECEIPT_ACTIONS = new Set(['prepare', 'pipeline-preview', 'preset-preview', 'export', 'save', 'diff', 'ingest']);
 const CONTENT_TOOLS = ['dirsearch', 'ffuf', 'gobuster', 'feroxbuster', 'ferox', 'kiterunner'];
-const JS_TOOLS = ['subjs', 'linkfinder', 'secretfinder'];
+const JS_TOOLS = ['subjs', 'linkfinder', 'secretfinder', 'js-analyze'];
 const DIRECTORY_BRUTEFORCE_TOOLS = new Set(['ffuf', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz']);
+const GUIDED_OPTION_TOOLS = new Set(['ffuf', 'x8', 'arjun', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz']);
+let guidedDrafts = new Map(), guidedSaved = new Map(), editingStage = null, editingPrefixDefault = '';
 function isLaunchable(tool) {
   return Boolean(tool?.ready && tool.launch_command === 'run');
+}
+function needsToolOptions(tool) {
+  return Boolean(tool?.installed && tool.launch_command === 'run'
+    && (tool.required_options || []).length);
+}
+function readinessLabel(tool) {
+  if (!tool) return 'not available';
+  if (tool.ready) return 'ready';
+  if (needsToolOptions(tool)) return 'needs options';
+  return tool.installed ? 'not ready' : 'not installed';
 }
 function findingRows() {
   return state.findings || [];
@@ -122,7 +136,7 @@ const state = {
   coverage: null, coverageLoaded: false, evidence: [], evidenceLoaded: false, readiness: [], deckGroups: [],
   osint: null, tracking: null, trackingSelected: '', rotator: null, db: null,
   customTools: [], archetypes: [], recipes: [], presets: [], attacks: [], paramCatalog: null,
-  bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointFilter: 'all', endpointTab: 'overview',
+  bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointLookup: null, endpointLookupBusy: false, endpointFilter: 'all', endpointTab: 'overview', endpointLimit: 200,
   reviewBucket: 'all', parameterQuery: '', parameterBucket: '', review: { rows: [], counts: {}, total: 0 },
   lastReceipt: null, failures: 0, mutations: 0
 };
@@ -289,7 +303,7 @@ function groupTechnologies(rows) {
     }
     if (item.url && !group.urls.includes(item.url)) group.urls.push(item.url);
     const status = Number(item.status);
-    if (!group.status && Number.isFinite(status) && status >= 100) group.status = status;
+    if (!group.status && liveStatus(status)) group.status = status;
     if (item.source && !group.sources.includes(item.source)) group.sources.push(item.source);
     const key = [text(item.name).toLowerCase(), text(item.version).toLowerCase()].join('\u0000');
     if (!group.seen.has(key)) {
@@ -592,12 +606,19 @@ function clearWorkspaceState() {
   state.selectedRunId = null;
   state.selectedEndpoint = null;
   state.requestedEndpoint = null;
+  state.endpointLookup = null;
+  state.endpointLookupBusy = false;
   state.endpointFilter = 'all';
   state.endpointTab = 'overview';
   state.reviewBucket = 'all';
   state.parameterQuery = '';
   state.parameterBucket = '';
   clear('guided-groups');
+  const guidedOptionsRoot = $('guided-options');
+  if (guidedOptionsRoot) {
+    guidedOptionsRoot.replaceChildren();
+    delete guidedOptionsRoot.dataset.signature;
+  }
   state.coverage = null;
   state.coverageLoaded = false;
   state.evidence = [];
@@ -609,6 +630,9 @@ function clearWorkspaceState() {
   boundWorkflow = null;
   workflowNodes = [];
   workflowPhaseByNode = new Map();
+  guidedDrafts.clear();
+  guidedSaved.clear();
+  editingStage = null;
   galleryKey = '';
   selectedTool = '';
   toolDefaultPrefix = '';
@@ -632,7 +656,7 @@ function clearWorkspaceState() {
   setText('schema-note', 'Choose a tool to load this workspace’s controls.');
   setText('out-meta', 'select Output on a job');
   if ($('out-next')) $('out-next').disabled = true;
-  for (const id of ['workspace-new-dialog', 'workspace-delete-dialog', 'output-dialog', 'tool-launch-dialog']) closeDialog(id);
+  for (const id of ['workspace-new-dialog', 'workspace-delete-dialog', 'output-dialog', 'tool-launch-dialog', 'stage-edit-dialog']) closeDialog(id);
   setDrawer(false);
   // Repaint from the cleared state, exactly as a completed refresh would. Nav
   // badges and counters read these fields, so without this the previous
@@ -810,7 +834,7 @@ function reviewRows() {
   const counts = {};
   for (const bucket of MANUAL_BUCKETS) counts[bucket] = 0;
   const categories = state.paramCatalog?.categories || {};
-  const endpoints = state.surface?.endpoints || [];
+  const endpoints = endpointList();
   for (const endpoint of endpoints) {
     const params = (endpoint.params || []).map(value => text(value).toLowerCase());
     if (!params.length) continue;
@@ -907,8 +931,8 @@ function renderShell() {
   if ($('btn-pause')) $('btn-pause').disabled = !status || Boolean(status.paused);
   if ($('btn-resume')) $('btn-resume').disabled = !status || !status.paused;
   const nav = {
-    'nav-endpoints': state.surface?.endpoints?.length || 0,
-    'nav-parameters': parameterRows().length,
+    'nav-endpoints': state.surface?.endpoints_active ?? endpointList().length,
+    'nav-parameters': state.surface?.parameters_total ?? parameterRows().length,
     'nav-open-ports': state.surface?.open_ports_total || 0,
     'nav-domains': state.surface?.domains_total || 0,
     'nav-subdomains': state.surface?.subdomains_total || 0,
@@ -916,7 +940,9 @@ function renderShell() {
     'nav-tracking': state.tracking?.shared || 0,
     'nav-rotator': state.rotator?.pool_size || 0,
     'nav-runs': state.runs.length,
-    'nav-jobs': state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length,
+    'nav-jobs': Number.isFinite(Number(state.status?.running_jobs))
+      ? Number(state.status.running_jobs) + Number(state.status?.queued_jobs || 0)
+      : state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length,
     'nav-review': currentReview().total,
     'nav-tools': state.readiness.filter(tool => !tool.ready && !tool.optional).length
   };
@@ -953,6 +979,11 @@ function renderRotatorControl() {
   }
   setText('rotator-toggle-label', running ? 'Stop' : 'Start');
 }
+async function loadPageJobs() {
+  const filter = text($('jobs-state-filter')?.value);
+  return get('/api/jobs?limit=200&active_first=1'
+    + (filter ? '&state=' + encodeURIComponent(filter) : ''));
+}
 async function refresh() {
   if (refreshing) { refreshAgain = true; return; }
   if (!TOKEN) {
@@ -961,33 +992,47 @@ async function refresh() {
   }
   refreshing = true;
   const epoch = viewEpoch;
-  // A deep link (#/runs/<id>) has no run list yet on the first refresh, so ask
-  // for the snapshot of any selected id; the endpoint answers for unknown ids.
-  const selectedLive = state.page === 'run-detail' && Boolean(state.selectedRunId);
   try {
     await loadWorkspaces();
-    const osintKind = state.page === 'osint' ? text($('osint-kind')?.value) : '';
-    const osintQuery = state.page === 'osint' ? text($('osint-search')?.value).trim() : '';
-    const subdomainQuery = state.page === 'subdomains' ? text($('subdomain-search')?.value).trim() : '';
+    // Snapshot the route after the workspace wait. A navigation can happen
+    // while workspaces load, and the old run id must not be paired with a new
+    // page (or null) when the parallel requests start.
+    const page = state.page;
+    const selectedRunId = state.selectedRunId;
+    const selectedLive = page === 'run-detail' && Boolean(selectedRunId);
+    const osintKind = page === 'osint' ? text($('osint-kind')?.value) : '';
+    const osintQuery = page === 'osint' ? text($('osint-search')?.value).trim() : '';
+    const subdomainQuery = page === 'subdomains' ? text($('subdomain-search')?.value).trim() : '';
+    const endpointQuery = page === 'endpoints' ? text($('endpoint-search')?.value).trim() : '';
+    const requestedEndpoint = page === 'endpoints' && state.endpointLookup
+      ? state.endpointLookup.slice(0, 256) : '';
+    const endpointSearch = endpointQuery || requestedEndpoint;
+    const endpointLimit = page === 'endpoints'
+      ? Math.max(200, Math.min(10000, Number(state.endpointLimit) || 200)) : 200;
     const surfacePath = '/api/surface?limit=1000'
-      + (subdomainQuery ? '&search=' + encodeURIComponent(subdomainQuery) : '');
-    const trackingShared = state.page === 'tracking' && Boolean($('tracking-shared')?.checked);
+      + '&endpoint_limit=' + endpointLimit + '&endpoint_offset=0'
+      + (subdomainQuery ? '&search=' + encodeURIComponent(subdomainQuery) : '')
+      + (endpointSearch ? '&endpoint_search=' + encodeURIComponent(endpointSearch) : '');
+    const trackingShared = page === 'tracking' && Boolean($('tracking-shared')?.checked);
     const trackingPath = '/api/tracking?limit=200' + (trackingShared ? '&shared_only=1' : '');
     const osintPath = '/api/osint?limit=500'
       + (osintKind ? '&kind=' + encodeURIComponent(osintKind) : '')
       + (osintQuery ? '&search=' + encodeURIComponent(osintQuery) : '');
-    // Candidate lists scan the durable log; only pages that render them fetch
-    // them, so an idle console cannot queue heavy scans every few seconds.
+    // Candidate lists scan the durable log; only the pages that render each
+    // list fetch it. The scripts filter scans every stored candidate and must
+    // not block Jobs, Endpoints, or navigation on other pages.
     const needsCandidates = ['mission', 'assets', 'screenshots', 'endpoints', 'parameters',
-      'javascript', 'content', 'review', 'validators', 'findings', 'reports'].includes(state.page);
-    const loadCandidates = needsCandidates || !state.candidatesLoaded;
+      'javascript', 'content', 'review', 'validators', 'findings', 'reports'].includes(page);
+    const loadCandidates = needsCandidates;
+    const loadFindings = ['mission', 'validators', 'findings'].includes(page);
+    const loadScripts = page === 'javascript';
     const optional = promise => promise.catch(() => null);
     const [status, jobs, candidates, findings, scripts, surface, runs, monitors, events, audit, schedules, osint, rotator, progress, db, tracking] = await Promise.all([
       get('/api/status'),
-      optional(get('/api/jobs?limit=200')),
+      optional(page === 'jobs' ? loadPageJobs() : get('/api/jobs?limit=200&active_first=1')),
       loadCandidates ? optional(get('/api/candidates?limit=200')) : Promise.resolve(null),
-      loadCandidates ? optional(get('/api/candidates?limit=200&kind=finding_candidate')) : Promise.resolve(null),
-      loadCandidates ? optional(get('/api/candidates?limit=200&scripts=1')) : Promise.resolve(null),
+      loadFindings ? optional(get('/api/candidates?limit=200&kind=finding_candidate')) : Promise.resolve(null),
+      loadScripts ? optional(get('/api/candidates?limit=200&scripts=1')) : Promise.resolve(null),
       optional(get(surfacePath)),
       optional(get('/api/runs')),
       optional(get('/api/monitors')),
@@ -996,17 +1041,17 @@ async function refresh() {
       optional(get('/api/pipeline-schedules')),
       optional(get(osintPath)),
       optional(get('/api/iprotator?limit=200')),
-      selectedLive ? get('/api/run-progress?run=' + encodeURIComponent(state.selectedRunId)).catch(() => null) : Promise.resolve(null),
-      state.page === 'database' ? optional(get('/api/db')) : Promise.resolve(null),
-      state.page === 'tracking' ? optional(get(trackingPath)) : Promise.resolve(null)
+      selectedLive ? get('/api/run-progress?run=' + encodeURIComponent(selectedRunId)).catch(() => null) : Promise.resolve(null),
+      page === 'database' ? optional(get('/api/db')) : Promise.resolve(null),
+      page === 'tracking' ? optional(get(trackingPath)) : Promise.resolve(null)
     ]);
-    if (epoch !== viewEpoch) return;
+    if (epoch !== viewEpoch || state.page !== page || state.selectedRunId !== selectedRunId) return;
     state.status = status;
     if (jobs) state.jobs = asRows(jobs);
     if (candidates) { state.candidates = asRows(candidates); state.candidatesLoaded = true; }
     if (findings) state.findings = asRows(findings);
     if (scripts) state.scripts = asRows(scripts);
-    if (surface) state.surface = surface;
+    if (surface) { state.surface = surface; state.endpointLookupBusy = false; }
     if (runs) state.runs = asRows(runs);
     if (monitors) state.monitors = asRows(monitors);
     if (events) state.events = Array.isArray(events) ? events : (events.events || []);
@@ -1016,12 +1061,14 @@ async function refresh() {
     if (tracking) state.tracking = tracking;
     if (rotator) state.rotator = rotator;
     if (db) state.db = db;
-    if (state.selectedRunId && progress) state.runProgress = progress;
-    if (state.page === 'run-detail' && state.selectedRunId) {
-      await refreshResumePlan(state.runs.find(item => item.id === state.selectedRunId));
+    if (selectedRunId && progress) state.runProgress = progress;
+    if (state.page === 'run-detail' && selectedRunId) {
+      await refreshResumePlan(state.runs.find(item => item.id === selectedRunId));
     }
+    if (epoch !== viewEpoch || state.page !== page || state.selectedRunId !== selectedRunId) return;
     buildCandidateIndex();
     await loadActiveProgress();
+    if (epoch !== viewEpoch || state.page !== page) return;
     setText('stamp', new Date().toLocaleTimeString());
     state.failures = 0;
     renderShell();
@@ -1112,7 +1159,7 @@ function renderDeck() {
       card.className = 'tool-card ' + (launchable ? 'ready' : '');
       const sourceOnly = tool.launch_command === 'run-source';
       const integration = tool.ready && ['launch-bbot', 'run-trickest'].includes(tool.launch_command);
-      const stateLabel = launchable ? 'ready' : sourceOnly ? 'source only' : integration ? 'integration' : tool.installed ? 'needs options' : 'not installed';
+      const stateLabel = launchable ? 'ready' : sourceOnly ? 'source only' : integration ? 'integration' : readinessLabel(tool);
       card.title = (tool.reasons || []).join('; ') || (sourceOnly ? 'Use the source-job command; this is not a target scanner' : integration ? 'Use the dedicated integration flow' : 'Ready');
       const top = node('span', 'tool-top');
       add(top, node('span', 'name', tool.tool), node('span', 'state', stateLabel));
@@ -1122,6 +1169,10 @@ function renderDeck() {
           if (sourceOnly) { message(tool.tool + ' is a source job; use the source-job CLI instead of the target launcher.', false); return; }
           if (integration) { message(tool.tool + ' uses a dedicated integration flow; open the integration controls.', false); return; }
           const reason = (tool.reasons || []).join('; ') || 'unknown blocker';
+          if (needsToolOptions(tool)) {
+            openToolDialog(tool.tool);
+            return;
+          }
           const attach = confirm(tool.tool + ' is not ready here (' + reason + ').\n\n'
             + 'Run it outside Warden and attach its output file instead? '
             + 'Each line is parsed with the same ' + tool.tool + ' parser Warden\'s own run would use, '
@@ -1187,22 +1238,123 @@ function renderGuidedTools() {
       input.disabled = !installed;
       input.checked = installed && (hadSelection ? previous.has(name) : GUIDED_DEFAULTS.has(name));
       input.addEventListener('change', updateGuidedNote);
-      add(label, input, node('span', '', name), node('span', 'state', tool ? (tool.ready ? 'ready' : tool.installed ? 'needs options' : 'not installed') : 'not available'));
+      add(label, input, node('span', '', name), node('span', 'state', readinessLabel(tool)));
       wrap.appendChild(label);
     }
     root.appendChild(wrap);
   }
   updateGuidedNote();
 }
+function guidedReadiness(name) {
+  return state.readiness.find(tool => tool.tool === name) || {};
+}
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value || {}, key);
+}
+function rememberGuidedInput(tool, key, value) {
+  const draft = guidedDrafts.get(tool) || {};
+  draft[key] = value;
+  guidedDrafts.set(tool, draft);
+}
+function renderGuidedOptions() {
+  const root = $('guided-options');
+  if (!root) return;
+  const chosen = [...document.querySelectorAll('#guided-groups input[type=checkbox]:checked')].map(input => input.value);
+  const signature = state.readiness.length + '|' + chosen.join(',');
+  if (root.dataset.signature === signature) return;
+  root.dataset.signature = signature;
+  root.replaceChildren();
+  for (const name of chosen) {
+    const tool = guidedReadiness(name);
+    const saved = guidedSaved.get(name) || {};
+    const draft = guidedDrafts.get(name) || {};
+    const card = node('div', 'guided-option');
+    card.dataset.tool = name;
+    const head = node('div', 'head');
+    add(head, node('b', '', name), node('span', 'state ' + (tool.ready ? 'ok' : ''), readinessLabel(tool)));
+    card.appendChild(head);
+    const fields = node('div', 'fields');
+    const prefixLabel = node('label', 'field', 'Prefix flags');
+    const prefixInput = document.createElement('input');
+    prefixInput.autocomplete = 'off';
+    prefixInput.spellcheck = false;
+    prefixInput.maxLength = 8192;
+    prefixInput.dataset.option = 'prefix';
+    const savedPrefix = hasOwn(saved, 'prefix_flags') ? saved.prefix_flags : saved.native_args;
+    const prefixDefault = String(tool.default_prefix_flags ?? '');
+    const prefixBaseline = savedPrefix !== undefined && savedPrefix !== null ? String(savedPrefix) : prefixDefault;
+    const prefixValue = draft.prefix !== undefined ? draft.prefix : prefixBaseline;
+    prefixInput.value = prefixValue;
+    prefixInput.dataset.baseline = prefixBaseline;
+    prefixInput.dataset.dirty = draft.prefix !== undefined && draft.prefix !== prefixBaseline ? '1' : '';
+    prefixInput.placeholder = prefixDefault || 'additional flags';
+    prefixInput.addEventListener('input', () => {
+      prefixInput.dataset.dirty = prefixInput.value !== prefixInput.dataset.baseline ? '1' : '';
+      rememberGuidedInput(name, 'prefix', prefixInput.value);
+    });
+    prefixLabel.appendChild(prefixInput);
+    fields.appendChild(prefixLabel);
+    const wantsWordlist = GUIDED_OPTION_TOOLS.has(name) || tool.default_inputs?.wordlist;
+    let wordlistInput = null;
+    if (wantsWordlist) {
+      const wordLabel = node('label', 'field', 'Wordlist');
+      wordlistInput = document.createElement('input');
+      wordlistInput.autocomplete = 'off';
+      wordlistInput.dataset.option = 'wordlist';
+      const savedWordlist = saved.wordlist !== undefined && saved.wordlist !== null ? String(saved.wordlist) : '';
+      const wordlistDefault = String(tool.default_inputs?.wordlist ?? '');
+      const wordlistBaseline = savedWordlist || wordlistDefault;
+      const wordlistValue = draft.wordlist !== undefined ? draft.wordlist : wordlistBaseline;
+      wordlistInput.value = wordlistValue;
+      wordlistInput.dataset.baseline = wordlistBaseline;
+      wordlistInput.dataset.dirty = draft.wordlist !== undefined && draft.wordlist !== wordlistBaseline ? '1' : '';
+      wordlistInput.placeholder = wordlistDefault || 'wordlist path';
+      wordlistInput.addEventListener('input', () => {
+        wordlistInput.dataset.dirty = wordlistInput.value !== wordlistInput.dataset.baseline ? '1' : '';
+        rememberGuidedInput(name, 'wordlist', wordlistInput.value);
+      });
+      wordLabel.appendChild(wordlistInput);
+      fields.appendChild(wordLabel);
+    }
+    card.appendChild(fields);
+    root.appendChild(card);
+    if (!guidedSaved.has(name)) {
+      guidedSaved.set(name, {});
+      get('/api/tool-defaults?tool=' + encodeURIComponent(name)).then(data => {
+        const options = data.options || {};
+        guidedSaved.set(name, options);
+        // Re-rendering the tool selection replaces cards, so apply the saved
+        // defaults to whichever card is live now, not to the closed-over one.
+        const live = $('guided-options')?.querySelector('.guided-option[data-tool="' + name + '"]');
+        if (!live) return;
+        const livePrefix = live.querySelector('input[data-option="prefix"]');
+        const liveWordlist = live.querySelector('input[data-option="wordlist"]');
+        const savedPrefix = hasOwn(options, 'prefix_flags') ? options.prefix_flags : options.native_args;
+        if (livePrefix && savedPrefix !== undefined && savedPrefix !== null && livePrefix.dataset.dirty !== '1') {
+          livePrefix.value = String(savedPrefix);
+          livePrefix.dataset.baseline = livePrefix.value;
+        }
+        if (liveWordlist && options.wordlist && liveWordlist.dataset.dirty !== '1') {
+          liveWordlist.value = String(options.wordlist);
+          liveWordlist.dataset.baseline = liveWordlist.value;
+        }
+      }).catch(() => {});
+    }
+  }
+  if (!chosen.length) root.appendChild(node('p', 'muted tiny', 'Select tools to edit their prefix flags and wordlists before running.'));
+}
 function updateGuidedNote() {
   const chosen = [...document.querySelectorAll('#guided-groups input[type=checkbox]:checked')].map(input => input.value);
   const validation = chosen.filter(name => VALIDATOR_TOOLS.includes(name));
   const tech = chosen.filter(name => ['httpx', 'whatweb'].includes(name));
+  const blocked = chosen.filter(name => { const tool = guidedReadiness(name); return tool.launch_command === 'run' && !tool.ready; });
   setText('guided-note', chosen.length
     ? chosen.length + ' selected: ' + chosen.join(', ') +
       (tech.length ? ' — technology fingerprints will appear in Technologies.' : ' — add httpx or whatweb for fingerprints.') +
-      (validation.length ? ' Validation receives parameter URLs; xss-chrome also tests POST forms on any page URL.' : '')
+      (validation.length ? ' Validation receives parameter URLs; xss-chrome also tests POST forms on any page URL.' : '') +
+      (blocked.length ? ' — blocked or missing inputs: ' + blocked.join(', ') + ' (edit their fields below).' : '')
     : 'Select a discovery, crawl, technology or parameter tool. Nothing launches until you press Run.');
+  renderGuidedOptions();
 }
 function renderValidatorTools() {
   const root = clear('validator-tools');
@@ -1327,7 +1479,7 @@ function renderMission() {
   setText('c-assets-foot', (response.hosts || []).length + ' hosts in view');
   setText('c-endpoints', state.status?.endpoints ?? response.endpoints_total ?? endpoints.length);
   setText('c-endpoints-foot', endpoints.length + ' normalized in this view');
-  setText('c-params', params.length);
+  setText('c-params', state.surface?.parameters_total ?? params.length);
   setText('c-params-foot', 'distinct names observed');
   setText('c-candidates', state.status?.candidates ?? state.candidates.length);
   setText('c-candidates-foot', unverified + ' finding candidates');
@@ -1631,7 +1783,7 @@ function renderSurface() {
   fill('tech-rows', groupTechnologies(technologies), (row, item) => {
     cell(row, item.host, 'mono');
     const techStatus = Number(item.status);
-    if (Number.isFinite(techStatus) && techStatus >= 100) {
+    if (liveStatus(techStatus)) {
       const statusCell = cell(row, '');
       statusCell.appendChild(statusTag(techStatus));
     } else cell(row, '—', 'muted');
@@ -1776,7 +1928,7 @@ function renderSubdomains() {
   const technology = text($('subdomain-tech')?.value).trim().toLowerCase();
   const statusFilter = text($('subdomain-status')?.value).trim().toLowerCase();
   fillTechnologyOptions('subdomain-tech-options', all);
-  const isLive = item => item.live === true || (Number.isFinite(Number(item.status)) && Number(item.status) >= 100);
+  const isLive = item => item.live === true || liveStatus(item.status);
   const matchesStatus = item => {
     if (!statusFilter) return true;
     if (!isLive(item)) return false;
@@ -1802,7 +1954,7 @@ function renderSubdomains() {
     cell(row, item.host, 'mono');
     cell(row, item.domain, 'muted mono');
     const code = Number(item.status);
-    if (Number.isFinite(code) && code >= 100) {
+    if (liveStatus(code)) {
       const statusCell = cell(row, '');
       statusCell.appendChild(statusTag(code));
     } else if (item.live) {
@@ -1821,7 +1973,7 @@ function renderSubdomains() {
     const actions = cell(row, '');
     actions.appendChild(action('Parent domain', () => openDomains(item.domain, technology), { className: 'sm' }));
   }, all.length ? 'No subdomains match this filter.'
-    : data.subdomains_hidden ? 'No live subdomains. ' + data.subdomains_hidden + ' dead host(s) are stored and hidden; purge them from Database.'
+    : data.subdomains_hidden ? 'No live subdomains (HTTP 200-500). ' + data.subdomains_hidden + ' dead host(s) are stored and hidden; purge them from Database.'
     : data.building ? 'Building the surface inventory…'
       : 'No strict child hosts observed. The apex domain belongs in Domains.');
   setTag('subdomain-tag', data.subdomains_truncated ? 'TRUNCATED VIEW' : 'OBSERVED SUBDOMAINS', data.subdomains_truncated ? 'amber' : '');
@@ -2184,7 +2336,43 @@ function renderGallery(rows) {
     const placeholder = node('div', 'empty');
     add(placeholder, node('b', '', 'No visual captures'), 'HTTPX screenshots are opt-in and require a local browser runtime.');
     box.appendChild(placeholder);
+    return;
   }
+  // The daemon groups captures by normalized page URL and compares image
+  // digests server-side. Fall back to the flat candidate gallery on failure.
+  get('/api/screenshots').then(data => {
+    if (state.page !== 'screenshots' || !box.isConnected) return;
+    const groups = Array.isArray(data && data.groups) ? data.groups : [];
+    if (!groups.length) return;
+    box.replaceChildren();
+    setText('gallery-note', data.group_count + ' page group(s), ' + data.capture_count
+      + ' capture(s), ' + (data.changed_groups || 0)
+      + ' changed. Grouped by page URL; open an image for the full frame.');
+    for (const group of groups.slice(0, 40)) {
+      const captures = group.captures || [];
+      const latest = group.latest || captures[captures.length - 1];
+      if (!latest || !latest.screenshot) continue;
+      const figure = document.createElement('figure');
+      const link = document.createElement('a');
+      const image = document.createElement('img');
+      const caption = document.createElement('figcaption');
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.href = '/api/screenshot?path=' + encodeURIComponent(latest.screenshot);
+      image.src = link.href;
+      image.loading = 'lazy';
+      image.alt = 'Screenshot of ' + (group.page || latest.url || latest.screenshot);
+      caption.textContent = (group.page || latest.url || latest.screenshot)
+        + ' · ' + captures.length + ' capture(s)' + (group.latest_changed ? ' · CHANGED' : '');
+      if (group.diff && group.diff.comparable) {
+        caption.title = 'changed pixels ' + group.diff.changed_pixels
+          + ' (' + Math.round((group.diff.changed_ratio || 0) * 100) + '%)';
+      }
+      add(link, image);
+      add(figure, link, caption);
+      box.appendChild(figure);
+    }
+  }).catch(() => {});
 }
 function sizeLabel(value) {
   const bytes = Number(value);
@@ -2197,25 +2385,38 @@ function statusTag(code) {
   const tone = code >= 500 ? 'red' : code >= 400 ? 'amber' : code >= 300 ? 'blue' : 'green';
   return tag(String(code), tone);
 }
+function liveStatus(value) {
+  const status = Number(value);
+  return Number.isFinite(status) && status >= 200 && status <= 500;
+}
+function activeEndpoint(endpoint) {
+  return liveStatus(endpoint.status);
+}
+let endpointCache = { source: null, rows: [] };
 function endpointList() {
+  const source = state.surface?.endpoints || [];
+  if (endpointCache.source === source) return endpointCache.rows;
   const seen = new Set();
-  const unique = [];
-  for (const endpoint of state.surface?.endpoints || []) {
-    const size = endpoint.size;
-    const host = text(endpoint.host || hostOf(endpoint.url)).toLowerCase();
-    const key = size !== null && size !== undefined && size !== '' && Number.isFinite(Number(size))
-      ? host + '|size:' + Number(size)
-      : 'url:' + endpoint.url;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(endpoint);
+  const rows = [];
+  for (const endpoint of source) {
+    if (!activeEndpoint(endpoint)) continue;
+    if (seen.has(endpoint.url)) continue;
+    seen.add(endpoint.url);
+    rows.push(endpoint);
   }
-  return unique.sort((left, right) => text(left.host).localeCompare(text(right.host)) || text(left.url).localeCompare(text(right.url)));
+  rows.sort((left, right) => {
+    const host = text(left.host || hostOf(left.url)).localeCompare(text(right.host || hostOf(right.url)));
+    if (host) return host;
+    const statusOrder = Number(left.status) - Number(right.status);
+    if (statusOrder) return statusOrder;
+    return text(left.url).localeCompare(text(right.url));
+  });
+  endpointCache = { source, rows };
+  return rows;
 }
 function endpointMatches(endpoint, filter, query) {
   if (filter === 'live') {
-    const status = Number(endpoint.status);
-    if (!Number.isFinite(status) || status < 100 || status > 599) return false;
+    if (!activeEndpoint(endpoint)) return false;
   }
   if (filter === 'params' && !(endpoint.params || []).length) return false;
   if (filter.startsWith('bucket-')) {
@@ -2226,9 +2427,18 @@ function endpointMatches(endpoint, filter, query) {
   return [endpoint.url, endpoint.host, ...(endpoint.params || [])].join(' ').toLowerCase().includes(query);
 }
 function setEndpointSelection(url, updateHash = true) {
-  if (state.selectedEndpoint === url) return;
+  if (state.selectedEndpoint === url) {
+    if (updateHash && url) {
+      const params = new URLSearchParams(location.hash.split('?')[1] || '');
+      params.set('url', url);
+      history.replaceState(null, '', '#/endpoints?' + params.toString());
+    }
+    return;
+  }
   state.selectedEndpoint = url;
   state.requestedEndpoint = url;
+  state.endpointLookup = null;
+  state.endpointLookupBusy = false;
   state.endpointTab = 'overview';
   if (updateHash && url) {
     const params = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -2242,24 +2452,22 @@ function renderEndpoints() {
   const filter = state.endpointFilter || 'all';
   const query = text($('endpoint-search')?.value).trim().toLowerCase();
   const rows = all.filter(endpoint => endpointMatches(endpoint, filter, query));
-  setText('endpoint-count', rows.length + (rows.length === all.length ? '' : ' / ' + all.length));
+  const activeTotal = state.surface?.endpoints_active ?? all.length;
+  setText('endpoint-count', filter === 'all' && !query && rows.length === activeTotal
+    ? String(rows.length) : rows.length + ' / ' + activeTotal);
   const filters = clear('endpoint-filter');
   if (filters) {
     const review = currentReview();
     const chips = [
-      ['all', 'All', all.length],
-      ['live', 'Live', all.filter(item => {
-        const status = Number(item.status);
-        return Number.isFinite(status) && status >= 100 && status <= 599;
-      }).length],
-      ['params', 'With parameters', all.filter(item => (item.params || []).length).length]
+      ['all', 'Active 200-500', activeTotal],
+      ['params', 'With parameters', state.surface?.endpoints_active_with_params ?? all.filter(item => (item.params || []).length).length]
     ].concat(MANUAL_BUCKETS.map(bucket => ['bucket-' + bucket, state.paramCatalog?.categories?.[bucket]?.label || BUCKET_FALLBACK[bucket], review.counts[bucket] || 0]).filter(item => item[2]));
     for (const [value, label, count] of chips) {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'chip ' + (filter === value ? 'active' : '');
       add(chip, label, ' ', node('b', '', count));
-      chip.addEventListener('click', safely(() => { state.endpointFilter = value; state.requestedEndpoint = null; renderEndpoints(); }));
+      chip.addEventListener('click', safely(() => { state.endpointFilter = value; state.requestedEndpoint = null; state.endpointLookup = null; renderEndpoints(); }));
       filters.appendChild(chip);
     }
   }
@@ -2284,7 +2492,7 @@ function renderEndpoints() {
       const size = sizeLabel(endpoint.size);
       if (size) top.appendChild(node('span', 'tag', size));
       const status = Number(endpoint.status);
-      if (Number.isFinite(status) && status >= 100) top.appendChild(statusTag(status));
+      if (activeEndpoint(endpoint)) top.appendChild(statusTag(status));
       const meta = node('div', 'meta');
       if (params.length) add(meta, node('span', 'param', params.slice(0, 4).join(' · ')));
       else add(meta, node('span', '', technicalSample(endpoint)));
@@ -2292,11 +2500,20 @@ function renderEndpoints() {
       row.addEventListener('click', safely(() => setEndpointSelection(endpoint.url)));
       list.appendChild(row);
     }
+    if (state.surface?.endpoints_truncated) {
+      const more = action('Load more endpoints', () => {
+        state.endpointLimit = Math.min(10000, (Number(state.endpointLimit) || 200) + 200);
+        refresh();
+      }, { className: 'sm' });
+      more.classList.add('load-more');
+      list.appendChild(more);
+    }
   }
   if (!rows.some(item => item.url === state.selectedEndpoint)) {
-    if (state.requestedEndpoint && rows.some(item => item.url === state.requestedEndpoint)) {
+    if (state.requestedEndpoint) {
+      // Never substitute another host's endpoint for the one in the URL.
       state.selectedEndpoint = state.requestedEndpoint;
-    } else if (all.length) {
+    } else {
       state.selectedEndpoint = rows[0]?.url || null;
       state.endpointTab = 'overview';
       if (state.selectedEndpoint) {
@@ -2307,8 +2524,8 @@ function renderEndpoints() {
     }
   }
   renderEndpointDetail();
-  const total = (state.surface?.endpoints || []).length;
-  setText('endpoint-note', all.length + ' unique endpoint(s) per host by response size; ' + total + ' normalized record(s) archived. Parameters and review prompts are routing hints, not vulnerability claims. Scope and readiness stay daemon-enforced.');
+  const total = state.surface?.endpoints_total ?? (state.surface?.endpoints || []).length;
+  setText('endpoint-note', 'Showing ' + all.length + ' of ' + activeTotal + ' active endpoint(s) answering HTTP 200-500 · ' + total + ' normalized record(s) archived.' + (state.surface?.endpoints_truncated ? ' Use search or Load more to reach the rest.' : '') + ' Same-size endpoints stay listed. Parameters and review prompts are routing hints, not vulnerability claims. Scope and readiness stay daemon-enforced.');
 }
 function technicalSample(endpoint) {
   return (endpoint.technologies || []).map(item => text(item.name)).slice(0, 3).join(' · ') || (endpoint.methods || []).join(' · ') || 'no parameter names observed';
@@ -2319,7 +2536,12 @@ function renderEndpointDetail() {
   if (!root) return;
   const endpoint = (state.surface?.endpoints || []).find(item => item.url === state.selectedEndpoint);
   if (!endpoint) {
-    empty(root, 'Select an endpoint', 'Choose a normalized URL from the list to see parameters, provenance and evidence.');
+    const pending = state.endpointLookupBusy && state.page === 'endpoints';
+    empty(root, pending ? 'Loading endpoint' : state.requestedEndpoint ? 'Endpoint not found' : 'Select an endpoint',
+      pending ? 'Filtering the surface for the selected URL.'
+        : state.requestedEndpoint
+          ? 'No archived endpoint matches ' + state.requestedEndpoint + '.'
+          : 'Choose an active normalized URL from the list to see parameters, provenance and evidence.');
     if (inspector) {
       inspector.replaceChildren();
       const block = node('div', 'inspector-block');
@@ -2328,6 +2550,7 @@ function renderEndpointDetail() {
     }
     return;
   }
+  const live = activeEndpoint(endpoint);
   const candidate = findCandidate(endpoint.url);
   const index = candidate && Number.isInteger(candidate.index) ? candidate.index : null;
   const host = (state.surface?.hosts || []).find(item => item.host === (endpoint.host || hostOf(endpoint.url)));
@@ -2343,7 +2566,10 @@ function renderEndpointDetail() {
   add(crumbs, icon('crosshair', 'icon-sm'), node('span', '', 'Surface'), node('span', 'dim', '/'), node('span', '', endpoint.host || hostOf(endpoint.url)));
   const title = node('div', 'detail-title');
   add(title, node('h2', '', pathOf(endpoint.url)));
-  add(title, tag(params.length ? params.length + ' parameters' : 'no parameters', params.length ? 'amber' : ''), ...(candidate ? [tag(candidate.tool || 'candidate', 'blue')] : []));
+  add(title, tag(params.length ? params.length + ' parameters' : 'no parameters', params.length ? 'amber' : ''),
+    ...(live ? [statusTag(Number(endpoint.status))]
+      : [tag(endpoint.status == null ? 'not probed' : 'not live 200-500', 'amber')]),
+    ...(candidate ? [tag(candidate.tool || 'candidate', 'blue')] : []));
   const urlLine = node('div', 'detail-url', endpoint.url);
   urlLine.title = endpoint.url;
   const actions = node('div', 'detail-actions');
@@ -2376,6 +2602,11 @@ function renderEndpointDetail() {
   root.appendChild(head);
   const body = node('div', 'entity-detail-body');
   root.appendChild(body);
+  if (!live) {
+    body.appendChild(node('div', 'notice amber section', endpoint.status == null
+      ? 'This archived URL has no HTTP status yet. It stays outside the live 200-500 list until a probe answers.'
+      : 'HTTP status ' + endpoint.status + ' is outside the live 200-500 window. The URL stays archived only.'));
+  }
   if (state.endpointTab === 'overview') {
     const section = node('div', 'detail-section');
     add(section, node('h3', '', 'Observed parameters'));
@@ -2503,8 +2734,27 @@ function renderEndpointDetail() {
   }
 }
 function parameterRows() {
+  const summary = Array.isArray(state.surface?.parameters) ? state.surface.parameters : null;
+  if (summary) {
+    const index = new Map();
+    for (const row of summary) {
+      const name = text(row?.name);
+      if (!name) continue;
+      const hosts = Array.isArray(row.hosts) ? row.hosts : [];
+      const examples = Array.isArray(row.examples) ? row.examples : [];
+      const buckets = new Set();
+      const bucket = bucketForParameter(name);
+      if (bucket) buckets.add(bucket);
+      index.set(name, {
+        name, endpoints: { size: Number(row.endpoints) || 0 },
+        hosts: new Set(hosts.map(text)), examples: new Set(examples.map(text)), buckets
+      });
+    }
+    return [...index.values()].sort((left, right) => left.name.localeCompare(right.name));
+  }
   const index = new Map();
-  for (const endpoint of state.surface?.endpoints || []) {
+  const endpoints = state.surface?.endpoints || endpointList();
+  for (const endpoint of endpoints) {
     for (const name of endpoint.params || []) {
       let item = index.get(name);
       if (!item) {
@@ -2530,7 +2780,10 @@ function renderParameters() {
     if (!search) return true;
     return [item.name, ...item.hosts].join(' ').toLowerCase().includes(search);
   });
-  setText('parameter-summary', parameterRows().length + ' distinct name(s) · ' + (state.surface?.endpoints || []).length + ' endpoints · ' + state.attacks.length + ' playbook(s)');
+  const parameterTotal = state.surface?.parameters_total ?? parameterRows().length;
+  const activeTotal = state.surface?.endpoints_active_with_params
+    ?? endpointList().filter(endpoint => (endpoint.params || []).length).length;
+  setText('parameter-summary', parameterTotal + ' distinct name(s) · ' + activeTotal + ' active endpoint(s) with parameters · ' + state.attacks.length + ' playbook(s)');
   fill('parameter-rows', rows, (row, item) => {
     cell(row, item.name, 'mono');
     cell(row, item.endpoints.size);
@@ -2541,7 +2794,7 @@ function renderParameters() {
     cell(row, [...item.examples].slice(0, 2).join('  '), 'muted mono');
     button(row, 'Open', () => openEndpoint([...item.examples][0]));
   }, 'No observed parameters.');
-  setText('parameter-note', 'Parameter names are observations. A matching bucket routes the endpoint to a manual playbook; it does not prove a vulnerability.');
+  setText('parameter-note', 'Parameter names come from every stored URL: archive results, JavaScript and deep-crawl discoveries, arjun/x8 findings and URL query strings. A matching bucket routes the endpoint to a manual playbook; it does not prove a vulnerability.' + (state.surface?.parameters_truncated ? ' Showing the top ' + parameterRows().length + ' of ' + parameterTotal + ' names.' : ''));
   renderPlaybooks();
 }
 function renderPlaybooks() {
@@ -2586,8 +2839,8 @@ function renderJavaScript() {
     cell(row, candidate.tool || '—', 'muted');
     button(row, 'Open', () => openCandidate(candidate));
   }, 'No secret-shaped candidates.');
-  setText('js-note', rows.length + ' script endpoint(s) and observation(s). SecretFinder output is a candidate, not a verified credential.');
-  setText('js-secret-note', secrets.length + ' secret-shaped candidate(s) from JavaScript-capable tools. Values are not shown; verify manually in Findings.');
+  setText('js-note', rows.length + ' script endpoint(s) and observation(s) from script-discovery and js-analyze stages. Stored JS reports and beautified copies are under the Warden data root js-analysis folder.');
+  setText('js-secret-note', secrets.length + ' secret-shaped or JavaScript-analysis candidate(s) from JavaScript-capable tools. Values are not shown; verify manually in Findings.');
 }
 function renderContent() {
   const query = text($('content-search')?.value).trim().toLowerCase();
@@ -2606,6 +2859,9 @@ function openEndpoint(url) {
   if (!url) return;
   state.endpointFilter = 'all';
   state.endpointTab = 'overview';
+  state.endpointLookup = url;
+  state.endpointLookupBusy = true;
+  state.requestedEndpoint = url;
   if ($('endpoint-search')) $('endpoint-search').value = '';
   go('endpoints?url=' + encodeURIComponent(url));
 }
@@ -2671,7 +2927,8 @@ function applyArchetype(archetype) {
 function workflowStage(id, tool, from, output, extra = {}) {
   return Object.assign({
     id, tool, from: Array.isArray(from) ? from : [], kind: '', transform: '', output,
-    max_targets: null, params_only: false, options: {}, phase: 'custom'
+    max_targets: null, params_only: false, on_upstream_failure: 'continue',
+    options: {}, phase: 'custom'
   }, extra);
 }
 function workflowStageFromNode(source) {
@@ -2679,11 +2936,80 @@ function workflowStageFromNode(source) {
   const params = Boolean(input.params_only || (source.tool === 'url-triage' && source.options?.params_only));
   return workflowStage(source.id, source.tool, input.from || [], source.output || '', {
     kind: input.kind || '', transform: input.transform || '', max_targets: source.max_targets ?? null,
-    params_only: params, options: source.options || {}, phase: workflowPhaseByNode.get(source.id) || 'custom'
+    params_only: params,
+    on_upstream_failure: source.on_upstream_failure === 'skip' ? 'skip' : 'continue',
+    options: source.options || {}, phase: workflowPhaseByNode.get(source.id) || 'custom'
   });
 }
 function phaseFor(item) {
   return item.phase || workflowPhaseByNode.get(item.id) || 'custom';
+}
+function defaultPrefixForTool(tool) {
+  const row = state.readiness.find(item => item.tool === tool);
+  return String(row?.default_prefix_flags ?? '');
+}
+function removeWorkflowStage(item) {
+  const index = workflowNodes.indexOf(item);
+  if (index < 0) return;
+  workflowNodes.splice(index, 1);
+  // Removing a stage must not leave dangling FROM references in downstream
+  // stages; they become target stages when no dependency remains.
+  for (const stage of workflowNodes) {
+    stage.from = (stage.from || []).filter(reference => reference !== item.id);
+  }
+  if (editingStage === item) editingStage = null;
+  renderWorkflow();
+  message('Removed stage ' + item.id + '. Downstream FROM references were updated.', true);
+}
+function openStageEditor(item) {
+  editingStage = item;
+  setText('stage-edit-title', 'Edit stage ' + item.id);
+  $('wf-edit-id').value = item.id;
+  $('wf-edit-tool').value = item.tool;
+  $('wf-edit-from').value = (item.from || []).join(',');
+  $('wf-edit-kind').value = item.kind || '';
+  $('wf-edit-transform').value = item.transform || '';
+  $('wf-edit-output').value = item.output || '';
+  $('wf-edit-max').value = item.max_targets ?? '';
+  $('wf-edit-params').checked = Boolean(item.params_only);
+  const options = { ...(item.options || {}) };
+  const savedPrefix = hasOwn(options, 'prefix_flags') ? options.prefix_flags : options.native_args;
+  delete options.prefix_flags;
+  delete options.native_args;
+  editingPrefixDefault = defaultPrefixForTool(item.tool);
+  $('wf-edit-prefix').value = savedPrefix !== undefined && savedPrefix !== null ? String(savedPrefix) : editingPrefixDefault;
+  $('wf-edit-options').value = JSON.stringify(options, null, 2);
+  openDialog('stage-edit-dialog');
+}
+function saveStageEditor() {
+  if (!editingStage) return;
+  const tool = $('wf-edit-tool').value.trim();
+  if (!tool) throw new Error('Tool is required');
+  const from = $('wf-edit-from').value.split(',').map(value => value.trim()).filter(Boolean);
+  for (const reference of from) {
+    if (reference === editingStage.id) throw new Error('A stage cannot read its own output');
+    if (!workflowNodes.some(item => item.id === reference && item !== editingStage)) {
+      throw new Error('From stage ' + reference + ' must be added first');
+    }
+  }
+  const options = jsonObject($('wf-edit-options').value, 'Stage options');
+  delete options.prefix_flags;
+  delete options.native_args;
+  const newDefault = defaultPrefixForTool(tool);
+  let prefix = $('wf-edit-prefix').value.trim();
+  if (tool !== editingStage.tool && (prefix === editingPrefixDefault.trim() || !prefix)) prefix = newDefault.trim();
+  if (prefix && prefix !== newDefault.trim()) options.prefix_flags = prefix;
+  const paramsOnly = $('wf-edit-params').checked;
+  if (tool === 'url-triage' && paramsOnly && options.params_only === undefined) options.params_only = true;
+  const maximum = $('wf-edit-max').value.trim() ? number('wf-edit-max') : null;
+  Object.assign(editingStage, {
+    tool, from, kind: $('wf-edit-kind').value, transform: $('wf-edit-transform').value,
+    output: $('wf-edit-output').value, max_targets: maximum, params_only: paramsOnly, options
+  });
+  editingStage = null;
+  closeDialog('stage-edit-dialog');
+  renderWorkflow();
+  message('Stage updated. Nothing has been launched.', true);
 }
 function renderWorkflow() {
   fill('wf-rows', workflowNodes, (row, item) => {
@@ -2695,11 +3021,11 @@ function renderWorkflow() {
     cell(row, item.max_targets ?? 'unlimited', 'muted');
     cell(row, item.params_only ? 'yes' : 'no', item.params_only ? 'warn' : 'muted');
     cell(row, JSON.stringify(item.options || {}), 'muted mono');
-    button(row, 'Remove', () => {
-      const index = workflowNodes.indexOf(item);
-      if (index >= 0) workflowNodes.splice(index, 1);
-      renderWorkflow();
-    }, 'danger');
+    const actions = cell(row, '');
+    actions.style.whiteSpace = 'nowrap';
+    actions.appendChild(action('Edit', () => openStageEditor(item), { className: 'sm' }));
+    actions.appendChild(document.createTextNode(' '));
+    actions.appendChild(action('Remove', () => removeWorkflowStage(item), { className: 'sm danger' }));
   }, 'No stages yet. Load an archetype or add one below.');
   const graph = clear('wf-graph');
   if (graph) {
@@ -2709,7 +3035,7 @@ function renderWorkflow() {
       workflowNodes.forEach((item, index) => {
         if (index) graph.appendChild(node('span', 'graph-arrow', '→'));
         const box = node('span', 'graph-node');
-        add(box, node('b', '', item.id), node('span', 'phase', phaseFor(item)));
+        add(box, node('b', '', item.id), node('span', 'tool', item.tool), node('span', 'phase', phaseFor(item)));
         box.title = item.tool + ' · ' + (item.from.length ? 'from ' + item.from.join(', ') : 'from target');
         graph.appendChild(box);
       });
@@ -3076,8 +3402,10 @@ function renderRunNotices(root, progress) {
   if (osint) {
     const notice = node('div', 'notice section');
     const line = 'Background OSINT: ' + (osint.running ? 'running' : osint.state) + ', ' + (osint.queued || 0) + ' queued';
+    const hostLimit = osint.limits?.max_hosts ? osint.limits.max_hosts : 'unlimited';
+    const timeLimit = osint.limits?.max_seconds ? osint.limits.max_seconds + ' s' : 'unlimited';
     add(notice, node('b', '', line),
-      node('span', '', ' · ' + (osint.hosts || 0) + ' host(s), ' + (osint.pages || 0) + ' page(s), limits ' + (osint.limits?.max_hosts ?? '—') + ' hosts / ' + (osint.limits?.max_seconds ?? '—') + ' s'));
+      node('span', '', ' · ' + (osint.hosts || 0) + ' host(s), ' + (osint.pages || 0) + ' page(s), limits ' + hostLimit + ' hosts / ' + timeLimit));
     if (osint.running || osint.auto) {
       notice.appendChild(action('Stop OSINT', () => perform(null, 'osint-stop'), { className: 'sm danger' }));
     }
@@ -3289,11 +3617,13 @@ function renderResumePlan(run, plan) {
 }
 function renderJobs() {
   const summary = clear('job-summary');
+  const running = state.status?.running_jobs ?? state.jobs.filter(job => job.state === 'running').length;
+  const queued = state.status?.queued_jobs ?? state.jobs.filter(job => job.state === 'queued').length;
   if (summary) {
-    metric(summary, 'Jobs', state.jobs.length, 'loaded');
-    metric(summary, 'Active', state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length, 'running or queued');
-    metric(summary, 'Failed', state.jobs.filter(job => job.state === 'failed').length, 'needs attention');
-    metric(summary, 'Candidates', state.jobs.reduce((count, job) => count + Number(job.candidates || 0), 0), 'observations');
+    metric(summary, 'Jobs', state.jobs.length, 'in view');
+    metric(summary, 'Active', Number(running) + Number(queued), running + ' running · ' + queued + ' queued');
+    metric(summary, 'Failed', state.jobs.filter(job => job.state === 'failed').length, 'in view');
+    metric(summary, 'Candidates', state.jobs.reduce((count, job) => count + Number(job.candidates || 0), 0), 'in view');
   }
   const dropFilter = $('jobs-drop-filter')?.value || '';
   const shownJobs = state.jobs.filter(job => !dropFilter || Object.prototype.hasOwnProperty.call(job.drop_categories || {}, dropFilter));
@@ -3314,7 +3644,7 @@ function renderJobs() {
     else if (job.state === 'failed') button(tr, 'Fix', () => perform(null, 'fix', { job: job.id }));
     else cell(tr, '');
   }, 'No jobs yet.');
-  setText('jobs-note', state.jobs.length + ' recent job(s). Output is truncated at the daemon caps; a captured report is the tool’s own bytes and can contain secrets. Raw NDJSON is shown only when the launch asked to keep it.');
+  setText('jobs-note', state.jobs.length + ' job(s) in view; running jobs are shown first. Use the state filter to narrow queued or finished work. Output is the full captured tool report and can contain secrets; large reports are paged. Raw NDJSON is shown only when the launch asked to keep it.');
 }
 function renderSchedules() {
   fill('wf-schedules-rows', state.schedules, (row, schedule) => {
@@ -3608,8 +3938,8 @@ function showOutput(job, offset = 0) {
     outputJob = job;
     outputNext = data.next_offset ?? offset;
     setText('output-title', (job.tool || 'Job') + ' · ' + job.id);
-    setText('out-meta', job.id + ' · offset ' + offset + (data.has_more ? ' · more available' : ' · complete'));
-    setText('out', data.text || '(no captured output)');
+    setText('out-meta', job.id + ' · offset ' + offset + ' · ' + Number(data.total_bytes ?? data.bytes ?? 0) + ' bytes' + (data.has_more ? ' · more available' : ' · complete'));
+    setText('out', String(data.text || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '') || ((job.state === 'succeeded' && Number(data.bytes || data.total_bytes || 0) === 0) ? 'Tool finished with exit code ' + (job.returncode ?? 0) + ' and wrote no output.' : '(no captured output)'));
     if ($('out-next')) $('out-next').disabled = !data.has_more;
     openDialog('output-dialog');
   });
@@ -3662,7 +3992,7 @@ function setWordlistPrompt(tool) {
     if ($('tool-launch-dialog')?.open) field.focus();
     return true;
   }
-  setText('schema-note', 'Structured controls for ' + tool + '. Wordlist saved: ' + field.value.trim());
+  setText('schema-note', 'Structured controls for ' + tool + '. Wordlist: ' + field.value.trim() + ' (editable; change saves it for this tool).');
   return false;
 }
 async function loadSchema() {
@@ -3739,8 +4069,13 @@ async function loadSchema() {
     $('tool-form').appendChild(label);
   }
   if (!draft) applyToolDefaults(savedData.options || {});
-  const awaitingWordlist = setWordlistPrompt(tool);
-  if (!awaitingWordlist) setText('schema-note', 'Structured controls for ' + tool + '. Blank uses daemon defaults. Prefix flags are editable before running.');
+  const defaultInputs = data.default_inputs || data.runtime_inputs || {};
+  for (const [name, value] of Object.entries(defaultInputs)) {
+    const field = $('tool-option-' + name);
+    if (field && !field.value.trim()) field.value = value;
+  }
+  if (DIRECTORY_BRUTEFORCE_TOOLS.has(tool) && wordlistField()) setWordlistPrompt(tool);
+  else setText('schema-note', 'Structured controls for ' + tool + '. Blank uses daemon defaults. Prefix flags are editable before running.');
 }
 function readTypedOptions() {
   const values = {};
@@ -3809,11 +4144,29 @@ function updateGuidedNoteFromTargets() {
   if (!target) throw new Error('Enter a target seed for the selected tools');
   return { tools, target };
 }
+function guidedOptions() {
+  const options = {};
+  for (const card of document.querySelectorAll('#guided-options .guided-option')) {
+    const tool = card.dataset.tool;
+    const chosen = {};
+    for (const input of card.querySelectorAll('input[data-option]')) {
+      if (input.dataset.dirty !== '1') continue;
+      const value = input.value.trim();
+      if (input.dataset.option === 'prefix') {
+        if (value) chosen.prefix_flags = value;
+      } else if (value) {
+        chosen[input.dataset.option] = value;
+      }
+    }
+    if (Object.keys(chosen).length) options[tool] = chosen;
+  }
+  return options;
+}
 async function runGuidedTools() {
   const { tools, target } = updateGuidedNoteFromTargets();
   await perform(null, 'run-recipe', {
     name: 'url-params', target, tools,
-    max_hosts: number('guided-max'), timeout: number('guided-timeout'), options: {}
+    max_hosts: number('guided-max'), timeout: number('guided-timeout'), options: guidedOptions()
   });
   go('runs');
 }
@@ -3859,6 +4212,13 @@ function workflowSpec() {
   const name = $('wf-name').value.trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) throw new Error('Workflow name must be 1..64 letters, digits, underscores or hyphens');
   if (!workflowNodes.length) throw new Error('Add at least one stage');
+  const nodeIds = new Set(workflowNodes.map(stage => stage.id));
+  for (const stage of workflowNodes) {
+    for (const reference of stage.from || []) {
+      if (reference === stage.id) throw new Error('A stage cannot read its own output');
+      if (!nodeIds.has(reference)) throw new Error('Stage ' + stage.id + ' references an unknown node: ' + reference);
+    }
+  }
   const spec = {
     version: 1, name, nodes: workflowNodes.map(stage => {
       const item = { id: stage.id, tool: stage.tool };
@@ -3871,6 +4231,7 @@ function workflowSpec() {
       } else item.input = 'target';
       if (stage.output) item.output = stage.output;
       if (stage.max_targets) item.max_targets = stage.max_targets;
+      if (stage.on_upstream_failure === 'skip') item.on_upstream_failure = 'skip';
       const stageOptions = { ...stage.options };
       if (stage.tool === 'url-triage' && stage.params_only && stageOptions.params_only === undefined) stageOptions.params_only = true;
       if (Object.keys(stageOptions).length) item.options = stageOptions;
@@ -3911,6 +4272,17 @@ async function confirmAttackRepairs(preview) {
   }
   return true;
 }
+function workflowPreviewErrors(errors) {
+  return (errors || []).map(item => {
+    if (typeof item === 'string') return item;
+    if (item && typeof item === 'object') {
+      const detail = Array.isArray(item.errors) ? item.errors.join('; ')
+        : (item.message || JSON.stringify(item));
+      return (item.node ? item.node + ': ' : '') + detail;
+    }
+    return String(item);
+  }).join('; ');
+}
 async function runWorkflow(kind) {
   const target = workflowTarget();
   const spec = await saveWorkflow();
@@ -3920,7 +4292,7 @@ async function runWorkflow(kind) {
     return;
   }
   const preview = await act('preset-preview', payload);
-  if (preview && preview.valid === false) throw new Error('Not launched: ' + (preview.errors || []).join('; '));
+  if (preview && preview.valid === false) throw new Error('Not launched: ' + workflowPreviewErrors(preview.errors));
   const confirmed = await confirmAttackRepairs(preview);
   await perform(null, 'preset-run', confirmed ? { ...payload, confirm_attack_repairs: true } : payload);
   go('runs');
@@ -3929,7 +4301,7 @@ async function runSavedPreset() {
   const payload = { name: $('preset-select').value, target: $('preset-target').value.trim() || undefined };
   if (!payload.name) throw new Error('Select a saved preset first');
   const preview = await act('preset-preview', payload);
-  if (preview && preview.valid === false) throw new Error('Not launched: ' + (preview.errors || []).join('; '));
+  if (preview && preview.valid === false) throw new Error('Not launched: ' + workflowPreviewErrors(preview.errors));
   const confirmed = await confirmAttackRepairs(preview);
   await perform(null, 'preset-run', confirmed ? { ...payload, confirm_attack_repairs: true } : payload);
 }
@@ -3937,7 +4309,7 @@ async function runPipelineFromPath() {
   const path = pipelinePath('running');
   if (!path) return;
   const preview = await act('pipeline-preview', { path });
-  if (preview && preview.valid === false) throw new Error('Not launched: ' + (preview.errors || []).join('; '));
+  if (preview && preview.valid === false) throw new Error('Not launched: ' + workflowPreviewErrors(preview.errors));
   const confirmed = await confirmAttackRepairs(preview);
   await perform(null, 'run-pipeline', confirmed ? { path, confirm_attack_repairs: true } : { path });
 }
@@ -3975,7 +4347,7 @@ async function unbindWorkflow() {
 async function scheduleWorkflow() {
   const spec = await saveWorkflow();
   const preview = await act('pipeline-preview', { spec });
-  if (preview && preview.valid === false) throw new Error('Not scheduled: ' + (preview.errors || []).join('; '));
+  if (preview && preview.valid === false) throw new Error('Not scheduled: ' + workflowPreviewErrors(preview.errors));
   if (await confirmAttackRepairs(preview)) spec.confirm_attack_repairs = true;
   await perform(loadSchedules, 'pipeline-schedule', {
     spec, interval: number('wf-interval'), name: spec.name
@@ -3992,7 +4364,7 @@ async function scheduleSavedPreset() {
     spec.target = target.trim();
   }
   const preview = await act('pipeline-preview', { spec });
-  if (preview && preview.valid === false) throw new Error('Not scheduled: ' + (preview.errors || []).join('; '));
+  if (preview && preview.valid === false) throw new Error('Not scheduled: ' + workflowPreviewErrors(preview.errors));
   if (await confirmAttackRepairs(preview)) spec.confirm_attack_repairs = true;
   await perform(loadSchedules, 'pipeline-schedule', { spec, interval: number('schedule-interval'), name });
 }
@@ -4005,7 +4377,7 @@ function workflowTemplate(kind) {
       workflowStage('subdomains', 'subfinder', [], 'asset'),
       workflowStage('probe', 'httpx', ['subdomains'], 'endpoint', { kind: 'asset' }),
       workflowStage('crawl', 'katana', ['probe'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
-      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1000, max_runtime: 5 } }),
+      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1000, max_runtime: 5, no_params: true } }),
       workflowStage('tech', 'whatweb', ['crawl', 'deepjs'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
       workflowStage('triage', 'url-triage', ['crawl', 'deepjs', 'tech'], 'endpoint', { params_only: false, options: { unique: 'url' } })
     ];
@@ -4014,7 +4386,7 @@ function workflowTemplate(kind) {
       workflowStage('subdomains', 'subfinder', [], 'asset'),
       workflowStage('passive-urls', 'gau', ['subdomains'], 'endpoint', { kind: 'asset', transform: 'host' }),
       workflowStage('crawl', 'katana', ['subdomains'], 'endpoint', { kind: 'asset', transform: 'url' }),
-      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1500, max_runtime: 5 } }),
+      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1500, max_runtime: 5, no_params: true } }),
       workflowStage('tech', 'whatweb', ['passive-urls', 'crawl', 'deepjs'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
       workflowStage('triage-endpoints', 'url-triage', ['passive-urls', 'crawl', 'deepjs', 'tech'], 'endpoint', { options: { unique: 'endpoint' } }),
       workflowStage('params', 'arjun', ['triage-endpoints'], 'endpoint', { kind: 'endpoint' }),
@@ -4146,12 +4518,18 @@ function updateNav(page) {
 async function applyRoute() {
   const previous = state.page;
   const route = parseRoute();
+  if (previous !== route.page) viewEpoch += 1;
   state.page = route.page;
   state.query = route.query;
   state.selectedRunId = route.runId;
   if (route.page === 'endpoints' && route.query.get('url')) {
     state.selectedEndpoint = route.query.get('url');
     state.requestedEndpoint = route.query.get('url');
+    state.endpointLookup = route.query.get('url');
+    state.endpointLookupBusy = true;
+  } else if (route.page === 'endpoints') {
+    state.endpointLookup = null;
+    state.endpointLookupBusy = false;
   }
   if (route.page === 'domains') {
     if ($('domain-search')) $('domain-search').value = route.query.get('domain') || '';
@@ -4173,6 +4551,7 @@ async function applyRoute() {
   document.title = 'Warden · ' + (PAGE_TITLES[state.page] || 'Console');
   renderPage();
   await onPageEnter(state.page);
+  if (previous !== state.page) refresh();
 }
 async function onPageEnter(page) {
   if (page === 'database') await loadDatabase().catch(() => {});
@@ -4208,7 +4587,7 @@ function renderSearch() {
   for (const [page, label, detail] of PAGE_INDEX) {
     if ((label + ' ' + detail).toLowerCase().includes(query)) results.push({ label, detail, action: () => go(page), icon: 'grid' });
   }
-  for (const endpoint of (state.surface?.endpoints || []).filter(item => item.url.toLowerCase().includes(query)).slice(0, 6)) {
+  for (const endpoint of endpointList().filter(item => item.url.toLowerCase().includes(query)).slice(0, 6)) {
     results.push({ label: pathOf(endpoint.url), detail: endpoint.host + ' · endpoint', action: () => openEndpoint(endpoint.url), icon: 'crosshair' });
   }
   const searchable = new Map();
@@ -4299,7 +4678,7 @@ function bindStaticEvents() {
   bind('new-cancel', () => closeDialog('workspace-new-dialog'));
   bind('new-create', createWorkspace);
   bind('ws-start', () => perform(reloadWorkspaceClients, 'workspace-start', { name: state.selectedWorkspace || $('ws-select').value }));
-  bind('sessions-select', () => loadSessionDetail().catch(() => {}));
+  bind('sessions-select', () => loadSessionDetail().catch(() => {}), 'change');
   bind('ws-delete', inspectDelete);
   bind('delete-close', () => { closeDialog('workspace-delete-dialog'); pendingDelete = null; });
   bind('delete-cancel', () => { closeDialog('workspace-delete-dialog'); pendingDelete = null; });
@@ -4325,6 +4704,7 @@ function bindStaticEvents() {
     return perform(null, 'db-clear', {});
   });
   bind('jobs-drop-filter', renderJobs, 'change');
+  bind('jobs-state-filter', () => refresh(), 'change');
   bind('osint-start', () => perform(null, 'osint-start'));
   bind('osint-stop', () => perform(null, 'osint-stop'));
   bind('osint-refresh', async () => { await refresh(); message('OSINT details refreshed.', true); });
@@ -4450,7 +4830,14 @@ function bindStaticEvents() {
     await loadEvidence();
     message('Evidence loaded.', true);
   });
-  bind('endpoint-search', renderEndpoints, 'input');
+  let endpointSearchTimer = null;
+  bind('endpoint-search', () => {
+    state.endpointLookup = null;
+    state.requestedEndpoint = null;
+    renderEndpoints();
+    clearTimeout(endpointSearchTimer);
+    endpointSearchTimer = setTimeout(() => refresh(), 300);
+  }, 'input');
   bind('parameter-search', renderParameters, 'input');
   bind('parameter-bucket', renderParameters, 'change');
   bind('js-search', renderJavaScript, 'input');
@@ -4572,6 +4959,15 @@ function bindStaticEvents() {
   bind('preset-preview', () => perform(null, 'preset-preview', { name: $('preset-select').value, target: $('preset-target').value.trim() || undefined }));
   bind('preset-run', runSavedPreset);
   bind('wf-add', addWorkflowStage);
+  bind('stage-edit-save', saveStageEditor);
+  bind('stage-edit-cancel', () => { editingStage = null; closeDialog('stage-edit-dialog'); });
+  bind('stage-edit-close', () => { editingStage = null; closeDialog('stage-edit-dialog'); });
+  bind('wf-edit-tool', () => {
+    const next = defaultPrefixForTool($('wf-edit-tool').value.trim());
+    const field = $('wf-edit-prefix');
+    if (field && (!field.value.trim() || field.value.trim() === editingPrefixDefault.trim())) field.value = next;
+    editingPrefixDefault = next;
+  }, 'change');
   bind('wf-save', saveWorkflow);
   bind('wf-template-recon', () => workflowTemplate('recon'));
   bind('wf-template-validation', () => workflowTemplate('validation'));

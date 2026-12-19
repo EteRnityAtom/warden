@@ -33,7 +33,9 @@ def valid_parameter_name(name: str) -> bool:
         return False
     if not name or len(name) > 64:
         return False
-    if any(character in name for character in "/\\?#") or name.startswith("-"):
+    if (any(character in name for character in "\\?#")
+            or name.startswith(("-", "/"))
+            or any(ord(character) < 32 or ord(character) == 127 for character in name)):
         return False
     if _OPAQUE_PARAMETER.fullmatch(name):
         token = name.rstrip("=")

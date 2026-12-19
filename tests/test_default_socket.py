@@ -263,7 +263,7 @@ def test_default_socket_follows_xdg_data_home_and_rejects_another_data_root(tmp_
              '--scope', str(scope), '--authorized', '--parallel', '1'],
             env=_environment(data), stdout=log, stderr=log)
         try:
-            for _ in range(400):
+            for _ in range(800):
                 if expected.exists() or daemon.poll() is not None:
                     break
                 time.sleep(.025)

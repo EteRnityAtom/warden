@@ -77,6 +77,14 @@ def archive_previous_results(path: Path) -> Path | None:
             os.replace(f"{path}{suffix}", f"{target}{suffix}")
         except FileNotFoundError:
             pass
+    for old_name, new_name in (
+        (f"{path.stem}.manifest.json", f"{target.stem}.manifest.json"),
+        (f"{path.stem}.report.html", f"{target.stem}.report.html"),
+    ):
+        try:
+            os.replace(path.with_name(old_name), target.with_name(new_name))
+        except FileNotFoundError:
+            pass
     return target
 
 
@@ -94,17 +102,12 @@ def nuclei_templates_dir() -> Path:
     return data_root() / "templates" / "nuclei"
 
 
-# The pinned checkout holds ~14.5k templates. At the default request meter that
-# is ~5.5 hours of traffic, longer than any job timeout, so a run without an
-# explicit selection uses this curated, high-signal subset (about 1.25k HTTP
-# templates, ~30 minutes at 1 req/s). CVE, technology and OSINT sets are opened
-# deliberately with --templates or --severity/--tags instead of by default.
+# The pinned checkout holds the full template tree. The default selection is
+# the complete HTTP template directory, not a curated subset: no vulnerability,
+# exposure, technology, CVE or takeover family is silently omitted. Operators
+# can still narrow a run with explicit --templates, --severity or --tags.
 NUCLEI_DEFAULT_TEMPLATE_DIRS = (
-    "http/takeovers",
-    "http/exposures",
-    "http/default-logins",
-    "http/iot",
-    "http/miscellaneous",
+    "http",
 )
 
 

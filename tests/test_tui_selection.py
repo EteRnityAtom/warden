@@ -310,10 +310,14 @@ def test_selected_launch_crosses_real_ipc_without_launching_other_tools():
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scope = root / 'scope.txt'
-            scope.write_text('lab.invalid\n')
+            scope.write_text('lab.invalid\n*.lab.invalid\n')
             for tool in ('subfinder', 'amass'):
                 binary = root / tool
-                binary.write_text('#!/bin/sh\necho lab.invalid\n')
+                binary.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = -version ]; then echo "amass version v4.1.0"; exit 0; fi\n'
+                    'if [ "$1" = db ]; then echo api.lab.invalid; exit 0; fi\n'
+                    'echo api.lab.invalid\n')
                 binary.chmod(0o700)
             socket = root / 'warden.sock'
             with patch.dict(os.environ, {'PATH': str(root) + os.pathsep + os.environ['PATH']}):

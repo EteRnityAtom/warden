@@ -488,14 +488,22 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 adapter = get(name)
                 if adapter is None:
                     raise Rejected('unknown tool')
+                from .inputs import default_input
                 from .prefix_flags import (DIRECTORY_BRUTEFORCE_TOOLS, default_prefix_flags,
                                            pinned_prefix_flags)
 
-                result = {'tool': name, 'options': {key: asdict(meta) for key, meta in
-                    tool_schema(name, None if controller.native_mode else controller.rate_cap).items()},
+                schema = tool_schema(name, None if controller.native_mode else controller.rate_cap)
+                default_inputs = {}
+                for key, meta in schema.items():
+                    if meta.required:
+                        value = default_input(name, key)
+                        if value:
+                            default_inputs[key] = value
+                result = {'tool': name, 'options': {key: asdict(meta) for key, meta in schema.items()},
                     'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {},
                     'default_prefix_flags': default_prefix_flags(name),
                     'pinned_prefix_flags': pinned_prefix_flags(name),
+                    'default_inputs': default_inputs,
                     'directory_bruteforce': name in DIRECTORY_BRUTEFORCE_TOOLS}
             elif cmd == 'tool-output':
                 result = controller.tool_reports.get(request['job'], request.get('offset', 0), request.get('limit', 240000))
@@ -663,7 +671,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await asyncio.to_thread(
                     controller.surface_snapshot, request.get("limit", 1000),
                     request.get("search", ""), background=True, max_age=60,
-                    refresh=bool(request.get("refresh")))
+                    refresh=bool(request.get("refresh")),
+                    endpoint_limit=request.get("endpoint_limit", 200),
+                    endpoint_offset=request.get("endpoint_offset", 0),
+                    endpoint_search=request.get("endpoint_search", ""),
+                    parameter_limit=request.get("parameter_limit", 0))
             elif cmd == "db":
                 result = await asyncio.to_thread(controller.database_view)
             elif cmd == "db-prune":
@@ -1095,16 +1107,32 @@ async def request(socket: Path, data: dict) -> dict:
     problem = socket_path_problem(socket)
     if problem:
         raise ConnectionError(problem)
-    reader, writer = await asyncio.open_unix_connection(str(socket), limit=2_000_000)
+    reader, writer = await asyncio.open_unix_connection(str(socket))
+
+    async def read_reply() -> bytes:
+        # Surface replies grow with the endpoint inventory and can exceed a
+        # fixed StreamReader line limit. Read chunks until the daemon's single
+        # newline-terminated JSON reply is complete; memory is already bounded
+        # by the response object the daemon built.
+        buffer = bytearray()
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if b"\n" in chunk:
+                break
+        return bytes(buffer)
+
     try:
         writer.write(encoded)
         await writer.drain()
         try:
-            line = await asyncio.wait_for(reader.readline(), timeout)
+            line = await asyncio.wait_for(read_reply(), timeout)
         except TimeoutError as exc:
             raise ConnectionError(f"daemon did not reply within {timeout} seconds") from exc
-        except (ValueError, asyncio.LimitOverrunError) as exc:
-            raise ConnectionError("daemon reply exceeded the IPC size limit") from exc
+        if b"\n" in line:
+            line = line.split(b"\n", 1)[0] + b"\n"
         if not line or not line.endswith(b"\n"):
             raise ConnectionError("daemon closed the connection without a complete reply")
         try:

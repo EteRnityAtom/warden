@@ -123,8 +123,8 @@ def attack_noise(line: str) -> bool:
         return True
     if "sqlmap.org" in text or "commixproject.com" in text:
         return True
-    if text.startswith(("Automated All-in-One", "Copyright ",
-                        "It is the end user's responsibility",
+    if text.startswith(("Automated All-in-One", "An advanced SQL injection",
+                        "Copyright ", "It is the end user's responsibility",
                         "Developers assume no liability")):
         return True
     if re.match(r"^(?:___|__H__|\|_|sqlmap)", text):
@@ -293,9 +293,21 @@ def sslscan_line(line: str) -> ParsedLine | None:
     return _service_line(match[1], match[2]) if match else None
 
 
+def sslscan_ignored(line: str) -> bool:
+    return sslscan_line(line) is None
+
+
+def sslyze_ignored(line: str) -> bool:
+    return sslyze_line(line) is None
+
+
 def sslyze_line(line: str) -> ParsedLine | None:
     match = HOST_PORT.search(line)
     return _service_line(match[1], match[2]) if match else None
+
+
+def testssl_ignored(line: str) -> bool:
+    return testssl_line(line) is None
 
 
 def kite_wordlist(values: dict, tool: str) -> str:
@@ -381,6 +393,11 @@ def _bounded(options: dict, key: str, default: int, ceiling: int) -> int:
     return positive_int(options.get(key, default), key, ceiling)
 
 
+def sstimap_argv(target: str, options: dict, _rate: int) -> list[str]:
+    return [sstimap_binary(), "-u", parameterized_url(target, "sstimap"),
+            "--no-color", "--level", str(_bounded(options, "level", 1, 5))]
+
+
 def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
     command = [
         sys.executable,
@@ -450,7 +467,7 @@ SPECS = (
                    "skip_headless drops v2's headless verification step (v3 has no such switch)"),
     ToolSpec("sqlmap", "sqlmap",
              lambda t, o, r: ["sqlmap", "-u", parameterized_url(t, "sqlmap"), "--batch",
-                              "--level", "1", "--risk", "1", "--smart", "--flush-session"],
+                              "--level", "1", "--risk", "1", "--flush-session"],
              _target_hit(SQL_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SQL_HIT, "VULNERABILITY"),
              ignored_line=attack_noise,
@@ -460,7 +477,8 @@ SPECS = (
              # --smart is documented only in sqlmap's advanced help (-hh).
              verify_flags=True,
              help_probes=("-hh",),
-             notes="level 1 / risk 1 only; a confirmed injection reports the tested URL"),
+             notes="level/risk default to sqlmap's conservative values; set level 5 "
+                   "and risk 3 for full coverage; a confirmed injection reports the tested URL"),
     ToolSpec("ghauri", "ghauri",
              lambda t, o, r: ["ghauri", "-u", parameterized_url(t, "ghauri"), "--batch",
                               "--level", "1"],
@@ -496,12 +514,12 @@ SPECS = (
              hidden_flags=frozenset({"--ignore-stdin"}),
              notes="non-interactive, level 1; a confirmed injection reports the tested URL"),
     ToolSpec("sstimap", "sstimap",
-             lambda t, o, r: [sstimap_binary(), "-u", parameterized_url(t, "sstimap"),
-                              "--no-color", "--level", "1"],
+             sstimap_argv,
              _target_hit(SSTI_HIT, "VULNERABILITY"),
              parse_target=_target_hit(SSTI_HIT, "VULNERABILITY"),
              ignored_line=attack_noise,
-             options=frozenset(),
+             options=frozenset({"level"}),
+             option_meta={"level": OptionMeta("int", "Escaping level (1–5)", minimum=1, maximum=5)},
              proxy_flag="-p",
              http=True,
              verify_flags=True,
@@ -514,7 +532,7 @@ SPECS = (
              http=True,
              notes="silent mode prints only the injected URL of a confirmed hit"),
     ToolSpec("graphw00f", "graphw00f",
-             lambda t, o, r: ["graphw00f", "-d", "-T", "5", "-t", http_url(t, "graphw00f")],
+             lambda t, o, r: ["graphw00f", "-d", "-t", http_url(t, "graphw00f")],
              graphw00f_line,
              parse_target=graphw00f_line,
              ignored_line=graphw00f_ignored,
@@ -537,6 +555,7 @@ SPECS = (
     ToolSpec("testssl", "testssl",
              testssl_argv,
              testssl_line,
+             ignored_line=testssl_ignored,
              options=frozenset(),
              http=True,
              # A build that renamed a timeout switch must fail in the plan, not
@@ -550,6 +569,7 @@ SPECS = (
     ToolSpec("sslyze", "sslyze",
              lambda t, o, r: ["sslyze", host_port(t, "sslyze")],
              sslyze_line,
+             ignored_line=sslyze_ignored,
              options=frozenset(),
              nonzero_ok=frozenset({1}),
              http=True,
@@ -557,6 +577,7 @@ SPECS = (
     ToolSpec("sslscan", "sslscan",
              lambda t, o, r: ["sslscan", "--no-colour", host_port(t, "sslscan")],
              sslscan_line,
+             ignored_line=sslscan_ignored,
              options=frozenset(),
              http=True,
              notes="TLS scan of one host:port"),

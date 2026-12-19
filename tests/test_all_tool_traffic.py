@@ -49,12 +49,15 @@ def test_native_units_defaults_and_sensitive_values():
     assert '-sD' not in command and '-sV' not in command and '-nmap-cli' in command
     assert '-sV' in command[command.index('-nmap-cli') + 1]
     assert 'service-probe' in contract('naabu')['note']
-    # tlsx deliberately allows 15 s per host instead of the 5 s stage rate:
-    # a CDN edge can take longer than tlsx's own 5 s default to answer.
-    for tool, expected_timeout in (('cero', '5'), ('tlsx', '15')):
+    # No hidden timeout, retry or one-worker cap is injected into these tools;
+    # explicit controls still reach the command when selected.
+    for tool in ('cero', 'tlsx'):
         target = 'https://127.0.0.1' if tool == 'tlsx' else '127.0.0.1'
         limits = native_limits(tool, get(tool).build_cmd(target, {}, 5))
-        assert limits['threads'] == '1' and limits['native_timeout'] == expected_timeout
+        assert not limits
+        limits = native_limits(tool, get(tool).build_cmd(
+            target, {'threads': 2, 'native_timeout': 7}, 5))
+        assert limits['threads'] == '2' and limits['native_timeout'] == '7'
     rust = get('rustscan').build_cmd('127.0.0.1', {}, 5)
     assert rust[rust.index('-p') + 1] == '80,443'
     assert 'secret' not in str(native_limits('httpx', ['httpx', '-proxy', 'http://user:secret@127.0.0.1:8080']))

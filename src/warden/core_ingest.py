@@ -440,14 +440,24 @@ class CandidateIngestionMixin:
                 temporary.unlink(missing_ok=True)
         return f"{job.id}/{destination.name}"
 
-    def _candidate(self, job, line: str, extracted_override=None):
+    def _candidate(self, job, line: str, extracted_override=None, *, wildcard_checked=False):
         """Ingest one output line, dropping it when it cannot be parsed."""
         try:
-            self._ingest_candidate(job, line, extracted_override)
+            self._ingest_candidate(job, line, extracted_override,
+                                   wildcard_checked=wildcard_checked)
         except Rejected as exc:
             self._drop(job, f"rejected candidate: {exc}", line)
 
-    def _ingest_candidate(self, job, line: str, extracted_override=None):
+    def _flush_deferred_candidates(self, job):
+        """Ingest FFUF results held back until the wildcard filter finished."""
+        if job.tool != 'ffuf':
+            return
+        from .ffuf import flush_deferred_wildcards
+
+        for line in flush_deferred_wildcards(job):
+            self._candidate(job, line, wildcard_checked=True)
+
+    def _ingest_candidate(self, job, line: str, extracted_override=None, *, wildcard_checked=False):
         from .core import (ANSI_ESCAPE, DROP_NAME_LIMIT, SERVICE_TOOLS, URL_PREFIXES,
                            URL_SCHEMES, host_of, is_bare_host, network_of)
 
@@ -507,6 +517,10 @@ class CandidateIngestionMixin:
                 self._drop(job, "no candidate field", line)
                 return
             value, parsed, event_type = extracted.value, extracted.record, extracted.event_type
+            ignored_target = getattr(getattr(adapter, "spec", None), "ignored_target", None)
+            if ignored_target is not None and ignored_target(line, job.target):
+                job.ignored += 1
+                return
             if job.tool in {"arjun", "x8"} and any(
                     name in job.blocked_parameters for name, _value in
                     parse_qsl(urlsplit(value).query, keep_blank_values=True)):
@@ -624,6 +638,11 @@ class CandidateIngestionMixin:
         try:
             if any(ord(character) < 32 for character in value):
                 raise Rejected("control character")
+            if value.startswith("//"):
+                # Protocol-relative links from crawlers belong to the same
+                # scoped host; default them to HTTPS instead of rejecting them
+                # as malformed asset values.
+                value = "https:" + value
             if hasattr(adapter, 'definition') and adapter.definition['output']['kind'] == 'finding_candidate':
                 value = value.strip()
             elif "://" in value:
@@ -692,6 +711,14 @@ class CandidateIngestionMixin:
             if not candidate_allowed(job, parsed, value, self.scope):
                 self._drop(job, 'FFUF input held by scope or sensitive-path policy', value)
                 return
+            if not wildcard_checked:
+                from .ffuf import defer_wildcard
+
+                handled, dropped_lines = defer_wildcard(job, parsed, line)
+                if handled:
+                    for dropped_line in dropped_lines:
+                        self._drop(job, 'FFUF wildcard response repeated', dropped_line)
+                    return
         if hasattr(adapter, 'definition') and adapter.definition['output']['kind'] == 'finding_candidate':
             normalized = value
         else:
@@ -706,8 +733,7 @@ class CandidateIngestionMixin:
             kind = "endpoint"
         else:
             kind = "asset"
-        if ((self.max_job_outputs is None or len(job.outputs) < self.max_job_outputs)
-                and len(job.outputs) < 20_000):
+        if self.max_job_outputs is None or len(job.outputs) < self.max_job_outputs:
             job.outputs.add((kind, normalized))
         if job.generated:
             job.generated_count += 1
@@ -716,9 +742,14 @@ class CandidateIngestionMixin:
                               and isinstance(parsed, dict) else "")
         identity = self._finding_identity(parsed) if kind == "finding_candidate" else ""
         if job.tool == 'ffuf' and isinstance(parsed, dict):
-            from .ffuf import input_identity
+            from .ffuf import KEYWORD, input_identity
 
-            identity = input_identity(parsed)
+            options = job.options if isinstance(job.options, dict) else {}
+            template_url = str(options.get('fuzz_url', job.target) or '')
+            url_fuzzed = (KEYWORD in template_url or (
+                KEYWORD not in str(options.get('request_body') or '')
+                and KEYWORD not in str(options.get('headers', '[]'))))
+            identity = input_identity(parsed, value, url_fuzzed=url_fuzzed)
         from .tech import from_record as technology_records
         from .tech import normalise_many as merge_technologies
 
@@ -727,18 +758,52 @@ class CandidateIngestionMixin:
         asn = _body_asn(parsed) if isinstance(parsed, dict) else ""
         waf = _body_waf(parsed) if isinstance(parsed, dict) else ""
         screenshot = self._persist_screenshot(job, parsed, value) if isinstance(parsed, dict) else ""
+        screenshot_sha256 = ""
+        if screenshot:
+            from .screenshots import screenshot_digest
+
+            screenshot_sha256 = screenshot_digest(screenshot)
         key = self._candidate_key(job.tool, job.profile, normalized, identity, secret_fingerprint)
-        if len(job.observed) < 20_000:
+        if self.max_job_outputs is None or len(job.observed) < self.max_job_outputs:
             job.observed.add(normalized)
-        if isinstance(parsed, dict) and len(job.observed_status) < 20_000:
+        if isinstance(parsed, dict) and (self.max_job_outputs is None
+                or len(job.observed_status) < self.max_job_outputs):
             try:
                 code = int(parsed.get("status_code") or parsed.get("status") or 0)
             except (TypeError, ValueError):
                 code = 0
-            if 100 <= code <= 599:
+            if 200 <= code <= 500:
                 job.observed_status[normalized] = code
         existing = self.candidate_index.get(key)
         if existing is not None:
+            if isinstance(parsed, dict):
+                # A later probe of the same normalized URL (for example the
+                # pre-params and final verify batches) must update the stored
+                # HTTP status and evidence instead of leaving the original
+                # archive row with no status forever.
+                evidence = existing.get("evidence")
+                if not isinstance(evidence, dict):
+                    evidence = {}
+                    existing["evidence"] = evidence
+                record = evidence.get("record")
+                if not isinstance(record, dict):
+                    record = {}
+                for name in ("status_code", "status", "content_length", "title",
+                             "webserver", "url", "host", "port", "scheme", "final_url"):
+                    if parsed.get(name) is not None:
+                        record[name] = parsed[name]
+                try:
+                    code = int(parsed.get("status_code") or parsed.get("status") or 0)
+                except (TypeError, ValueError):
+                    code = 0
+                if 200 <= code <= 500:
+                    record["status_code"] = code
+                else:
+                    # A re-probe that now answers outside 200-500 must not keep
+                    # the previous live status on the record.
+                    record.pop("status_code", None)
+                    record.pop("status", None)
+                evidence["record"] = record
             if technologies:
                 merged = merge_technologies(
                     [*(existing.get("tech") or []), *technologies], job.tool, trusted=True)
@@ -754,7 +819,8 @@ class CandidateIngestionMixin:
             if job.tool == "tracking-relations" and isinstance(parsed, dict):
                 _merge_tracking_ids(existing, parsed)
             for name, value in (("body_hash", body_hash), ("asn", asn),
-                                ("waf", waf), ("screenshot", screenshot)):
+                                ("waf", waf), ("screenshot", screenshot),
+                                ("screenshot_sha256", screenshot_sha256)):
                 if value:
                     existing[name] = value
                     existing.setdefault("evidence", {})[name] = value
@@ -771,9 +837,12 @@ class CandidateIngestionMixin:
                                                "screenshot"}}}
         if technologies:
             evidence["tech"] = technologies
+        if screenshot_sha256:
+            evidence["screenshot_sha256"] = screenshot_sha256
         candidate = {"job": job.id, "tool": job.tool, "profile": job.profile, "kind": kind,
                      "value": value, "raw": safe_raw, "tech": technologies,
                      "body_hash": body_hash, "asn": asn, "waf": waf, "screenshot": screenshot,
+                     "screenshot_sha256": screenshot_sha256,
                      "anomalies": anomalies,
                      "verified": False, "proof": None, "evidence": evidence}
         if kind == "finding_candidate":

@@ -11,7 +11,6 @@ import fcntl
 import json
 import os
 import re
-import shlex
 import stat
 import tempfile
 from contextlib import contextmanager
@@ -28,6 +27,8 @@ def _normalise(tool, options, *, strict_pinned=True):
     from .adapters import registry
     from .adapters.native_options import validate as validate_native
     from .tool_options import tool_schema
+    # strict_pinned is kept in the signature for old callers. Every reviewed
+    # prefix flag is editable now, so no token is rejected for being pinned.
 
     if not isinstance(tool, str) or not TOOL_NAME.fullmatch(tool):
         raise Rejected('tool name is invalid')
@@ -45,35 +46,13 @@ def _normalise(tool, options, *, strict_pinned=True):
     if unknown:
         raise Rejected('unknown tool options: ' + ', '.join(sorted(unknown)))
     if 'prefix_flags' in options:
-        from .adapters.native_args import PINNED, pinned_flags, tokens
+        from .adapters.native_args import tokens
         from .prefix_flags import default_prefix_flags
 
         parsed = tokens(options['prefix_flags'])
-        locked = pinned_flags(tool, parsed)
-        if locked:
-            if strict_pinned:
-                raise Rejected('These Warden-pinned flags are fixed: ' + ' '.join(locked)
-                               + '. Remove them from Prefix flags.')
-            pinned = PINNED.get(tool, ())
-            cleaned = []
-            for token in parsed:
-                if token.startswith('-'):
-                    parts = [part for part in token.split(',')
-                             if part and part.partition('=')[0] not in pinned]
-                    if not parts:
-                        continue
-                    token = ','.join(parts)
-                cleaned.append(token)
-            parsed = cleaned
-            options = dict(options)
-            if parsed:
-                options['prefix_flags'] = shlex.join(parsed)
-            else:
-                options = {key: item for key, item in options.items() if key != 'prefix_flags'}
-        if 'prefix_flags' in options:
-            value = options['prefix_flags']
-            if isinstance(value, str) and value.strip() == default_prefix_flags(tool):
-                options = {key: item for key, item in options.items() if key != 'prefix_flags'}
+        default_tokens = tokens(default_prefix_flags(tool)) if default_prefix_flags(tool) else []
+        if not parsed or parsed == default_tokens:
+            options = {key: item for key, item in options.items() if key != 'prefix_flags'}
     validate_native(tool, options)
     return json.loads(json.dumps(options, allow_nan=False))
 

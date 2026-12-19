@@ -173,12 +173,21 @@ def test_expected_dns_wildcard_and_tool_banner_lines_are_ignored():
     for line in ("  _|. _ _  _  _  _ _|_    v0.4.3", " (_||| _) (/_(_|| (_| )",
                  "Extensions: php, aspx", "Wordlist size: 419",
                  "Output File: /dev/shm/report.txt", "[22:45:16] Starting:",
+                 "[11:19:40] Scanning:", "Skipped the target due to 429 status code",
+                 "Too many request errors", "Prefixes: _,.",
+                 "SSL error (unknown): The operation did not complete (read) (_ssl.c:2661)",
+                 "Request timeout: http://app.coderabbit.ai/x",
                  "Task Completed", "[                    ]  0%        2/419",
                  "[####################] 100%      419/419         3/s       job:1/1  errors:0",
                  "[####        ] 62%  262/419  4/s  job:1/1  errors:0[####] 63%  263/419  4/s  job:1/1  errors:0",
                  "Cannot connect to: agent.coderabbit.ai"):
         controller._candidate(dirs, line)
-    assert dirs.ignored == 11 and dirs.parse_failed == 0
+    assert dirs.ignored == 17 and dirs.parse_failed == 0
+    assert controller.candidates == []
+    controller._candidate(dirs, "[11:19:41] 200 -     42 - https://app.coderabbit.ai/admin")
+    assert dirs.ignored == 17 and dirs.parse_failed == 0
+    assert [row["value"] for row in controller.candidates] == ["https://app.coderabbit.ai/admin"]
+    controller.candidates.clear()
     arjun = Job("arjun", "arjun", "https://app.coderabbit.ai", [])
     for line in ("[!] Processing chunks: 4/6", "[-] Skipped https://app.coderabbit.ai/x.js",
                  "[*] Probing the target for stability",
@@ -277,15 +286,20 @@ def test_progress_lines_are_ignored_not_parse_failures(tmp_path):
 def test_naabu_packet_rate_is_separate_and_reserves_one_slot():
     controller = Controller(Scope(["127.0.0.1"]), True, parallel=2, rate_cap=10)
     options, command = controller._prepare("naabu", "127.0.0.1", {})
-    assert options["rate"] == 1000
-    assert command[command.index("-rate") + 1] == "1000"
+    assert options["rate"] == 100_000
+    assert command[command.index("-rate") + 1] == "100000"
     assert Controller._reservation("naabu", {"rate": 1000}) == 1
     options, command = controller._prepare("naabu", "127.0.0.1", {"packet_rate": 250})
     assert options["rate"] == 250
     assert command[command.index("-rate") + 1] == "250"
     top_options, top_command = controller._prepare("naabu", "127.0.0.1", {"top_ports": 1000})
-    assert top_options["rate"] == 1000
+    assert top_options["rate"] == 100_000
     assert top_command[top_command.index("-top-ports") + 1] == "1000"
+    full_options, full_command = controller._prepare("naabu", "127.0.0.1", {"top_ports": 0})
+    assert full_options["rate"] == 100_000
+    assert full_command[full_command.index("-top-ports") + 1] == "full"
+    _options, range_command = controller._prepare("naabu", "127.0.0.1", {"ports": "1-65535"})
+    assert range_command[range_command.index("-p") + 1] == "1-65535"
     with pytest.raises(Rejected, match="ports or top_ports"):
         controller._prepare("naabu", "127.0.0.1", {"top_ports": 1000, "ports": "80"})
     assert stage_batch_size("naabu", {}) == 25

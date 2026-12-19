@@ -319,7 +319,8 @@ def parser():
     xss.add_argument("--rate", type=int)
     xss.add_argument("--timeout", type=int, default=1800)
     source = sub.add_parser("run-source", help="scan an explicitly authorized local source snapshot")
-    source.add_argument("tool", choices=("gitleaks", "trufflehog"))
+    source.add_argument("tool", choices=("gitleaks", "trufflehog", "semgrep", "opengrep",
+                                         "npm-audit", "yarn-audit"))
     source.add_argument("path")
     source.add_argument("--source-root", required=True)
     source.add_argument("--timeout", type=int, default=300)
@@ -438,6 +439,42 @@ def parser():
     web.add_argument('--port', type=int, default=8765)
     web.add_argument('--host', default='127.0.0.1', choices=('127.0.0.1', 'localhost', '::1'))
     web.add_argument('--open', action='store_true', help='open the dashboard in a browser')
+    web.add_argument('--offline', action='store_true', help='serve one result archive read-only without a daemon')
+    web.add_argument('--archive', help='results archive SQLite file for --offline')
+    imp = sub.add_parser('import-traffic', help='parse Burp/Caido/HAR traffic offline into endpoint JSONL')
+    imp.add_argument('file')
+    imp.add_argument('--format', choices=('auto', 'burp', 'caido', 'har'), default='auto')
+    imp.add_argument('--limit', type=int, help='maximum unique endpoint records')
+    imp.add_argument('--output', help='write JSONL to this file instead of stdout')
+    imp.add_argument('--archive', help='append parsed endpoints to this archive (created if missing)')
+    imp.add_argument('--replay', action='store_true', help='replay GET endpoints through the scope-gated client')
+    imp.add_argument('--allow-domain', action='append', default=[], help='allowed replay domain')
+    imp.add_argument('--rate', type=int, default=1, help='replay rate in GET requests per second')
+    imp.add_argument('--timeout', type=int, default=5, help='replay request timeout in seconds')
+    shots = sub.add_parser('screenshots', help='group screenshots and generate visual PNG diffs')
+    shots_sub = shots.add_subparsers(dest='shots_cmd', required=True)
+    shots_groups = shots_sub.add_parser('groups', help='group captured screenshots by visual digest')
+    shots_groups.add_argument('--root', help='screenshots directory (default: Warden data root)')
+    shots_groups.add_argument('--json', action='store_true')
+    shots_diff = shots_sub.add_parser('diff', help='compare two screenshots and optionally write a PNG diff')
+    shots_diff.add_argument('first')
+    shots_diff.add_argument('second')
+    shots_diff.add_argument('--output', help='write highlighted PNG diff to this file')
+    shots_diff.add_argument('--threshold', type=int, default=12, help='channel delta threshold (0-765)')
+    shots_diff.add_argument('--json', action='store_true')
+    ext = sub.add_parser('external', help='query a passive external data source')
+    ext.add_argument('source', choices=('shodan', 'fofa', 'censys', 'whoxy',
+                                        'reverse-whois', 'rdap', 'bgp', 'saas'))
+    ext.add_argument('query')
+    ext.add_argument('--limit', type=int, default=50)
+    mcp = sub.add_parser('mcp', help='read-only MCP stdio server for an offline result archive')
+    mcp.add_argument('--archive', required=True, help='path to a result archive SQLite file')
+    skill = sub.add_parser('skill', help='export an AI-agent skill and checklist')
+    skill_sub = skill.add_subparsers(dest='skill_cmd', required=True)
+    skill_export = skill_sub.add_parser('export', help='write the agent skill/checklist Markdown')
+    skill_export.add_argument('--archive', help='optional archive to include in the checklist')
+    skill_export.add_argument('--output', required=True)
+    skill_export.add_argument('--force', action='store_true', help='replace an existing output file')
     sub.add_parser("tools")
     sub.add_parser("adapters")
     plugins_parser = sub.add_parser("plugins")
@@ -477,6 +514,29 @@ def parser():
     scope_import.add_argument("--output", type=Path, required=True)
     sub.add_parser("health")
     sub.add_parser("recipes")
+    results = sub.add_parser("results", help="offline archive viewer, exports, reports and retention")
+    results_sub = results.add_subparsers(dest="results_cmd", required=True)
+    results_view = results_sub.add_parser("view", help="serve an archive read-only in a local web screen")
+    results_view.add_argument("--archive", required=True, help="path to a result archive SQLite file")
+    results_view.add_argument("--port", type=int, default=0)
+    results_view.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost", "::1"))
+    results_view.add_argument("--open", action="store_true", help="open the viewer URL in a browser")
+    results_export = results_sub.add_parser("export", help="export candidates from an archive offline")
+    results_export.add_argument("--archive", required=True)
+    results_export.add_argument("--format", dest="format_name", required=True,
+                                choices=("html", "markdown", "csv", "sarif", "ndjson"))
+    results_export.add_argument("--output", required=True)
+    results_export.add_argument("--kind", choices=("asset", "endpoint", "service", "finding_candidate"))
+    results_export.add_argument("--params-only", action="store_true")
+    results_export.add_argument("--job")
+    results_export.add_argument("--run", help="restrict export to a recipe/pipeline run")
+    results_export.add_argument("--force", action="store_true", help="replace an existing output file")
+    results_report = results_sub.add_parser("report", help="write manifest.json and report.html sidecars for an archive")
+    results_report.add_argument("--archive", required=True)
+    results_prune = results_sub.add_parser("prune", help="explicitly delete old archives beyond a keep count (never automatic)")
+    results_prune.add_argument("--keep", type=int, required=True, help="number of newest archives to keep (minimum 1)")
+    results_prune.add_argument("--dry-run", action="store_true", help="show what would be deleted without removing files")
+    results_prune.add_argument("--workspace", help="managed workspace name (default: this data root)")
     sessions = sub.add_parser("results-sessions",
                               help="list result archives, or one archive's candidates")
     sessions.add_argument("--workspace", help="managed workspace name (default: this data root)")
@@ -717,6 +777,17 @@ def main():
         print(json.dumps(inventory().get('tools', {}).get(args.tool), indent=2) if args.json else describe(args.tool))
         return
     if args.cmd == 'web':
+        if args.offline:
+            if not args.archive:
+                raise SystemExit('web --offline requires --archive FILE')
+            from .results_view import serve_archive
+
+            try:
+                serve_archive(args.archive, port=args.port, host=args.host,
+                              open_browser=args.open)
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f'cannot start offline viewer: {exc}') from exc
+            return
         from .web import Dashboard
 
         try:
@@ -822,6 +893,134 @@ def main():
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
         return
+    if args.cmd == "import-traffic":
+        from .traffic_import import import_traffic_archive, load_traffic, replay_traffic
+
+        if args.limit is not None and not 1 <= args.limit <= 100000:
+            raise SystemExit('import-traffic failed: limit must be from 1 to 100000')
+        try:
+            rows = load_traffic(args.file, args.format, args.limit)
+            archived = (import_traffic_archive(rows, args.archive)
+                        if args.archive else None)
+            replay_rows = (replay_traffic(rows, args.allow_domain, rate=args.rate,
+                                          limit=min(args.limit or 20, 50), timeout=args.timeout)
+                           if args.replay else None)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f'import-traffic failed: {exc}') from exc
+        output_rows = replay_rows if replay_rows is not None else rows
+        text = ''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in output_rows)
+        if args.output:
+            try:
+                Path(args.output).write_text(text, encoding='utf-8')
+            except OSError as exc:
+                raise SystemExit(f'import-traffic failed: {type(exc).__name__}') from exc
+        else:
+            sys.stdout.write(text)
+        summary = f'import-traffic: {len(rows)} endpoint(s)'
+        if archived:
+            summary += f"; archive +{archived['added']} / skipped {archived['skipped']}"
+        if replay_rows is not None:
+            sent = sum(1 for row in replay_rows if 'status' in row)
+            summary += f'; replayed {sent}'
+        print(summary, file=sys.stderr)
+        return
+    if args.cmd == "screenshots":
+        from . import screenshots
+
+        try:
+            if args.shots_cmd == "groups":
+                root = Path(args.root).expanduser() if args.root else data_root() / "screenshots"
+                result = screenshots.group_screenshot_files(root)
+                if args.json:
+                    print(json.dumps(result, indent=2))
+                else:
+                    print(f"screenshots: {result['capture_count']} capture(s), "
+                          f"{result['group_count']} visual group(s), "
+                          f"{result['duplicate_groups']} duplicate group(s)")
+                    for group in result["groups"]:
+                        print(f"  {group['count']}x {group['image_sha256'][:16]} "
+                              f"jobs={','.join(group['jobs'])}")
+                return
+            threshold = args.threshold
+            if not 0 <= threshold <= 765:
+                raise ValueError('threshold must be from 0 to 765')
+            result = screenshots.compare_images(args.first, args.second, threshold=threshold)
+            if args.output:
+                if not result.get("diff_png"):
+                    raise ValueError('no visual diff image is available for these files')
+                Path(args.output).write_bytes(result["diff_png"])
+            public = screenshots.public_comparison(result)
+            if args.json:
+                print(json.dumps(public, indent=2))
+            elif result["identical"]:
+                print("screenshots: identical")
+            elif result.get("comparable"):
+                print(f"screenshots: changed_pixels={result['changed_pixels']} "
+                      f"ratio={result['changed_ratio']} bbox={result['bbox']}")
+            else:
+                print(f"screenshots: differ ({result['method']}); "
+                      f"digests {result['first_sha256'][:12]} != {result['second_sha256'][:12]}")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f'screenshots failed: {exc}') from exc
+        return
+    if args.cmd == "external":
+        from .external_sources import SourceError, query_source
+
+        try:
+            rows = query_source(args.source, args.query, args.limit)
+        except SourceError as exc:
+            raise SystemExit(f'external lookup failed: {exc}') from exc
+        for row in rows:
+            print(json.dumps(row, separators=(',', ':'), ensure_ascii=False))
+        return
+    if args.cmd == "mcp":
+        from .mcp_server import main as mcp_main
+
+        raise SystemExit(mcp_main(["--archive", args.archive]))
+    if args.cmd == "skill":
+        from .agent_export import write_agent_skill
+
+        try:
+            result = write_agent_skill(args.output, archive=args.archive, force=args.force)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"skill export failed: {exc}") from exc
+        print(json.dumps(result, indent=2))
+        return
+    if args.cmd == "results":
+        from . import results_view
+
+        try:
+            if args.results_cmd == "view":
+                results_view.serve_archive(args.archive, port=args.port, host=args.host,
+                                           open_browser=args.open)
+                return
+            if args.results_cmd == "export":
+                result = results_view.export_archive(
+                    args.archive, args.output, args.format_name, kind=args.kind,
+                    params_only=args.params_only, job=args.job, run=args.run,
+                    force=args.force)
+                print(json.dumps(result, indent=2))
+                return
+            if args.results_cmd == "report":
+                result = results_view.write_archive_sidecars(args.archive)
+                print(json.dumps(result, indent=2))
+                return
+            if args.results_cmd == "prune":
+                from .workspaces import WorkspaceManager
+
+                if args.workspace:
+                    record = WorkspaceManager().records().get(args.workspace)
+                    if record is None:
+                        raise SystemExit(f"unknown managed workspace: {args.workspace}")
+                    root = Path(record["data"]) / "warden" / "results"
+                else:
+                    root = data_root() / "results"
+                result = results_view.prune_archives(root, args.keep, dry_run=args.dry_run)
+                print(json.dumps(result, indent=2))
+                return
+            raise SystemExit(f"unknown results action: {args.results_cmd}")
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"results failed: {exc}") from exc
     if args.cmd == "results-sessions":
         # data_root comes from the module-level import: a local one here would
         # shadow it for the rest of main() (Cython rejects, Python unbinds).

@@ -1,9 +1,10 @@
 """Traffic contracts and effective limits; absence of a counter is not zero traffic."""
 
 PROTOCOL_TOOLS = frozenset({'nmap', 'naabu', 'masscan', 'rustscan', 'cero', 'tlsx',
-                            'testssl', 'sslyze', 'sslscan', 'puredns', 'shuffledns', 'dnsx', 'dmarc-recon'})
+                            'testssl', 'sslyze', 'sslscan', 'puredns', 'shuffledns', 'dnsx',
+                            'dmarc-recon', 'ws-fuzz'})
 PASSIVE_TOOLS = frozenset({'subfinder', 'assetfinder', 'gau', 'waybackurls', 'amass',
-                           'asnmap', 'urlfinder', 'waymore', 'ctfr'})
+                           'asnmap', 'urlfinder', 'waymore', 'ctfr', 'github-subdomains'})
 LOCAL_TOOLS = frozenset({'dnsgen', 'alterx', 'gitleaks', 'trufflehog', 'openintel-subs'})
 NO_NATIVE_CONTROLS = {
     'ctfr': 'This binary exposes only target/output flags, which Warden manages. Use the job timeout.',
@@ -15,6 +16,12 @@ NO_NATIVE_CONTROLS = {
     'httpx-waf': 'Warden maps rate and concurrency (-rl/-t) plus the shared proxy and preset controls; the WAF label comes from the patched build itself, not from a shown switch.',
     'tracking-relations': 'This script exposes only the fetched URL and the shared meter proxy. Use the job timeout and shared HTTP meter.',
     'xss-chrome': 'Parameter, payload and page-timeout bounds are Warden options mapped by the adapter; the browser requests pass through the shared meter. No extra native flags are exposed.',
+    'js-analyze': 'Fetches and captures JavaScript through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
+    'framework-playbooks': 'Probes reviewed framework discovery paths through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
+    'git-dumper': 'Probes reviewed .git paths through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
+    'githack': 'Probes reviewed .git source-recovery paths through the scoped bridge and shared meter; bounds are Warden options, with no extra native flags exposed.',
+    'github-subdomains': 'Queries GitHub code search; the token comes from GITHUB_TOKEN/GH_TOKEN and is never a job option. Use the job timeout and scope.',
+    'ws-fuzz': 'Bounded WebSocket probe with reviewed GraphQL messages; scope is pinned by the adapter and messages are capped. Bidirectional WebSocket frames are not counted by the HTTP request meter.',
 }
 LIMIT_FIELDS = frozenset({'threads', 'ports', 'depth', 'retries', 'native_timeout', 'native_timeout_ms',
     'read_timeout', 'connect_timeout', 'max_time', 'native_max_time', 'crawl_duration', 'delay_ms', 'receive_wait',
@@ -64,7 +71,7 @@ def contract(tool):
     elif tool in PASSIVE_TOOLS:
         mode, note = 'passive-provider', 'Queries third-party providers; no shared HTTP request measurement. Native controls apply where supported.'
         if tool == 'amass':
-            note += ' This adapter disables active/brute expansion; Amass may perform DNS resolution.'
+            note += ' This adapter runs Amass in passive-only mode; active/brute expansion and DNS resolution are disabled.'
     elif tool in LOCAL_TOOLS:
         mode, note = 'local-processing', 'Local input processing; job deadlines bound runtime. No network-request counter is available.'
     elif tool == 'interactsh-client':

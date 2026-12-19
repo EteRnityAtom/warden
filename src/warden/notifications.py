@@ -97,7 +97,8 @@ class Notifier:
         if item["kind"] == "monitor_diff":
             message = (f"Warden monitor {item.get('monitor', '')}: "
                        f"+{item.get('added_count', 0)} -{item.get('removed_count', 0)}"
-                       f" ~{item.get('changed_count', 0)}; "
+                       f" ~{item.get('changed_count', 0)}"
+                       f" screenshots {item.get('screenshot_changed_count', 0)}; "
                        f"new: {', '.join(public_candidate(value) for value in item.get('added', [])[:5])}"
                        f"{' (incomplete snapshot)' if item.get('incomplete') else ''}")
         elif item["kind"] == "pipeline_schedule_diff":

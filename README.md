@@ -23,13 +23,26 @@ save it and open it in a local player. The still above is one frame of it.
 
 ## What it does
 
-- **Parallel tool orchestration.** 57 target adapters plus Gitleaks/TruffleHog
-  source scans and your own YAML/JSON tool definitions or Python plugins, from
-  three jobs up to 256 per workspace, each with a visible job ID and PID, and
-  stoppable on its own.
+- **Parallel tool orchestration.** 66 target adapters plus 6 source scanners
+  (Gitleaks, TruffleHog, Semgrep, Opengrep, npm audit and Yarn audit) and your
+  own YAML/JSON tool definitions or Python plugins, from three jobs up to 256
+  per workspace, each with a visible job ID and PID, and stoppable on its own.
 - **Pipelines and presets.** Declarative JSON/YAML DAGs with per-stage caps,
   preview and lint before anything launches, named presets shared by every
   surface, recurring schedules and durable checkpoints you can plan a resume from.
+- **Workflow library and guided runs.** Five reviewed archetypes including Deep
+  Recon 2026, a stage builder with in-place stage editing, and guided capability
+  runs with editable prefix flags and wordlists.
+- **Web operator console.** 31 panels cover mission control, endpoints and
+  parameters, JavaScript and secrets, screenshots, integrations, reports,
+  database and settings.
+- **Built-in analyzers and probes.** JavaScript analysis, framework playbooks,
+  `.git` exposure checks, WebSocket probing, passive amass/CT sources, tracking
+  IDs and screenshot capture and grouping.
+- **Offline archive and passive tools.** Burp/Caido/HAR traffic import, read-only
+  archive viewer, NDJSON/CSV/Markdown/HTML/SARIF export, manifest and HTML
+  reports, archive retention pruning, an MCP stdio server, agent skill export,
+  passive external lookups and screenshot visual diffs.
 - **One workspace per engagement.** Its own daemon, socket, data root, scope,
   candidates, keys and limits; switching clears the client so engagements cannot
   mix.
@@ -127,6 +140,7 @@ what the project has and has not proven.
 | [Playbook](docs/playbook.md) | Everything an operator needs |
 | [TBHM methodology](docs/tbhm-2026-deep-recon-enum-exploit.md) | Deep recon → enumeration → exploitation, and the explicit non-goals |
 | [Haddix coverage](docs/haddix-methodology.md) | Which methodology steps are implemented, adapted or absent |
+| [Recon 2026 methodology](docs/recon-2026-methodology.md) | Research-backed full-surface methodology and the Deep Recon 2026 stage map |
 | [SECURITY.md](SECURITY.md) | Threat model and how to report a problem |
 
 The README screenshots are rebuilt from a scripted loopback session with

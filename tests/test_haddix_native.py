@@ -39,7 +39,7 @@ def test_haddix_httpx_preset_adds_the_wide_probe_without_duplicating_threads():
                  '-pa', '-random-agent', '-hash', '-ss', '-esb', '-ehb'):
         assert flag in command, flag
     assert command[command.index('-ports') + 1] == '80,8080,443,8443,4443,8888'
-    assert command[command.index('-t') + 1] == '15'
+    assert command[command.index('-t') + 1] == '5'
     assert command[command.index('-hash') + 1] == 'sha256'
     assert command.count('-t') == 1
 
@@ -66,7 +66,7 @@ def test_alive_gate_probe_drops_the_per_ip_dialing_but_keeps_the_ports():
         assert flag in command, flag
     assert '-pa' not in command
     assert command[command.index('-ports') + 1] == '80,8080,443,8443,4443,8888'
-    assert command[command.index('-t') + 1] == '15'
+    assert command[command.index('-t') + 1] == '5'
 
 
 def test_wide_preset_and_gate_probe_are_mutually_exclusive():
@@ -112,7 +112,7 @@ def test_pipeline_submit_rejects_conflicting_probe_presets():
 def test_haddix_preset_is_opt_in():
     command = command_for('httpx', 'https://lab.test', {'rate': 2}, 5)
     assert '-pa' not in command and '-sc' not in command
-    assert command[command.index('-t') + 1] == '5'
+    assert command[command.index('-t') + 1] == '100'
 
 
 def test_screenshot_requires_native_execution_instead_of_bypassing_the_meter():

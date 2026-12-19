@@ -69,7 +69,7 @@ def literal_ip(target: str) -> str:
     raise Rejected("target resolved to no addresses")
 
 
-def packet_rate(values: dict, default: int = 1000) -> int:
+def packet_rate(values: dict, default: int = 100_000) -> int:
     """masscan's --rate is packets per second, not requests; it has its own band."""
     from warden.core import positive_int
 
@@ -272,6 +272,10 @@ class ToolSpec:
     # Expected non-candidate lines (headers, banners, negative rows) that must
     # not inflate parse_failed. They still count as lines read.
     ignored_line: Callable[[str], bool] | None = None
+    # A parsed target that is only an external reference (for example a
+    # third-party URL copied out of JavaScript) is ignored rather than counted
+    # as an out-of-scope error.
+    ignored_target: Callable[[str, str], bool] | None = None
     stdin_kind: str = "host"
     # A tool that opens an interactive shell after a confirmed hit has nothing to
     # read in a batch job and loops forever. This constant answer is written to
@@ -389,11 +393,10 @@ class SpecAdapter(Adapter):
     def progress(self, line: str) -> Progress | None:
         if self.spec.progress_re is None:
             return None
-        match = None
-        for match in self.spec.progress_re.finditer(line):
-            pass
-        if not match:
+        matches = list(self.spec.progress_re.finditer(line))
+        if not matches:
             return None
+        match = matches[-1]
         try:
             current, total = int(match[1]), int(match[2])
         except (ValueError, TypeError):

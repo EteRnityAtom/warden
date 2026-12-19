@@ -150,7 +150,7 @@ def read_osint_hosts(path: Path, scope, *, limit: int = MAX_OSINT_HOSTS,
                 pages = row["pages"]
                 hosts.append({
                     "host": host,
-                    "status": code if type(code) is int and 100 <= code <= 599 else None,
+                    "status": code if type(code) is int and 200 <= code <= 500 else None,
                     "pages": pages if type(pages) is int and pages > 0 else 0,
                 })
     except sqlite3.Error as exc:

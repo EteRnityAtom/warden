@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import os
 import stat
 from collections import OrderedDict
@@ -172,6 +173,123 @@ def test_store_preserves_existing_parent_permissions(tmp_path):
     finally:
         store.close()
     assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+
+
+def test_reopen_rekeys_legacy_reflected_ffuf_row_but_keeps_body_fuzz(tmp_path):
+    path = tmp_path / "candidates.sqlite"
+    url = "https://lab.invalid/admin/"
+    store = CandidateStore(path)
+    try:
+        store.append({
+            **_candidate(1, job="old-ffuf", tool="ffuf"), "value": url,
+            "evidence": {"record": {"input": {
+                "FUZZ": base64.b64encode(b"admin/").decode()}}}},
+            key=("ffuf", "unauth", url, "old-cut", ""), normalized=url)
+        body_url = "https://lab.invalid/"
+        store.append({
+            **_candidate(2, job="old-body", tool="ffuf"), "value": body_url,
+            "evidence": {"record": {"input": {
+                "FUZZ": base64.b64encode(b"one").decode()}}}},
+            key=("ffuf", "unauth", body_url, "body-hash", ""), normalized=body_url)
+    finally:
+        store.close()
+    reopened = CandidateStore(path)
+    try:
+        assert len(reopened) == 2
+        assert reopened.find(("", "unauth", url, "", "")) is not None
+        assert reopened.find(("ffuf", "unauth", url, "old-cut", "")) is None
+        assert reopened.find(("ffuf", "unauth", body_url, "body-hash", "")) is not None
+    finally:
+        reopened.close()
+
+
+def _append_wildcard_batch(store):
+    for index in range(25):
+        value = f"https://lab.invalid/wild-{index}"
+        store.append({
+            **_candidate(index, job="flood-job", tool="ffuf"), "value": value,
+            "evidence": {"record": {"status": 403, "length": 4576,
+                                   "words": 656, "lines": 90}}},
+            key=("", "unauth", value, "", ""), normalized=value)
+    real = "https://lab.invalid/real"
+    store.append({
+        **_candidate(99, job="real-job", tool="ffuf"), "value": real,
+        "evidence": {"record": {"status": 200, "length": 120,
+                               "words": 10, "lines": 2}}},
+        key=("", "unauth", real, "", ""), normalized=real)
+    return real
+
+
+def test_fresh_workspace_is_never_pruned(tmp_path):
+    path = tmp_path / "candidates.sqlite"
+    store = CandidateStore(path)
+    try:
+        assert _append_wildcard_batch(store) == "https://lab.invalid/real"
+        assert len(store) == 26
+    finally:
+        store.close()
+    reopened = CandidateStore(path)
+    try:
+        assert len(reopened) == 26
+        assert reopened.get_meta("legacy_ffuf_wildcards_pruned")["fresh"] is True
+    finally:
+        reopened.close()
+
+
+def test_unmarked_legacy_store_prunes_wildcard_leftovers(tmp_path):
+    path = tmp_path / "candidates.sqlite"
+    store = CandidateStore(path)
+    try:
+        real = _append_wildcard_batch(store)
+        store.delete_meta("legacy_ffuf_wildcards_pruned")
+        assert len(store) == 26
+    finally:
+        store.close()
+    reopened = CandidateStore(path)
+    try:
+        assert len(reopened) == 1
+        assert reopened[0]["value"] == real
+        assert not reopened.surface_has("endpoints", "https://lab.invalid/wild-0")
+        assert reopened.surface_has("endpoints", real)
+        assert reopened.get_meta("legacy_ffuf_wildcards_pruned")["removed"] == 25
+        assert list(reopened.for_jobs({"flood-job"})) == []
+    finally:
+        reopened.close()
+
+
+def test_reopen_dedups_legacy_duplicate_groups_and_keeps_body_fuzz(tmp_path):
+    path = tmp_path / "candidates.sqlite"
+    store = CandidateStore(path)
+    try:
+        url = "https://lab.invalid/admin/"
+        spider = {**_candidate(1, job="spider-job", tool="gospider"), "value": url}
+        fuzz = {**_candidate(2, job="ffuf-job", tool="ffuf"), "value": url,
+                "evidence": {"record": {"input": {
+                    "FUZZ": base64.b64encode(b"admin").decode()}}}}
+        store.append(spider, key=("", "unauth", url, "", ""), normalized=url)
+        store.append(fuzz, key=("ffuf", "unauth", url, "old-input-hash", ""), normalized=url)
+        body_url = "https://lab.invalid/"
+        store.append({**_candidate(3, job="spider-job", tool="gospider"), "value": body_url},
+                     key=("", "unauth", body_url, "", ""), normalized=body_url)
+        for index, word in enumerate((b"one", b"two"), start=4):
+            store.append({
+                **_candidate(index, job="ffuf-body", tool="ffuf"), "value": body_url,
+                "evidence": {"record": {"input": {
+                    "FUZZ": base64.b64encode(word).decode()}}}},
+                key=("ffuf", "unauth", body_url, f"body-{index}", ""), normalized=body_url)
+        assert len(store) == 5
+    finally:
+        store.close()
+    reopened = CandidateStore(path)
+    try:
+        assert len(reopened) == 4
+        assert reopened.find(("", "unauth", url, "", "")) is not None
+        assert reopened.find(("ffuf", "unauth", url, "old-input-hash", "")) is None
+        assert any(row.get("job") == "ffuf-body" for row in reopened.for_jobs({"ffuf-body"}))
+        assert len(list(reopened.for_jobs({"ffuf-job"}))) == 1
+        assert reopened.for_jobs({"ffuf-job"}).__next__()["value"] == url
+    finally:
+        reopened.close()
 
 
 def test_live_socket_guard_does_not_delete_candidate_log(tmp_path):

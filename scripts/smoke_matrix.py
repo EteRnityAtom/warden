@@ -115,7 +115,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/app.js":
             body, content_type = JS_BODY, "application/javascript"
-        elif path in {"/", "/public", "/search", "/login", "/admin"}:
+        elif path == "/":
+            # Keep the root body distinct from /public and /search: dirsearch
+            # drops 200 responses that match the target root as wildcard noise.
+            body = b"<html><body>home</body></html>"
+            content_type = "text/html"
+        elif path in {"/public", "/search", "/login", "/admin"}:
             body = (b"<html><body><a href=\"/public\">ok</a>"
                     b"<script src=\"/app.js\"></script>"
                     b"<form action=\"/search\" method=\"get\">"

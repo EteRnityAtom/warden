@@ -236,18 +236,20 @@ def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path
         saved = json.loads(raw)
         assert code == 200
         assert saved['options']['prefix_flags'] == '-mc 200 -t 2'
-        assert saved['default_prefix_flags'] == ''
-        assert saved['pinned_prefix_flags'] == '-json -noninteractive'
+        assert saved['default_prefix_flags'] == '-json -noninteractive'
+        assert saved['pinned_prefix_flags'] == ''
         assert saved['directory_bruteforce'] is True
         code, reply = post(dashboard, {'action': 'tool-default-save', 'tool': 'ffuf',
-                                       'options': {'prefix_flags': '-json -mc 200'}})
-        assert code == 400 and 'Warden-pinned flags are fixed' in reply['error']
+                                       'options': {'wordlist': str(first),
+                                                   'prefix_flags': '-json -noninteractive -mc 200'}})
+        assert code == 200, reply
+        assert reply['result']['options']['prefix_flags'] == '-json -noninteractive -mc 200'
         # Entering a replacement wordlist keeps the saved prefix flags.
         code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
                                        'wordlist': str(second)})
         assert code == 200, reply
         assert reply['result']['options']['wordlist'] == str(second.resolve())
-        assert reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+        assert reply['result']['options']['prefix_flags'] == '-json -noninteractive -mc 200'
         code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'httpx',
                                        'wordlist': str(second)})
         assert code == 400 and 'directory brute-force' in reply['error']

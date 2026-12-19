@@ -117,6 +117,10 @@ def readiness(controller, tool: str, options: dict | None = None):
     spec = getattr(adapter, "spec", None)
     integration = INTEGRATIONS.get(canonical)
     binary = integration[0] if integration else getattr(spec, "binary", tool)
+    if canonical == "npm-audit":
+        binary = "npm"
+    elif canonical == "yarn-audit":
+        binary = "yarn"
     executable = tool_path(binary)
     effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
     metered = controller._metered(tool, effective)
@@ -141,22 +145,25 @@ def readiness(controller, tool: str, options: dict | None = None):
                         if not controller.secrets.get(key)]
     missing_dependencies = [name for name in DEPENDENCIES.get(tool, ()) if tool_path(name) is None]
     signature_error = _binary_signature_check(canonical, executable)
-    required = [key for key, meta in tool_schema(tool).items()
-                if meta.required and (effective.get(key) is None or effective.get(key) == ""
-                                     or meta.kind == "bool" and effective.get(key) is not True)] if adapter and not options.get('exact_args') else []
+    schema = tool_schema(tool) if adapter is not None else {}
     # A required input Warden can supply itself is not a gap: report the file it
     # will use, and keep only genuinely operator-supplied inputs as blockers.
     from .inputs import default_input
+    from .prefix_flags import default_prefix_flags
 
+    supplied = {key: default_input(tool, key) for key, meta in schema.items() if meta.required}
+    default_inputs = {key: value for key, value in supplied.items() if value}
+    required = []
     runtime_inputs = {}
-    unsatisfied = []
-    for key in required:
-        default = default_input(tool, key)
-        if default:
-            runtime_inputs[key] = default
-        else:
-            unsatisfied.append(key)
-    required = unsatisfied
+    if adapter is not None and not options.get('exact_args'):
+        for key, meta in schema.items():
+            if not meta.required:
+                continue
+            if effective.get(key) in (None, '') or (meta.kind == 'bool' and effective.get(key) is not True):
+                if supplied.get(key):
+                    runtime_inputs[key] = supplied[key]
+                else:
+                    required.append(key)
     if canonical == "trickest" and "binding" not in required:
         # run-trickest always needs a reviewed --binding file and Warden has no
         # default to fill in, so a ready card would promise a launch that fails.
@@ -215,6 +222,9 @@ def readiness(controller, tool: str, options: dict | None = None):
             "execution": execution,
             'launch_command': integration[1] if integration else 'run-source' if tool in source_tools else 'run',
             'requires_reviewed_binding': canonical == 'trickest',
+            'default_prefix_flags': default_prefix_flags(canonical),
+            'pinned_prefix_flags': '',
+            'default_inputs': default_inputs,
             "traffic": traffic}
 
 

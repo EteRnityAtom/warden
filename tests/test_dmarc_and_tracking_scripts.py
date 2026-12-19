@@ -6,9 +6,12 @@ These live under src/warden/data/ as package data, not as part of the
 
 import importlib.util
 import sqlite3
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "src" / "warden" / "data"
 
@@ -67,6 +70,20 @@ class DmarcReconScriptTests(unittest.TestCase):
 
 
 class TrackingRelationsScriptTests(unittest.TestCase):
+    def test_client_verify_uses_meter_ca_bundle(self):
+        seen = {}
+
+        def fake_context(cafile=None):
+            seen["cafile"] = cafile
+            return "context"
+
+        with patch.dict("os.environ", {"SSL_CERT_FILE": "/tmp/warden-ca.pem"}, clear=True), \
+             patch.object(tracking_relations.ssl, "create_default_context", side_effect=fake_context):
+            self.assertEqual(tracking_relations.client_verify(), "context")
+        self.assertEqual(seen["cafile"], "/tmp/warden-ca.pem")
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIs(tracking_relations.client_verify(), True)
+
     def test_extracts_universal_analytics_id(self):
         body = '<script>ga("create", "UA-12345678-1", "auto");</script>'
         self.assertIn("google_analytics:UA-12345678-1", tracking_relations.extract_ids(body))
@@ -90,6 +107,65 @@ class TrackingRelationsScriptTests(unittest.TestCase):
         body = "UA-12345678-1 ... UA-12345678-1"
         ids = tracking_relations.extract_ids(body)
         self.assertEqual(ids.count("google_analytics:UA-12345678-1"), 1)
+
+    def test_fetch_page_retries_short_network_errors(self):
+        class FakeHTTPError(Exception):
+            pass
+
+        class FakeTransportError(FakeHTTPError):
+            pass
+
+        class FakeResponse:
+            status_code = 200
+            text = "<html></html>"
+
+        class FakeClient:
+            failures = [FakeTransportError("disconnected"), FakeTransportError("reset")]
+
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                if FakeClient.failures:
+                    raise FakeClient.failures.pop(0)
+                return FakeResponse()
+
+        fake_httpx = types.SimpleNamespace(HTTPError=FakeHTTPError, Client=FakeClient)
+        delays = []
+        with patch.dict(sys.modules, {"httpx": fake_httpx}):
+            response = tracking_relations.fetch_page(
+                "http://example.test/", sleep=delays.append, retry_delays=(0.5, 1.0, 2.0))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(delays, [0.5, 1.0])
+
+    def test_fetch_page_gives_up_after_retries(self):
+        class FakeHTTPError(Exception):
+            pass
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url):
+                raise FakeHTTPError("still down")
+
+        fake_httpx = types.SimpleNamespace(HTTPError=FakeHTTPError, Client=FakeClient)
+        with patch.dict(sys.modules, {"httpx": fake_httpx}):
+            with self.assertRaises(FakeHTTPError):
+                tracking_relations.fetch_page("http://example.test/", sleep=lambda delay: None,
+                                              attempts=3, retry_delays=(0.5, 1.0))
 
 
 class TrackingRelationsAdapterTests(unittest.TestCase):
