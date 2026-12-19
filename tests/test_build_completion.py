@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-from warden.core import Controller, Job, Rejected, Scope, scan_wordlist
+from warden.core import (Controller, GAU_PROVIDER_TIMEOUT, Job, Rejected, Scope,
+                         WAYMORE_PROVIDER_TIMEOUT, scan_wordlist)
 from warden.pipelines import (bounded_job_options, execute, stage_width, target_priority,
                               url_params, validate)
 from warden.planning import prepare
@@ -31,10 +32,11 @@ def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrid
     assert "warden.gau_bridge" in command
     assert command[command.index("--providers") + 1] == "wayback,commoncrawl,otx,urlscan"
     assert command[command.index("--concurrency") + 1] == "4"
-    assert command[command.index("--provider-timeout") + 1] == "3600"
+    assert command[command.index("--provider-timeout") + 1] == str(GAU_PROVIDER_TIMEOUT)
     base = json.loads(command[command.index("--base-json") + 1])
     assert "--threads" in base and base[base.index("--threads") + 1] == "100"
-    assert "--timeout" not in base and "--retries" not in base
+    assert base[base.index("--timeout") + 1] == "20"
+    assert base[base.index("--retries") + 1] == "0"
 
     options, command = controller._prepare("gau", "lab.test", {"providers": "wayback"})
     assert options["providers"] == "wayback"
@@ -42,6 +44,30 @@ def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrid
     assert "warden.gau_bridge" in command
     assert command[command.index("--providers") + 1] == "wayback"
     assert command[command.index("--concurrency") + 1] == "1"
+
+    # Unlimited workflow stages still give every provider lane a hard cap.
+    _options, command = controller._prepare("gau", "lab.test",
+                                            {"timeout": 0, "stall_timeout": 0})
+    assert int(command[command.index("--provider-timeout") + 1]) == GAU_PROVIDER_TIMEOUT
+
+
+def test_waymore_default_uses_bounded_per_provider_lanes_for_unlimited_stages():
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+    _options, command = controller._prepare("waymore", "lab.test",
+                                            {"timeout": 0, "stall_timeout": 0})
+    assert command[0] == sys.executable
+    assert "warden.waymore_bridge" in command
+    providers = ("wayback", "commoncrawl", "otx", "urlscan",
+                 "virustotal", "intelx", "ghostarchive")
+    assert command[command.index("--providers") + 1] == ",".join(providers)
+    assert command[command.index("--provider-timeout") + 1] == str(WAYMORE_PROVIDER_TIMEOUT)
+    base = json.loads(command[command.index("--command-json") + 1])
+    assert "--providers" not in base
+    assert base[base.index("-r") + 1] == "0"
+    assert base[base.index("-wrlr") + 1] == "0"
+    assert base[base.index("-urlr") + 1] == "0"
+    assert base[base.index("-lr") + 1] == "2"
+    assert base[base.index("-mode") + 1] == "U"
 
 
 def test_gau_fanout_passes_a_proxy_to_every_provider_lane():

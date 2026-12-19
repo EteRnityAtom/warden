@@ -139,6 +139,7 @@ _TOOL_BUILD_INPUTS = {
     'deep-crawler': {'deep_crawler_bridge.py'},
     'dmarc-recon': {'data/dmarc_recon.py'},
     'gau': {'gau_bridge.py'},
+    'waymore': {'waymore_bridge.py'},
     'openintel-subs': {'data/openintel_subs.py'},
     'tracking-relations': {'data/tracking_relations.py'},
     'trickest': {'trickest_hosted.py', 'trickest_sources.py'},

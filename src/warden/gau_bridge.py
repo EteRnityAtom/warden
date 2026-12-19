@@ -152,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", required=True)
     parser.add_argument("--providers", required=True)
     parser.add_argument("--concurrency", type=_positive, default=4)
-    parser.add_argument("--provider-timeout", type=_non_negative, default=45,
+    parser.add_argument("--provider-timeout", type=_non_negative, default=30,
                         help="seconds per provider; 0 = no time limit")
     parser.add_argument("--base-json", default="[]")
     args = parser.parse_args(argv)

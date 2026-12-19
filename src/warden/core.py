@@ -67,7 +67,8 @@ __all__ = ["_body_asn", "_body_hash", "_body_waf", "_merge_tracking_ids",
 # URLs, and some sites simply have no archived rows.  The bridge bounds each
 # lane so an unavailable archive cannot hold the whole job open.
 ALL_GAU_PROVIDERS = ("wayback", "commoncrawl", "otx", "urlscan")
-GAU_PROVIDER_TIMEOUT = 45
+GAU_PROVIDER_TIMEOUT = 30
+WAYMORE_PROVIDER_TIMEOUT = 30
 
 
 class StallError(TimeoutError):
@@ -763,7 +764,8 @@ def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int
     if not 1 <= threads <= 100:
         raise Rejected("gau threads must be between 1 and 100")
     concurrency = max(1, min(threads, len(providers)))
-    provider_timeout = 0 if total_timeout == 0 else max(1, total_timeout)
+    provider_timeout = (GAU_PROVIDER_TIMEOUT if total_timeout == 0
+                        else max(1, min(GAU_PROVIDER_TIMEOUT, total_timeout)))
     base_options = {key: value for key, value in options.items()
                     if key not in {"providers", "threads"}}
     base_options["threads"] = threads
@@ -777,6 +779,38 @@ def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int
             "--concurrency", str(concurrency),
             "--provider-timeout", str(provider_timeout),
             "--base-json", json.dumps(base_args, separators=(",", ":"))]
+
+
+def _waymore_fanout_command(target: str, options: dict, cap: int, total_timeout: int,
+                            adapter=None) -> list[str]:
+    """Build bounded per-provider waymore lanes from the reviewed adapter argv."""
+    from .adapters.registry import get as adapter_for
+
+    if adapter is None:
+        adapter = adapter_for("waymore")
+    if adapter is None:
+        raise Rejected("waymore adapter is unavailable")
+    base_command = adapter.build_cmd(target, options, cap)
+    if not isinstance(base_command, list) or "--providers" not in base_command:
+        raise Rejected("waymore command must select providers")
+    index = base_command.index("--providers")
+    if index + 1 >= len(base_command):
+        raise Rejected("waymore provider list is missing")
+    providers = tuple(dict.fromkeys(
+        part.strip() for part in str(base_command[index + 1]).split(",") if part.strip()
+    ))
+    if not providers:
+        raise Rejected("waymore requires at least one provider")
+    base_args = base_command[:index] + base_command[index + 2:]
+    provider_timeout = (WAYMORE_PROVIDER_TIMEOUT if total_timeout == 0
+                        else max(1, min(WAYMORE_PROVIDER_TIMEOUT, total_timeout)))
+    concurrency = max(1, min(len(providers), 7))
+    return [sys.executable, "-u", "-m", "warden.waymore_bridge",
+            "--target", target,
+            "--providers", ",".join(providers),
+            "--concurrency", str(concurrency),
+            "--provider-timeout", str(provider_timeout),
+            "--command-json", json.dumps(base_args, separators=(",", ":"))]
 
 
 def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list[str]:
@@ -836,9 +870,11 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         try:
             ipaddress.ip_address(host)
         except ValueError:
-            # gau runs one worker per provider lane. Every configured worker
-            # is kept; a per-request timeout is only added when requested.
-            command = ["gau", "--json", "--threads", str(threads)]
+            # gau runs one worker per provider lane. Keep every configured
+            # worker, but bound each request and disable retry storms; the
+            # bridge applies the independent per-provider process cap.
+            command = ["gau", "--json", "--threads", str(threads),
+                       "--timeout", "20", "--retries", "0"]
             if proxy:
                 command += ["--proxy", proxy]
             # The bridge appends the target, and the fanout strips a trailing
@@ -1986,6 +2022,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         fanout = tool == "gau" and not native_extra
         if fanout:
             command = _gau_fanout_command(host, build_options, cap, total_timeout)
+        elif tool == "waymore" and not native_extra:
+            command = _waymore_fanout_command(host, build_options, cap, total_timeout, adapter)
         else:
             command = (adapter.build_cmd(command_target or target, build_options, cap)
                        if adapter else command_for(tool, command_target or target, build_options, cap))

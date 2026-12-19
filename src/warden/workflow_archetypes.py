@@ -292,10 +292,10 @@ def _deep_recon_nodes():
         # permutation set is ~99% NXDOMAIN, so feeding it here dispatched
         # thousands of jobs that could never return a URL. Consume the live
         # probe output instead, exactly like crawl does.
-        # waymore replaces gau here: all four gau lanes exit 0 with zero rows
-        # on this target (its CDX page loop stops at the first 429 and still
-        # reports success), while waymore pages the same API, retries the 429
-        # and prints each provider failure.
+        # Both archive pipelines are kept and every provider runs in its own
+        # bounded lane: gau keeps fast providers while slow ones time out, and
+        # waymore covers its wider provider set without letting a rate-limit
+        # wait or a dead archive hold the workflow stage open.
         _node("passive", "waymore", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", max_targets=100,
               options={"timeout": 900, "stall_timeout": 600}),

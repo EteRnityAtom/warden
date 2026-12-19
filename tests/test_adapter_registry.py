@@ -196,6 +196,7 @@ class RegistryTests(unittest.TestCase):
             "xss_chrome.py": "xss-chrome",
             "deep_crawler_bridge.py": "deep-crawler",
             "gau_bridge.py": "gau",
+            "waymore_bridge.py": "waymore",
             "data/dmarc_recon.py": "dmarc-recon",
             "data/openintel_subs.py": "openintel-subs",
             "data/tracking_relations.py": "tracking-relations",

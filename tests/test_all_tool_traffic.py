@@ -204,6 +204,10 @@ def test_waymore_is_fed_on_stdin_and_overwrites_its_output_file():
     assert "-ow" in command
     assert command[command.index("-oU") + 1] == "/dev/stdout"
     assert command[command.index("-mode") + 1] == "U"
+    assert command[command.index("-r") + 1] == "0"
+    assert command[command.index("-wrlr") + 1] == "0"
+    assert command[command.index("-urlr") + 1] == "0"
+    assert command[command.index("-lr") + 1] == "2"
 
 
 def test_waymore_keeps_urls_and_drops_provider_status_lines():

@@ -397,13 +397,15 @@ SPECS = (
     ToolSpec("waymore", "waymore",
              lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
                               "-oU", "/dev/stdout", "-ow",
-                              "--providers",
+                              "-t", "15", "-r", "0", "-wrlr", "0", "-urlr", "0",
+                              "-lr", "2", "--providers",
                               "wayback,commoncrawl,otx,urlscan,virustotal,intelx,ghostarchive"],
              waymore_line,
              options=frozenset(),
              stdin=True,
              notes="passive archive query; URLs go to stdout, provider status to stderr, "
-                   "and the process exits 0 even when every provider failed"),
+                   "and the process exits 0 even when every provider failed; each provider "
+                   "runs in a bounded lane with retries and rate-limit waits disabled"),
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
                               "-t", str(threads(o, default=100)), "-c", str(threads(o, default=100)),
