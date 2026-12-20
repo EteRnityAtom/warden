@@ -49,6 +49,10 @@ save it and open it in a local player. The still above is one frame of it.
 - **One workspace per engagement.** Its own daemon, socket, data root, scope,
   candidates, keys and limits; switching clears the client so engagements cannot
   mix.
+- **Persistent folder per target.** `warden target apple.com --authorized`
+  creates one private folder under `targets/apple.com/` that holds the target's
+  scope, metadata, socket, candidate log, result database and checkpoints.
+  Later starts discover the folder and keep its data.
 - **Scope and traffic gates.** Scope is checked before launch and again on
   ingestion, an optional filter can enforce it, and supported HTTP traffic passes
   a shared request meter while native traffic is reported as not measured.
@@ -135,6 +139,38 @@ An apex and its wildcard are separate scope rules. To keep installs apart, point
 Two example TUI profiles ship in `tui-profiles.example.json`: `recon` maps to
 `~/.local/share/warden-recon/warden/run/warden.sock` and `sqli` to
 `~/.local/share/warden-sqli/warden/run/warden.sock`.
+
+## Persistent target folders
+
+```bash
+bash warden.sh target apple.com --authorized   # create/reopen and start deep recon
+bash warden.sh targets                         # discover folders, state and stored data
+bash warden.sh targets restore                 # restart targets interrupted by reboot
+```
+
+`warden target` accepts a hostname, IP address or `http(s)://host/` URL, requires
+`--authorized`, creates or reopens
+`${XDG_DATA_HOME:-$HOME/.local/share}/warden/targets/apple.com/`, and submits
+the recon-only `deep-recon-2026` pipeline. Domains get `host` and `*.host`
+scope rules; IP addresses get an exact rule. Use `--no-auto-setup` to skip tool
+checking in that daemon. `warden targets restore` and the TUI/web console startup
+restart target daemons that were interrupted by a system shutdown. A cleanly
+stopped target stays stopped until you run `warden target` again or start it in
+the Workspaces panel.
+
+Everything Warden writes for a target stays in its folder:
+
+- `target.json` and `scope.txt` — target identity, last scan and scope.
+- `daemon.log`, `run/warden.sock` and `run/candidates.sqlite` — daemon log,
+  socket and candidate log. `--persistent-session` keeps the candidate log
+  across clean restarts instead of rotating it.
+- `data/warden/results/current.sqlite` and `data/warden/results/archive/` —
+  live result database and earlier result databases archived on each restart.
+- `data/warden/resume/checkpoints.sqlite` — durable pipeline run checkpoints.
+
+Removing a target from the Workspaces panel moves its folder to `targets/.deleted`
+and keeps the files. Shared tools, presets and plugins remain shared configuration
+outside the target folders.
 
 ## Documentation
 

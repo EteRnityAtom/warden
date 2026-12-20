@@ -265,8 +265,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 *, native_mode=False, enforce_scope=True, meter_http=False,
                 results_db: Path | None = None, checkpoints: Path | None = None,
                 max_output_lines: int | None = None, resume_import: bool = True,
-                reset_candidates: bool = False, auto_prune_dead: bool = False):
+                reset_candidates: bool = False, auto_prune_dead: bool = False,
+                persistent_session: bool = False):
     os.umask(0o077)
+    if type(persistent_session) is not bool:
+        raise Rejected('persistent_session must be a boolean')
     problem = socket_path_problem(socket)
     if problem:
         raise Rejected(problem)
@@ -310,7 +313,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
         if reset_candidates:
             for suffix in ("", "-wal", "-shm"):
                 Path(str(candidate_path) + suffix).unlink(missing_ok=True)
-        elif clean_shutdown:
+        elif clean_shutdown and not persistent_session:
             _rotate_candidates(candidate_path)
         _clean_marker(candidate_path).unlink(missing_ok=True)
         _resume_marker(candidate_path).unlink(missing_ok=True)
@@ -384,9 +387,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
 
         checkpoint_task = asyncio.create_task(checkpoint_heartbeat())
     if results_db is not None:
-        if clean_shutdown:
+        if clean_shutdown or (persistent_session and Path(results_db).is_file()):
             # A clean start begins a new session, so the archive it replaces is
-            # moved under results/archive/ instead of being overwritten.
+            # moved under results/archive/ instead of being overwritten. A
+            # persistent target session archives its previous database on every
+            # restart, including one after a hard shutdown.
             try:
                 from .environment import archive_previous_results
 
@@ -788,6 +793,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           'checkpointing': controller.checkpoints is not None,
                           'journal': controller.journal.status() if controller.journal else {'enabled': False},
                           'results_db': dict(controller.results_db_status),
+                          'persistent_session': persistent_session,
                           'key_storage': controller.secrets.storage_status(),
                           'closing': controller.closing,
                           'workspace_id': os.environ.get('WARDEN_MANAGED_WORKSPACE_ID'),

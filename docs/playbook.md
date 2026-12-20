@@ -68,10 +68,41 @@ bash warden.sh doctor          # optional Windows-kit report (--kit-root PATH)
 After an update, save the session, restart the daemon and reopen the TUI; both
 keep the code they started with. All state lives under
 `${XDG_DATA_HOME:-$HOME/.local/share}/warden` — venv, managed tools, candidate
-database, workspaces, presets and sockets. Point `XDG_DATA_HOME` somewhere else
-for a separate install, and move the directory aside when you want to start from
-nothing. Removing a workspace from the selector archives its files under
-`.deleted` instead of erasing them.
+database, workspaces, persistent target folders, presets and sockets. Point
+`XDG_DATA_HOME` somewhere else for a separate install, and move the directory
+aside when you want to start from nothing. Removing a workspace from the
+selector archives its files under `.deleted` instead of erasing them.
+
+### Persistent target folders
+
+```bash
+bash warden.sh target apple.com --authorized   # create/reopen folder, start deep recon
+bash warden.sh targets                         # list folders, state and stored data
+bash warden.sh targets restore                 # start target daemons interrupted by reboot
+```
+
+`warden target` normalizes a hostname, IP address or `http(s)://host/` URL,
+requires `--authorized`, and uses the recon-only `deep-recon-2026` pipeline.
+Each target gets a private folder at
+`${XDG_DATA_HOME:-$HOME/.local/share}/warden/targets/<target>/`. The folder name
+is readable (`apple.com`) unless it must be shortened or hashed for an IP
+address or the 107-byte UNIX socket path limit.
+
+| Path inside the target folder | Contents |
+| --- | --- |
+| `target.json`, `scope.txt` | target metadata, last scan entry and enforced scope |
+| `daemon.log`, `run/warden.sock`, `run/candidates.sqlite` | log, socket and candidate log |
+| `data/warden/results/current.sqlite`, `data/warden/results/archive/` | live and archived result databases |
+| `data/warden/resume/checkpoints.sqlite` | pipeline run checkpoints |
+
+The target daemon runs with `--persistent-session`. A clean restart keeps the
+candidate log and moves the previous result database into `archive/`; an
+unclean shutdown is adopted and archived the same way. Running the TUI or web
+console scans `targets/` on startup, reconciles stale PIDs and restarts target
+daemons interrupted by a system shutdown. A target stopped by the operator stays
+stopped and keeps its retained data. Deleting it moves the folder under
+`targets/.deleted`; no target scan data is stored outside its folder. Shared
+tools, presets and plugins stay in the shared data root.
 
 | Symptom | First thing to run |
 | --- | --- |
@@ -110,7 +141,13 @@ bash warden.sh save /path/to/results.sqlite
 ```
 
 Starting the daemon, the TUI or the web console launches **no scans**. Nothing
-runs until you submit it.
+runs until you submit it. To give one target its own persistent folder and
+start the recon-only full pipeline, run:
+
+```bash
+bash warden.sh target apple.com --authorized
+bash warden.sh targets
+```
 
 ### First run, step by step
 
@@ -246,7 +283,7 @@ console with Ctrl-C; stop the daemon last, after saving.
 | Surface | Start | What it can do |
 | --- | --- | --- |
 | Daemon | `bash warden.sh daemon [--scope FILE --authorized]` | Owns everything; foreground process with a private socket |
-| CLI | `bash warden.sh <command>` | 114 subcommands: launch, monitor, results, workflows, export, setup, review |
+| CLI | `bash warden.sh <command>` | 116 subcommands: launch, monitor, results, targets, workflows, export, setup, review |
 | TUI | `bash warden.sh tui` | Tool roster and forms, processes, candidates, coverage, events, watches, workspaces |
 | Web console | `bash warden.sh web --port 8765` | 31-panel operator console for the same daemon — launch/stop, workspaces, presets, guided runs, workflow builder, surface, parameters, JavaScript, screenshots, integrations, reports, coverage, save/export |
 

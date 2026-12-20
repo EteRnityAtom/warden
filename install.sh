@@ -167,6 +167,8 @@ fi
 warden_venv="$data_base/warden/venv"
 mkdir -p -- "$(dirname -- "$warden_venv")"
 chmod 700 -- "$(dirname -- "$warden_venv")"
+mkdir -p -- "$(dirname -- "$warden_venv")/targets"
+chmod 700 -- "$(dirname -- "$warden_venv")/targets"
 if [[ -x "$warden_venv/bin/python" ]] && ! "$warden_venv/bin/python" -m pip --version >/dev/null 2>&1; then
   # A system Python upgrade can leave the old interpreter symlink present while
   # its venv packages are no longer importable. Retain it for diagnosis.

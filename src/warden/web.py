@@ -96,6 +96,15 @@ class Dashboard:
                 self.loop.close()
         self.async_thread = threading.Thread(target=run_loop, name='warden-web-ipc', daemon=True)
         self.async_thread.start()
+        self.target_restore = []
+        self.target_restore_error = ''
+        restore_targets = getattr(self.sessions.manager, 'restore_targets', None)
+        if restore_targets is not None:
+            try:
+                self.target_restore = asyncio.run_coroutine_threadsafe(
+                    restore_targets(120), self.loop).result() or []
+            except Exception as exc:  # noqa: BLE001 - keep the console available if restore fails
+                self.target_restore_error = str(exc)[:300]
 
     def call(self, coroutine, timeout=120):
         async def bounded():

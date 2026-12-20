@@ -43,7 +43,7 @@ from .tui_dialogs import (
     OptionsDialog,
     StopWorkspaceDialog,
 )
-from .workspaces import WorkspaceManager
+from .targets import UnifiedWorkspaceManager
 
 KEY_HELP = (
     "Tab/Shift+Tab: move focus. In the roster: arrows browse, Space toggles a tool, "
@@ -358,7 +358,7 @@ class WardenApp(App):
         super().__init__()
         self.socket = socket
         self.profiles = dict({'current': socket} if profiles is None else profiles)
-        self.workspace_manager = workspace_manager or WorkspaceManager()
+        self.workspace_manager = workspace_manager or UnifiedWorkspaceManager()
         for name, record in self.workspace_manager.records().items():
             path = Path(record['socket'])
             if name in self.profiles and self.profiles[name] != path:
@@ -482,8 +482,19 @@ class WardenApp(App):
         yield Footer()
 
     async def on_mount(self):
-        # A registry left claiming a daemon a reboot killed is corrected before
-        # the workspace table is drawn, not displayed as if it were running.
+        # Restore persistent target folders interrupted by a reboot, then
+        # correct any remaining record that claims a daemon that is gone.
+        restore_targets = getattr(self.workspace_manager, 'restore_targets', None)
+        if restore_targets is not None:
+            try:
+                restored = await restore_targets(120)
+            except (OSError, ValueError) as exc:
+                self._log(f'Target workspaces could not be restored: {exc}', show=True)
+            else:
+                for item in restored:
+                    if item.get('state') == 'failed':
+                        self._log(f"Target workspace {item['name']} was not restored: "
+                                  f"{item.get('error', '')}", show=True)
         await self.workspace_manager.reconcile()
         roster = self.query_one("#roster", DataTable)
         for key, title in (("tool", "Tool"), ("category", "Category"), ("state", "State"), ("count", "Last-candidates")):

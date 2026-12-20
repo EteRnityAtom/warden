@@ -257,6 +257,8 @@ def parser():
                    help='start an empty live session instead of resuming the last imported one')
     d.add_argument('--reset-candidates', action='store_true',
                    help='delete the previous session candidate log instead of rotating it aside')
+    d.add_argument('--persistent-session', action='store_true',
+                   help='keep the candidate log across restarts and archive earlier result databases')
     r = sub.add_parser("run")
     r.add_argument("tool", choices=sorted(TOOLS))
     r.add_argument("target")
@@ -546,6 +548,16 @@ def parser():
     workspaces = sub.add_parser("workspaces", help="list, reconcile or restore managed workspace daemons")
     workspaces.add_argument("action", nargs="?", default="list", choices=("list", "reconcile", "restore"))
     workspaces.add_argument("--startup-timeout", type=float, default=600)
+    target = sub.add_parser("target", help="create or reopen a persistent per-target folder and start recon")
+    target.add_argument("name", help="target hostname, IP address or http(s) URL")
+    target.add_argument("--authorized", action="store_true",
+                        help="confirm you are authorized to test this target")
+    target.add_argument("--no-auto-setup", action="store_true",
+                        help="start the target daemon without checking or installing tools")
+    target.add_argument("--startup-timeout", type=float, default=600)
+    targets = sub.add_parser("targets", help="list, reconcile or restore persistent target folders")
+    targets.add_argument("action", nargs="?", default="list", choices=("list", "reconcile", "restore"))
+    targets.add_argument("--startup-timeout", type=float, default=600)
     smoke = sub.add_parser("smoke")
     smoke.add_argument("tool")
     smoke.add_argument("target")
@@ -788,12 +800,20 @@ def main():
             except (OSError, ValueError) as exc:
                 raise SystemExit(f'cannot start offline viewer: {exc}') from exc
             return
+        from .targets import UnifiedWorkspaceManager
         from .web import Dashboard
 
         try:
-            dashboard = Dashboard(args.socket, args.host, args.port, open_browser=args.open)
+            dashboard = Dashboard(args.socket, args.host, args.port, open_browser=args.open,
+                                  workspace_manager=UnifiedWorkspaceManager())
         except (OSError, ValueError) as exc:
             raise SystemExit(f'cannot start the dashboard: {exc}') from exc
+        if getattr(dashboard, 'target_restore_error', ''):
+            print(f"warden: target restore skipped: {dashboard.target_restore_error}", file=sys.stderr)
+        for item in getattr(dashboard, 'target_restore', ()):
+            if item.get('state') == 'failed':
+                print(f"warden: target {item['name']} was not restored: {item.get('error', '')}",
+                      file=sys.stderr)
         print(dashboard.url, flush=True)
         try:
             dashboard.httpd.serve_forever()
@@ -804,7 +824,13 @@ def main():
         return
     if args.cmd == "setup":
         from .bootstrap import inspect_required, install_required
+        from .environment import ensure_targets_root
 
+        if not args.check:
+            try:
+                ensure_targets_root()
+            except Rejected as exc:
+                raise SystemExit(f"setup failed: {exc}") from exc
         if args.profile == "auto":
             from .install import ensure_tools, inspect_tools, summary
 
@@ -889,7 +915,8 @@ def main():
                               native_mode=True, enforce_scope=enforce_scope, meter_http=args.meter_http,
                               results_db=results_db, checkpoints=checkpoints,
                               max_output_lines=args.max_output_lines, resume_import=not args.fresh,
-                              reset_candidates=args.reset_candidates, auto_prune_dead=True))
+                              reset_candidates=args.reset_candidates, auto_prune_dead=True,
+                              persistent_session=args.persistent_session))
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
         return
@@ -1006,12 +1033,12 @@ def main():
                 print(json.dumps(result, indent=2))
                 return
             if args.results_cmd == "prune":
-                from .workspaces import WorkspaceManager
+                from .targets import UnifiedWorkspaceManager
 
                 if args.workspace:
-                    record = WorkspaceManager().records().get(args.workspace)
+                    record = UnifiedWorkspaceManager().records().get(args.workspace)
                     if record is None:
-                        raise SystemExit(f"unknown managed workspace: {args.workspace}")
+                        raise SystemExit(f"unknown managed workspace or target: {args.workspace}")
                     root = Path(record["data"]) / "warden" / "results"
                 else:
                     root = data_root() / "results"
@@ -1025,12 +1052,12 @@ def main():
         # data_root comes from the module-level import: a local one here would
         # shadow it for the rest of main() (Cython rejects, Python unbinds).
         from .sessions import list_sessions, read_candidates
-        from .workspaces import WorkspaceManager
+        from .targets import UnifiedWorkspaceManager
 
         if args.workspace:
-            record = WorkspaceManager().records().get(args.workspace)
+            record = UnifiedWorkspaceManager().records().get(args.workspace)
             if record is None:
-                raise SystemExit(f"unknown managed workspace: {args.workspace}")
+                raise SystemExit(f"unknown managed workspace or target: {args.workspace}")
             root = Path(record["data"]) / "warden" / "results"
         else:
             root = data_root() / "results"
@@ -1062,6 +1089,56 @@ def main():
             return {"workspaces": rows}
 
         print(json.dumps(asyncio.run(scenario()), indent=2))
+        return
+    if args.cmd == "targets":
+        from .targets import TargetManager
+
+        manager = TargetManager()
+
+        async def target_scenario():
+            if args.action == "restore":
+                return {"restored": await manager.restore(args.startup_timeout)}
+            if args.action == "reconcile":
+                return {"reconciled": await manager.reconcile()}
+            return {"targets": await manager.list_targets()}
+
+        try:
+            print(json.dumps(asyncio.run(target_scenario()), indent=2))
+        except (Rejected, OSError, ValueError) as exc:
+            raise SystemExit(f"targets failed: {exc}") from exc
+        return
+    if args.cmd == "target":
+        from .targets import TargetManager, target_recon_pipeline, target_storage_view
+
+        try:
+            spec = target_recon_pipeline(args.name)
+            name = spec["target"]
+            if not args.authorized:
+                raise Rejected('target scans require explicit authorization (--authorized)')
+            manager = TargetManager()
+
+            async def target_scenario():
+                record = await manager.ensure(name, authorized=args.authorized,
+                                              auto_setup=not args.no_auto_setup,
+                                              startup_timeout=args.startup_timeout)
+                reply = await request(Path(record["socket"]), {"cmd": "run-pipeline", "spec": spec})
+                if not reply.get("ok"):
+                    raise Rejected(reply.get("error", "pipeline submission failed"))
+                result = reply.get("result") or {}
+                saved = await manager.record_scan(name, run=result.get("id"))
+                return {"target": name, "directory": record["directory"],
+                        "state": record.get("state"), "pid": record.get("pid"),
+                        "run": result, "storage": target_storage_view(saved)}
+
+            output = asyncio.run(target_scenario())
+        except Rejected as exc:
+            raise SystemExit(f"target failed: {exc}") from exc
+        except (OSError, ConnectionError, ValueError, TimeoutError) as exc:
+            raise SystemExit(f"target failed: {exc}") from exc
+        for row in (output.get("run") or {}).get("warnings") or ():
+            print(f"warning: stage {row.get('node')} will be skipped: {row.get('reason')}",
+                  file=sys.stderr)
+        print(json.dumps(output, indent=2))
         return
     if args.cmd == "doctor":
         from .doctor import doctor
@@ -1150,10 +1227,13 @@ def main():
                           "non_recursive_asserted": True}, indent=2))
         return
     if args.cmd == "tui":
+        from .targets import UnifiedWorkspaceManager
         from .tui import WardenApp
         from .tui_profiles import load_profiles
+
         try:
-            profiles = load_profiles(args.socket, args.profiles, restore=args.restore_profiles)
+            profiles = load_profiles(args.socket, args.profiles, restore=args.restore_profiles,
+                                     manager=UnifiedWorkspaceManager())
         except (OSError, ValueError) as exc:
             raise SystemExit(f'TUI profile setup failed: {exc}') from exc
         socket = args.socket.expanduser().resolve()

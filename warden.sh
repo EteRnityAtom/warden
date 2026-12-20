@@ -16,7 +16,7 @@ if [[ ! -x "$warden_python" ]]; then
   exit 1
 fi
 umask 077
-install -d -m 700 -- "$warden_home" "$warden_home/run"
+install -d -m 700 -- "$warden_home" "$warden_home/run" "$warden_home/targets"
 if [[ "${1:-}" == "--python" ]]; then
   shift
   exec "$warden_python" "$@"

@@ -40,6 +40,25 @@ def ensure_data_root() -> Path:
     return root
 
 
+def targets_root() -> Path:
+    """Root that holds one persistent folder per target."""
+    return data_root() / "targets"
+
+
+def ensure_targets_root() -> Path:
+    """Create the private per-target folder root."""
+    root = ensure_data_root() / "targets"
+    if root.is_symlink():
+        raise Rejected("targets directory must not be a symlink")
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        if root.stat().st_mode & 0o077:
+            root.chmod(0o700)
+    except OSError:
+        pass
+    return root
+
+
 def results_dir() -> Path:
     """Directory holding this data root's SQLite session archives."""
     return ensure_data_root() / "results"

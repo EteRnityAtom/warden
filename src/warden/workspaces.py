@@ -49,20 +49,8 @@ class WorkspaceManager:
             raise Rejected('workspace name must use 1 to 32 letters, digits, underscores or hyphens')
         return self.root / hashlib.sha256(name.encode()).hexdigest()[:16]
 
-    def records(self):
-        path = self.root / 'registry.json'
-        if not path.exists() and not path.is_symlink():
-            return {}
-        self._private(self.root)
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise Rejected('workspace registry must be an owned private regular file')
-        records = read_json(path)
-        if not isinstance(records, dict) or len(records) > MAX_WORKSPACES:
-            raise Rejected('invalid workspace registry')
-        for name, record in records.items():
-            directory = self._directory(name)
-            if (not isinstance(record, dict) or record.get('name') != name
+    def _valid_record(self, name, record, directory):
+        return not (not isinstance(record, dict) or record.get('name') != name
                     or record.get('directory') != str(directory)
                     or record.get('scope') != str(directory / 'scope.txt')
                     or record.get('socket') != str(directory / 'run' / 'warden.sock')
@@ -78,7 +66,22 @@ class WorkspaceManager:
                         or type(record.get('created')) not in (int, float) or not math.isfinite(record['created'])
                         or not isinstance(record.get('command'), list)
                         or not all(isinstance(arg, str) for arg in record['command'])
-                        or not isinstance(record.get('identity'), str))):
+                        or not isinstance(record.get('identity'), str)))
+
+    def records(self):
+        path = self.root / 'registry.json'
+        if not path.exists() and not path.is_symlink():
+            return {}
+        self._private(self.root)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Rejected('workspace registry must be an owned private regular file')
+        records = read_json(path)
+        if not isinstance(records, dict) or len(records) > MAX_WORKSPACES:
+            raise Rejected('invalid workspace registry')
+        for name, record in records.items():
+            directory = self._directory(name)
+            if not self._valid_record(name, record, directory):
                 raise Rejected('workspace registry contains an invalid record')
             workspace_limits(record.get('limits'))
         return records
@@ -135,6 +138,9 @@ class WorkspaceManager:
         except (psutil.Error, OSError, KeyError, TypeError, ValueError, OverflowError):
             return None
 
+    def _augment_record(self, record):
+        return record
+
     @staticmethod
     def _timeout(value):
         if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 600:
@@ -172,6 +178,7 @@ class WorkspaceManager:
                   'data': str(directory / 'data'), 'log': str(directory / 'daemon.log'),
                   'scope_sha256': hashlib.sha256(content.encode()).hexdigest(), 'auto_setup': auto_setup,
                   'pid': None, 'state': 'stopped', 'error': '', 'limits': limits, 'enforce_scope': enforce_scope}
+        record = self._augment_record(record)
         try:
             self._store(record)
         except BaseException:
@@ -204,6 +211,8 @@ class WorkspaceManager:
                        '--scope', record['scope']]
             if record.get('enforce_scope', False):
                 command.append('--enforce-scope')
+            if record.get('persistent_session') is True:
+                command.append('--persistent-session')
             for key, value in workspace_limits(record.get('limits')).items():
                 command.extend(['--' + key.replace('_', '-'), str(value)])
             if not record['auto_setup']:
