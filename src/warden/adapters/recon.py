@@ -392,20 +392,26 @@ SPECS = (
              proxy_flag="-proxy",
              notes="passive URL archive query; no packets reach the target"),
     # waymore consumes stdin whenever it is not a TTY, so the target is fed on
-    # stdin and -i is only a fallback. -ow is mandatory: without it waymore
-    # continues a previous run's output file and replays its URLs.
+    # stdin and -i is only a fallback. --stream prints each URL to stdout as a
+    # page is parsed, so a bounded lane keeps partial results and a timeout
+    # still returns what was found; -oU is not used with --stream because it
+    # would only write the same set again at the end. -v keeps provider error
+    # lines on stderr (stream mode hides them otherwise). The archive CDX API
+    # often answers in 10-30 s and returns transient 503s, so keep waymore's
+    # 30 s request timeout and one retry; the bridge's lane cap bounds them.
     ToolSpec("waymore", "waymore",
              lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
-                              "-oU", "/dev/stdout", "-ow",
-                              "-t", "15", "-r", "0", "-wrlr", "0", "-urlr", "0",
+                              "--stream", "-v",
+                              "-t", "30", "-r", "1", "-wrlr", "0", "-urlr", "0",
                               "-lr", "2", "--providers",
                               "wayback,commoncrawl,otx,urlscan,virustotal,intelx,ghostarchive"],
              waymore_line,
              options=frozenset(),
              stdin=True,
-             notes="passive archive query; URLs go to stdout, provider status to stderr, "
-                   "and the process exits 0 even when every provider failed; each provider "
-                   "runs in a bounded lane with retries and rate-limit waits disabled"),
+             notes="passive archive query; URLs stream to stdout as pages parse, "
+                   "provider errors go to stderr, and the process exits 0 even when "
+                   "every provider failed; each provider runs in a bounded lane with "
+                   "one request retry and rate-limit waits disabled"),
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
                               "-t", str(threads(o, default=100)), "-c", str(threads(o, default=100)),

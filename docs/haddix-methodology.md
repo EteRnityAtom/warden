@@ -159,10 +159,12 @@ of the loop to one authorized application without running apex discovery.
 full-surface archetype. On top of the Haddix chain it adds CT-log discovery
 (`ctfr`), takeover screening (`subzy`), certificate SAN scraping (`cero`),
 tracking-ID correlation (`tracking-relations`), a fast `@quick-hits` FFUF
-pass before `big.txt`, a second parameter engine (`x8`) and curated Nuclei
-exposure checks. Optional stages skip with a readiness reason when their tool
-is not ready. See [recon-2026-methodology.md](recon-2026-methodology.md) for
-the stage map and sources.
+pass before the full directory wordlist and a second parameter engine (`x8`).
+It is enumeration-only: exploitation tools live in the separate **Exploitation
+Only** workflow or the endpoint **Send to exploitation** action. Optional stages
+skip with a readiness reason when their tool is not ready. See
+[recon-2026-methodology.md](recon-2026-methodology.md) for the stage map and
+sources.
 
 ## Deliberately not implemented here
 
@@ -197,14 +199,18 @@ Workflows -> Haddix Deep Recon -> Load
   Save + run
 ```
 
-For the wider research-backed chain, load **Deep Recon 2026 (Research-Backed)**
-and add stage caps in the builder for the engagement's time budget. Review the
-preview; a tool that is not ready is reported or skipped with its reason.
+For the wider research-backed chain, load **Deep Recon 2026 (Research-Backed)**.
+It keeps full enumeration coverage with no stage target caps and no wall-clock
+or stall timeout on any stage. Scope and daemon rate caps still apply; add a
+saved preset if an engagement needs a tighter time budget. Review the preview; a
+tool that is not ready is reported or skipped with its reason.
 
 For one application, load **Haddix Application Deep Dive** instead. Use its
 authorized application URL and auth profile; remove any stage whose tool or
 data source is not approved for the engagement. Review the JavaScript/secret
-results and the manual queues before touching a validator result.
+results and the manual queues. For an approved parameterized URL, use the
+endpoint **Send to exploitation** action or the separate **Exploitation Only**
+workflow to run selected exploitation tools without a job time limit.
 
 For continuous monitoring, use a separate profile, select **Continuous Asset
 Monitor**, enable **Schedule continuous**, and keep auto-exploitation off. The

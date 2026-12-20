@@ -34,7 +34,8 @@ def test_thirty_named_profiles_and_persisted_execution_limits(monkeypatch):
             root = Path(directory)
             monkeypatch.setenv('XDG_DATA_HOME', str(root / 'data'))
             manager = WorkspaceManager(root / 'managed')
-            limits = {'parallel': 128, 'host_parallel': 128, 'rate_cap': 128}
+            limits = {'parallel': 128, 'host_parallel': 128, 'rate_cap': 128,
+                      'max_candidates': 0, 'max_output_lines': 0}
 
             async def no_launch(name, _timeout):
                 return manager.records()[name]
@@ -45,6 +46,8 @@ def test_thirty_named_profiles_and_persisted_execution_limits(monkeypatch):
             restored = WorkspaceManager(manager.root).records()
             assert len(restored) == len({row['socket'] for row in restored.values()}) == 30
             assert all(row['limits']['parallel'] == row['limits']['host_rate_cap'] == 128 for row in restored.values())
+            assert all(row['limits']['max_candidates'] == row['limits']['max_output_lines'] == 0
+                       for row in restored.values())
             config = root / 'profiles.json'
             config.write_text(json.dumps({name: row['socket'] for name, row in restored.items()}))
             profiles = load_profiles(Path(restored['p0']['socket']), config, manager=manager)

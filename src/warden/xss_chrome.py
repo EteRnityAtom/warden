@@ -29,8 +29,6 @@ from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
 
-MAX_PARAMS = 50
-MAX_PAYLOADS = 200
 DEFAULT_TIMEOUT = 15
 PAYLOAD_FILE = Path(__file__).with_name("data") / "xss_payloads.json"
 CONTEXTS = ("html", "attr_dq", "attr_sq", "attr_unquoted", "js_dq", "js_sq",
@@ -377,13 +375,13 @@ def confirm(browser, name: str, canary: str, args, library: dict, *, tested: int
     print(f"xss-chrome: {name} reflects in {context}" + (" (POST)" if action else ""),
           file=sys.stderr)
     for entry in payloads_for(context, library):
-        if tested >= args.max_payloads:
+        if args.max_payloads and tested >= args.max_payloads:
             print("xss-chrome: payload budget reached", file=sys.stderr)
             break
         for encoding, variant in encodings(context, entry["payload"]):
             # A form field is sent raw; double URL encoding describes a query value.
             for double in ((False,) if action else (False, True)):
-                if tested >= args.max_payloads:
+                if args.max_payloads and tested >= args.max_payloads:
                     break
                 payload = variant.replace("{{T}}", canary)
                 target = action if action else with_param(url, name, payload, double)
@@ -428,8 +426,8 @@ def scan(browser, target: str, args, library: dict) -> None:
     if args.params:
         names = list(dict.fromkeys(names + [name.strip() for name in args.params.split(",")
                                             if name.strip()]))
-    names = names[:args.max_params]
-    budget = args.max_params - len(names)
+    names = names if args.max_params == 0 else names[:args.max_params]
+    budget = None if args.max_params == 0 else max(0, args.max_params - len(names))
     confirmed = tested = 0
     for name in names:
         record, tested = confirm(browser, name, canary, args, library,
@@ -453,14 +451,15 @@ def scan(browser, target: str, args, library: dict) -> None:
     seen = set()
     for form in forms:
         for name in form["names"]:
-            if budget <= 0:
+            if budget is not None and budget <= 0:
                 print(f"xss-chrome: {args.max_params} parameter budget reached", file=sys.stderr)
                 break
             key = (form["action"], name)
             if key in seen:
                 continue
             seen.add(key)
-            budget -= 1
+            if budget is not None:
+                budget -= 1
             record, tested = confirm(browser, name, canary, args, library, tested=tested,
                                      action=form["action"])
             if record is None:
@@ -479,8 +478,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", required=True, help="HTTP(S) URL with query parameters")
     parser.add_argument("--params", help="extra names to add and test, comma separated")
     parser.add_argument("--payload-file", help="JSON payload library to use instead")
-    parser.add_argument("--max-params", type=int, default=20)
-    parser.add_argument("--max-payloads", type=int, default=60)
+    parser.add_argument("--max-params", type=int, default=20,
+                        help="maximum parameters tested (0 = no limit)")
+    parser.add_argument("--max-payloads", type=int, default=60,
+                        help="maximum payload attempts in total (0 = no limit)")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--proxy", help="HTTP proxy for the browser and the canary fetch")
     parser.add_argument("--insecure", action="store_true", help="skip TLS verification")
@@ -490,10 +491,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-forms", action="store_true",
                         help="do not discover and test POST forms on the page")
     args = parser.parse_args(argv)
-    if not 1 <= args.max_params <= MAX_PARAMS:
-        parser.error(f"--max-params must be 1..{MAX_PARAMS}")
-    if not 1 <= args.max_payloads <= MAX_PAYLOADS:
-        parser.error(f"--max-payloads must be 1..{MAX_PAYLOADS}")
+    if args.max_params < 0:
+        parser.error("--max-params must be 0 or more")
+    if args.max_payloads < 0:
+        parser.error("--max-payloads must be 0 or more")
     if not 1 <= args.timeout <= 300:
         parser.error("--timeout must be 1..300 seconds")
     parts = urlsplit(args.url)

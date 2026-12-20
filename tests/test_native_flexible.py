@@ -71,7 +71,7 @@ def test_whatweb_form_native_concurrency_and_shared_rate_agree_with_controller()
         controller = Controller(Scope(['example.com']), True, rate_cap=5)
         effective, command = controller._prepare('whatweb', 'https://example.com', values)
     assert effective['rate'] == 2
-    assert '--max-threads=11' in command
+    assert '--max-threads=11' in command and '--aggression=3' in command
     # A page that cannot be opened must stay distinguishable from a page with no
     # fingerprints; --no-errors erases the only line that says which happened.
     assert '--no-errors' not in command

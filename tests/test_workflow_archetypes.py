@@ -4,7 +4,8 @@ from warden.core import Controller, Job, Scope
 from warden.pipelines import validate
 from warden.presets import PresetStore
 from warden.triage import BUCKETS, triage
-from warden.workflow_archetypes import list_archetypes
+from warden.workflow_archetypes import (EXPLOITATION_TOOL_ORDER, EXPLOITATION_TOOLS,
+                                       exploitation_spec, list_archetypes)
 
 
 def _validated(archetype):
@@ -52,14 +53,14 @@ def test_archetypes_ship_without_a_job_budget_or_stage_caps():
             assert "--no-params" in command, workflow_id
 
 
-def test_archetype_catalog_has_the_five_profile_workflow_shapes():
+def test_archetype_catalog_has_the_six_profile_workflow_shapes():
     archetypes = list_archetypes()
     assert [item["id"] for item in archetypes] == [
         "haddix-deep-recon", "haddix-app-deep-dive", "quick-urls-inject",
-        "continuous-asset-monitor", "deep-recon-2026",
+        "continuous-asset-monitor", "deep-recon-2026", "exploitation-only",
     ]
     assert [item["mode"] for item in archetypes] == [
-        "oneshot", "oneshot", "oneshot", "continuous", "oneshot"]
+        "oneshot", "oneshot", "oneshot", "continuous", "oneshot", "oneshot"]
     assert archetypes[3]["interval"] == 86400
     # Callers can edit a loaded template without mutating the catalog.
     archetypes[0]["pipeline"]["nodes"].clear()
@@ -114,8 +115,9 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert {"asnmap", "subfinder", "dnsx", "naabu", "httpx", "tlsx", "waymore",
             "gau", "waybackurls", "urlfinder", "katana", "deep-crawler", "gospider",
             "hakrawler", "subjs", "linkfinder",
-            "secretfinder", "whatweb", "ffuf", "crlfuzz",
-            "arjun", "url-triage", "sqlmap", "dalfox", "sstimap", "commix"} <= tools
+            "secretfinder", "whatweb", "ffuf",
+            "arjun", "url-triage"} <= tools
+    assert not (tools & EXPLOITATION_TOOLS), tools & EXPLOITATION_TOOLS
     # FFUF is the only directory brute-force stage in the curated workflows.
     assert sum(node["tool"] in {"ffuf", "dirsearch", "feroxbuster", "gobuster", "wfuzz"}
                for node in checked["nodes"]) == 1
@@ -149,9 +151,9 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
             continue
         assert triage_nodes[f"bucket-{bucket}"]["options"]["bucket"] == bucket
         assert triage_nodes[f"bucket-{bucket}"]["input"]["from"] == ["triage"]
-    # The generated DAG is explicit about the parameter-only handoff.
-    assert any(node["tool"] == "sqlmap" and node["input"].get("params_only")
-               for node in checked["nodes"])
+    # Recon archetypes contain review buckets only; exploitation tools live in
+    # the separate exploitation-only workflow.
+    assert not any(node["tool"] in EXPLOITATION_TOOLS for node in checked["nodes"])
     assert "SSRF" in " ".join(archetype["notes"])
     probe = next(node for node in checked["nodes"] if node["id"] == "probe")
     # The alive gate runs the wide probe without -pa: the all-IP dialing only
@@ -176,14 +178,13 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert nodes["params"]["input"] == {"from": ["preparams"],
                                         "kind": "endpoint", "transform": "url"}
     # No stage cap cuts discovered inputs and no run-wide job budget stops them.
-    for identity in ("preparams", "params", "triage", "sqli", "xss", "ssti",
-                     "cmdi", "crlf"):
+    for identity in ("preparams", "params", "triage", "bucket-sqli", "bucket-xss",
+                     "bucket-ssti", "bucket-cmdi", "bucket-crlf"):
         assert "max_targets" not in nodes[identity], identity
-    # Validation stages keep no time limit; the operator can add one in the builder.
-    for validator, level in (("ssti", 5), ("cmdi", 3)):
-        options = nodes[validator]["options"]
-        assert options["timeout"] == 0 and options["stall_timeout"] == 0, validator
-        assert options["sensitive_approved"] is True and options["level"] == level
+    # Exploitation stages moved to their own workflow; recon keeps only local
+    # review buckets that launch no process.
+    for identity in ("sqli", "ghauri", "xss", "kxss", "ssti", "cmdi", "crlf", "exposures"):
+        assert identity not in nodes, identity
 
 
 def test_only_hosts_that_answer_200_to_500_feed_the_deep_recon_stages():
@@ -267,8 +268,8 @@ def test_app_deep_dive_is_a_single_application_workflow_with_js_and_manual_queue
     assert not {"asnmap", "subfinder", "amass", "assetfinder", "permutations"} & tools
     assert {"httpx", "tlsx", "whatweb", "wafw00f", "graphw00f", "katana",
             "deep-crawler", "subjs", "linkfinder", "secretfinder", "ffuf",
-            "arjun", "url-triage", "dalfox", "sqlmap", "sstimap", "commix",
-            "crlfuzz"} <= tools
+            "arjun", "url-triage"} <= tools
+    assert not (tools & EXPLOITATION_TOOLS), tools & EXPLOITATION_TOOLS
     assert not ({"dirsearch", "feroxbuster", "gobuster", "wfuzz"} & tools)
     triage = next(node for node in checked["nodes"] if node["id"] == "triage")
     assert triage["options"] == {"unique": "param", "params_only": True}
@@ -311,10 +312,10 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
     nodes = {node["id"]: node for node in _validated(archetype)["nodes"]}
     for identity, tool in (("ct", "ctfr"), ("takeover", "subzy"),
                            ("san", "cero"), ("tracking", "tracking-relations"),
-                           ("quickdirs", "ffuf"), ("params2", "x8"),
-                           ("exposures", "nuclei")):
+                           ("quickdirs", "ffuf"), ("params2", "x8")):
         assert nodes[identity]["tool"] == tool, identity
         assert nodes[identity].get("on_upstream_failure") in {None, "skip", "continue"}
+    assert "exposures" not in nodes, "nuclei exploitation belongs to exploitation-only"
     assert nodes["quickdirs"]["options"]["wordlist"] == "@quick-hits"
     assert nodes["dns"]["input"]["from"] == ["subdomains", "amass", "assetfinder",
                                              "ct", "permutations", "permutations2", "github",
@@ -342,19 +343,16 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
     assert nodes["deepjs"]["options"]["no_params"] is True
     assert "params2" in nodes["triage"]["input"]["from"]
     assert nodes["verify"]["input"]["from"] == ["endpoints", "params", "params2"]
-    # The second SQLi engine and reflection screen read the same buckets as
-    # sqlmap and dalfox in every validation workflow.
-    for archetype in list_archetypes():
-        checked = {node["id"]: node for node in _validated(archetype)["nodes"]}
-        if "bucket-sqli" in checked:
-            assert checked["ghauri"]["tool"] == "ghauri", archetype["id"]
-            assert checked["ghauri"]["input"]["from"] == ["bucket-sqli"], archetype["id"]
-            assert checked["ghauri"]["input"]["params_only"] is True, archetype["id"]
-            assert checked["kxss"]["tool"] == "kxss", archetype["id"]
-            assert checked["kxss"]["input"]["from"] == ["bucket-xss"], archetype["id"]
+    # Every recon archetype excludes exploitation tools; only the dedicated
+    # exploitation-only archetype contains them.
+    for archetype_item in list_archetypes():
+        checked = {node["id"]: node for node in _validated(archetype_item)["nodes"]}
+        tools_used = {node["tool"] for node in checked.values()}
+        if archetype_item["id"] == "exploitation-only":
+            assert tools_used == EXPLOITATION_TOOLS, tools_used
         else:
-            assert "ghauri" not in checked and "kxss" not in checked, archetype["id"]
-    # deep-recon-2026 ships with no host, URL, result or time limits.
+            assert not (tools_used & EXPLOITATION_TOOLS), (archetype_item["id"], tools_used)
+    # deep-recon-2026 keeps full coverage and has no job time limits.
     assert archetype["pipeline"]["max_targets"] == 0
     assert archetype["pipeline"]["timeout"] == 0
     assert "result_limit" not in nodes["permutations"].get("options", {})
@@ -375,8 +373,7 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
     assert nodes["probe"]["options"]["match_codes"] == "200-500"
     assert nodes["waybackurls"]["options"]["include_subdomains"] is True
     assert nodes["dirs"]["options"]["wordlist"].endswith("combined_directories.txt")
-    assert nodes["exposures"]["options"]["templates_approved"] is True
-    assert "templates" not in nodes["exposures"]["options"]
+    assert "exposures" not in nodes
     for identity in ("crawl", "gospider", "hakrawler"):
         assert nodes[identity]["options"]["depth"] == 0, identity
     assert nodes["gospider"]["options"]["delay_seconds"] == 0
@@ -389,6 +386,7 @@ def test_every_archetype_removes_hidden_rate_and_thread_throttles(tmp_path):
 
     from warden.capacity import MAX_RATE_CAP
     from warden.core import Controller, Scope
+    from warden.pipelines import launch_options
     from warden.workflow_archetypes import _UNLIMITED_RATE_TOOLS, _UNLIMITED_THREADS_TOOLS
 
     for archetype in list_archetypes():
@@ -405,6 +403,7 @@ def test_every_archetype_removes_hidden_rate_and_thread_throttles(tmp_path):
 
     deep = next(item for item in list_archetypes() if item["id"] == "deep-recon-2026")
     nodes = {node["id"]: node for node in _validated(deep)["nodes"]}
+    # Every heavy tool uses the configured ceiling, not a smaller safe limit.
     assert nodes["quickdirs"]["options"]["rate"] == MAX_RATE_CAP
     assert nodes["quickdirs"]["options"]["threads"] == 100
     assert nodes["params"]["options"]["rate"] == MAX_RATE_CAP
@@ -418,17 +417,21 @@ def test_every_archetype_removes_hidden_rate_and_thread_throttles(tmp_path):
                             parallel=256, rate_cap=MAX_RATE_CAP,
                             host_rate_cap=MAX_RATE_CAP, native_mode=True)
     try:
-        ffuf_options = dict(nodes["quickdirs"]["options"], wordlist=str(words))
+        ffuf_options = launch_options(dict(nodes["quickdirs"]["options"], wordlist=str(words)))
         _options, command = controller._prepare("ffuf", "https://lab.invalid/", ffuf_options)
         assert command[command.index("-rate") + 1] == str(MAX_RATE_CAP)
         assert command[command.index("-t") + 1] == "100"
-        _options, command = controller._prepare("httpx", "https://lab.invalid/", dict(nodes["verify"]["options"]))
+        _options, command = controller._prepare("httpx", "https://lab.invalid/",
+                                                launch_options(dict(nodes["verify"]["options"])))
         assert command[command.index("-rl") + 1] == str(MAX_RATE_CAP)
         assert command[command.index("-t") + 1] == "100"
-        _options, command = controller._prepare("deep-crawler", "https://lab.invalid/", dict(nodes["deepjs"]["options"]))
+        _options, command = controller._prepare("deep-crawler", "https://lab.invalid/",
+                                                launch_options(dict(nodes["deepjs"]["options"])))
         assert command[command.index("--rate-limit") + 1] == str(MAX_RATE_CAP)
         assert command[command.index("--concurrency") + 1] == "100"
-        _options, command = controller._prepare("katana", "https://lab.invalid/", dict(nodes["crawl"]["options"]))
+        assert command[command.index("--max-runtime") + 1] == "0"
+        _options, command = controller._prepare("katana", "https://lab.invalid/",
+                                                launch_options(dict(nodes["crawl"]["options"])))
         assert command[command.index("-rl") + 1] == str(MAX_RATE_CAP)
         assert command[command.index("-c") + 1] == "100"
     finally:
@@ -468,7 +471,9 @@ def test_adapter_defaults_have_no_hidden_rate_thread_or_timeout_throttles(tmp_pa
     subfinder = command_for("subfinder", "lab.invalid", {}, MAX_RATE_CAP)
     assert flag(subfinder, "-rl") == cap
     whatweb = command_for("whatweb", "https://lab.invalid/", {}, MAX_RATE_CAP)
-    assert "--max-threads=100" in whatweb and "--aggression=4" in whatweb
+    assert "--max-threads=100" in whatweb and "--aggression=3" in whatweb
+    heavy = command_for("whatweb", "https://lab.invalid/", {"aggression": "4"}, MAX_RATE_CAP)
+    assert "--aggression=4" in heavy
     gau = command_for("gau", "lab.invalid", {}, MAX_RATE_CAP)
     assert flag(gau, "--threads") == "100"
 
@@ -509,8 +514,8 @@ def test_quick_archetype_is_a_small_url_and_injection_chain():
     tools = [node["tool"] for node in checked["nodes"]]
     assert "subfinder" not in tools
     assert "asnmap" not in tools
-    assert {"gau", "katana", "deep-crawler", "arjun", "url-triage", "sqlmap",
-            "dalfox", "sstimap", "commix"} <= set(tools)
+    assert {"gau", "katana", "deep-crawler", "arjun", "url-triage"} <= set(tools)
+    assert not (set(tools) & EXPLOITATION_TOOLS), set(tools) & EXPLOITATION_TOOLS
     nodes = {node["id"]: node for node in checked["nodes"]}
     assert nodes["params"]["input"]["from"] == ["preparams"]
     assert nodes["verify"]["tool"] == "httpx"
@@ -638,7 +643,8 @@ def test_bucket_filter_keeps_only_parameter_urls_with_matching_signals():
 
 
 def test_all_launchable_stages_ship_without_time_limits():
-    # Every built-in workflow runs without wall-clock or stall limits.
+    # Every launchable stage has no wall-clock or stall timeout so a run
+    # continues until its tools end.
     for archetype in list_archetypes():
         for node in _validated(archetype)["nodes"]:
             if node["tool"] == "url-triage":
@@ -653,3 +659,98 @@ def test_all_launchable_stages_ship_without_time_limits():
     for identity in ("jslinks", "secrets"):
         assert next(node for node in nodes if node["id"] == identity)["input"]["from"] == [
             "scripts", "crawl", "deepjs"]
+
+
+def test_recon_archetypes_keep_full_coverage_without_tool_limits():
+    from warden.capacity import MAX_RATE_CAP
+
+    recon = [item for item in list_archetypes() if item["id"] != "exploitation-only"]
+    for archetype in recon:
+        pipeline = archetype["pipeline"]
+        assert "max_jobs" not in pipeline and pipeline["max_targets"] == 0
+        assert pipeline["timeout"] == 0
+        nodes = _validated(archetype)["nodes"]
+        assert all("max_targets" not in node for node in nodes), archetype["id"]
+        for node in nodes:
+            if node["tool"] != "url-triage":
+                assert node["options"]["timeout"] == 0, node["id"]
+                assert node["options"]["stall_timeout"] == 0, node["id"]
+                assert "stage_concurrency" not in node["options"], node["id"]
+        by_tool = {}
+        for node in nodes:
+            by_tool.setdefault(node["tool"], []).append(node)
+        for node in by_tool.get("deep-crawler", []):
+            options = node["options"]
+            assert options["max_urls"] == 0 and options["max_runtime"] == 0
+            assert options["threads"] == 100 and options["rate"] == MAX_RATE_CAP
+        for node in by_tool.get("ffuf", []):
+            options = node["options"]
+            assert options["threads"] == 100 and options["rate"] == MAX_RATE_CAP
+            assert options["timeout"] == 0 and options["stall_timeout"] == 0
+            assert options["wordlist"]  # full reviewed wordlist kept
+        for node in by_tool.get("whatweb", []):
+            options = node["options"]
+            assert options["aggression"] == "3" and options["threads"] == 100
+            assert options["timeout"] == 0 and options["stall_timeout"] == 0
+        for node in by_tool.get("js-analyze", []):
+            options = node["options"]
+            assert options["max_files"] == 0 and options["max_file_bytes"] == 0
+            assert options["timeout"] == 0 and options["stall_timeout"] == 0
+        # Full enumeration coverage is kept for every recon archetype.
+        for node in nodes:
+            if node["tool"] == "naabu":
+                assert node["options"]["top_ports"] == 0
+            if node["tool"] in {"katana", "gospider", "hakrawler"}:
+                assert node["options"]["depth"] == 0
+            if node["tool"] in {"alterx", "waymore"}:
+                assert "result_limit" not in node["options"]
+            if node["tool"] == "framework-playbooks":
+                assert node["options"]["max_paths"] == 0
+
+
+def test_exploitation_only_workflow_has_only_exploitation_tools_and_no_tool_limits():
+    from warden.capacity import MAX_RATE_CAP
+
+    archetype = next(item for item in list_archetypes() if item["id"] == "exploitation-only")
+    assert [node["tool"] for node in archetype["pipeline"]["nodes"]] == list(EXPLOITATION_TOOL_ORDER)
+    checked = _validated(archetype)
+    tools = {node["tool"] for node in checked["nodes"]}
+    assert tools == EXPLOITATION_TOOLS
+    assert checked["max_targets"] == 0 and checked["timeout"] == 0
+    for node in checked["nodes"]:
+        assert node["input"] == "target", node["id"]
+        assert node["output"] == ("endpoint" if node["tool"] == "kxss" else "finding_candidate"), node["id"]
+        assert node.get("on_upstream_failure") == "skip", node["id"]
+        assert "max_targets" not in node, node["id"]
+        options = node["options"]
+        assert options["timeout"] == 0 and options["stall_timeout"] == 0, node["id"]
+    by_tool = {node["tool"]: node["options"] for node in checked["nodes"]}
+    assert by_tool["sqlmap"]["level"] == 5 and by_tool["sqlmap"]["risk"] == 3
+    assert by_tool["sqlmap"]["threads"] == 10
+    assert by_tool["ghauri"]["level"] == 3 and by_tool["ghauri"]["threads"] == 10
+    assert by_tool["commix"]["level"] == 3 and by_tool["sstimap"]["level"] == 5
+    for tool in ("dalfox", "crlfuzz", "nuclei"):
+        assert by_tool[tool]["threads"] == 100, tool
+    assert by_tool["nuclei"]["rate"] == MAX_RATE_CAP
+    assert by_tool["nuclei"]["templates_approved"] is True
+    assert by_tool["xss-chrome"]["max_params"] == 0
+    assert by_tool["xss-chrome"]["max_payloads"] == 0
+    assert by_tool["xss-chrome"]["request_timeout"] == 300
+    assert by_tool["dalfox"]["skip_headless"] is False
+    phase_ids = [node_id for phase in archetype["phases"] for node_id in phase["nodes"]]
+    assert phase_ids == [node["id"] for node in checked["nodes"]]
+
+    spec = exploitation_spec("https://lab.invalid/item?id=1", ["sqlmap", "dalfox"])
+    assert spec["target"] == "https://lab.invalid/item?id=1"
+    assert spec["max_targets"] == 0 and spec["timeout"] == 0
+    assert [node["tool"] for node in spec["nodes"]] == ["sqlmap", "dalfox"]
+    assert all(node["input"] == "target" for node in spec["nodes"])
+    assert all(node["options"]["timeout"] == 0 for node in spec["nodes"])
+    assert [node["tool"] for node in exploitation_spec("https://lab.invalid/item?id=1")["nodes"]] == list(EXPLOITATION_TOOL_ORDER)
+    import pytest
+    with pytest.raises(ValueError, match="query parameter"):
+        exploitation_spec("https://lab.invalid/item", ["sqlmap"])
+    with pytest.raises(ValueError, match="at least one"):
+        exploitation_spec("https://lab.invalid/item?id=1", [])
+    with pytest.raises(ValueError, match="unknown exploitation tool"):
+        exploitation_spec("https://lab.invalid/item?id=1", ["ffuf"])

@@ -85,6 +85,10 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Grey placeholder text is not data' in html
     assert re.search(r'<input id="new-enforce" type="checkbox" checked>', html), \
         'new workspaces must enforce their scope filter by default'
+    for control in ('new-rate-cap', 'new-host-rate-cap', 'new-max-candidates',
+                    'new-max-output-lines'):
+        assert control in markup.ids, control
+    assert "max_output_lines: number('new-max-output-lines')" in script
     assert "bind('ws-new', openWorkspaceDialog)" in script
     assert "$('new-enforce').checked = true" in script, \
         'reopening the workspace dialog must reset the safe enforcement default'
@@ -180,6 +184,31 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'pipeline-preview-cards' in markup.ids
     assert 'renderPipelinePreview' in script and 'skip_reason' in script
     assert "tag('skipped', 'amber')" in script and 'preview-card' in html
+
+
+def test_endpoint_exploitation_dialog_is_wired_to_parameterized_urls():
+    html = files('warden').joinpath('data/web-console.html').read_text()
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    markup = ConsoleMarkup()
+    markup.feed(html)
+    assert len(markup.ids) == len(set(markup.ids))
+    for control in ('exploit-dialog', 'exploit-url', 'exploit-tools', 'exploit-note',
+                    'exploit-run', 'exploit-cancel', 'exploit-close'):
+        assert control in markup.ids, control
+    for tool in ('sqlmap', 'ghauri', 'sstimap', 'commix', 'dalfox', 'crlfuzz',
+                 'kxss', 'xss-chrome', 'nuclei'):
+        assert f'name="exploit-tool" value="{tool}"' in html, tool
+    assert "action('Send to exploitation'" in script
+    assert "action('Exploit'" in script
+    assert "actions.className = 'actions'" in script
+    assert 'function exploitTarget(url)' in script
+    assert 'function openExploitDialog(url)' in script
+    assert 'async function runExploitDialog()' in script
+    assert "bind('exploit-run', runExploitDialog)" in script
+    assert "'exploit-url'" in script
+    assert "query parameter before sending it to exploitation" in script
+    assert "#exploit-tools input[name=\"exploit-tool\"]:checked" in script
+    assert 'no wall-clock or stall timeout on the workflow' in html
 
 
 def test_settings_key_datalist_matches_the_session_key_allowlist():

@@ -194,17 +194,20 @@ def test_naabu_swallowed_child_error_is_not_a_success(tmp_path):
     asyncio.run(scenario())
 
 
-def test_waymore_is_fed_on_stdin_and_overwrites_its_output_file():
+def test_waymore_streams_urls_with_a_usable_archive_timeout():
     # waymore silently exits 0 without output when stdin is not a TTY and -i is
-    # ignored, so the adapter must feed the target on stdin. Without -ow it
-    # continues a previous run's output file and replays stale URLs.
+    # ignored, so the adapter must feed the target on stdin. Stream mode prints
+    # URLs while pages parse, so a lane timeout keeps partial results. The CDX
+    # API can take 10-30 s and return transient 503s, so the request timeout
+    # stays at 30 s with one retry.
     adapter = get("waymore")
     command = adapter.build_cmd("lab.invalid", {}, 5)
     assert adapter.spec.stdin is True
-    assert "-ow" in command
-    assert command[command.index("-oU") + 1] == "/dev/stdout"
+    assert "--stream" in command and "-v" in command
+    assert "-oU" not in command and "-ow" not in command
     assert command[command.index("-mode") + 1] == "U"
-    assert command[command.index("-r") + 1] == "0"
+    assert command[command.index("-t") + 1] == "30"
+    assert command[command.index("-r") + 1] == "1"
     assert command[command.index("-wrlr") + 1] == "0"
     assert command[command.index("-urlr") + 1] == "0"
     assert command[command.index("-lr") + 1] == "2"

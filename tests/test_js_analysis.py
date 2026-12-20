@@ -236,13 +236,18 @@ def test_every_archetype_wires_js_analysis_nodes_and_phases():
             asyncio.run(controller.close())
         nodes = {node["id"]: node for node in checked["nodes"]}
         analysis = {node["id"] for node in nodes.values() if node["tool"] == "js-analyze"}
-        if archetype["id"] == "quick-urls-inject":
+        if archetype["id"] == "exploitation-only":
+            assert analysis == set()
+        elif archetype["id"] == "quick-urls-inject":
             assert analysis == {"jsbundles"}
         else:
             assert {"jsmap", "jsbundles"} <= analysis
         for identity in analysis:
             options = nodes[identity]["options"]
             assert options["timeout"] == 0 and options["stall_timeout"] == 0
+            assert options["max_files"] == 0
+            assert options["max_file_bytes"] == 0
+            assert "stage_concurrency" not in options
             assert "max_targets" not in nodes[identity]
         phase_ids = [node_id for phase in archetype["phases"] for node_id in phase["nodes"]]
         assert set(phase_ids) == set(nodes), archetype["id"]

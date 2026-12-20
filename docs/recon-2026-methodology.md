@@ -19,12 +19,15 @@ verify everything, and stay inside the daemon's scope and rate limits**.
 3. **Alive gate.** Only endpoints that answered with an HTTP status in
    `200-500` feed later active stages. A dead or wildcard-only name costs one
    probe and never launches a crawl, parameter tool or validator.
-4. **Bounded fan-out.** Stages that launch one job per discovered value carry
-   explicit caps in the saved preset when an engagement needs a time budget.
-   The archetype ships uncapped so the operator chooses the cap in the builder.
-5. **Evidence, not claims.** Every tool result is an unverified candidate.
-   Validation tools produce finding candidates; an operator must confirm the
-   impact before it is verified.
+4. **Full coverage and unlimited job time.** The archetype keeps no stage target
+   caps: every discovered host, URL and result is enumerated. No stage has a
+   wall-clock or stall timeout and heavy stages use Warden's maximum native
+   rate/thread settings. Daemon scope and rate caps still apply.
+5. **Enumeration only.** No recon archetype contains sqlmap, ghauri, sstimap,
+   commix, dalfox, crlfuzz, kxss, xss-chrome or nuclei. Exploitation runs only
+   from the separate **Exploitation Only** workflow or the Web UI
+   **Send to exploitation** action on an authorized parameterized URL. Every
+   finding remains an unverified candidate until manual confirmation.
 6. **Loop, don't staircase.** New SANs, tracking IDs, JavaScript routes,
    archive URLs and parameter names go back into the endpoint triage and
    parameter stages on the next pass.
@@ -38,14 +41,14 @@ verify everything, and stay inside the daemon's scope and rate limits**.
 | 3 | `amass` | `amass` | target | Second passive source (bounded, non-recursive) |
 | 4 | `assetfinder` | `assetfinder` | target | Third independent passive source |
 | 5 | `ct` | `ctfr` | target | Certificate Transparency logs (crt.sh) independent of passive APIs |
-| 6 | `permutations` | `alterx` | subdomains, assetfinder | Bounded name permutations (limit 100 per seed); CT feeds DNS directly so a partial CT provider cannot skip permutations |
+| 6 | `permutations` | `alterx` | subdomains, assetfinder | Name permutations with no result limit; CT feeds DNS directly so a partial CT provider cannot skip permutations |
 | 7 | `dns` | `dnsx` | passive + CT + permutations + target | Resolve names before any active stage |
 | 8 | `takeover` | `subzy` | resolved assets | Host-keyed takeover screening before expensive work (requires the HTTP meter) |
 | 9 | `probe` | `httpx` | resolved assets + target | Alive gate, status, title, TLS, tech, ASN, body hash (200-500) |
 | 10 | `tls` | `tlsx` | live URLs | Certificate and TLS metadata |
 | 11 | `san` | `cero` | live hosts | Extract SAN hostnames from live TLS certificates |
-| 12 | `ports` | `naabu` | live hosts | Top-1000 TCP connect scan |
-| 13 | `tech` | `whatweb` | live URLs | Application and server fingerprints |
+| 12 | `ports` | `naabu` | live hosts | Full 65,535-port TCP connect scan |
+| 13 | `tech` | `whatweb` | live URLs | Application and server fingerprints (default aggression 3; 0.6.4 level 4 can hang) |
 | 14 | `waf` | `wafw00f` | live URLs | WAF/CDN detection |
 | 15 | `graphql` | `graphw00f` | live URLs | GraphQL endpoint fingerprinting |
 | 16 | `tracking` | `tracking-relations` | live URLs | GA/GTM/Facebook Pixel IDs per page for same-owner correlation |
@@ -53,24 +56,22 @@ verify everything, and stay inside the daemon's scope and rate limits**.
 | 18 | `gau` | `gau` | live hosts | Archive URLs from Wayback, Common Crawl, OTX, URLScan |
 | 19 | `waybackurls` | `waybackurls` | live hosts | Additional Wayback URL source |
 | 20 | `urlfinder` | `urlfinder` | live hosts | Passive URL archive query |
-| 21 | `crawl` | `katana` | live URLs | Depth-3 crawl with JavaScript parsing and no unique filter |
+| 21 | `crawl` | `katana` | live URLs | Full-depth crawl with JavaScript parsing and no unique filter |
 | 22 | `gospider` | `gospider` | live URLs | Second crawler |
 | 23 | `hakrawler` | `hakrawler` | live URLs | Third crawler |
-| 24 | `deepjs` | `deep-crawler` | live URLs | Long-running deep crawl for scripts and API routes |
+| 24 | `deepjs` | `deep-crawler` | live URLs | Deep crawl for scripts and API routes (no URL or runtime cap, maximum native rate/concurrency) |
 | 25 | `scripts` | `subjs` | probe, crawl, deepjs | Script URLs from live pages |
 | 26 | `jslinks` | `linkfinder` | scripts and crawl outputs | Endpoints and routes inside JavaScript |
 | 27 | `secrets` | `secretfinder` | scripts and crawl outputs | Secret-shaped finding candidates (redacted) |
 | 28 | `quickdirs` | `ffuf` | live URLs | Fast 419-path `@quick-hits` canary pass |
-| 29 | `dirs` | `ffuf` | live URLs | SecLists `big.txt` content discovery |
+| 29 | `dirs` | `ffuf` | live URLs | SecLists `combined_directories.txt` content discovery (full wordlist, maximum native rate/threads) |
 | 30 | `endpoints` | `url-triage` | all URL-producing stages | Normalize and deduplicate endpoints |
 | 31 | `preparams` | `httpx` | endpoints | Ranked status pre-probe so parameter tools only see live URLs |
 | 32 | `params` | `arjun` | preparams | Structured hidden-parameter discovery |
 | 33 | `params2` | `x8` | preparams | Second parameter engine with a different inference model |
-| 34 | `exposures` | `nuclei` | preparams | Curated local templates: takeovers, exposures, default logins, IoT, miscellaneous |
-| 35 | `triage` | `url-triage` | URL stages + parameters | Parameter-only classification into attack buckets |
-| 36 | `verify` | `httpx` | endpoints + params + params2 | Final active-status check |
-| 37 | bucket stages | `url-triage` | triage | Manual queues for IDOR, traversal, XXE, NoSQL, SSRF, redirect, generic |
-| 38 | validators | `sqlmap`, `ghauri`, `dalfox`, `sstimap`, `commix`, `crlfuzz` | matched buckets | Bounded validation only on URLs with matching parameter signals |
+| 34 | `triage` | `url-triage` | URL stages + parameters | Parameter-only classification into attack buckets |
+| 35 | `verify` | `httpx` | endpoints + params + params2 | Final active-status check |
+| 36 | bucket stages | `url-triage` | triage | Manual review queues for every parameter bucket; no process launches |
 
 ## 3. Why these additions
 
@@ -93,12 +94,17 @@ verify everything, and stay inside the daemon's scope and rate limits**.
 - **Two parameter engines.** Arjun and x8 use different probing models. Both
   only see URLs that passed the status pre-probe, because arjun aborts on base
   URLs that answer 4xx/5xx.
-- **Curated Nuclei exposures.** The local checkout is pinned by setup. The
-  default selection is ~1.25k HTTP templates from takeovers, exposures,
-  default-logins, IoT and miscellaneous categories, not the 14.5k CVE set.
+- **Exploitation stays separate.** Nuclei, sqlmap, ghauri, dalfox, sstimap,
+  commix, crlfuzz, kxss and xss-chrome are not part of this recon graph. The
+  **Exploitation Only** workflow (and the endpoint **Send to exploitation**
+  action) runs selected exploitation tools against one parameterized URL with
+  Warden's maximum native levels, thread counts and no job time limit. Its
+  xss-chrome parameter and payload budgets are unlimited (`max_params=0`,
+  `max_payloads=0`), framework-playbooks has no path cap (`max_paths=0`), and
+  dalfox v2 keeps its headless verification step.
 - **Validation stays matched.** SSRF, redirect, IDOR, traversal, XXE, NoSQL and
-  generic queues stay manual. Automatic validators run only on matching
-  parameter buckets and still produce unverified candidates.
+  generic queues stay manual. Exploitation results still require
+  `candidate-verify` before they become findings.
 
 ## 4. Rate, scope and diff discipline
 
@@ -110,9 +116,9 @@ verify everything, and stay inside the daemon's scope and rate limits**.
 - Body hashes from the probe and ASN/WAF metadata feed the continuous diff
   view when the same workflow is scheduled; a new run compares values and
   metadata against the previous snapshot.
-- Save a private preset before launch when a target needs stage caps, a shorter
-  timeout or a reduced Nuclei/preparams scope. Presets keep the graph and caps
-  explicit, so the operator knows exactly what will run.
+- Save a private preset before launch when a target needs a tighter stage or
+  job timeout, a smaller wordlist or a reduced preparams scope. Presets keep
+  the graph and limits explicit, so the operator knows exactly what will run.
 
 ## 5. Sources
 

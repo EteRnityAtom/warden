@@ -55,7 +55,7 @@ OPTION_META = {
     'meter_http': OptionMeta('bool', 'Measure HTTP requests through Warden (optional)'),
     'rate': OptionMeta('int', 'Rate (requests/sec)', maximum=100000, help='Native rate or shared HTTP meter; the daemon enforces its caps.'),
     'aggression': OptionMeta('choice', 'WhatWeb aggression', choices=('1', '3', '4'),
-        help='1 = stealthy, 3 = aggressive, 4 = heavy.'),
+        help='Default 3 = aggressive. 1 = stealthy, 4 = heavy (can hang in 0.6.4).'),
     'threads': OptionMeta('int', 'Concurrency', maximum=100),
     'timeout': OptionMeta('int', 'Job timeout (seconds; 0 = no limit)', minimum=0,
         help='0 disables the wall-clock limit.'),

@@ -199,6 +199,33 @@ def test_preset_api_uses_the_selected_daemon_without_implicit_execution(tmp_path
         dashboard.stop()
 
 
+def test_exploit_url_action_requires_a_parameterized_url_and_forwards_selected_tools(tmp_path):
+    dashboard = isolated_dashboard(tmp_path)
+    try:
+        calls = []
+
+        def fake(payload, timeout=90, **kwargs):
+            calls.append(payload)
+            return {'ok': True, 'result': {'id': 'run-fixture', 'state': 'running'}}
+
+        dashboard.fetch = fake
+        code, reply = post(dashboard, {
+            'action': 'exploit-url', 'url': 'https://lab.invalid/item', 'tools': ['sqlmap']})
+        assert code == 400 and 'query parameter' in reply['error']
+        assert calls == []
+        code, reply = post(dashboard, {
+            'action': 'exploit-url', 'url': 'https://lab.invalid/item?id=1',
+            'tools': ['sqlmap', 'dalfox']})
+        assert code == 200, reply
+        assert calls[-1]['cmd'] == 'run-pipeline'
+        spec = calls[-1]['spec']
+        assert spec['target'] == 'https://lab.invalid/item?id=1'
+        assert [node['tool'] for node in spec['nodes']] == ['sqlmap', 'dalfox']
+        assert all(node['input'] == 'target' for node in spec['nodes'])
+    finally:
+        dashboard.stop()
+
+
 def test_tool_default_api_uses_tool_field_and_validates(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
     dashboard = isolated_dashboard(tmp_path)

@@ -68,7 +68,11 @@ __all__ = ["_body_asn", "_body_hash", "_body_waf", "_merge_tracking_ids",
 # lane so an unavailable archive cannot hold the whole job open.
 ALL_GAU_PROVIDERS = ("wayback", "commoncrawl", "otx", "urlscan")
 GAU_PROVIDER_TIMEOUT = 30
-WAYMORE_PROVIDER_TIMEOUT = 30
+# waymore asks archive.org for the page count before it fetches a page, and
+# each CDX request can take 10-30 s, so a 30 s lane cap often killed it before
+# any URL streamed out. 60 s still bounds every provider lane in workflows
+# that have no job timeout.
+WAYMORE_PROVIDER_TIMEOUT = 60
 
 
 class StallError(TimeoutError):
@@ -962,7 +966,7 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             raise Rejected("whatweb requires an HTTP(S) URL")
         if rate != 1:
             raise Rejected("whatweb has no native rate flag; use the shared HTTP meter limit")
-        aggression = opts.get("aggression", "4")
+        aggression = opts.get("aggression", "3")
         if isinstance(aggression, int) and not isinstance(aggression, bool):
             aggression = str(aggression)
         if aggression not in {"1", "3", "4"}:

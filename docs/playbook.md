@@ -317,13 +317,37 @@ Limits are per workspace, set at creation and applied on later starts:
 | --- | --- | --- |
 | Parallel jobs per workspace | 256 | 3 |
 | Parallel jobs per target host | 256 | 3 |
+| HTTP rate cap per workspace | 100,000 | 5 req/s |
+| HTTP rate cap per target host | 100,000 | 5 req/s |
+| Candidate log cap per workspace | 10,000,000 or `0` = no limit | 50,000 rows |
+| Per-job output lines per workspace | 10,000,000 or `0` = no limit | 50,000 lines |
 | Jobs retained per session | unbounded | unbounded |
 | Retained runs / monitors / schedules | 1,000 / 100 / 100 | same |
-| HTTP rate cap per workspace/host | 100,000 configurable | 5 req/s |
 
-For a running session, `parallel 128 128` in the command bar changes the parallel
-limits; rate caps come from daemon/workspace startup
-(`--parallel`, `--host-parallel`, `--rate-cap`, `--host-rate-cap`).
+Managed workspaces store and pass all six execution limits at startup
+(`--parallel`, `--host-parallel`, `--rate-cap`, `--host-rate-cap`,
+`--max-candidates`, `--max-output-lines`). The TUI new-workspace dialog and
+the Web UI new-workspace dialog expose all six fields. For an unlimited managed
+workspace enter `256`, `256`, `100000`, `100000`, `0` and `0` in that order
+(parallel jobs, parallel per host, HTTP rate cap, host HTTP rate cap, candidate
+log cap, per-job output lines). Profiles store the limits, and a later start
+applies them again.
+
+For an unlimited standalone daemon, use every opt-out explicitly:
+
+```bash
+bash warden.sh daemon --scope ~/engagements/acme/scope.txt --authorized \
+  --parallel 256 --host-parallel 256 \
+  --rate-cap 100000 --host-rate-cap 100000 \
+  --max-candidates 0 --max-output-lines 0 --no-auto-setup
+```
+
+`--max-candidates 0` keeps every candidate and `--max-output-lines 0` removes
+the per-job output cap. `256` parallel jobs and `100,000` req/s are Warden's
+platform ceilings. Scope enforcement, authorization and the request meter still
+apply. For a running session, `parallel 256 256` in the command bar changes
+only the parallel limits; rate, candidate and output-line settings come from
+daemon/workspace startup.
 
 Auth-header profiles (`profile-add`) are a different thing from workspaces.
 
@@ -484,11 +508,10 @@ rather than failing the run.
   `status_code: NOERROR` answer carrying an `a`, `aaaa`, `cname`, `mx` or `ns`
   value. A 1,000-name permutation set that claimed 783 "resolved" hosts now
   reports the few names that exist.
-- **Permutation stages are bounded at the tool.** alterx's own `-limit` caps
-  each seed's output: the deep-recon archetype uses 100 per seed across 10
-  seeds, and a stored preset with no cap is repaired to the same 10 x 100.
-  Uncapped, 25 seeds emitted ~14,000 names and filled the candidate buffer
-  before the DNS stage could run.
+- **Permutation result limits are explicit opt-ins.** The archetypes set no
+  alterx `result_limit` or waymore `result_limit`, so every generated name and
+  archived URL is kept. A preset can set `result_limit` (alterx `-limit`,
+  waymore `-lr`) when a run needs a cap.
 - **an empty ASN lookup is an empty stage, not a failed one.** asnmap exits 1
   when a lookup finds no mapping rows. A silent exit 1 with no output is now a
   completed, empty job (`empty` stage); a provider error keeps its stderr text
@@ -986,24 +1009,34 @@ at `/api/param-catalog`; `/api/param-attacks` adds PortSwigger-derived detection
 and safe-validation notes per class; `/api/tool-compatibility` is an all-pairs
 contract-shape matrix that sends no traffic.
 
-### Five web archetypes
+### Six web archetypes
 
 | Archetype | Shape |
 | --- | --- |
-| **Haddix Deep Recon → Exploit** | asnmap/subfinder/amass/assetfinder/alterx/dnsx/tlsx → naabu/httpx(wide preset + body hash)/whatweb/wafw00f/graphw00f → gau/urlfinder/katana/deep-crawler/subjs/linkfinder/secretfinder → dirsearch(`@quick-hits`)/url-triage/arjun → bucket triage → sqlmap/dalfox/sstimap/commix/crlfuzz |
-| **Deep Recon 2026 (Research-Backed)** | extended full-surface chain: CT logs, passive sources, early takeover screening, SAN pivots, tracking IDs, alive gate, ports/TLS/WAF/GraphQL, archives/crawls, canary then `big.txt` content discovery, two parameter engines and curated Nuclei exposures before matched validators; see [recon-2026-methodology.md](recon-2026-methodology.md) |
-| **Haddix Application Deep Dive** | the deep half for one authorized application; deliberately excludes subdomain/ASN/port/TLS-wide discovery |
-| **Quick URLs → Inject** | gau + katana + deep-crawler → whatweb → url-triage → arjun → url-triage(param) → bucket triage → validation |
+| **Haddix Deep Recon** | enumeration-only baseline: asnmap/subfinder/amass/assetfinder/alterx/dnsx/tlsx → naabu/httpx(wide preset + body hash)/whatweb/wafw00f/graphw00f → gau/urlfinder/katana/deep-crawler/subjs/linkfinder/secretfinder → ffuf/url-triage/arjun/x8 → parameter-bucket review queues |
+| **Deep Recon 2026 (Research-Backed)** | extended enumeration-only full-surface chain: CT logs, passive sources, early takeover screening, SAN pivots, tracking IDs, alive gate, ports/TLS/WAF/GraphQL, archives/crawls, canary then full content discovery, two parameter engines and parameter-bucket review queues; see [recon-2026-methodology.md](recon-2026-methodology.md) |
+| **Haddix Application Deep Dive** | enumeration-only deep half for one authorized application; deliberately excludes subdomain/ASN/port/TLS-wide discovery |
+| **Quick URLs Recon** | enumeration-only small chain: gau + katana + deep-crawler → whatweb → url-triage → arjun/x8 → url-triage(param) → parameter-bucket review queues |
 | **Continuous Asset Monitor** | recon only, scheduled; diffs `+added`/`-removed` values and `~changed` same-URL metadata (SHA-256 body hash, ASN, WAF/CDN) |
+| **Exploitation Only** | the separate exploitation workflow: sqlmap/ghauri/sstimap/commix/dalfox/crlfuzz/kxss/xss-chrome/nuclei against one parameterized URL, normally sent from the Web UI endpoint detail or parameter index |
 
 The Deep Recon 2026 archetype is the research-backed full-surface extension. Its
 stage map, rationale and sources are in
 [recon-2026-methodology.md](recon-2026-methodology.md).
 
-Validation stages are capped and always end in `candidate-verify`. IDOR, SSRF,
-open redirect, generic, traversal and NoSQL buckets are manual-review queues with
-no automatic validator; SSRF/redirect/generic Nuclei playbooks exist in metadata
-but are not prefilled because they need a reviewed local template directory.
+Recon archetypes keep full enumeration coverage (no stage target caps, full port
+range, unlimited crawl depth, full wordlists) with no wall-clock or stall timeout
+on any stage, maximum native rate/thread settings and no result limits. No recon
+archetype contains an exploitation tool. Use **Exploitation Only**, or the
+endpoint **Send to exploitation** action, for an authorized parameterized URL.
+Exploitation stages use Warden's maximum native levels and thread counts, with
+no cap on tested paths, parameters or payloads and no wall-clock or stall
+timeout. Results remain candidates until `candidate-verify`. WhatWeb defaults to
+aggression 3 in direct runs and the archetypes: its 0.6.4 level 4 (heavy) can
+spin indefinitely on a responsive target; an explicit aggression 4 is still
+accepted on a manually edited node. IDOR, SSRF, open
+redirect, generic, traversal and NoSQL buckets are manual-review queues with no
+automatic validator.
 
 `@quick-hits` is a bundled 419-path canary list, available without a SecLists
 checkout; `@common` and other SecLists names report a missing prerequisite when
@@ -1088,7 +1121,14 @@ positive output cap stops the producer and marks the job `output_capped`.
 
 There is no run-wide job budget: every stage input launches unless the preset
 or builder sets that stage's own `max_targets`. The archetypes ship without
-per-stage caps; `alterx` keeps its own generated-name `-limit` option.
+per-stage caps and without alterx or waymore result limits; an operator can add
+caps in a builder or preset. Remaining adapter ceilings are tool-native maxima
+(levels, risk, native thread counts), Warden platform caps (threads 100, HTTP
+rate 100,000, workspace parallel 256) and per-request transport timeouts.
+xss-chrome parameter and payload budgets are unlimited in the workflows
+(`max_params=0`, `max_payloads=0`), framework-playbooks has no path cap
+(`max_paths=0`), and deep-crawler/js-analyze keep no URL, runtime, file or byte
+cap.
 
 SQLmap, Ghauri and Commix get private tmpfs home/data/cache/working directories so
 their default session files are cleaned instead of escaping the save flow.
@@ -1527,6 +1567,7 @@ Kali WSL PATH passed all 2,336 tests, with 0 skipped and 24 subtests passed.
 ```text
 daemon [--scope FILE --authorized] [--no-auto-setup] [--enforce-scope]
        [--meter-http] [--parallel N --host-parallel N --rate-cap N]
+       [--host-rate-cap N --max-candidates N --max-output-lines N]
 tui | web --port 8765 | status | jobs [--archived [--file NAME]] | candidates | why ID | fix ID | kill ID
 results-sessions [--workspace NAME] [--file NAME] | import-session PATH
 import-traffic FILE [--format auto|burp|caido|har] [--limit N] [--output PATH]

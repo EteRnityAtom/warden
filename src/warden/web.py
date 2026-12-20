@@ -1197,6 +1197,8 @@ class Handler(BaseHTTPRequestHandler):
             name = _text_field(payload, 'profile', limit=32)
         elif action in {'tool-default-save', 'tool-default-remove', 'tool-wordlist-save'}:
             name = _optional_field(payload, 'name', 64)
+        elif action == 'exploit-url':
+            name = None
         else:
             name = _text_field(payload, 'name', limit=64)
         token = None
@@ -1254,6 +1256,16 @@ class Handler(BaseHTTPRequestHandler):
             reply = self._fetch({'cmd': 'pipeline-preview' if action == 'preset-preview' else 'run-pipeline', 'spec': spec}, timeout=120)
             if not reply.get('ok'):
                 raise ValueError(str(reply.get('error') or 'preset action rejected'))
+            result = reply['result']
+        elif action == 'exploit-url':
+            from .workflow_archetypes import exploitation_spec
+
+            url = _text_field(payload, 'url', limit=4096)
+            tools = _string_list(payload, 'tools', 64, count=20)
+            spec = exploitation_spec(url, tools)
+            reply = self._fetch({'cmd': 'run-pipeline', 'spec': spec}, timeout=120)
+            if not reply.get('ok'):
+                raise ValueError(str(reply.get('error') or 'exploitation action rejected'))
             result = reply['result']
         elif action == 'workflow-bind':
             from .workflow_bindings import WorkflowBindingStore
@@ -1551,7 +1563,8 @@ ACTION_COMMANDS = {action: frozenset({{'prepare': 'prepare-run', 'stop-job': 'ki
     for action in _DIRECT_ACTIONS}
 LOCAL_ACTIONS = frozenset({'workspace-new', 'workspace-switch', 'workspace-inspect-delete', 'workspace-delete',
     'tool-default-save', 'tool-default-remove', 'tool-wordlist-save', 'workflow-bind', 'workflow-unbind',
-                           'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run'})
+                           'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run',
+                           'exploit-url'})
 ACTIONS = frozenset(ACTION_COMMANDS) | LOCAL_ACTIONS
 GET_COMMANDS = {path: frozenset({command}) for path, command in {
     '/api/status': 'status', '/api/jobs': 'jobs', '/api/candidates': 'candidates',

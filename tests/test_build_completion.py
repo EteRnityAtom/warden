@@ -63,7 +63,9 @@ def test_waymore_default_uses_bounded_per_provider_lanes_for_unlimited_stages():
     assert command[command.index("--provider-timeout") + 1] == str(WAYMORE_PROVIDER_TIMEOUT)
     base = json.loads(command[command.index("--command-json") + 1])
     assert "--providers" not in base
-    assert base[base.index("-r") + 1] == "0"
+    assert "--stream" in base
+    assert base[base.index("-t") + 1] == "30"
+    assert base[base.index("-r") + 1] == "1"
     assert base[base.index("-wrlr") + 1] == "0"
     assert base[base.index("-urlr") + 1] == "0"
     assert base[base.index("-lr") + 1] == "2"

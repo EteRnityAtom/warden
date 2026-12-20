@@ -55,8 +55,8 @@ SPECS = (
                          "graphql", "go-pprof", "jwt", "ssti", "deserialization"),
                 help="Leave unset for automatic selection from detected technologies and page signatures."),
             "max_paths": OptionMeta(
-                "int", "Maximum discovery paths probed", minimum=1, maximum=100,
-                help="Bounds GET-only framework path probes per target."),
+                "int", "Maximum discovery paths probed (0 = no limit)", minimum=0, maximum=100,
+                help="Bounds GET-only framework path probes per target; 0 probes every planned path."),
             "request_timeout": OptionMeta(
                 "int", "Per-request timeout (seconds)", minimum=1, maximum=120),
         },

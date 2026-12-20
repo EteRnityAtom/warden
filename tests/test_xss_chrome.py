@@ -463,6 +463,72 @@ def test_xss_chrome_readiness_returns_a_reason_without_playwright(monkeypatch):
     assert any("playwright is not installed" in reason for reason in row["reasons"])
 
 
+def test_xss_chrome_argv_allows_unlimited_parameter_and_payload_budgets():
+    from warden.adapters.attack import xss_chrome_argv
+
+    command = xss_chrome_argv("https://lab.test/?q=1",
+                              {"max_params": 0, "max_payloads": 0}, 100)
+    assert command[command.index("--max-params") + 1] == "0"
+    assert command[command.index("--max-payloads") + 1] == "0"
+    explicit = xss_chrome_argv("https://lab.test/?q=1",
+                               {"max_params": 5000, "max_payloads": 50000}, 100)
+    assert explicit[explicit.index("--max-params") + 1] == "5000"
+    assert explicit[explicit.index("--max-payloads") + 1] == "50000"
+
+
+def test_negative_xss_chrome_budgets_are_rejected():
+    for flag in ("--max-params", "--max-payloads"):
+        with pytest.raises(SystemExit) as exit_info:
+            xss_chrome.main(["--url", "http://lab.invalid/?q=1", flag, "-1"])
+        assert exit_info.value.code == 2
+
+
+def test_scan_zero_parameter_budget_tests_every_query_and_form_parameter(monkeypatch):
+    calls = []
+
+    def confirm(browser, name, canary, args, library, *, tested, url="", action=""):
+        calls.append((name, action))
+        return None, tested + 1
+
+    monkeypatch.setattr(xss_chrome, "confirm", confirm)
+    monkeypatch.setattr(xss_chrome, "canary_fetch", lambda *args, **kwargs: "")
+    monkeypatch.setattr(xss_chrome, "discover_forms", lambda *args, **kwargs: [
+        {"action": "http://lab.test/post", "names": ["f1", "f2"]}])
+    args = SimpleNamespace(params=None, max_params=0, max_payloads=0,
+                           stop_after_first=False, skip_forms=False, timeout=1,
+                           proxy=None, insecure=False)
+    query = "&".join(f"p{number}=1" for number in range(60))
+    xss_chrome.scan(object(), f"http://lab.test/?a=1&b=2&{query}", args, {})
+    assert len([call for call in calls if not call[1]]) == 62
+    assert [name for name, action in calls if action] == ["f1", "f2"]
+
+
+def test_confirm_zero_payload_budget_tries_every_payload_encoding(monkeypatch):
+    attempts = []
+
+    class Browser:
+        def new_context(self):
+            return SimpleNamespace(new_page=lambda: SimpleNamespace(), close=lambda: None)
+
+    monkeypatch.setattr(xss_chrome, "canary_fetch", lambda *args, **kwargs: "WXTOKEN")
+    monkeypatch.setattr(xss_chrome, "classify", lambda body, canary: ("html", "snippet"))
+    monkeypatch.setattr(xss_chrome, "payloads_for",
+                        lambda context, library: [{"payload": "<b>{{T}}</b>"}])
+    monkeypatch.setattr(xss_chrome, "encodings",
+                        lambda context, payload: [("raw", payload)])
+    monkeypatch.setattr(xss_chrome, "install_route_guard", lambda *args, **kwargs: None)
+
+    def probe(page, target, canary, timeout, **kwargs):
+        attempts.append(target)
+        return {"proof": "", "dialogs": 0}
+
+    monkeypatch.setattr(xss_chrome, "probe", probe)
+    args = SimpleNamespace(max_payloads=0, timeout=1, proxy=None, insecure=False)
+    record, tested = xss_chrome.confirm(Browser(), "q", "WXTOKEN", args, {}, tested=0,
+                                        url="http://lab.test/?q=1")
+    assert record is None and tested == len(attempts) == 2
+
+
 def test_a_bare_url_is_rejected_only_when_forms_are_skipped(capsys):
     with pytest.raises(SystemExit) as exit_info:
         xss_chrome.main(["--url", "http://127.0.0.1/echo", "--skip-forms"])

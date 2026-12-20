@@ -106,6 +106,37 @@ def test_notify_disable_action_uses_the_daemon_command():
     assert handler.dashboard.calls == [{'cmd': 'notify-disable'}]
 
 
+def test_exploit_url_local_action_builds_a_parameterized_pipeline():
+    handler = _handler()
+    reply = handler._action('exploit-url', {
+        'action': 'exploit-url', 'url': 'https://lab.invalid/item?id=1',
+        'tools': ['sqlmap', 'dalfox']})
+    assert reply['ok'] is True
+    assert handler.dashboard.calls[-1]['cmd'] == 'run-pipeline'
+    spec = handler.dashboard.calls[-1]['spec']
+    assert spec['target'] == 'https://lab.invalid/item?id=1'
+    assert [node['tool'] for node in spec['nodes']] == ['sqlmap', 'dalfox']
+    assert all(node['input'] == 'target' for node in spec['nodes'])
+    assert handler.dashboard.audit and handler.dashboard.audit[-1][0] == 'exploit-url'
+
+
+def test_exploit_url_local_action_requires_query_parameters_and_known_tools():
+    handler = _handler()
+    with pytest.raises(ValueError, match='query parameter'):
+        handler._action('exploit-url', {'action': 'exploit-url',
+                                        'url': 'https://lab.invalid/item',
+                                        'tools': ['sqlmap']})
+    with pytest.raises(ValueError, match='unknown exploitation tool'):
+        handler._action('exploit-url', {'action': 'exploit-url',
+                                        'url': 'https://lab.invalid/item?id=1',
+                                        'tools': ['ffuf']})
+    with pytest.raises(ValueError, match='at least one exploitation tool'):
+        handler._action('exploit-url', {'action': 'exploit-url',
+                                        'url': 'https://lab.invalid/item?id=1',
+                                        'tools': []})
+    assert handler.dashboard.calls == []
+
+
 def test_checkpoint_runs_read_route_is_bounded_and_read_only():
     handler = _handler()
     assert handler._api('/api/checkpoint-runs', {'limit': ['25']}) == {}

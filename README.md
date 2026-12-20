@@ -30,9 +30,10 @@ save it and open it in a local player. The still above is one frame of it.
 - **Pipelines and presets.** Declarative JSON/YAML DAGs with per-stage caps,
   preview and lint before anything launches, named presets shared by every
   surface, recurring schedules and durable checkpoints you can plan a resume from.
-- **Workflow library and guided runs.** Five reviewed archetypes including Deep
-  Recon 2026, a stage builder with in-place stage editing, and guided capability
-  runs with editable prefix flags and wordlists.
+- **Workflow library and guided runs.** Six reviewed archetypes: five
+  enumeration-only recon workflows (including Deep Recon 2026) and a separate
+  exploitation-only workflow, a stage builder with in-place stage editing, and
+  guided capability runs with editable prefix flags and wordlists.
 - **Web operator console.** 31 panels cover mission control, endpoints and
   parameters, JavaScript and secrets, screenshots, integrations, reports,
   database and settings.

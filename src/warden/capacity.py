@@ -9,7 +9,12 @@ MAX_RATE_CAP = 100_000
 DEFAULT_MAX_CANDIDATES = 50_000
 DEFAULT_MAX_OUTPUT_LINES = 200_000
 DEFAULT_LIMITS = {'parallel': 3, 'host_parallel': 3, 'rate_cap': 5,
-                  'host_rate_cap': 5, 'max_candidates': DEFAULT_MAX_CANDIDATES}
+                  'host_rate_cap': 5, 'max_candidates': DEFAULT_MAX_CANDIDATES,
+                  'max_output_lines': DEFAULT_MAX_CANDIDATES}
+# The documented startup values for a workspace with every opt-out enabled.
+UNLIMITED_WORKSPACE_LIMITS = {'parallel': MAX_PARALLEL, 'host_parallel': MAX_PARALLEL,
+                              'rate_cap': MAX_RATE_CAP, 'host_rate_cap': MAX_RATE_CAP,
+                              'max_candidates': 0, 'max_output_lines': 0}
 
 # Candidate kinds share a full buffer. A kind can borrow idle capacity while
 # the store has room, but once it is full the over-quota kind is pruned first.
@@ -63,9 +68,10 @@ def workspace_limits(values=None):
     if 'rate_cap' in values and 'host_rate_cap' not in values:
         result['host_rate_cap'] = values['rate_cap']
     for key, value in result.items():
-        maximum = MAX_PARALLEL if key.endswith('parallel') else 10_000_000 if key == 'max_candidates' else MAX_RATE_CAP
-        if key == 'max_candidates':
-            limit_int(value, key, maximum)
+        if key in {'max_candidates', 'max_output_lines'}:
+            limit_int(value, key, 10_000_000)
+        elif key.endswith('parallel'):
+            positive_int(value, key, MAX_PARALLEL)
         else:
-            positive_int(value, key, maximum)
+            positive_int(value, key, MAX_RATE_CAP)
     return result

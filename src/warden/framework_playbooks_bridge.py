@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--framework", action="append", default=[],
                         choices=playbook_names())
     args = parser.parse_args(argv)
-    if not 1 <= args.request_timeout <= 120 or not 1 <= args.max_paths <= 100:
+    if not 1 <= args.request_timeout <= 120 or not 0 <= args.max_paths <= 100:
         print("framework-playbooks: invalid numeric option", file=sys.stderr)
         return 2
     try:
@@ -122,7 +122,8 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             seen_probes.add(probe_url)
             plan.append((key, entry, clean_url, probe_url))
-    plan = plan[:args.max_paths]
+    if args.max_paths > 0:
+        plan = plan[:args.max_paths]
     cache = {target: initial}
     endpoint_urls: set[str] = set()
 

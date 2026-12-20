@@ -393,6 +393,13 @@ def _bounded(options: dict, key: str, default: int, ceiling: int) -> int:
     return positive_int(options.get(key, default), key, ceiling)
 
 
+def _limit(options: dict, key: str, default: int, ceiling: int) -> int:
+    """Non-negative option where 0 means no limit."""
+    from warden.core import limit_int
+
+    return limit_int(options.get(key, default), key, ceiling)
+
+
 def sstimap_argv(target: str, options: dict, _rate: int) -> list[str]:
     return [sstimap_binary(), "-u", parameterized_url(target, "sstimap"),
             "--no-color", "--level", str(_bounded(options, "level", 1, 5))]
@@ -409,9 +416,9 @@ def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
         # is a valid target; the scanner needs a query parameter or a form.
         http_url(target, "xss-chrome"),
         "--max-params",
-        str(_bounded(options, "max_params", 20, 50)),
+        str(_limit(options, "max_params", 20, 10**9)),
         "--max-payloads",
-        str(_bounded(options, "max_payloads", 60, 200)),
+        str(_limit(options, "max_payloads", 60, 10**9)),
         "--timeout",
         str(_bounded(options, "request_timeout", 15, 300)),
     ]
@@ -617,11 +624,15 @@ SPECS = (
                      help="Comma separated. Names already in the URL are tested too; a name "
                           "that is not present is added to the query string."),
                  "max_params": OptionMeta(
-                     "int", "Maximum parameters tested", maximum=50,
-                     help="Each parameter costs one canary request, then one browser page per payload."),
+                     "int", "Maximum parameters tested (0 = no limit)", minimum=0,
+                     maximum=10**9,
+                     help="Each parameter costs one canary request, then one browser page per payload. "
+                          "0 tests every query and POST form parameter."),
                  "max_payloads": OptionMeta(
-                     "int", "Maximum payload attempts in total", maximum=200,
-                     help="Hard cap on navigations. A confirmed parameter stops its own payload loop."),
+                     "int", "Maximum payload attempts in total (0 = no limit)", minimum=0,
+                     maximum=10**9,
+                     help="0 tries every payload and encoding for each reflected parameter. "
+                          "A confirmed parameter stops its own payload loop."),
                  "request_timeout": OptionMeta(
                      "int", "Page load timeout (seconds)", maximum=300),
                  "stop_after_first": OptionMeta(

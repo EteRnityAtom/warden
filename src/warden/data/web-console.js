@@ -560,6 +560,10 @@ function clearWorkspaceState() {
   setValue('guided-timeout', '3600');
   setValue('new-parallel', '3');
   setValue('new-host-parallel', '3');
+  setValue('new-rate-cap', '5');
+  setValue('new-host-rate-cap', '5');
+  setValue('new-max-candidates', '50000');
+  setValue('new-max-output-lines', '50000');
   setValue('scope-parallel', '3');
   setValue('scope-host-parallel', '3');
   setValue('schedule-interval', '86400');
@@ -575,6 +579,10 @@ function clearWorkspaceState() {
   setText('bbot-rate', '1');
   setText('new-parallel', '3');
   setText('new-host-parallel', '3');
+  setText('new-rate-cap', '5');
+  setText('new-host-rate-cap', '5');
+  setText('new-max-candidates', '50000');
+  setText('new-max-output-lines', '50000');
   if ($('new-setup')) $('new-setup').checked = true;
   if ($('new-switch')) $('new-switch').checked = true;
   clear('t-custom');
@@ -656,7 +664,7 @@ function clearWorkspaceState() {
   setText('schema-note', 'Choose a tool to load this workspace’s controls.');
   setText('out-meta', 'select Output on a job');
   if ($('out-next')) $('out-next').disabled = true;
-  for (const id of ['workspace-new-dialog', 'workspace-delete-dialog', 'output-dialog', 'tool-launch-dialog', 'stage-edit-dialog']) closeDialog(id);
+  for (const id of ['workspace-new-dialog', 'workspace-delete-dialog', 'output-dialog', 'tool-launch-dialog', 'stage-edit-dialog', 'exploit-dialog']) closeDialog(id);
   setDrawer(false);
   // Repaint from the cleared state, exactly as a completed refresh would. Nav
   // badges and counters read these fields, so without this the previous
@@ -2530,6 +2538,34 @@ function renderEndpoints() {
 function technicalSample(endpoint) {
   return (endpoint.technologies || []).map(item => text(item.name)).slice(0, 3).join(' · ') || (endpoint.methods || []).join(' · ') || 'no parameter names observed';
 }
+function exploitTarget(url) {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && [...parsed.searchParams.keys()].length > 0;
+  } catch (error) { return false; }
+}
+function openExploitDialog(url) {
+  if (!exploitTarget(url)) {
+    message('Choose a URL with at least one query parameter before sending it to exploitation.', false);
+    return;
+  }
+  const field = $('exploit-url');
+  if (field) field.value = url;
+  openDialog('exploit-dialog');
+}
+async function runExploitDialog() {
+  const url = $('exploit-url')?.value.trim();
+  if (!url) throw new Error('Select a parameterized URL first');
+  const tools = [...document.querySelectorAll('#exploit-tools input[name="exploit-tool"]:checked')]
+    .map(input => input.value);
+  if (!tools.length) throw new Error('Select at least one exploitation tool');
+  const result = await perform(null, 'exploit-url', { url, tools });
+  closeDialog('exploit-dialog');
+  message('Exploitation run started for ' + tools.join(', ') + '.', true);
+  go('runs');
+  return result;
+}
 function renderEndpointDetail() {
   const root = $('endpoint-detail');
   const inspector = $('endpoint-inspector');
@@ -2586,6 +2622,9 @@ function renderEndpointDetail() {
         if (proof && proof.trim()) return perform(null, 'candidate-verify', { index, proof: proof.trim() });
       }, { className: 'sm', icon: 'check' }));
     }
+  }
+  if (exploitTarget(endpoint.url)) {
+    add(actions, action('Send to exploitation', () => openExploitDialog(endpoint.url), { className: 'sm', icon: 'terminal' }));
   }
   if (buckets.length) add(actions, action('Open review queue', () => go('review?bucket=' + buckets[0]), { className: 'sm', icon: 'flag' }));
   const tabs = node('div', 'detail-tabs');
@@ -2792,7 +2831,13 @@ function renderParameters() {
     if (!item.buckets.size) bucketCell.textContent = '—';
     else for (const name of item.buckets) bucketCell.appendChild(tag(state.paramCatalog?.categories?.[name]?.label || BUCKET_FALLBACK[name], 'amber'));
     cell(row, [...item.examples].slice(0, 2).join('  '), 'muted mono');
-    button(row, 'Open', () => openEndpoint([...item.examples][0]));
+    const actions = document.createElement('td');
+    actions.className = 'actions';
+    actions.appendChild(action('Open', () => openEndpoint([...item.examples][0]), { className: 'ghost sm' }));
+    if (exploitTarget([...item.examples][0])) {
+      actions.appendChild(action('Exploit', () => openExploitDialog([...item.examples][0]), { className: 'sm' }));
+    }
+    row.appendChild(actions);
   }, 'No observed parameters.');
   setText('parameter-note', 'Parameter names come from every stored URL: archive results, JavaScript and deep-crawl discoveries, arjun/x8 findings and URL query strings. A matching bucket routes the endpoint to a manual playbook; it does not prove a vulnerability.' + (state.surface?.parameters_truncated ? ' Showing the top ' + parameterRows().length + ' of ' + parameterTotal + ' names.' : ''));
   renderPlaybooks();
@@ -2879,11 +2924,13 @@ function renderWorkflows() {
   const deep = state.archetypes.find(item => item.id === 'haddix-deep-recon');
   const app = state.archetypes.find(item => item.id === 'haddix-app-deep-dive');
   const quick = state.archetypes.find(item => item.id === 'quick-urls-inject');
+  const exploit = state.archetypes.find(item => item.id === 'exploitation-only');
   setText('archetype-note', count + ' curated archetype(s). ' +
-    (deep ? 'Deep recon covers ASN, DNS, ports, TLS, archive/crawl, JavaScript, technology, WAF/GraphQL hints, directories and parameters. ' : '') +
-    (app ? 'Application Deep Dive stays on one app and maps its JavaScript, content and hidden parameters before bounded validation. ' : '') +
+    (deep ? 'Recon archetypes are enumeration-only and keep full coverage with no stage target caps or job time limits: deep recon covers ASN, DNS, ports, TLS, archive/crawl, JavaScript, technology, WAF/GraphQL hints, directories and parameters. ' : '') +
+    (app ? 'Application Deep Dive stays on one app and maps its JavaScript, content and hidden parameters before manual review. ' : '') +
     (quick ? 'Quick URLs skips broad discovery and starts from gau/katana/JavaScript. ' : '') +
-    'SSRF, open-redirect and generic-parameter review queues are manual; automatic stages require reviewed Nuclei templates and are not prefilled.');
+    (exploit ? 'Exploitation Only contains only exploitation tools and takes one parameterized URL; send one from an endpoint detail or the parameter index. ' : '') +
+    'Recon review queues are manual; no exploitation tool runs in a recon archetype.');
   setText('preset-note', state.presets.length
     ? state.presets.length + ' saved preset(s). Loading one changes the builder only; it launches nothing.'
     : 'No saved presets. Save a workflow in the builder to make it available here.');
@@ -4457,7 +4504,14 @@ async function createWorkspace() {
     auto_setup: $('new-setup').checked,
     enforce_scope: $('new-enforce').checked,
     switch: $('new-switch').checked,
-    limits: { parallel: number('new-parallel'), host_parallel: number('new-host-parallel') }
+    limits: {
+      parallel: number('new-parallel'),
+      host_parallel: number('new-host-parallel'),
+      rate_cap: number('new-rate-cap'),
+      host_rate_cap: number('new-host-rate-cap'),
+      max_candidates: number('new-max-candidates'),
+      max_output_lines: number('new-max-output-lines')
+    }
   };
   await perform(reloadWorkspaceClients, 'workspace-new', payload);
   closeDialog('workspace-new-dialog');
@@ -4844,6 +4898,9 @@ function bindStaticEvents() {
   bind('content-search', renderContent, 'input');
   bind('tool-launch-open', () => openToolDialog($('a-tool').value || ''));
   bind('tool-launch-close', () => closeDialog('tool-launch-dialog'));
+  bind('exploit-close', () => closeDialog('exploit-dialog'));
+  bind('exploit-cancel', () => closeDialog('exploit-dialog'));
+  bind('exploit-run', runExploitDialog);
   bind('a-tool', loadSchema, 'change');
   let schemaTimer = null;
   bind('a-tool', () => { clearTimeout(schemaTimer); schemaTimer = setTimeout(() => loadSchema().catch(error => message(error.message, false)), 250); }, 'input');

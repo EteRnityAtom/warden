@@ -31,8 +31,10 @@ dialog whose text carries this run's token actually opens.
    stdout, only a stderr note.
 
 Bounds: one browser, one page per payload, third-party requests aborted,
-same-origin navigation only, `--max-params` (20), `--max-payloads` (60) and a
-page-load timeout. `--proxy` sends both the canary fetch and the browser
+same-origin navigation only, `--max-params` (default 20; `0` = no limit),
+`--max-payloads` (default 60; `0` = no limit) and a page-load timeout. The
+workflows set both budgets to `0` so every query/form parameter and every
+payload encoding for each reflected parameter is tried. `--proxy` sends both the canary fetch and the browser
 through Warden's shared HTTP meter, so requests stay measured. Behind the
 meter the browser runs with `--ignore-certificate-errors`, because the meter
 re-signs each HTTPS origin with its own ephemeral CA.

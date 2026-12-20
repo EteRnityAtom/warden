@@ -1125,6 +1125,27 @@ dialog.launch{width:min(900px,95vw)}
   <div class="dialog-foot"><button class="btn primary" id="stage-edit-save" type="button">Save stage</button><button class="btn" id="stage-edit-cancel" type="button">Cancel</button></div>
 </dialog>
 
+<!-- Exploitation dialog -->
+<dialog id="exploit-dialog" class="launch">
+  <div class="dialog-head"><svg class="icon"><use href="#i-terminal"/></svg><div class="copy"><h2>Send to exploitation</h2><p>Runs only the selected exploitation tools against one parameterized URL. Findings remain candidates until manual verification.</p></div><button class="icon-button" id="exploit-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div class="dialog-body">
+    <label class="field wide">Parameterized URL<input id="exploit-url" readonly></label>
+    <div class="form-grid" id="exploit-tools">
+      <label class="check"><input type="checkbox" name="exploit-tool" value="sqlmap" checked> sqlmap (SQL injection)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="ghauri" checked> ghauri (SQL injection)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="sstimap" checked> sstimap (SSTI)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="commix" checked> commix (command injection)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="dalfox" checked> dalfox (XSS)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="crlfuzz"> crlfuzz (CRLF injection)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="kxss"> kxss (XSS reflection screen)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="xss-chrome"> xss-chrome (browser XSS proof)</label>
+      <label class="check"><input type="checkbox" name="exploit-tool" value="nuclei"> nuclei (vulnerability templates)</label>
+    </div>
+    <p class="notice" id="exploit-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Only the selected tools run, with no wall-clock or stall timeout on the workflow. Scope, readiness and daemon rate caps are enforced by the daemon. This action is for URLs with query parameters that you are authorized to test.</span></p>
+  </div>
+  <div class="dialog-foot"><button class="btn primary" id="exploit-run" type="button">Start exploitation run</button><button class="btn" id="exploit-cancel" type="button">Cancel</button></div>
+</dialog>
+
 <!-- Output dialog -->
 <dialog id="output-dialog">
   <div class="dialog-head"><svg class="icon"><use href="#i-terminal"/></svg><div class="copy"><h2 id="output-title">Job output</h2><p id="out-meta">select Output on a job</p></div><button class="icon-button" id="output-close" type="button" aria-label="Close output"><svg class="icon"><use href="#i-x"/></svg></button></div>
@@ -1135,7 +1156,7 @@ dialog.launch{width:min(900px,95vw)}
 <!-- Workspace new -->
 <dialog id="workspace-new-dialog">
   <div class="dialog-head"><div class="copy"><h2>New engagement workspace</h2><p>Creates a separate daemon. It launches no scans.</p></div><button class="icon-button" id="new-close" type="button" aria-label="Close"><svg class="icon"><use href="#i-x"/></svg></button></div>
-  <div class="dialog-body"><div class="form-grid"><label class="field wide">Name<input id="new-name" maxlength="32"></label><label class="field wide">Scope filter — one rule per line<textarea id="new-scope"></textarea></label><label class="field">Parallel jobs<input id="new-parallel" type="number" min="1" max="256" value="3"></label><label class="field">Parallel per host<input id="new-host-parallel" type="number" min="1" max="256" value="3"></label></div><label class="check"><input id="new-enforce" type="checkbox" checked> Enforce the scope filter</label><label class="check"><input id="new-setup" type="checkbox" checked> Check/install required tools</label><label class="check"><input id="new-switch" type="checkbox" checked> Switch here when ready</label></div>
+  <div class="dialog-body"><div class="form-grid"><label class="field wide">Name<input id="new-name" maxlength="32"></label><label class="field wide">Scope filter — one rule per line<textarea id="new-scope"></textarea></label><label class="field">Parallel jobs (1–256)<input id="new-parallel" type="number" min="1" max="256" value="3"></label><label class="field">Parallel per host (1–256)<input id="new-host-parallel" type="number" min="1" max="256" value="3"></label><label class="field">HTTP rate cap (req/s)<input id="new-rate-cap" type="number" min="1" max="100000" value="5"></label><label class="field">Host HTTP rate cap (req/s)<input id="new-host-rate-cap" type="number" min="1" max="100000" value="5"></label><label class="field">Candidate log cap (0 = no limit)<input id="new-max-candidates" type="number" min="0" max="10000000" value="50000"></label><label class="field">Per-job output lines (0 = no limit)<input id="new-max-output-lines" type="number" min="0" max="10000000" value="50000"></label></div><label class="check"><input id="new-enforce" type="checkbox" checked> Enforce the scope filter</label><label class="check"><input id="new-setup" type="checkbox" checked> Check/install required tools</label><label class="check"><input id="new-switch" type="checkbox" checked> Switch here when ready</label></div>
   <div class="dialog-foot"><button class="btn primary" id="new-create" type="button">Create workspace</button><button class="btn" id="new-cancel" type="button">Cancel</button></div>
 </dialog>
 
