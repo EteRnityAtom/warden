@@ -5,8 +5,9 @@
 # exact list with no WSL environment variables, to verify native Kali Linux
 # compatibility.
 #
-# The installer test in test_environment.py now runs on any Linux host with
-# apt-get. The other entries start a real daemon or drive the real entry point.
+# The installer test in test_environment.py now runs on any Linux host with a
+# supported package manager. The other entries start a real daemon or drive the
+# real entry point.
 #
 # One node id per line. pytest fails if an entry no longer collects, so a
 # renamed or deleted test cannot silently leave the compatibility list.

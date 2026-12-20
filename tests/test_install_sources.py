@@ -40,10 +40,19 @@ def test_probe_rejects_amass_v5_and_v4_2_and_accepts_v4_1(tmp_path):
         assert install._probe("amass", "amass")["state"] == "ready"
 
 
-def _fake_python(tmp_path, *, venv_ok: bool, pip_ok: bool) -> str:
+def _fake_python(tmp_path, *, venv_ok: bool, pip_ok: bool,
+                 ensurepip_ok: bool | None = None) -> str:
+    if ensurepip_ok is None:
+        ensurepip_ok = venv_ok
     script = tmp_path / "python3"
-    script.write_text("#!/bin/sh\ncase \"$*\" in *ensurepip*) exit %d;; *) exit %d;; esac\n"
-                      % (0 if venv_ok else 1, 0 if pip_ok else 1))
+    script.write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        f"  *'import venv'*) exit {0 if venv_ok else 1};;\n"
+        f"  *'import ensurepip'*) exit {0 if ensurepip_ok else 1};;\n"
+        f"  *'pip --version'*) exit {0 if pip_ok else 1};;\n"
+        "  *) exit 1;;\n"
+        "esac\n")
     script.chmod(0o755)
     return str(script)
 
@@ -53,7 +62,7 @@ def test_prerequisites_skip_python_packages_that_are_already_present(tmp_path):
     calls = []
     with patch.object(install.shutil, "which", return_value=executable), \
          patch.object(install.engine, "_wordlists_ready", return_value=True), \
-         patch.object(install.engine, "_apt", side_effect=calls.append):
+         patch.object(install.engine, "_install_packages", side_effect=calls.append):
         result = install._prerequisites({"graphw00f": {"method": "graphw00f"}})
     assert result == (True, "")
     assert calls == []
@@ -64,16 +73,29 @@ def test_prerequisites_apt_installs_only_the_missing_python_package(tmp_path):
     calls = []
     with patch.object(install.shutil, "which", return_value=executable), \
          patch.object(install.engine, "_wordlists_ready", return_value=True), \
-         patch.object(install.engine, "_apt", side_effect=calls.append):
+         patch.object(install.engine, "_install_packages", side_effect=calls.append):
         install._prerequisites({"graphw00f": {"method": "graphw00f"}})
     assert calls == [["python3-venv"]]
 
 
+def test_prerequisites_accept_a_system_pip_when_ensurepip_is_absent(tmp_path):
+    executable = _fake_python(tmp_path, venv_ok=True, ensurepip_ok=False, pip_ok=True)
+    calls = []
+    with patch.object(install.shutil, "which", return_value=executable), \
+         patch.object(install.engine, "_wordlists_ready", return_value=True), \
+         patch.object(install.engine, "_install_packages", side_effect=calls.append):
+        result = install._prerequisites({"graphw00f": {"method": "graphw00f"}})
+    assert result == (True, "")
+    assert calls == []
+
+
 def test_testssl_installs_from_its_apt_package_name():
-    with patch.object(install, "_apt_available",
+    with patch.object(install.package_manager, "detect",
+                      return_value=install.package_manager.MANAGERS["apt"]), \
+         patch.object(install, "_package_available",
                       side_effect=lambda package, cache: package == "testssl.sh"):
         plan = install._source_plan("testssl", "testssl", {})
-    assert plan["method"] == "apt" and plan["source"] == "testssl.sh"
+    assert plan["method"] == "package" and plan["source"] == "testssl.sh"
 
 
 def test_graphw00f_is_declared_from_upstream_not_the_placeholder_package():

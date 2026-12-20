@@ -67,14 +67,18 @@ bash install.sh
 bash warden.sh setup --check
 ```
 
-`install.sh` runs on Linux with `apt-get` (Debian, Ubuntu, Kali, and their
-derivatives), in WSL or on a normal Linux host. It creates a venv under
-`~/.local/share/warden`, installs this checkout and runs `warden setup`.
-Automatic tool installation currently uses `apt-get`; other package managers
-are planned. On another distribution, install this checkout or a wheel manually
-as shown below. Tools it cannot install are listed as gaps; a tool whose install
-was attempted and failed makes the installer exit non-zero. Run every command
-through `bash warden.sh <command>`.
+`install.sh` runs on Linux with a supported package manager: `apt-get` (Debian,
+Ubuntu, Kali), `dnf`/`yum` (Fedora, RHEL, Rocky, AlmaLinux), `pacman` (Arch,
+Manjaro), `zypper` (openSUSE, SUSE), or `apk` (Alpine), in WSL or on a normal
+Linux host. It creates a venv under `~/.local/share/warden`, installs this
+checkout and runs `warden setup`. Automatic tool installation uses the detected
+package manager and translates package names for it. Tools without an available
+distribution package use their pinned upstream source when one is declared; a
+tool with neither is listed as a permanent gap. On a distribution with no
+supported package manager, install this checkout or a wheel manually as shown
+below. Tools it cannot install are listed as gaps; a tool whose install was
+attempted and failed makes the installer exit non-zero. Run every command through
+`bash warden.sh <command>`.
 
 `setup --check` prints exactly one JSON document on stdout and exits 0 once the
 roster was read. Its `ready`, `unready` and `missing` lists (and the
@@ -157,8 +161,9 @@ sections for the requirements and for the test commands.
 ## Requirements
 
 Linux with a readable `/etc/os-release` or `/usr/lib/os-release`, Python 3.11 or
-newer, and root or passwordless `sudo` for system packages during setup. WSL is
-optional. Firefox is only needed to rebuild the screenshots.
+newer, one supported package manager (`apt-get`, `dnf`/`yum`, `pacman`,
+`zypper`, or `apk`), and root or passwordless `sudo` for system packages during
+setup. WSL is optional. Firefox is only needed to rebuild the screenshots.
 
 ## Credits
 

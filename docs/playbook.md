@@ -31,17 +31,19 @@ turns tool output into verified vulnerabilities.
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install.sh                # first install on a Linux system with apt-get
+bash install.sh                # first install on a supported Linux distribution
 bash warden.sh setup --check   # launch this checkout, inspect the tool roster
 ```
 
-`install.sh` requires Linux with `apt-get` (Debian, Ubuntu, Kali, and their
-derivatives), in WSL or on a normal Linux host. It creates
-`~/.local/share/warden/venv`, installs this checkout and runs `warden setup`.
-Automatic tool installation currently uses `apt-get`; other package managers
-are planned. A tool with no upstream source is listed as a permanent gap; a tool
-whose install was **attempted and failed** makes the installer exit non-zero
-instead of reporting success.
+`install.sh` requires Linux with a supported package manager: `apt-get`
+(Debian, Ubuntu, Kali), `dnf`/`yum` (Fedora, RHEL, Rocky, AlmaLinux), `pacman`
+(Arch, Manjaro), `zypper` (openSUSE, SUSE), or `apk` (Alpine), in WSL or on a
+normal Linux host. It creates `~/.local/share/warden/venv`, installs this
+checkout and runs `warden setup`. Automatic tool installation uses the detected
+package manager and translates package names for it. Tools without an available
+distribution package use their pinned upstream source. A tool with no upstream
+source is listed as a permanent gap; a tool whose install was **attempted and
+failed** makes the installer exit non-zero instead of reporting success.
 
 Every command goes through the wrapper:
 

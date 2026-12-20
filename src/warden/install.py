@@ -2,10 +2,10 @@
 
 Two rules shape this module.
 
-*Discovery, never assumption*: an apt package is used only when this image's own
-apt index actually offers it. Otherwise the declared upstream module is used, and
-a tool with no declared source is reported as ``unavailable`` instead of being
-guessed at.
+*Discovery, never assumption*: a distribution package is used only when this
+host's package manager offers it. Otherwise the declared upstream module is used,
+and a tool with no declared source is reported as ``unavailable`` instead of
+being guessed at.
 
 *No failure is fatal*: a tool that cannot be installed becomes one degraded
 report entry. Every other tool, and the daemon itself, keeps working, so Warden
@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 from . import bootstrap as engine
+from . import package_manager
 from .environment import configure_path, managed_bin, nuclei_templates_dir
 
 # Upstream sources for tools Kali does not package (or packages too old to keep
@@ -66,13 +67,7 @@ GO_MODULES: dict[str, str] = {
     "kxss": "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840",
 }
 
-# Kali renames a few binaries to avoid collisions with similarly named tools.
-APT_PACKAGES: dict[str, tuple[str, ...]] = {
-    "httpx": ("httpx-toolkit", "httpx"),
-    # Kali packages TestSSL under its upstream name while the adapter runs
-    # `testssl`, so the apt probe has to look for the real package.
-    "testssl": ("testssl.sh",),
-}
+# Distribution package aliases are declared in package_manager.TOOL_PACKAGES.
 
 PIPX_PACKAGES: dict[str, str] = {
     "bbot": "bbot==2.7.1",
@@ -175,15 +170,10 @@ def _binary_path(binary: str) -> str | None:
     return shutil.which(binary)
 
 
-def _apt_available(package: str, cache: dict[str, bool]) -> bool:
+def _package_available(package: str, cache: dict[str, bool]) -> bool:
     if package not in cache:
-        try:
-            result = subprocess.run(["apt-cache", "show", "--no-all-versions", package],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=20, check=False)
-            cache[package] = result.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            cache[package] = False
+        manager = package_manager.detect()
+        cache[package] = bool(manager and package_manager.available(manager, package))
     return cache[package]
 
 
@@ -206,8 +196,8 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
     if name == "subzy":
         return {"method": "subzy-metered", "binary": "warden-subzy", "source": GO_MODULES['subzy']}
     if name == "amass":
-        # Never Kali's apt package: its v5 collects nothing, so the declared
-        # module (not the packaged binary) is the only usable source.
+        # Never a distribution package: Kali's v5 collects nothing, so the
+        # declared module (not the packaged binary) is the only usable source.
         return {"method": "go", "binary": binary, "source": GO_MODULES["amass"]}
     if name == "graphw00f":
         return {"method": "graphw00f", "binary": binary, "source": GRAPHW00F_SOURCE}
@@ -235,11 +225,12 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
     if repair and name in PIPX_PACKAGES:
         return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
-    for package in APT_PACKAGES.get(name, ()) or (()):
-        if _apt_available(package, cache):
-            return {"method": "apt", "binary": binary, "source": package}
-    if _apt_available(name, cache):
-        return {"method": "apt", "binary": binary, "source": name}
+    manager = package_manager.detect()
+    if manager is not None:
+        for package in package_manager.tool_candidates(manager.name, name):
+            if _package_available(package, cache):
+                return {"method": "package", "binary": binary, "source": package,
+                        "manager": manager.name}
     if name in GO_MODULES:
         return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
     if name in RUST_MODULES:
@@ -249,7 +240,7 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
     if name in MANUAL_SOURCES:
         return {"method": "manual", "binary": binary, "detail": MANUAL_SOURCES[name]}
     return {"method": "unknown", "binary": binary,
-            "detail": "no apt package and no declared upstream source"}
+            "detail": "no distribution package and no declared upstream source"}
 
 
 def _probe(name: str, binary: str) -> dict:
@@ -347,9 +338,9 @@ def _install_enabled() -> tuple[bool, str]:
     return True, ""
 
 
-def _apt_batch(packages: list[str]) -> None:
-    """One apt transaction for every apt-installable tool."""
-    engine._apt(sorted(set(packages)))
+def _package_batch(packages: list[str]) -> None:
+    """One package-manager transaction for every package-installable tool."""
+    engine._install_packages(sorted(set(packages)))
 
 
 def _prefer_working_apt_launcher(binary: str) -> None:
@@ -626,18 +617,11 @@ def _install_secretfinder() -> None:
     if remote.returncode != 0 or remote.stdout.strip() != SECRETFINDER_SOURCE:
         raise Rejected("SecretFinder checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         stale = source / ("venv.stale." + str(int(time.time())))
         (source / "venv").rename(stale)
     if not python.is_file():
-        try:
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
-        except Rejected:
-            engine._apt(["python3-venv"])
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
                      "-r", str(source / "requirements.txt")])
     engine._command([str(python), str(source / "SecretFinder.py"), "--help"], timeout=30)
@@ -678,13 +662,10 @@ def _install_linkfinder() -> None:
     if remote.returncode != 0 or remote.stdout.strip() != LINKFINDER_SOURCE:
         raise Rejected("LinkFinder checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
     if not python.is_file():
-        engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
                      "-r", str(source / "requirements.txt")])
     engine._command([str(python), str(source / "linkfinder.py"), "--help"], timeout=30)
@@ -725,13 +706,10 @@ def _install_ctfr() -> None:
     if remote.returncode != 0 or remote.stdout.strip() != CTFR_SOURCE:
         raise Rejected("CTFR checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
     if not python.is_file():
-        engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
                      "-r", str(source / "requirements.txt")])
     engine._command([str(python), str(source / "ctfr.py"), "--help"], timeout=30)
@@ -919,17 +897,10 @@ def _install_graphw00f() -> None:
     if remote.returncode != 0 or remote.stdout.strip() != GRAPHW00F_SOURCE:
         raise Rejected("graphw00f checkout origin differs from the declared source")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
     if not python.is_file():
-        try:
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
-        except Rejected:
-            engine._apt(["python3-venv"])
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     requirements = source / "requirements.txt"
     packages = ["-r", str(requirements)] if requirements.is_file() else ["requests"]
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check", *packages])
@@ -948,13 +919,44 @@ def _install_graphw00f() -> None:
 
 
 def _python_module(python: str, *arguments: str) -> bool:
-    """True when this interpreter already provides the module apt would add."""
+    """True when this interpreter already provides the requested module or command."""
     try:
         return subprocess.run([python, *arguments], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=20,
                               check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _venv_ready(python: Path) -> bool:
+    return python.is_file() and _python_module(str(python), "-m", "pip", "--version")
+
+
+def _create_venv(destination: Path) -> None:
+    """Create a private venv with pip, including on ensurepip-less Python builds."""
+    from .core import Rejected
+
+    python3 = shutil.which("python3")
+    if python3 is None:
+        raise Rejected("Python 3 is required to create a virtual environment")
+
+    def create(*options: str) -> bool:
+        try:
+            engine._command([python3, "-m", "venv", "--clear", *options, str(destination)],
+                            timeout=300)
+        except Rejected:
+            return False
+        return _venv_ready(destination / "bin" / "python")
+
+    if create():
+        return
+    engine._install_packages(["python3-venv", "python3-pip"])
+    if create():
+        return
+    if _python_module(python3, "-m", "pip", "--version") and create(
+            "--without-pip", "--system-site-packages"):
+        return
+    raise Rejected("could not create a Python virtual environment with pip")
 
 
 def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
@@ -991,12 +993,15 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
         if python is None:
             needed.append("python3")
         else:
-            # python3-venv ships the venv/ensurepip modules and python3-pip the
-            # pip module. Asking apt for either on a box that already has them
-            # only produced a spurious sudo failure in the setup report.
-            if not _python_module(python, "-c", "import venv, ensurepip"):
+            # python3-venv supplies venv/ensurepip on Debian-family hosts. Other
+            # distributions bundle them or use a system pip with a
+            # system-site-packages venv. Ask only for what is missing.
+            venv_ok = _python_module(python, "-c", "import venv")
+            ensurepip_ok = _python_module(python, "-c", "import ensurepip")
+            pip_ok = _python_module(python, "-m", "pip", "--version")
+            if not venv_ok or (not ensurepip_ok and not pip_ok):
                 needed.append("python3-venv")
-            if not _python_module(python, "-m", "pip", "--version"):
+            if not pip_ok:
                 needed.append("python3-pip")
         if shutil.which("git") is None:
             needed.append("git")
@@ -1007,9 +1012,11 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
     if progress:
         progress(f"Installing build prerequisites: {', '.join(needed)}")
     try:
-        engine._apt(needed)
+        skipped = engine._install_packages(needed)
     except Exception as exc:  # noqa: BLE001 - degraded, never fatal
         return False, f"prerequisites failed: {exc}"
+    if skipped:
+        return False, f"prerequisites unavailable: {', '.join(skipped)}"
     return True, ""
 
 
@@ -1199,17 +1206,20 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             if not ok:
                 report["notes"].append(detail)
 
-        # One apt transaction, then one build per remaining tool.
-        apt_packages = [plan["source"] for plan in pending.values() if plan["method"] == "apt"]
-        if "wfuzz" in pending and pending["wfuzz"]["method"] == "apt":
-            apt_packages.append("python3-pkg-resources")
-        if apt_packages:
+        # One package-manager transaction, then one build per remaining tool.
+        manager = package_manager.detect()
+        package_packages = [plan["source"] for plan in pending.values()
+                            if plan["method"] == "package"]
+        if ("wfuzz" in pending and pending["wfuzz"]["method"] == "package"
+                and manager is not None and manager.name == "apt"):
+            package_packages.append("python3-pkg-resources")
+        if package_packages:
             if progress:
-                progress(f"Installing apt packages: {', '.join(sorted(set(apt_packages)))}")
+                progress(f"Installing system packages: {', '.join(sorted(set(package_packages)))}")
             try:
-                _apt_batch(apt_packages)
+                _package_batch(package_packages)
             except Exception as exc:  # noqa: BLE001 - degraded, never fatal
-                report["notes"].append(f"apt install failed: {exc}")
+                report["notes"].append(f"package install failed: {exc}")
 
         for name, plan in pending.items():
             if progress:
@@ -1245,7 +1255,7 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                     _install_tracking_relations()
                 elif plan["method"] == "testssl-runtime":
                     _install_testssl_runtime()
-                elif plan["method"] == "apt":
+                elif plan["method"] == "package":
                     if _probe(name, plan["binary"])["state"] != "ready":
                         _prefer_working_apt_launcher(plan["binary"])
                 else:
@@ -1262,10 +1272,10 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                     continue
                 found = _binary_path(plan["binary"])
                 after = _probe(name, plan["binary"]) if found else {"state": "missing"}
-                if after.get("state") != "ready" and plan["method"] == "apt":
+                if after.get("state") != "ready" and plan["method"] == "package":
                     repair = _source_plan(name, plan["binary"], {}, repair=True)
                     if repair["method"] in {"go", "pipx", 'cargo'}:
-                        report["notes"].append(f"{name} apt package is incompatible; using its reviewed upstream source")
+                        report["notes"].append(f"{name} distribution package is incompatible; using its reviewed upstream source")
                         ok, detail = _prerequisites({name: repair}, progress)
                         if not ok:
                             report["notes"].append(detail)

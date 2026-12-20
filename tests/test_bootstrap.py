@@ -6,7 +6,9 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-from warden.bootstrap import EXTENDED_REQUIRED, MVP_REQUIRED, _install_one, _probe, install_required
+from warden import package_manager
+from warden.bootstrap import (EXTENDED_REQUIRED, MVP_REQUIRED, _install_one, _install_packages,
+                              _probe, install_required)
 from warden.catalog import MVP_REQUIRED as CATALOG_MVP_REQUIRED
 from warden.cli import parser
 from warden.core import Rejected
@@ -36,12 +38,12 @@ class BootstrapTests(unittest.TestCase):
                   patch("warden.bootstrap._wordlists_ready", return_value=True),
                   patch("warden.bootstrap._probe", return_value=ready),
                   patch("warden.bootstrap._install_one") as installer,
-                  patch("warden.bootstrap._apt") as apt):
+                  patch("warden.bootstrap._install_packages") as packages):
                 result = install_required("mvp")
             self.assertTrue(result["ok"])
             self.assertEqual(set(result["tools"]), CATALOG_MVP_REQUIRED)
             installer.assert_not_called()
-            apt.assert_not_called()
+            packages.assert_not_called()
 
     def test_failed_tool_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -53,11 +55,50 @@ class BootstrapTests(unittest.TestCase):
                   patch("warden.bootstrap._wordlists_ready", return_value=True),
                   patch("warden.bootstrap._go_compatible", return_value=True),
                   patch("warden.bootstrap._probe", return_value={"state": "missing", "path": None}),
-                  patch("warden.bootstrap._apt"),
+                  patch("warden.bootstrap._install_packages"),
                   patch("warden.bootstrap._install_one", side_effect=Rejected("install failed"))):
                 result = install_required("mvp")
             self.assertFalse(result["ok"])
             self.assertEqual(result["tools"]["subfinder"]["state"], "failed")
+
+    def test_system_packages_use_detected_manager_commands(self):
+        manager = package_manager.MANAGERS["dnf"]
+        calls = []
+        with (patch("warden.bootstrap.package_manager.detect", return_value=manager),
+              patch("warden.bootstrap.package_manager.select_packages",
+                    return_value=(["golang", "gcc"], ["seclists"])),
+              patch("warden.bootstrap._privileged", side_effect=lambda command: command),
+              patch("warden.bootstrap._command",
+                    side_effect=lambda command, **kwargs: calls.append(command))):
+            skipped = _install_packages(["golang-go", "seclists"])
+        self.assertEqual(skipped, ["seclists"])
+        self.assertEqual(calls, [["dnf", "-q", "makecache"],
+                                 ["dnf", "install", "-y", "golang", "gcc"]])
+
+    def test_system_packages_return_skipped_names_when_nothing_is_offered(self):
+        manager = package_manager.MANAGERS["apk"]
+        calls = []
+        with (patch("warden.bootstrap.package_manager.detect", return_value=manager),
+              patch("warden.bootstrap.package_manager.select_packages",
+                    return_value=([], ["seclists"])),
+              patch("warden.bootstrap._privileged", side_effect=lambda command: command),
+              patch("warden.bootstrap._command",
+                    side_effect=lambda command, **kwargs: calls.append(command))):
+            skipped = _install_packages(["seclists"])
+        self.assertEqual(skipped, ["seclists"])
+        self.assertEqual(calls, [["apk", "update"]])
+
+    def test_system_packages_refuse_an_unsupported_host(self):
+        with patch("warden.bootstrap.package_manager.detect", return_value=None):
+            with self.assertRaises(Rejected):
+                _install_packages(["whatweb"])
+
+    def test_package_spec_uses_the_system_package_installer(self):
+        spec = next(item for item in EXTENDED_REQUIRED if item.name == "whatweb")
+        self.assertEqual(spec.method, "package")
+        with patch("warden.bootstrap._install_packages", return_value=[]) as packages:
+            self.assertEqual(_install_one(spec), [])
+        packages.assert_called_once_with(["whatweb"])
 
     def test_deep_crawler_builds_from_its_published_pinned_repository(self):
         spec = next(item for item in EXTENDED_REQUIRED if item.name == "deep-crawler")

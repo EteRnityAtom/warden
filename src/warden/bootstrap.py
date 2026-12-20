@@ -17,6 +17,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import package_manager
 from .core import Rejected
 from .doctor import FLAGS, check_tool
 from .environment import (configure_path, data_root, managed_bin, nuclei_templates_dir,
@@ -55,14 +56,14 @@ EXTENDED_REQUIRED = MVP_REQUIRED + (
     InstallSpec("waybackurls", "go", "github.com/tomnomnom/waybackurls@v0.1.0"),
     InstallSpec("dnsx", "go", "github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1"),
     InstallSpec("naabu", "go", "github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.7.0"),
-    InstallSpec("whatweb", "apt", "whatweb"),
+    InstallSpec("whatweb", "package", "whatweb"),
     InstallSpec("trickest", "go", "github.com/trickest/trickest-cli@v1.9.4", "trickest-cli"),
     InstallSpec("notify", "go", "github.com/projectdiscovery/notify/cmd/notify@v1.0.7"),
     # Reviewed 2026-11-18; the rotator pins this engine for its loopback proxy.
     InstallSpec("mubeng", "go", "github.com/mubeng/mubeng@v0.23.0"),
     # Kali packages the reviewed 1.4 release under the lowercase binary name the
     # adapter resolves first.
-    InstallSpec("sstimap", "apt", "sstimap"),
+    InstallSpec("sstimap", "package", "sstimap"),
     # Published from the reviewed tree so a Warden download can build it without
     # a local checkout. The tag is pinned for the same reason as every other
     # module here; raise it only together with a review of the new tag.
@@ -420,14 +421,26 @@ def _link_managed(name: str, source: Path) -> None:
     destination.symlink_to(source)
 
 
-def _apt(packages: list[str]) -> None:
+def _install_packages(packages: list[str]) -> list[str]:
+    """Install logical packages with the host package manager.
+
+    Returns the logical names that this image did not offer.
+    """
     if not packages:
-        return
-    _command(_privileged(["apt-get", "update"]), timeout=900)
-    _command(_privileged(["apt-get", "install", "-y", "--no-install-recommends", *packages]))
+        return []
+    manager = package_manager.detect()
+    if manager is None:
+        raise Rejected("no supported package manager found "
+                       "(supported: apt, dnf/yum, pacman, zypper, apk)")
+    if manager.update:
+        _command(_privileged(list(manager.update)), timeout=900)
+    selected, skipped = package_manager.select_packages(manager, packages)
+    if selected:
+        _command(_privileged(manager.install_command(selected)))
+    return skipped
 
 
-def _install_one(spec: InstallSpec) -> None:
+def _install_one(spec: InstallSpec) -> list[str]:
     if spec.method == "go":
         env = os.environ.copy()
         env["GOBIN"] = str(managed_bin())
@@ -435,9 +448,10 @@ def _install_one(spec: InstallSpec) -> None:
         _command(["go", "install", spec.source], env=env)
         if spec.built_name:
             _link_managed(spec.name, managed_bin() / spec.built_name)
-    elif spec.method == "apt":
-        _apt([spec.source])
-    elif spec.method == "pipx":
+        return []
+    if spec.method == "package":
+        return _install_packages([spec.source])
+    if spec.method == "pipx":
         env = os.environ.copy()
         env["PIPX_HOME"] = str(data_root() / "pipx")
         env["PIPX_BIN_DIR"] = str(managed_bin())
@@ -447,8 +461,8 @@ def _install_one(spec: InstallSpec) -> None:
         _command(["pipx", "install", "--force", spec.source], env=env)
         if spec.name == "bbot":
             ensure_bbot_dependencies()
-    else:
-        raise Rejected(f"unknown setup method for {spec.name}")
+        return []
+    raise Rejected(f"unknown setup method for {spec.name}")
 
 
 def install_required(profile: str = "mvp", progress=None) -> dict:
@@ -470,24 +484,24 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
                         for spec in specs)
         pipx_needed = any(spec.method == "pipx" and _probe(spec)["state"] != "ready"
                           for spec in specs)
-        apt_prerequisites = []
+        package_prerequisites = []
         if not _wordlists_ready():
-            apt_prerequisites.append("seclists")
+            package_prerequisites.append("seclists")
         if pipx_needed and shutil.which("pipx") is None:
-            apt_prerequisites.append("pipx")
+            package_prerequisites.append("pipx")
         if go_needed:
             if not _go_compatible():
-                apt_prerequisites.append("golang-go")
+                package_prerequisites.append("golang-go")
             if shutil.which("git") is None:
-                apt_prerequisites.append("git")
+                package_prerequisites.append("git")
             if shutil.which("gcc") is None:
-                apt_prerequisites.append("build-essential")
+                package_prerequisites.append("build-essential")
             if not Path("/usr/include/pcap/pcap.h").exists():
-                apt_prerequisites.append("libpcap-dev")
-        if apt_prerequisites:
+                package_prerequisites.append("libpcap-dev")
+        if package_prerequisites:
             if progress:
                 progress("Installing build prerequisites")
-            _apt(apt_prerequisites)
+            _install_packages(package_prerequisites)
         result["resources"]["seclists"] = {
             "state": "ready" if _wordlists_ready() else "missing",
             "path": "/usr/share/seclists"}
@@ -504,7 +518,12 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
             if progress:
                 progress(f"Installing {spec.name}")
             try:
-                _install_one(spec)
+                skipped = _install_one(spec) or []
+                if skipped:
+                    result["tools"][spec.name] = {
+                        "state": "unavailable", "action": "skipped",
+                        "reason": f"no distribution package for: {', '.join(skipped)}"}
+                    continue
                 after = _probe(spec)
                 if after["state"] != "ready":
                     raise Rejected(f"{spec.name} is still {after['state']} after installation")

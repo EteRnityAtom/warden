@@ -8,6 +8,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+from warden import install, package_manager
 from warden.install import ensure_tools, inspect_tools, resolve, shipped_tools
 
 
@@ -18,21 +19,45 @@ def _tools(*names):
 class ResolveTests(unittest.TestCase):
     def test_apt_is_used_only_when_this_image_offers_the_package(self):
         with (patch("warden.install.shutil.which", return_value=None),
-              patch("warden.install._apt_available", side_effect=lambda pkg, cache: pkg == "httpx-toolkit")):
+              patch("warden.install.package_manager.detect",
+                    return_value=package_manager.MANAGERS["apt"]),
+              patch("warden.install._package_available",
+                    side_effect=lambda pkg, cache: pkg == "httpx-toolkit")):
             plan = resolve("httpx", "httpx")
-        self.assertEqual(plan["method"], "apt")
+        self.assertEqual(plan["method"], "package")
+        self.assertEqual(plan["manager"], "apt")
         self.assertEqual(plan["source"], "httpx-toolkit")
+
+    def test_non_apt_manager_uses_its_native_package_name(self):
+        with (patch("warden.install.shutil.which", return_value=None),
+              patch("warden.install.package_manager.detect",
+                    return_value=package_manager.MANAGERS["dnf"]),
+              patch("warden.install._package_available",
+                    side_effect=lambda pkg, cache: pkg == "testssl")):
+            plan = resolve("testssl", "testssl")
+        self.assertEqual(plan["method"], "package")
+        self.assertEqual(plan["manager"], "dnf")
+        self.assertEqual(plan["source"], "testssl")
+
+    def test_package_availability_uses_the_detected_manager(self):
+        manager = package_manager.MANAGERS["pacman"]
+        cache = {}
+        with (patch("warden.install.package_manager.detect", return_value=manager),
+              patch("warden.install.package_manager.available", return_value=True) as check):
+            self.assertTrue(install._package_available("whatweb", cache))
+            self.assertTrue(install._package_available("whatweb", cache))
+        check.assert_called_once_with(manager, "whatweb")
 
     def test_upstream_module_is_used_when_no_package_exists(self):
         with (patch("warden.install.shutil.which", return_value=None),
-              patch("warden.install._apt_available", return_value=False)):
+              patch("warden.install._package_available", return_value=False)):
             plan = resolve("tlsx", "tlsx")
         self.assertEqual(plan["method"], "go")
         self.assertIn("projectdiscovery/tlsx", plan["source"])
 
     def test_no_source_is_never_invented(self):
         with (patch("warden.install.shutil.which", return_value=None),
-              patch("warden.install._apt_available", return_value=False)):
+              patch("warden.install._package_available", return_value=False)):
             plan = resolve("mystery-tool", "mystery-tool")
         self.assertEqual(plan["method"], "unknown")
         self.assertNotIn("source", plan)
@@ -44,7 +69,7 @@ class ResolveTests(unittest.TestCase):
     def test_differently_named_shim_does_not_satisfy_presence(self):
         installed = {"kr": "/data/bin/kr"}
         with (patch("warden.install.shutil.which", side_effect=installed.get),
-              patch("warden.install._apt_available", return_value=False)):
+              patch("warden.install._package_available", return_value=False)):
             plan = resolve("kiterunner", "kiterunner")
         self.assertEqual(plan["method"], "go")
         self.assertIn("cmd/kiterunner", plan["source"])
@@ -63,7 +88,7 @@ class ManifestTests(unittest.TestCase):
         with (patch("warden.install.shipped_tools", return_value={"puredns": "puredns", "massdns": "massdns"}),
               patch("warden.install._binary_path", side_effect=lambda name: "/bin/puredns" if name == "puredns" else None),
               patch("warden.install._probe", return_value={"state": "ready"}),
-              patch("warden.install._apt_available", return_value=False)):
+              patch("warden.install._package_available", return_value=False)):
             report = inspect_tools(["puredns"])
         self.assertIn("massdns", report["missing"])
         self.assertIn("puredns", report["unready"])
@@ -87,23 +112,23 @@ class ManifestTests(unittest.TestCase):
         with (patch("warden.install.shipped_tools", return_value=_tools("a", "b")),
               patch("warden.install.shutil.which", side_effect=lambda name: "/bin/a" if name == "a" else None),
               patch("warden.install._probe", return_value={"state": "ready"}),
-              patch("warden.install._apt_available", return_value=False),
-              patch("warden.install._apt_batch") as apt):
+              patch("warden.install._package_available", return_value=False),
+              patch("warden.install._package_batch") as packages):
             rows = inspect_tools(["a", "b"])
         self.assertEqual(rows["present"], ["a"])
         self.assertEqual(rows["missing"], ["b"])
-        apt.assert_not_called()
+        packages.assert_not_called()
 
 
 class EnsureToolsTests(unittest.TestCase):
     def test_incompatible_fresh_apt_install_falls_back_within_the_same_setup(self):
-        plan = {"method": "apt", "binary": "httpx", "source": "httpx-toolkit"}
+        plan = {"method": "package", "binary": "httpx", "source": "httpx-toolkit"}
         with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value={"httpx": "httpx"}),
               patch("warden.install.resolve", return_value=plan),
               patch("warden.install._prerequisites", return_value=(True, "")),
-              patch("warden.install._apt_batch"),
+              patch("warden.install._package_batch"),
               patch("warden.install._prefer_working_apt_launcher"),
               patch("warden.install._binary_path", return_value="/private/bin/httpx"),
               patch("warden.install._probe", side_effect=[{"state": "incompatible"},
@@ -122,13 +147,13 @@ class EnsureToolsTests(unittest.TestCase):
               patch("warden.install.resolve", return_value={"method": "present", "binary": "x"}),
               patch("warden.install._probe", return_value={"state": "ready"}),
               patch("warden.install._go_install") as go,
-              patch("warden.install._apt_batch") as apt,
+              patch("warden.install._package_batch") as packages,
               patch.dict(os.environ, {"WARDEN_AUTO_INSTALL": "1"}, clear=False)):
             report = ensure_tools()
         self.assertFalse(report["degraded"])
         self.assertEqual(report["installed"], [])
         go.assert_not_called()
-        apt.assert_not_called()
+        packages.assert_not_called()
 
     def test_broken_present_launcher_is_repaired_and_rechecked(self):
         with (patch("warden.install.engine.require_linux", return_value={"supported": True}),

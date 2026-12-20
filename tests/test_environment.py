@@ -6,6 +6,7 @@ mistyped value therefore selected a different data root depending on which
 entry point ran, and a daemon could be serving a root the operator never named.
 """
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -153,6 +154,106 @@ def test_installer_refuses_the_same_relative_value(tmp_path):
     assert completed.returncode == 1
     assert 'XDG_DATA_HOME must be an absolute path: relative/warden' in completed.stderr
     assert 'Traceback' not in completed.stderr
+
+
+def test_installer_detects_a_non_apt_package_manager(tmp_path):
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    for name in ('grep', 'dirname'):
+        (tools / name).symlink_to(shutil.which(name))
+    (tools / 'python3').symlink_to(sys.executable)
+    (tools / 'uname').write_text('#!/bin/sh\necho Linux\n', encoding='utf-8')
+    (tools / 'id').write_text('#!/bin/sh\necho 0\n', encoding='utf-8')
+    log = tmp_path / 'pacman.log'
+    pacman = tools / 'pacman'
+    pacman.write_text('#!/bin/sh\necho "$@" >> "$PACMAN_LOG"\nexit 0\n', encoding='utf-8')
+    for path in (tools / 'uname', tools / 'id', pacman):
+        path.chmod(0o755)
+    environment = {'PATH': str(tools), 'HOME': str(tmp_path / 'home'),
+                   'XDG_DATA_HOME': 'relative/warden', 'PACMAN_LOG': str(log)}
+
+    completed = subprocess.run([shutil.which('bash'), str(PROJECT / 'install.sh')],
+                               env=environment, text=True, capture_output=True, timeout=120)
+
+    assert completed.returncode == 1
+    assert 'XDG_DATA_HOME must be an absolute path: relative/warden' in completed.stderr
+    assert 'No supported package manager found' not in completed.stderr
+    assert not log.exists()
+
+
+def _installer_tools(tmp_path, scripts):
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    for name in ('chmod', 'dirname', 'grep', 'ln', 'mkdir'):
+        found = shutil.which(name)
+        if found:
+            (tools / name).symlink_to(found)
+    for name, content in scripts.items():
+        path = tools / name
+        path.write_text(content, encoding='utf-8')
+        path.chmod(0o755)
+    return tools
+
+
+_NO_VENV_PYTHON = '''#!/bin/sh
+case "$*" in
+  *"-c import sys;"*) exit 0;;
+  *) exit 1;;
+esac
+'''
+
+
+def test_installer_runs_the_detected_pacman_commands_for_a_missing_venv(tmp_path):
+    log = tmp_path / 'pacman.log'
+    tools = _installer_tools(tmp_path, {
+        'uname': '#!/bin/sh\necho Linux\n',
+        'id': '#!/bin/sh\necho 0\n',
+        'python3': _NO_VENV_PYTHON,
+        'pacman': '#!/bin/sh\necho "$@" >> "$PACMAN_LOG"\nexit 0\n',
+    })
+    environment = {'PATH': str(tools), 'HOME': str(tmp_path / 'home'),
+                   'XDG_DATA_HOME': str(tmp_path / 'data'),
+                   'PACMAN_LOG': str(log)}
+
+    completed = subprocess.run([shutil.which('bash'), str(PROJECT / 'install.sh')],
+                               env=environment, text=True, capture_output=True, timeout=120)
+
+    assert completed.returncode == 1
+    assert 'Could not create the Warden Python virtual environment with pip.' in completed.stderr
+    assert log.read_text(encoding='utf-8').splitlines() == [
+        '-Sy --noconfirm',
+        '-S --noconfirm --needed python python-pip',
+    ]
+
+
+def test_installer_installs_alpine_python_packages_when_python_is_missing(tmp_path):
+    log = tmp_path / 'apk.log'
+    fake_python = tmp_path / 'fake-python3'
+    fake_python.write_text(_NO_VENV_PYTHON, encoding='utf-8')
+    fake_python.chmod(0o755)
+    tools = _installer_tools(tmp_path, {
+        'uname': '#!/bin/sh\necho Linux\n',
+        'id': '#!/bin/sh\necho 0\n',
+        'apk': '#!/bin/sh\necho "$@" >> "$APK_LOG"\n'
+               'if [ "$1" = add ]; then ln -sf "$FAKE_PYTHON" "$TOOLS_DIR/python3"; fi\n'
+               'exit 0\n',
+    })
+    environment = {'PATH': str(tools), 'HOME': str(tmp_path / 'home'),
+                   'XDG_DATA_HOME': str(tmp_path / 'data'),
+                   'APK_LOG': str(log), 'FAKE_PYTHON': str(fake_python),
+                   'TOOLS_DIR': str(tools)}
+
+    completed = subprocess.run([shutil.which('bash'), str(PROJECT / 'install.sh')],
+                               env=environment, text=True, capture_output=True, timeout=120)
+
+    assert completed.returncode == 1
+    assert 'Could not create the Warden Python virtual environment with pip.' in completed.stderr
+    assert log.read_text(encoding='utf-8').splitlines() == [
+        'update',
+        'add --no-cache python3 py3-pip',
+        'update',
+        'add --no-cache python3 py3-pip',
+    ]
 
 
 def test_script_refuses_the_same_relative_value_on_one_line(tmp_path):
