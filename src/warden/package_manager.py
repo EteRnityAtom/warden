@@ -56,7 +56,8 @@ MANAGERS: dict[str, PackageManager] = {
         query_output_required=True),
     "zypper": PackageManager(
         "zypper", "zypper", ("--non-interactive", "install", "--no-recommends"),
-        "zypper", ("--non-interactive", "search", "--match-exact", "--type", "package"),
+        "zypper", ("--non-interactive", "search", "--match-exact", "--provides",
+                   "--type", "package"),
         ("zypper", "--non-interactive", "refresh"),
         query_output_required=True, query_not_found=("no matching items",)),
     "apk": PackageManager(

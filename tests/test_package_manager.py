@@ -57,7 +57,7 @@ def test_install_commands(name, expected):
     ("yum", ["yum", "-q", "list", "available", "curl"]),
     ("pacman", ["pacman", "-Si", "curl"]),
     ("zypper", ["zypper", "--non-interactive", "search", "--match-exact",
-                "--type", "package", "curl"]),
+                "--provides", "--type", "package", "curl"]),
     ("apk", ["apk", "search", "--exact", "curl"]),
 ])
 def test_available_queries_each_manager(name, expected):

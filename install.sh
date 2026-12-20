@@ -103,15 +103,31 @@ run_package_install() {
   "${package_command[@]}" "${install_cmd[@]}" "${packages[@]}"
 }
 
+python_cmd=""
+python_ok() {
+  "$1" -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' >/dev/null 2>&1
+}
+find_python() {
+  local candidate
+  for candidate in python3 python3.14 python3.13 python3.12 python3.11 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && python_ok "$candidate"; then
+      python_cmd="$candidate"
+      return 0
+    fi
+  done
+  python_cmd=""
+  return 1
+}
+
 create_venv() {
   local target="$1" mode="${2:-isolated}"
   case "$mode" in
     isolated)
-      python3 -m venv --clear "$target" >/dev/null 2>&1 || return 1
+      "$python_cmd" -m venv --clear "$target" >/dev/null 2>&1 || return 1
       ;;
     system)
-      python3 -m pip --version >/dev/null 2>&1 || return 1
-      python3 -m venv --clear --without-pip --system-site-packages \
+      "$python_cmd" -m pip --version >/dev/null 2>&1 || return 1
+      "$python_cmd" -m venv --clear --without-pip --system-site-packages \
         "$target" >/dev/null 2>&1 || return 1
       ;;
     *)
@@ -121,11 +137,24 @@ create_venv() {
   "$target/bin/python" -m pip --version >/dev/null 2>&1
 }
 
-if ! command -v python3 >/dev/null 2>&1; then
-  run_package_install "${python_packages[@]}"
+if ! find_python; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    run_package_install "${python_packages[@]}" || true
+  fi
+  if ! find_python && [[ "$manager" == "dnf" || "$manager" == "yum" ]]; then
+    # RHEL-family releases can ship python3 older than 3.11 while offering
+    # versioned Python packages. Install one that meets Warden's minimum.
+    for candidate in python3.11 python3.12 python3.13 python3.14; do
+      if run_package_install "$candidate" "$candidate-pip"; then
+        if find_python; then
+          break
+        fi
+      fi
+    done
+  fi
 fi
 
-if ! python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))'; then
+if [[ -z "$python_cmd" ]]; then
   echo 'Warden requires Python 3.11 or newer.' >&2
   exit 1
 fi

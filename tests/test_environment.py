@@ -256,6 +256,41 @@ def test_installer_installs_alpine_python_packages_when_python_is_missing(tmp_pa
     ]
 
 
+def test_installer_installs_python311_when_default_python_is_too_old(tmp_path):
+    log = tmp_path / 'dnf.log'
+    fake_python311 = tmp_path / 'fake-python311'
+    fake_python311.write_text(
+        '#!/bin/sh\n'
+        'case "$*" in\n'
+        '  *"import sys; raise SystemExit"*) exit 0;;\n'
+        '  *) exit 1;;\n'
+        'esac\n',
+        encoding='utf-8')
+    fake_python311.chmod(0o755)
+    tools = _installer_tools(tmp_path, {
+        'uname': '#!/bin/sh\necho Linux\n',
+        'id': '#!/bin/sh\necho 0\n',
+        'python3': '#!/bin/sh\nexit 1\n',
+        'dnf': '#!/bin/sh\necho "$@" >> "$DNF_LOG"\n'
+               'if [ "$1" = install ]; then\n'
+               '  case " $* " in *" python3.11 "*) ln -sf "$FAKE_PYTHON311" "$TOOLS_DIR/python3.11";; esac\n'
+               'fi\nexit 0\n',
+    })
+    environment = {'PATH': str(tools), 'HOME': str(tmp_path / 'home'),
+                   'XDG_DATA_HOME': str(tmp_path / 'data'),
+                   'DNF_LOG': str(log), 'FAKE_PYTHON311': str(fake_python311),
+                   'TOOLS_DIR': str(tools)}
+
+    completed = subprocess.run([shutil.which('bash'), str(PROJECT / 'install.sh')],
+                               env=environment, text=True, capture_output=True, timeout=120)
+
+    assert completed.returncode == 1
+    assert 'Warden requires Python 3.11 or newer.' not in completed.stderr
+    assert 'Could not create the Warden Python virtual environment with pip.' in completed.stderr
+    lines = log.read_text(encoding='utf-8').splitlines()
+    assert lines[:2] == ['-q makecache', 'install -y python3.11 python3.11-pip']
+
+
 def test_script_refuses_the_same_relative_value_on_one_line(tmp_path):
     # This script sets up PATH before it parses arguments, so the refusal must
     # arrive as the startup line rather than a traceback from the data root.
