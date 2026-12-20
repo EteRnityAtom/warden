@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "warden-recon"
 version = "0.2.12"
-description = "Scope-gated Kali WSL recon orchestration console"
+description = "Scope-gated Linux recon orchestration console"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,7 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Security",
 ]
-keywords = ["security", "reconnaissance", "kali", "wsl", "cli"]
+keywords = ["security", "reconnaissance", "linux", "kali", "wsl", "cli"]
 
 [project.optional-dependencies]
 keyring = ["keyring>=25,<26", "secretstorage>=3.3,<4"]

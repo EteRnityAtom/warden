@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
-# Run with: bash install.sh inside Kali WSL. This file works from /mnt/c too.
+# Run with: bash install.sh on Linux. This file works from /mnt/c too.
 set -euo pipefail
 
-if ! grep -qi microsoft /proc/sys/kernel/osrelease && [[ -z "${WSL_INTEROP:-}" ]]; then
-  echo 'Warden requires Kali WSL.' >&2
+if [[ "$(uname -s)" != Linux ]]; then
+  echo 'Warden requires Linux.' >&2
   exit 1
 fi
 
-if [[ ! -r /etc/os-release ]]; then
-  echo 'Cannot identify the WSL distribution.' >&2
+os_release_fields() {
+  [[ -r "$1" ]] && grep -Eq '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=' "$1"
+}
+
+os_release=/etc/os-release
+if ! os_release_fields "$os_release"; then
+  os_release=/usr/lib/os-release
+fi
+if ! os_release_fields "$os_release"; then
+  echo 'Cannot identify the Linux distribution.' >&2
   exit 1
 fi
-# shellcheck disable=SC1091
-. /etc/os-release
-if [[ "${ID:-}" != kali ]]; then
-  echo 'Warden currently requires the Kali WSL distribution.' >&2
+# WSL is optional. The installer reads os-release to name the host and
+# currently uses apt-get for system prerequisites.
+# shellcheck disable=SC1090
+. "$os_release"
+if ! command -v apt-get >/dev/null 2>&1; then
+  echo "Warden's installer currently needs apt-get (Debian, Ubuntu, Kali)." >&2
+  echo "Install Warden manually on ${PRETTY_NAME:-this Linux distribution}." >&2
   exit 1
 fi
 

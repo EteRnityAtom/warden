@@ -98,7 +98,7 @@ class ManifestTests(unittest.TestCase):
 class EnsureToolsTests(unittest.TestCase):
     def test_incompatible_fresh_apt_install_falls_back_within_the_same_setup(self):
         plan = {"method": "apt", "binary": "httpx", "source": "httpx-toolkit"}
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value={"httpx": "httpx"}),
               patch("warden.install.resolve", return_value=plan),
@@ -116,7 +116,7 @@ class EnsureToolsTests(unittest.TestCase):
         self.assertEqual(report["tools"]["httpx"]["method"], "go")
 
     def test_all_present_means_no_install_and_no_degradation(self):
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value=_tools("a", "b")),
               patch("warden.install.resolve", return_value={"method": "present", "binary": "x"}),
@@ -131,7 +131,7 @@ class EnsureToolsTests(unittest.TestCase):
         apt.assert_not_called()
 
     def test_broken_present_launcher_is_repaired_and_rechecked(self):
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value={"secretfinder": "SecretFinder"}),
               patch("warden.install.resolve", return_value={"method": "present", "binary": "SecretFinder"}),
@@ -151,7 +151,7 @@ class EnsureToolsTests(unittest.TestCase):
             "broken": {"method": "go", "binary": "broken", "source": "example.com/broken"},
             "good": {"method": "go", "binary": "good", "source": "example.com/good"},
         }
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value=_tools("broken", "good")),
               patch("warden.install.resolve", side_effect=lambda name, binary, cache=None: plans[name]),
@@ -168,7 +168,7 @@ class EnsureToolsTests(unittest.TestCase):
 
     def test_install_can_be_disabled_and_still_reports(self):
         plans = {"a": {"method": "go", "binary": "a", "source": "example.com/a"}}
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value=_tools("a")),
               patch("warden.install.resolve", side_effect=lambda name, binary, cache=None: plans[name]),
@@ -181,7 +181,7 @@ class EnsureToolsTests(unittest.TestCase):
 
     def test_tool_without_a_source_is_unavailable_not_an_exception(self):
         plans = {"SecretFinder": {"method": "unknown", "binary": "SecretFinder", "detail": "no source"}}
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value=_tools("SecretFinder")),
               patch("warden.install.resolve", side_effect=lambda name, binary, cache=None: plans[name]),
@@ -194,7 +194,7 @@ class EnsureToolsTests(unittest.TestCase):
 
     def test_prerequisite_failure_is_degraded_not_fatal(self):
         plans = {"a": {"method": "go", "binary": "a", "source": "example.com/a"}}
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value=_tools("a")),
               patch("warden.install.resolve", side_effect=lambda name, binary, cache=None: plans[name]),
@@ -210,7 +210,7 @@ class EnsureToolsTests(unittest.TestCase):
 
     def test_installed_tool_is_not_reported_missing(self):
         plans = {"a": {"method": "go", "binary": "a", "source": "example.com/a"}}
-        with (patch("warden.install.engine.require_kali_wsl", return_value={"supported": True}),
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
               patch("warden.install.configure_path"),
               patch("warden.install.shipped_tools", return_value=_tools("a")),
               patch("warden.install.resolve", side_effect=lambda name, binary, cache=None: plans[name]),

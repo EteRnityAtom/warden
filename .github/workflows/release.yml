@@ -66,8 +66,9 @@ jobs:
           print(f"tag {tag}, pyproject {version} and __version__ agree")
           PY
 
-  # The daemon tests cannot run on an Ubuntu runner; they are not skipped, they
-  # run here on a Kali userland and gate the release like the host suite does.
+  # The host suite includes the daemon tests on Ubuntu. This job also checks
+  # the explicit Kali compatibility list in a native Kali container and gates
+  # the release together with the full suite.
   kali-tests:
     needs: [tag-version]
     uses: ./.github/workflows/kali-daemon-tests.yml
@@ -107,9 +108,9 @@ jobs:
       - name: Pyflakes
         run: python -m pyflakes src
 
-      # Publishing is gated on the suite. The daemon tests that need Kali WSL
-      # are deselected here by name (tests/kali_only.txt) and run in kali-tests
-      # instead - nothing is skipped, and publish waits for both.
+      # Publishing is gated on the suite. This job runs the full suite on
+      # Ubuntu, including the daemon tests; the separate kali-tests job also
+      # runs the explicit Kali compatibility list in a native Kali container.
       - name: Test suite
         run: python scripts/pytest_gate.py
 

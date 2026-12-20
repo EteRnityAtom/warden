@@ -1,4 +1,4 @@
-"""Install missing Warden runtime tools into this Kali WSL installation.
+"""Install missing Warden runtime tools into this Linux installation.
 
 Setup never executes the Windows-side kit's broad install scripts. It installs
 only declared runtime dependencies and verifies their CLI contracts afterward.
@@ -20,7 +20,7 @@ from pathlib import Path
 from .core import Rejected
 from .doctor import FLAGS, check_tool
 from .environment import (configure_path, data_root, managed_bin, nuclei_templates_dir,
-                          require_kali_wsl)
+                          require_linux)
 
 
 @dataclass(frozen=True)
@@ -162,7 +162,7 @@ def _private_root() -> Path:
     if stat.S_IMODE(info.st_mode) & 0o077:
         root.chmod(0o700)
         if stat.S_IMODE(root.stat().st_mode) & 0o077:
-            raise Rejected("Warden data directory must be private; use the WSL filesystem")
+            raise Rejected("Warden data directory must be private; use a filesystem that supports owner-only permissions")
     return root
 
 
@@ -397,7 +397,7 @@ def _specs(profile: str) -> tuple[InstallSpec, ...]:
 def inspect_required(profile: str = "mvp") -> dict:
     configure_path()
     templates = nuclei_templates_dir()
-    return {"platform": require_kali_wsl(), "profile": profile,
+    return {"platform": require_linux(), "profile": profile,
             "tools": {spec.name: _probe(spec) for spec in _specs(profile)},
             "resources": {"seclists": {"state": "ready" if _wordlists_ready() else "missing",
                                      "path": "/usr/share/seclists"},
@@ -453,7 +453,7 @@ def _install_one(spec: InstallSpec) -> None:
 
 def install_required(profile: str = "mvp", progress=None) -> dict:
     """Check first, install only absent/incompatible tools, then check again."""
-    platform = require_kali_wsl()
+    platform = require_linux()
     specs = _specs(profile)
     configure_path()
     os.umask(0o077)
@@ -494,7 +494,7 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
         if result["resources"]["seclists"]["state"] != "ready":
             result["ok"] = False
         if go_needed and not _go_compatible():
-            raise Rejected("Go 1.21 or newer is required; the Kali package did not provide it")
+            raise Rejected("Go 1.21 or newer is required; the distribution package did not provide it")
         for spec in specs:
             before = _probe(spec)
             if before["state"] == "ready":

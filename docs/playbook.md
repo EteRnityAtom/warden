@@ -14,7 +14,7 @@ defers to the running daemon: `/api/status` reports the limits in force.
 ## 1. What Warden is
 
 A reconnaissance and enumeration console for **authorized** engagements, running
-only inside Kali Linux on WSL2.
+on Linux. WSL is optional.
 
 - One foreground **daemon** owns scope, jobs, rate/concurrency governors,
   candidates, watches, schedules, checkpoints and evidence.
@@ -31,15 +31,17 @@ turns tool output into verified vulnerabilities.
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install.sh                # first install on a fresh Kali WSL system
+bash install.sh                # first install on a Linux system with apt-get
 bash warden.sh setup --check   # launch this checkout, inspect the tool roster
 ```
 
-`install.sh` refuses to run outside WSL or on a non-Kali distribution. It creates
+`install.sh` requires Linux with `apt-get` (Debian, Ubuntu, Kali, and their
+derivatives), in WSL or on a normal Linux host. It creates
 `~/.local/share/warden/venv`, installs this checkout and runs `warden setup`.
-A tool with no upstream source is listed as a permanent gap; a tool whose install
-was **attempted and failed** makes the installer exit non-zero instead of
-reporting success.
+Automatic tool installation currently uses `apt-get`; other package managers
+are planned. A tool with no upstream source is listed as a permanent gap; a tool
+whose install was **attempted and failed** makes the installer exit non-zero
+instead of reporting success.
 
 Every command goes through the wrapper:
 
@@ -114,7 +116,7 @@ Each step says what to run and what you should see. If a step does not look like
 the description, the next command is usually the diagnostic (`status`,
 `readiness`, `why`).
 
-**1 — Install into Kali WSL.**
+**1 — Install on Linux.**
 
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git

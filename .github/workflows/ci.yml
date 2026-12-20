@@ -8,7 +8,8 @@ env:
   PYTHONPATH: ${{ github.workspace }}/src
 
 jobs:
-  # Same split as the release: the daemon tests run on Kali, not skipped.
+  # The host matrix runs the full suite on Ubuntu; this job also checks the
+  # explicit Kali compatibility list in a native Kali Linux container.
   kali-tests:
     uses: ./.github/workflows/kali-daemon-tests.yml
 

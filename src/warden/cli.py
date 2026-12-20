@@ -834,10 +834,10 @@ def main():
             raise SystemExit(1)
         return
     if args.cmd == "daemon":
-        from .environment import require_kali_wsl
+        from .environment import require_linux
 
         try:
-            require_kali_wsl()
+            require_linux()
         except Rejected as exc:
             raise SystemExit(f"daemon setup failed: {exc}") from exc
         # A scope file that is loaded but not enforced produces a daemon that

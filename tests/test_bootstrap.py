@@ -29,7 +29,7 @@ class BootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             ready = {"state": "ready", "path": "/usr/bin/tool"}
-            with (patch("warden.bootstrap.require_kali_wsl", return_value={"supported": True}),
+            with (patch("warden.bootstrap.require_linux", return_value={"supported": True}),
                   patch("warden.bootstrap.configure_path"),
                   patch("warden.bootstrap.data_root", return_value=root),
                   patch("warden.bootstrap.managed_bin", return_value=root / "bin"),
@@ -46,7 +46,7 @@ class BootstrapTests(unittest.TestCase):
     def test_failed_tool_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with (patch("warden.bootstrap.require_kali_wsl", return_value={"supported": True}),
+            with (patch("warden.bootstrap.require_linux", return_value={"supported": True}),
                   patch("warden.bootstrap.configure_path"),
                   patch("warden.bootstrap.data_root", return_value=root),
                   patch("warden.bootstrap.managed_bin", return_value=root / "bin"),

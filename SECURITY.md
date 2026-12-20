@@ -11,9 +11,9 @@ operator about the problem before a fix exists. If the form is unavailable,
 open an issue that says only that you have a private report, with no details,
 and wait for a reply.
 
-Useful reports name the Warden version or commit, the distribution (Kali WSL2
-release and Python version), the exact command or TUI path involved, and what
-happened against what you expected. A reproduction against a lab target or a
+Useful reports name the Warden version or commit, the distribution (for example
+Kali, Ubuntu, Fedora, or Kali WSL2, and the Python version), the exact command
+or TUI path involved, and what happened against what you expected. A reproduction against a lab target or a
 local fixture is worth more than a description.
 
 Test only against systems you own or are explicitly authorized to test. Warden

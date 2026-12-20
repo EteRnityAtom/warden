@@ -1,9 +1,10 @@
-"""Paths and platform checks that follow the current WSL installation."""
+"""Paths and platform checks for the current Linux installation."""
 
 from __future__ import annotations
 
 import os
 import shutil
+import sys
 import time
 import uuid
 from importlib import resources
@@ -170,20 +171,67 @@ def kit_root() -> Path:
     return original if original.is_dir() else data_root() / "kit"
 
 
-def platform_info() -> dict:
+OS_RELEASE_PATHS = ("/etc/os-release", "/usr/lib/os-release")
+
+
+def _kernel_release() -> str:
+    """Kernel release string, or empty when /proc is unavailable."""
     try:
-        release = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8").lower()
-        lines = Path("/etc/os-release").read_text(encoding="utf-8").splitlines()
+        return Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8").lower()
+    except OSError:
+        return ""
+
+
+def _parse_os_release(text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        fields[key.strip()] = value
+    return fields
+
+
+def _read_os_release() -> dict[str, str]:
+    last_error: OSError | None = None
+    for candidate in OS_RELEASE_PATHS:
+        try:
+            text = Path(candidate).read_text(encoding="utf-8")
+        except OSError as exc:
+            last_error = exc
+            continue
+        fields = _parse_os_release(text)
+        if fields:
+            return fields
+        last_error = OSError(f"{candidate} has no os-release fields")
+    raise OSError(f"no readable os-release file: {last_error}")
+
+
+def platform_info() -> dict:
+    """Identify the Linux distribution and optional WSL environment.
+
+    Warden runs on Linux. WSL is reported for the optional Windows-kit
+    integration, but it is not required for setup or the daemon.
+    """
+    if not sys.platform.startswith("linux"):
+        raise Rejected("Warden setup and daemon require Linux")
+    try:
+        fields = _read_os_release()
     except OSError as exc:
-        raise Rejected(f"cannot identify the WSL distribution: {exc}") from exc
-    fields = dict(line.split("=", 1) for line in lines if "=" in line)
-    distro = fields.get("ID", "").strip('"').lower()
-    is_wsl = "microsoft" in release or bool(os.environ.get("WSL_INTEROP"))
-    return {"wsl": is_wsl, "distro": distro, "supported": is_wsl and distro == "kali"}
+        raise Rejected(f"cannot identify the Linux distribution: {exc}") from exc
+    release = _kernel_release()
+    is_wsl = ("microsoft" in release or bool(os.environ.get("WSL_INTEROP"))
+              or bool(os.environ.get("WSL_DISTRO_NAME")))
+    distro = fields.get("ID", "").strip().lower() or "linux"
+    id_like = fields.get("ID_LIKE", "").strip().lower().split()
+    name = fields.get("PRETTY_NAME") or fields.get("NAME") or distro
+    return {"linux": True, "wsl": is_wsl, "distro": distro, "id_like": id_like,
+            "name": name, "supported": True}
 
 
-def require_kali_wsl() -> dict:
-    info = platform_info()
-    if not info["supported"]:
-        raise Rejected("Warden setup and daemon require a Kali WSL distribution")
-    return info
+def require_linux() -> dict:
+    return platform_info()

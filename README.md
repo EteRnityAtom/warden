@@ -6,8 +6,10 @@ scope, rate limits, jobs, candidates and evidence; a Textual TUI, a CLI and a
 loopback web console drive that same daemon over a private socket. Output is
 candidates for a human to review — nothing becomes a finding on its own.
 
-**Warden runs only inside Kali Linux on WSL2.** The daemon checks the platform at
-startup and refuses to run anywhere else.
+**Warden runs on Linux.** The daemon reads `/etc/os-release` (with
+`/usr/lib/os-release` as fallback) to identify the distribution and starts on
+any Linux host. WSL is optional. Kali Linux on WSL2 remains the main development
+and test environment.
 
 Status: alpha, developed against Kali rolling and released as wheels for Python
 3.11 through 3.14.
@@ -65,9 +67,12 @@ bash install.sh
 bash warden.sh setup --check
 ```
 
-`install.sh` stops unless it runs inside WSL with a Kali distribution, then
-creates a venv under `~/.local/share/warden`, installs this checkout and runs
-`warden setup`. Tools it cannot install are listed as gaps; a tool whose install
+`install.sh` runs on Linux with `apt-get` (Debian, Ubuntu, Kali, and their
+derivatives), in WSL or on a normal Linux host. It creates a venv under
+`~/.local/share/warden`, installs this checkout and runs `warden setup`.
+Automatic tool installation currently uses `apt-get`; other package managers
+are planned. On another distribution, install this checkout or a wheel manually
+as shown below. Tools it cannot install are listed as gaps; a tool whose install
 was attempted and failed makes the installer exit non-zero. Run every command
 through `bash warden.sh <command>`.
 
@@ -84,11 +89,12 @@ single tool without rerunning the whole setup, use `warden tool-install <tool>`.
 
 **Or install a prebuilt wheel.** Every [release](https://github.com/EteRnityAtom/warden/releases)
 carries one wheel per interpreter, `cp311` through `cp314` for Python 3.11, 3.12,
-3.13 and 3.14, each holding compiled extensions instead of the `.py` sources. They are built for
-Linux x86_64 only, so on ARM Kali (aarch64) no published wheel can be installed
-and the checkout above is the way in. Download the wheel matching `python3 -V`
-— the example below is the Python 3.13 one, and the `*` stands for that
-release's version — then install it into the venv Warden expects:
+3.13 and 3.14, each holding compiled extensions instead of the `.py` sources.
+They are built for Linux x86_64 only, so on ARM64 Linux (for example ARM Kali)
+no published wheel can be installed and the checkout above is the way in.
+Download the wheel matching `python3 -V` — the example below is the Python 3.13
+one, and the `*` stands for that release's version — then install it into the
+venv Warden expects:
 
 ```bash
 python3 -m venv ~/.local/share/warden/venv
@@ -150,9 +156,9 @@ sections for the requirements and for the test commands.
 
 ## Requirements
 
-Kali Linux on WSL2, Python 3.11 or newer (Kali rolling ships 3.13), and root or
-passwordless `sudo` for system packages during setup. Firefox is only needed to
-rebuild the screenshots.
+Linux with a readable `/etc/os-release` or `/usr/lib/os-release`, Python 3.11 or
+newer, and root or passwordless `sudo` for system packages during setup. WSL is
+optional. Firefox is only needed to rebuild the screenshots.
 
 ## Credits
 

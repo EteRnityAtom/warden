@@ -1,4 +1,4 @@
-"""Check and install every tool Warden can drive, on any Kali WSL install.
+"""Check and install every tool Warden can drive, on a Linux install.
 
 Two rules shape this module.
 
@@ -1075,7 +1075,7 @@ def ensure_tools(names: list[str] | None = None, install: bool = True,
     """Serialize repair operations across daemon, doctor and setup processes."""
     try:
         enabled = _install_enabled()[0] and install
-        supported = engine.require_kali_wsl().get("supported") is True if enabled else False
+        supported = engine.require_linux().get("supported") is True if enabled else False
         if enabled and supported:
             root = engine._private_root()
             descriptor = os.open(root / "setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -1106,7 +1106,7 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
     try:
         configure_path()
         try:
-            report["platform"] = engine.require_kali_wsl()
+            report["platform"] = engine.require_linux()
         except Exception as exc:  # noqa: BLE001 - still report, never abort
             report["platform"] = {"supported": False, "detail": str(exc)}
             report["notes"].append(f"platform check failed: {exc}")
@@ -1120,7 +1120,7 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
         enabled, reason = _install_enabled()
         enabled = enabled and install and report["platform"].get("supported") is True
         if not report["platform"].get("supported"):
-            report["notes"].append("installation disabled outside Kali WSL")
+            report["notes"].append("installation disabled: platform not supported")
         report["install_enabled"] = enabled
         if reason:
             report["notes"].append(reason)

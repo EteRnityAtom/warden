@@ -7,15 +7,12 @@ from the CLI in the same environment.
 
 The path test, the parser-wiring test, the example-profile test, the ``sun_path``
 boundary test and ``test_daemon_command_reports_an_unbindable_socket_on_one_line``
-start nothing, so the host gate covers them.
-``test_connection_refused_names_the_dead_daemon_and_removes_the_stale_socket``
+start nothing. ``test_connection_refused_names_the_dead_daemon_and_removes_the_stale_socket``
 starts no daemon at all, and ``test_status_names_the_socket_and_data_root_that_answered``
 and ``test_daemon_starts_cleanly_after_the_cli_removed_the_dead_socket`` run the
-daemon in-process, which needs no Kali platform either, so the host gate covers
-them too.
-``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
-drives the real entry point with no ``--socket`` at all, so it needs a Kali
-daemon and is the entry listed in ``tests/kali_only.txt``.
+daemon in-process. ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
+drives the real entry point with no ``--socket`` at all, so it is also listed in
+``tests/kali_only.txt`` for the Kali compatibility job.
 """
 import asyncio
 import json
@@ -233,10 +230,9 @@ def test_daemon_command_reports_an_unbindable_socket_on_one_line(tmp_path, monke
     deep = tmp_path / ('d' * 60) / ('e' * 60)
     monkeypatch.setenv('XDG_DATA_HOME', str(deep))
     assert len(os.fsencode(default_socket())) > 107, 'this data root must exceed the limit'
-    # The daemon branch checks Kali before it reaches the socket, so stand in for
-    # that check; this test still runs on an Ubuntu host in the full gate.
-    monkeypatch.setattr(environment, 'require_kali_wsl',
-                        lambda: {'wsl': True, 'distro': 'kali', 'supported': True})
+    # Stand in for the platform check so this test can assert the socket error.
+    monkeypatch.setattr(environment, 'require_linux',
+                        lambda: {'linux': True, 'wsl': False, 'distro': 'ubuntu', 'supported': True})
     monkeypatch.setattr(sys, 'argv', ['warden', 'daemon', '--no-auto-setup',
                                       '--no-results-db', '--no-checkpoints'])
 
