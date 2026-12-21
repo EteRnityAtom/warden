@@ -439,6 +439,38 @@ def clamp_pipeline_rates(spec: dict, limits=None) -> dict:
     return spec
 
 
+async def ensure_rotator_ready(socket, *, timeout: float = 300.0) -> dict:
+    """Start the target daemon's IP rotator and wait for its mubeng gateway.
+
+    Strict rotation requires the loopback gateway before any pipeline stage is
+    validated. The CLI target command and the web target dialog share this so
+    neither submits a rotated workflow against a stopped rotator.
+    """
+    from .daemon import request
+
+    endpoint = Path(socket)
+    reply = await request(endpoint, {"cmd": "iprotator"})
+    view = (reply.get("result") or {}) if reply.get("ok") else {}
+    if view.get("gateway_ready"):
+        return view
+    if not view.get("running"):
+        start_reply = await request(endpoint, {"cmd": "iprotator-start"})
+        if not start_reply.get("ok"):
+            raise Rejected(start_reply.get("error", "could not start the IP rotator"))
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    while time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        reply = await request(endpoint, {"cmd": "iprotator"})
+        view = (reply.get("result") or {}) if reply.get("ok") else {}
+        if view.get("gateway_ready"):
+            return view
+        if not view.get("running") and view.get("state") == "failed":
+            raise Rejected("IP rotator failed: " + str(view.get("last_error") or "no live proxy"))
+        if not view.get("refreshing") and view.get("last_error") and not view.get("gateway_ready"):
+            raise Rejected("IP rotator failed: " + str(view.get("last_error")))
+    raise Rejected("IP rotator is not ready yet; wait for the mubeng gateway and retry the target")
+
+
 def target_pipeline(target: str, workflow: str = DEFAULT_WORKFLOW, *,
                     rotate_ip: bool = False, limits=None) -> dict:
     """Build a pipeline for one target folder and one selected workflow."""
@@ -477,6 +509,14 @@ class UnifiedWorkspaceManager:
     @property
     def _children(self):
         return {**self.workspaces._children, **self.targets._children}
+
+    @staticmethod
+    def _child_running(child):
+        return WorkspaceManager._child_running(child)
+
+    @staticmethod
+    async def _wait_child(child):
+        await WorkspaceManager._wait_child(child)
 
     def records(self):
         workspaces = self.workspaces.records()
@@ -550,5 +590,5 @@ class UnifiedWorkspaceManager:
 
 
 __all__ = ['TargetManager', 'UnifiedWorkspaceManager', 'clamp_pipeline_rates',
-           'normalize_target', 'target_folder_key', 'target_pipeline',
+           'ensure_rotator_ready', 'normalize_target', 'target_folder_key', 'target_pipeline',
            'target_recon_pipeline', 'target_scope_lines', 'target_storage_view']

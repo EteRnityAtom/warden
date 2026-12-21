@@ -1112,7 +1112,8 @@ def main():
         return
     if args.cmd == "target":
         from .targets import (DEFAULT_WORKFLOW, TargetManager, clamp_pipeline_rates,
-                              target_pipeline, target_recon_pipeline, target_storage_view)
+                              ensure_rotator_ready, target_pipeline, target_recon_pipeline,
+                              target_storage_view)
 
         try:
             if args.workflow == DEFAULT_WORKFLOW and not args.rotate_ip:
@@ -1131,6 +1132,8 @@ def main():
                                               auto_setup=not args.no_auto_setup,
                                               startup_timeout=args.startup_timeout)
                 clamp_pipeline_rates(spec, record.get('limits'))
+                if args.rotate_ip:
+                    await ensure_rotator_ready(Path(record["socket"]))
                 reply = await request(Path(record["socket"]), {"cmd": "run-pipeline", "spec": spec})
                 if not reply.get("ok"):
                     raise Rejected(reply.get("error", "pipeline submission failed"))

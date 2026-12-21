@@ -1484,10 +1484,11 @@ Every candidate is verified through the proxy (a valid global exit IP) before
 joining the pool; dead entries are counted and discarded. Rotation runs through
 mubeng (`setup --profile extended`, pinned v0.23.0) on a loopback gateway; a
 revalidation rewrites the watched file rather than restarting the listener. A job
-opts in with `rotate_ip: true`. Metered `http://` goes through the loopback
-gateway, `https://` through one validated pool proxy for the run (mubeng's TLS
-interception is deliberately not used, so end-to-end verification survives);
-native jobs get a validated proxy only. Scope and rate limits still apply. Public
+opts in with `rotate_ip: true`. Every rotated HTTP and HTTPS request goes
+through the loopback mubeng gateway, which rotates upstream proxies and
+terminates TLS with its exported CA bundle trusted by the meter. Tools that
+cannot use mubeng are rejected or skipped by strict rotation. Scope and rate
+limits still apply. Public
 proxies are untrusted infrastructure — use rotation for authorized,
 low-sensitivity recon.
 

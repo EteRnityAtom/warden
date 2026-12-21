@@ -17,6 +17,7 @@ from warden.targets import (
     UnifiedWorkspaceManager,
     TargetManager,
     normalize_target,
+    ensure_rotator_ready,
     target_folder_key,
     target_pipeline,
     target_recon_pipeline,
@@ -231,6 +232,25 @@ def test_real_target_folder_persists_data_and_rediscovers_after_restart(tmp_path
     asyncio.run(scenario())
 
 
+def test_target_daemon_ignores_inherited_warden_home(tmp_path, monkeypatch):
+    async def scenario():
+        monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+        main_home = tmp_path / 'main-home'
+        main_home.mkdir()
+        monkeypatch.setenv('WARDEN_HOME', str(main_home))
+        manager = TargetManager(tmp_path / 'targets')
+        try:
+            record = await manager.ensure('lab.invalid', authorized=True,
+                                          auto_setup=False, startup_timeout=30)
+            directory = Path(record['directory'])
+            assert (directory / 'data' / 'warden' / 'resume' / 'checkpoints.sqlite').is_file()
+            assert not (main_home / 'resume' / 'checkpoints.sqlite').exists()
+            await manager.stop('lab.invalid', discard=True)
+        finally:
+            await cleanup(manager)
+    asyncio.run(scenario())
+
+
 def test_unified_manager_discovers_stopped_target_for_profiles_and_list(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
     root = tmp_path / 'targets'
@@ -332,6 +352,21 @@ def test_cli_target_requires_authorization_and_wires_deep_recon(tmp_path, monkey
     assert not {'sqlmap', 'ghauri', 'dalfox', 'commix', 'nuclei'} & tools
     assert captured['scan'] == ('apple.com', {'run': 'run-1', 'workflow': 'deep-recon-2026'})
 
+    # --rotate-ip must start and wait for the target daemon's rotator before
+    # submitting the strict-rotation pipeline.
+    async def fake_ensure_rotator(socket):
+        captured['rotator'] = socket
+        return {'gateway_ready': True}
+
+    monkeypatch.setattr('warden.targets.ensure_rotator_ready', fake_ensure_rotator)
+    monkeypatch.setattr(sys, 'argv', ['warden', 'target', 'https://Apple.com/', '--authorized',
+                                      '--no-auto-setup', '--startup-timeout', '30', '--rotate-ip'])
+    main()
+    capsys.readouterr()
+    assert captured['rotator'] == Path(record['socket'])
+    _, rotate_data = captured['request']
+    assert rotate_data['spec']['rotate_ip'] is True
+
     class FakeListManager:
         def __init__(self):
             pass
@@ -351,3 +386,70 @@ def test_cli_target_requires_authorization_and_wires_deep_recon(tmp_path, monkey
 
     args = parser().parse_args(['daemon', '--persistent-session'])
     assert args.persistent_session is True
+
+
+def test_ensure_rotator_ready_starts_gateway_and_reports_failures(monkeypatch):
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr('warden.targets.asyncio.sleep', no_sleep)
+
+    async def ready_now():
+        calls = []
+
+        async def fake_request(socket, payload):
+            calls.append(payload['cmd'])
+            return {'ok': True, 'result': {'running': True, 'gateway_ready': True, 'proxy': 'http://127.0.0.1:1'}}
+
+        monkeypatch.setattr('warden.daemon.request', fake_request)
+        view = await ensure_rotator_ready(Path('/tmp/ready.sock'), timeout=1)
+        assert view['gateway_ready'] is True and calls == ['iprotator']
+
+    async def start_then_poll():
+        calls = []
+        views = iter([
+            {'running': False, 'gateway_ready': False, 'state': 'stopped'},
+            {'running': True, 'gateway_ready': False, 'state': 'starting'},
+            {'running': True, 'gateway_ready': True, 'state': 'running', 'proxy': 'http://127.0.0.1:2'},
+        ])
+
+        async def fake_request(socket, payload):
+            calls.append(payload['cmd'])
+            if payload['cmd'] == 'iprotator-start':
+                return {'ok': True, 'result': {'state': 'starting'}}
+            return {'ok': True, 'result': next(views)}
+
+        monkeypatch.setattr('warden.daemon.request', fake_request)
+        view = await ensure_rotator_ready(Path('/tmp/start.sock'), timeout=1)
+        assert view['proxy'] == 'http://127.0.0.1:2'
+        assert calls == ['iprotator', 'iprotator-start', 'iprotator', 'iprotator']
+
+    async def start_error():
+        async def fake_request(socket, payload):
+            if payload['cmd'] == 'iprotator':
+                return {'ok': True, 'result': {'running': False, 'gateway_ready': False}}
+            return {'ok': False, 'error': 'no proxy sources configured'}
+
+        monkeypatch.setattr('warden.daemon.request', fake_request)
+        with pytest.raises(Rejected, match='no proxy sources configured'):
+            await ensure_rotator_ready(Path('/tmp/error.sock'), timeout=1)
+
+    async def failed_view():
+        views = iter([
+            {'running': False, 'gateway_ready': False},
+            {'running': False, 'gateway_ready': False, 'state': 'failed', 'last_error': 'mubeng exited'},
+        ])
+
+        async def fake_request(socket, payload):
+            if payload['cmd'] == 'iprotator-start':
+                return {'ok': True, 'result': {'state': 'starting'}}
+            return {'ok': True, 'result': next(views)}
+
+        monkeypatch.setattr('warden.daemon.request', fake_request)
+        with pytest.raises(Rejected, match='mubeng exited'):
+            await ensure_rotator_ready(Path('/tmp/failed.sock'), timeout=1)
+
+    asyncio.run(ready_now())
+    asyncio.run(start_then_poll())
+    asyncio.run(start_error())
+    asyncio.run(failed_view())

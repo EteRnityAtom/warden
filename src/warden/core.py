@@ -1228,7 +1228,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                  journal: str | Path | None = None, scheduler: Controller | None = None,
                  native_mode: bool = False, meter_http: bool = False,
                  checkpoint_store=None, max_output_lines: int | None = None,
-                 candidate_store=None, auto_prune_dead: bool = False):
+                 candidate_store=None, auto_prune_dead: bool = False,
+                 rotator=None):
         from .coverage import Coverage
         from .environment import checklist_index as bundled_checklist_index
         from .profiles import ProfileStore
@@ -1298,8 +1299,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
         # Both producers are daemon-lifetime state, like monitors. The rotator
         # only supplies proxies to jobs that explicitly opt in; the OSINT
-        # crawler starts itself when a successful recon job feeds it.
-        self.rotator = IpRotator(event=self.event)
+        # crawler starts itself when a successful recon job feeds it. A smoke
+        # run shares the caller's rotator instead of owning a second one.
+        self._owns_rotator = rotator is None
+        self.rotator = rotator if rotator is not None else IpRotator(event=self.event)
 
         async def osint_admit(host):
             # OSINT shares Warden's global/host rate governor. A paused daemon
@@ -1477,10 +1480,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             await self.osint.stop()
         except Exception:  # noqa: BLE001 - close every remaining producer
             LOGGER.warning("failed to stop OSINT crawler during close", exc_info=True)
-        try:
-            await self.rotator.stop()
-        except Exception:  # noqa: BLE001 - close every remaining producer
-            LOGGER.warning("failed to stop IP rotator during close", exc_info=True)
+        if self._owns_rotator:
+            try:
+                await self.rotator.stop()
+            except Exception:  # noqa: BLE001 - close every remaining producer
+                LOGGER.warning("failed to stop IP rotator during close", exc_info=True)
         if self._sampling_task is not None:
             self._sampling_task.cancel()
             await asyncio.gather(self._sampling_task, return_exceptions=True)
@@ -4584,7 +4588,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("continuous collectors require an explicit run and cannot use a finite smoke")
         isolated = Controller(self.scope, True, 1, min(self.rate_cap, self.host_rate_cap, 5), 1,
                               checklist_index=self.coverage.index_path, scheduler=self,
-                              native_mode=self.native_mode, meter_http=self.default_meter_http)
+                              native_mode=self.native_mode, meter_http=self.default_meter_http,
+                              rotator=self.rotator)
         # Isolate engagement buffers, not the operator's selected credentials.
         # Session-only provider keys and named profiles must work in a smoke
         # exactly as they do in the normal runner.

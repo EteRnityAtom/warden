@@ -147,6 +147,34 @@ def test_real_workspace_unsaved_state_requires_choice_and_failed_save_retains_da
     asyncio.run(scenario())
 
 
+def test_managed_daemon_outlives_short_lived_manager_and_loop(tmp_path, monkeypatch):
+    import gc
+    import time
+
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    monkeypatch.delenv('WARDEN_HOME', raising=False)
+
+    async def start_once():
+        manager = WorkspaceManager(tmp_path / 'workspaces')
+        await manager.create('brief', ['lab.invalid'], True, False, 30)
+        return manager.records()['brief']
+
+    record = asyncio.run(start_once())
+    # The CLI closes its loop and drops the manager right after startup. An
+    # asyncio subprocess transport used to kill the daemon during collection.
+    gc.collect()
+    time.sleep(.3)
+    manager = WorkspaceManager(tmp_path / 'workspaces')
+    try:
+        assert manager._owned(record) is not None
+        status = asyncio.run(manager.status('brief'))
+        assert status['state'] == 'running'
+    finally:
+        async def cleanup_brief():
+            await manager.stop('brief', discard=True)
+        asyncio.run(cleanup_brief())
+
+
 def test_workspace_invalid_inputs_and_startup_failure_are_clean():
     async def scenario():
         with tempfile.TemporaryDirectory(prefix='ww-') as directory:
@@ -176,6 +204,33 @@ def test_workspace_invalid_inputs_and_startup_failure_are_clean():
                 with pytest.raises(asyncio.CancelledError):
                     await task
             assert manager.records()['cancel']['pid'] is None and not manager._children
+    asyncio.run(scenario())
+
+
+def test_workspace_start_reports_early_exit_without_leaking_child(tmp_path):
+    import subprocess
+
+    async def scenario():
+        manager = WorkspaceManager(tmp_path / 'workspaces')
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def quick_exit(*args, **kwargs):
+            child = real_popen(['/bin/sh', '-c', 'exit 3'], cwd=kwargs['cwd'],
+                               env=kwargs['env'], stdin=subprocess.DEVNULL,
+                               stdout=kwargs['stdout'], stderr=kwargs['stderr'],
+                               start_new_session=True, close_fds=True)
+            spawned.append(child)
+            return child
+
+        with patch('warden.workspaces.subprocess.Popen', side_effect=quick_exit), \
+             pytest.raises(Rejected, match='exited during startup'):
+            await manager.create('brief', ['lab.invalid'], True, False, 30)
+        assert len(spawned) == 1 and spawned[0].poll() == 3
+        record = manager.records()['brief']
+        assert record['state'] == 'failed' and record['pid'] is None
+        assert not manager._children
+
     asyncio.run(scenario())
 
 

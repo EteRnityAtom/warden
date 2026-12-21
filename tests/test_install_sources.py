@@ -154,6 +154,60 @@ def test_readiness_keeps_a_format_specific_input_blocking():
                for reason in row["reasons"])
 
 
+def test_readiness_reports_missing_subzy_fingerprints(tmp_path):
+    with patch("warden.planning.shutil.which",
+               side_effect=lambda name: "/fixture/" + name), \
+         patch("warden.config.subzy.default_fingerprints",
+               return_value=tmp_path / "missing.json"):
+        missing = readiness(_controller(), "subzy", {"rotate_ip": True})
+    assert missing["ready"] is False
+    assert any("fingerprint file" in reason for reason in missing["reasons"])
+
+    fingerprints = tmp_path / "fingerprints.json"
+    fingerprints.write_text('[{"service":"lab","fingerprint":"fixture","nxdomain":false}]')
+    with patch("warden.planning.shutil.which",
+               side_effect=lambda name: "/fixture/" + name), \
+         patch("warden.config.subzy.default_fingerprints", return_value=fingerprints):
+        present = readiness(_controller(), "subzy", {"rotate_ip": True})
+    assert present["ready"] is True, present["reasons"]
+
+
+def test_smoke_shares_the_live_rotator_without_stopping_it(tmp_path):
+    import asyncio
+
+    class SharedRotator:
+        state = 'ready'
+        stopped = False
+
+        async def stop(self):
+            self.stopped = True
+
+    seen = {}
+
+    class SmokeAdapter:
+        async def smoke_test(self, controller, target, options, expected_kind):
+            seen['same'] = controller.rotator is seen['rotator']
+            return {'compatible': True}
+
+    async def scenario():
+        controller = _controller()
+        shared = SharedRotator()
+        seen['rotator'] = shared
+        controller.rotator = shared
+        controller._owns_rotator = False
+        with patch('warden.adapters.registry.get', return_value=SmokeAdapter()), \
+             patch('warden.adapters.registry.record_smoke'), \
+             patch('warden.environment.data_root', return_value=tmp_path):
+            result = await controller.smoke('httpx', 'https://lab.invalid', {'rotate_ip': True})
+        assert result['compatible'] is True
+        assert seen['same'] is True
+        assert shared.stopped is False
+        await controller.close()
+        assert shared.stopped is False
+
+    asyncio.run(scenario())
+
+
 def test_private_home_is_declared_on_the_tool_that_stages_its_files():
     from warden.adapters.registry import get
 

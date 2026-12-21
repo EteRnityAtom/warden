@@ -43,7 +43,7 @@ def sample_target(controller, spec, node):
 
 
 async def preview(controller, specification):
-    from .pipelines import (launch_options, repair_archive_inputs,
+    from .pipelines import (apply_strict_rotation, launch_options, repair_archive_inputs,
                            repair_stage_budgets, validate, with_tool_defaults)
     from .planning import prepare, readiness
 
@@ -51,8 +51,12 @@ async def preview(controller, specification):
         spec = with_tool_defaults(validate(controller, specification), controller)
     except (ValueError, TypeError, KeyError) as error:
         return {'valid': False, 'errors': [str(error)], 'nodes': [], 'execution_performed': False}
-    # Show the graph that will actually run: a stored preset that still feeds
-    # archive tools from the seed nodes is repaired here exactly as on run.
+    # Show the graph that will actually run: strict rotation skips unrouteable
+    # stages before validation and rewires their consumers, and stored presets
+    # that still feed archive tools from seed nodes are repaired here too.
+    rotation_skips = {}
+    if spec.get('rotate_ip') is True:
+        spec, rotation_skips = apply_strict_rotation(controller, spec)
     spec, repairs, warnings = repair_archive_inputs(spec)
     spec, budget_repairs = repair_stage_budgets(spec)
     repairs = repairs + budget_repairs
@@ -67,12 +71,18 @@ async def preview(controller, specification):
     # Zero means no workflow time limit; the read-only preview still gets a
     # bounded 60-second budget instead of expiring immediately.
     deadline = time.monotonic() + min(spec['timeout'] or 60, 60)
-    skip_warnings = []
+    skip_warnings = [{'node': node['id'], 'tool': node['tool'], 'reason': reason}
+                     for node in spec['nodes']
+                     if (reason := rotation_skips.get(node['id']))]
     for node in spec['nodes']:
         virtual = node['tool'] == 'url-triage'
         if virtual:
             plan = {'valid': True, 'virtual': True, 'execution_performed': False,
                     'note': 'normalises and sorts discovered URLs; no process or request is created'}
+        elif node['id'] in rotation_skips:
+            plan = {'valid': True, 'skipped': True,
+                    'skip_reason': rotation_skips[node['id']], 'errors': [],
+                    'note': 'skipped by strict rotation; no request is sent'}
         else:
             options = launch_options(node['options'])
             try:

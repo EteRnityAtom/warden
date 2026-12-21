@@ -54,6 +54,40 @@ def test_preview_preflights_all_nodes_and_never_starts_a_process(tmp_path):
     asyncio.run(scenario())
 
 
+def test_preview_applies_strict_rotation_and_rewires_skipped_stages():
+    async def scenario():
+        controller = Controller(Scope(["lab.test"], enforce=True), True, native_mode=True)
+        calls = []
+
+        async def fake_prepare(_controller, tool, target, options):
+            calls.append((tool, options))
+            return {"valid": True, "tool": tool, "target": target, "options": options}
+
+        strict = {"version": 1, "target": "https://lab.test/", "rotate_ip": True,
+                  "timeout": 20, "nodes": [
+                      {"id": "dns", "tool": "dnsx", "input": "target", "options": {}},
+                      {"id": "probe", "tool": "httpx",
+                       "input": {"from": ["dns"], "kind": "asset"}, "options": {"rate": 5}},
+                  ]}
+        try:
+            with patch("warden.planning.prepare", side_effect=fake_prepare):
+                result = await preview(controller, strict)
+            assert result["valid"] is True, result
+            rows = {row["id"]: row for row in result["nodes"]}
+            assert rows["dns"]["skipped"] is True
+            assert "mubeng" in rows["dns"]["example_plan"]["skip_reason"]
+            assert rows["probe"]["skipped"] is False
+            assert rows["probe"]["dependencies"] == []
+            assert [tool for tool, _options in calls] == ["httpx"]
+            assert calls[0][1]["rotate_ip"] is True
+            assert result["warnings"][0]["node"] == "dns"
+        finally:
+            await controller.close()
+            schema_id.cache_clear()
+
+    asyncio.run(scenario())
+
+
 def test_preview_with_zero_workflow_timeout_uses_the_preview_budget():
     async def scenario():
         controller = Controller(Scope([], enforce=False), True, native_mode=True)

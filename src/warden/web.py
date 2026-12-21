@@ -168,12 +168,15 @@ class Dashboard:
                 # canceller directly and bound the wait on this side.
                 asyncio.run_coroutine_threadsafe(cancel_pending(), self.loop).result(20)
             finally:
-                children = [child for child in self.sessions.manager._children.values() if child.returncode is None]
+                manager = self.sessions.manager
+                children = [child for child in manager._children.values()
+                            if manager._child_running(child)]
                 if children:
                     # Closing a client leaves completed managed startups alive.
-                    # Keep their asyncio child watcher valid until they exit.
+                    # Keep their child watcher valid until they exit.
                     async def retire():
-                        await asyncio.gather(*(child.wait() for child in children), return_exceptions=True)
+                        await asyncio.gather(*(manager._wait_child(child) for child in children),
+                                             return_exceptions=True)
                         self.loop.stop()
                     asyncio.run_coroutine_threadsafe(retire(), self.loop)
                 else:
@@ -1312,8 +1315,8 @@ class Handler(BaseHTTPRequestHandler):
     def _target_new(self, payload):
         from .core import Rejected
         from .daemon import request
-        from .targets import (DEFAULT_WORKFLOW, normalize_target, target_pipeline,
-                              target_storage_view)
+        from .targets import (DEFAULT_WORKFLOW, ensure_rotator_ready, normalize_target,
+                              target_pipeline, target_storage_view)
 
         name = normalize_target(_text_field(payload, 'target', limit=4096))
         workflow = _optional_field(payload, 'workflow', 120) or DEFAULT_WORKFLOW
@@ -1356,27 +1359,7 @@ class Handler(BaseHTTPRequestHandler):
                                           startup_timeout=600, limits=limits)
             socket = Path(record['socket'])
             if rotate_ip:
-                reply = await request(socket, {'cmd': 'iprotator'})
-                view = (reply.get('result') or {}) if reply.get('ok') else {}
-                if not view.get('gateway_ready'):
-                    if not view.get('running'):
-                        start_reply = await request(socket, {'cmd': 'iprotator-start'})
-                        if not start_reply.get('ok'):
-                            raise Rejected(start_reply.get('error', 'could not start the IP rotator'))
-                    deadline = time.monotonic() + 300
-                    while time.monotonic() < deadline:
-                        await asyncio.sleep(1)
-                        reply = await request(socket, {'cmd': 'iprotator'})
-                        view = (reply.get('result') or {}) if reply.get('ok') else {}
-                        if view.get('gateway_ready'):
-                            break
-                        if not view.get('running') and view.get('state') == 'failed':
-                            raise Rejected('IP rotator failed: ' + str(view.get('last_error') or 'no live proxy'))
-                        if (not view.get('refreshing') and view.get('last_error')
-                                and not view.get('gateway_ready')):
-                            raise Rejected('IP rotator failed: ' + str(view.get('last_error')))
-                    if not view.get('gateway_ready'):
-                        raise Rejected('IP rotator is not ready yet; wait for the mubeng gateway and retry the target')
+                await ensure_rotator_ready(socket)
             spec = target_pipeline(name, workflow, rotate_ip=rotate_ip,
                                    limits=record.get('limits'))
             reply = await request(socket, {'cmd': 'run-pipeline', 'spec': spec})

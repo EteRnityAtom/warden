@@ -47,6 +47,7 @@ def test_workspace_switch_clears_every_counter_the_nav_badges_read():
 def test_console_controls_match_packaged_script_without_inline_execution():
     html = files('warden').joinpath('data/web-console.html').read_text()
     script = files('warden').joinpath('data/web-console.js').read_text()
+    reset = script.split('function clearWorkspaceState()', 1)[1].split('\n}', 1)[0]
     markup = ConsoleMarkup()
     markup.feed(html)
     assert len(markup.ids) == len(set(markup.ids)), 'duplicate element IDs break isolated view updates'
@@ -78,6 +79,13 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Same-size endpoints stay listed' in script
     assert 'Never substitute another host' in script
     assert 'const statusOrder = Number(left.status) - Number(right.status);' in script
+    assert "setValue('wf-interval', '86400')" in reset, \
+        'the builder schedule interval default must survive a workspace-state reset'
+    for control in ('target-parallel', 'target-host-parallel', 'target-rate-cap',
+                    'target-host-rate-cap', 'target-max-candidates', 'target-max-output-lines'):
+        assert "setValue('" + control + "', '" in reset, control
+    assert 'optional baseline' not in html, 'diff path is the baseline; --against is the newer snapshot'
+    assert 'Against snapshot (optional newer state)' in html
     for control in ('archetype-cards', 'archetype-note', 'wf-mode', 'wf-interval',
                     'wf-bind', 'wf-bound-load', 'wf-unbind', 'wf-binding-note',
                     'wf-schedule', 'wf-schedules-rows', 'wf-schedule-note', 'wf-msg'):

@@ -573,6 +573,13 @@ function clearWorkspaceState() {
   setValue('w-timeout', '3600');
   setValue('wf-max-targets', '0');
   setValue('wf-timeout', '0');
+  setValue('wf-interval', '86400');
+  setValue('target-parallel', '3');
+  setValue('target-host-parallel', '3');
+  setValue('target-rate-cap', '5');
+  setValue('target-host-rate-cap', '5');
+  setValue('target-max-candidates', '50000');
+  setValue('target-max-output-lines', '50000');
   if ($('new-setup')) $('new-setup').checked = true;
   if ($('new-switch')) $('new-switch').checked = true;
   setText('d-format-in', 'auto');

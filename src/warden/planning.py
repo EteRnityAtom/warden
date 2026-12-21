@@ -212,6 +212,17 @@ def readiness(controller, tool: str, options: dict | None = None):
         browser_gap = browser_status()
         if browser_gap:
             reasons.append(browser_gap)
+    if canonical == "subzy":
+        # Launch validates the local fingerprint file. Readiness must report a
+        # missing or invalid file instead of showing a ready card that fails at
+        # prepare or submit.
+        from .core import Rejected
+        from .config.subzy import selected_fingerprints
+
+        try:
+            selected_fingerprints(effective.get("fingerprints"))
+        except (Rejected, OSError, ValueError) as exc:
+            reasons.append(str(exc))
     if missing_keys:
         reasons.append("missing keys: " + ", ".join(missing_keys))
     if missing_dependencies:

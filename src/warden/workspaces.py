@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -275,6 +276,10 @@ class WorkspaceManager:
                    'WARDEN_PLUGINS': os.environ.get('WARDEN_PLUGINS', str(data_root() / 'plugins')),
                    'WARDEN_CUSTOM_TOOLS': os.environ.get('WARDEN_CUSTOM_TOOLS', str(data_root() / 'custom-tools')),
                    'PATH': str(managed_bin()) + os.pathsep + os.environ.get('PATH', '')}
+            # WARDEN_HOME takes priority over XDG_DATA_HOME in data_root(); an
+            # inherited value would point the child at the parent's checkpoint
+            # store and its daemon lease would collide with this installation.
+            env.pop('WARDEN_HOME', None)
             # A managed child shares reviewed tool executables but owns its state,
             # metadata, keyring namespace and default data files.
             log_fd = os.open(record['log'], os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
@@ -282,15 +287,13 @@ class WorkspaceManager:
                 info = os.fstat(log_fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                     raise Rejected('workspace log must be private and owned')
-                spawn = asyncio.create_task(asyncio.create_subprocess_exec(
-                    *command, cwd=directory, env=env, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=log_fd, stderr=log_fd, start_new_session=True))
-                try:
-                    child = await asyncio.shield(spawn)
-                except asyncio.CancelledError:
-                    child = await spawn
-                    await self._abort_child(child)
-                    raise
+                # Spawn with Popen, not an asyncio subprocess transport: the
+                # transport's finalizer kills a still-running child when the
+                # short-lived CLI or web request that created it is collected.
+                # A managed daemon must outlive the command that started it.
+                child = subprocess.Popen(
+                    command, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                    stdout=log_fd, stderr=log_fd, start_new_session=True, close_fds=True)
             finally:
                 os.close(log_fd)
             self._children[name] = child
@@ -300,7 +303,7 @@ class WorkspaceManager:
                 self._store(record)
                 deadline = time.monotonic() + startup_timeout
                 while time.monotonic() < deadline:
-                    if child.returncode is not None:
+                    if child.poll() is not None:
                         raise Rejected('workspace daemon exited during startup; inspect its private log')
                     try:
                         async with asyncio.timeout(1):
@@ -325,30 +328,42 @@ class WorkspaceManager:
             os.close(descriptor)
 
     @staticmethod
+    def _child_running(child):
+        poll = getattr(child, 'poll', None)
+        return poll() is None if callable(poll) else getattr(child, 'returncode', None) is None
+
+    @staticmethod
+    async def _wait_child(child):
+        if callable(getattr(child, 'poll', None)):
+            await asyncio.to_thread(child.wait)
+        else:
+            await child.wait()
+
+    @staticmethod
     async def _abort_child(child):
         # An unreaped child PID cannot be recycled. Only use this for a process
         # spawned by this manager during its pending startup operation.
-        if child.returncode is None:
+        if child.poll() is None:
             try:
                 os.killpg(child.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
-                await asyncio.wait_for(asyncio.shield(child.wait()), 10)
-            except TimeoutError:
-                if child.returncode is None:
+                await asyncio.to_thread(child.wait, timeout=10)
+            except subprocess.TimeoutExpired:
+                if child.poll() is None:
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-        await child.wait()
+        await asyncio.to_thread(child.wait)
 
     async def _terminate(self, record):
         process = self._owned(record)
         child = self._children.get(record['name'])
         if process is None:
-            if child is not None and child.returncode is not None:
-                await child.wait()
+            if child is not None and not self._child_running(child):
+                await self._wait_child(child)
                 self._children.pop(record['name'], None)
             return
         try:
@@ -364,7 +379,10 @@ class WorkspaceManager:
             except ProcessLookupError:
                 pass
         if child is not None:
-            await child.wait()
+            try:
+                await asyncio.wait_for(self._wait_child(child), 2)
+            except TimeoutError:
+                pass
         self._children.pop(record['name'], None)
 
     async def status(self, name):
