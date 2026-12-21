@@ -30,16 +30,22 @@ def test_traffic_import_parses_burp_caido_and_har(tmp_path):
     caido.write_text(json.dumps({"requests": [
         {"host": "app.lab.test", "method": "POST", "path": "/graphql",
          "query": "v=1", "port": 443, "is_tls": True,
-         "response": {"status_code": 403}},
+                     "response": {"status_code": 403}},
         {"request": {"url": "https://app.lab.test/api", "method": "POST"},
          "response": {"statusCode": 403}},
         {"url": "https://app.lab.test/lazy", "method": "GET", "statusCode": 200},
+        {"host": "app.lab.test", "method": "GET", "path": "/alt",
+         "port": "8080", "is_tls": True, "response": {"statusCode": 200}},
+        {"host": "app.lab.test", "method": "GET", "path": "/admin",
+         "port": "8443", "is_tls": True, "response": {"statusCode": 200}},
     ]}))
     rows = load_traffic(caido)
     assert [(row["method"], row["url"], row["status_code"]) for row in rows] == [
         ("POST", "https://app.lab.test/graphql?v=1", 403),
         ("POST", "https://app.lab.test/api", 403),
-        ("GET", "https://app.lab.test/lazy", 200)]
+        ("GET", "https://app.lab.test/lazy", 200),
+        ("GET", "https://app.lab.test:8080/alt", 200),
+        ("GET", "https://app.lab.test:8443/admin", 200)]
     har = tmp_path / "capture.har"
     har.write_text(json.dumps({"log": {"entries": [
         {"request": {"url": "https://app.lab.test/next", "method": "GET"},
@@ -140,6 +146,9 @@ def test_external_connectors_use_keys_and_local_mock_bases(monkeypatch, tmp_path
             elif self.path.startswith("/getuserrealm.srf"):
                 body = "<RealmInfo><NameSpaceType>Federated</NameSpaceType>" \
                        "<FederationBrandName>Lab</FederationBrandName></RealmInfo>"
+            elif self.path.startswith("/api/v2/hosts/search"):
+                body = json.dumps({"result": {"hits": [
+                    {"ip": "203.0.113.9", "name": "one.lab.example"}]}})
             elif self.path.startswith("/resolve?"):
                 from urllib.parse import parse_qs
 
@@ -176,6 +185,9 @@ def test_external_connectors_use_keys_and_local_mock_bases(monkeypatch, tmp_path
     monkeypatch.setenv("WARDEN_BGP_API_BASE", base)
     monkeypatch.setenv("WARDEN_MS_REALM_API_BASE", base)
     monkeypatch.setenv("WARDEN_DOH_API_BASE", base)
+    monkeypatch.setenv("WARDEN_CENSYS_API_BASE", base)
+    monkeypatch.setenv("CENSYS_API_ID", "test-id")
+    monkeypatch.setenv("CENSYS_API_SECRET", "test-secret")
     monkeypatch.delenv("SHODAN_API_KEY", raising=False)
     try:
         with pytest.raises(SourceError, match="SHODAN_API_KEY"):
@@ -186,6 +198,8 @@ def test_external_connectors_use_keys_and_local_mock_bases(monkeypatch, tmp_path
         assert [row["value"] for row in rdap_lookup("lab.example")] == [
             "lab.example", "ns1.lab.example"]
         assert [row["value"] for row in bgp_lookup("AS64500")] == ["203.0.113.0/24"]
+        assert [row["value"] for row in query_source("censys", "lab.example")] == [
+            "203.0.113.9", "one.lab.example"]
         tenant = saas_tenant("lab.example")
         assert tenant[0]["provider"] == "microsoft"
         assert tenant[0]["NameSpaceType"] == "Federated"

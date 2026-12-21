@@ -72,6 +72,7 @@ class Dashboard:
         self.preset_store = preset_store if preset_store is not None else PresetStore()
         self.operation_lock = threading.Lock()
         self.state_lock = threading.RLock()
+        self._watch_tasks: set[asyncio.Task] = set()
         self.epoch = 0
         self.token = secrets.token_urlsafe(32)
         self.open_browser = open_browser
@@ -1404,7 +1405,9 @@ class Handler(BaseHTTPRequestHandler):
                         return
 
             if isinstance(run_id, str) and run_id:
-                asyncio.create_task(watch())
+                task = asyncio.create_task(watch())
+                self.dashboard._watch_tasks.add(task)
+                task.add_done_callback(self.dashboard._watch_tasks.discard)
             return {'target': name, 'name': name, 'directory': record['directory'],
                     'socket': record['socket'], 'state': record.get('state'),
                     'workflow': workflow, 'run': result, 'storage': target_storage_view(saved)}

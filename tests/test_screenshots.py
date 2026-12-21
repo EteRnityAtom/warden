@@ -6,7 +6,9 @@ import asyncio
 import base64
 import json
 import os
+import struct
 import sys
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -43,6 +45,16 @@ def test_png_roundtrip_pixel_diff_bbox_and_digest_fallback(tmp_path):
     assert fallback["method"] == "sha256" and "PNG" in fallback["note"]
     with pytest.raises(screenshots.ImageError):
         screenshots.decode_png(b"not-png")
+
+
+def test_decode_png_rejects_decompressed_stream_longer_than_dimensions():
+    header = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    oversized = (screenshots.PNG_SIGNATURE
+                 + screenshots._chunk(b"IHDR", header)
+                 + screenshots._chunk(b"IDAT", zlib.compress(b"\x00" * 100_000))
+                 + screenshots._chunk(b"IEND", b""))
+    with pytest.raises(screenshots.ImageError, match="exceeds its dimensions"):
+        screenshots.decode_png(oversized)
 
 
 def test_screenshot_groups_and_cli_diff_groups(tmp_path, monkeypatch, capsys):

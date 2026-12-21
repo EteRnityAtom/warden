@@ -104,11 +104,19 @@ def parse_caido(data, source: str = "caido") -> list[dict]:
             scheme = (item.get("scheme") or item.get("protocol")
                       or ("https" if item.get("is_tls") else "http"))
             port = item.get("port")
-            netloc = str(item["host"])
-            if isinstance(port, int) and port > 0 and port not in (80, 443):
-                netloc += f":{port}"
-            elif isinstance(port, str) and port.isdigit() and not port.endswith(("80", "443")):
-                netloc += f":{port}"
+            host = str(item["host"])
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = host
+            if isinstance(port, int) and 0 < port <= 65535:
+                number = port
+            elif isinstance(port, str) and port.isdigit():
+                number = int(port)
+            else:
+                number = 0
+            default_port = 443 if str(scheme).lower() in {"https", "wss"} else 80
+            if number and number != default_port and 1 <= number <= 65535:
+                netloc += f":{number}"
             path = item.get("path") or item.get("requestPath") or "/"
             query = item.get("query")
             if isinstance(query, str) and query and "?" not in path:

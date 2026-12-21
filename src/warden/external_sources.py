@@ -147,7 +147,10 @@ def censys_search(query: str, api_id: str | None = None, api_secret: str | None 
             continue
         if hit.get("ip"):
             values.append(str(hit["ip"]))
-        for name in hit.get("names") or hit.get("name") or []:
+        names = hit.get("names") or hit.get("name") or []
+        if isinstance(names, str):
+            names = [names]
+        for name in names:
             if isinstance(name, str):
                 values.append(name)
     return _rows("censys", values, limit)

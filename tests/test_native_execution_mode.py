@@ -34,6 +34,35 @@ def test_exact_native_command_accepts_file_input_and_keeps_requested_output(tmp_
     asyncio.run(scenario())
 
 
+def test_closed_authorization_blocks_custom_tools_and_exact_native_submit_and_monitor(tmp_path):
+    async def scenario():
+        script = tmp_path / 'custom.py'
+        script.write_text('print("https://lab.invalid/")\n')
+        adapter = CustomAdapter(validate({
+            'name': 'gate-fixture', 'executable': sys.executable,
+            'args': [str(script), '{target}'],
+            'input': {'kind': 'url', 'mode': 'argument'},
+            'output': {'format': 'lines', 'kind': 'endpoint', 'field': ''}}))
+        with patch.dict(registry.ADAPTERS, {adapter.name: adapter}), \
+                patch.object(core, 'TOOLS', core.TOOLS | {adapter.name}):
+            controller = Controller(Scope([], enforce=False), False, native_mode=True)
+            try:
+                with pytest.raises(Rejected, match='authorization gate is closed'):
+                    await controller.submit(adapter.name, 'https://lab.invalid/', {})
+                with pytest.raises(Rejected, match='authorization gate is closed'):
+                    await controller.monitor_start(adapter.name, 'https://lab.invalid/',
+                                                   {}, interval=60)
+                with pytest.raises(Rejected, match='authorization gate is closed'):
+                    await controller.submit('nmap', '127.0.0.1', {'exact_args': '-Pn {target}'})
+                with pytest.raises(Rejected, match='authorization gate is closed'):
+                    await controller.monitor_start('nmap', '127.0.0.1',
+                                                   {'exact_args': '-Pn {target}'}, interval=60)
+                assert not controller.jobs and not controller.monitors
+            finally:
+                await controller.close()
+    asyncio.run(scenario())
+
+
 def test_setup_auto_installs_a_missing_custom_executable(tmp_path, monkeypatch):
     from warden.install import ensure_tools
 

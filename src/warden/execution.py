@@ -16,6 +16,19 @@ def raw_arguments(value):
     return values
 
 
+def _select_native(raw_prefix, raw_native, fallback=None):
+    """Pick prefix_flags or native_args the same way the native parser does."""
+    from .core import Rejected
+
+    prefix = raw_arguments(raw_prefix) if raw_prefix is not None else []
+    native = raw_arguments(raw_native) if raw_native is not None else []
+    if prefix and native:
+        raise Rejected('Use Prefix flags or Native flags, not both')
+    if prefix or native:
+        return prefix or native
+    return raw_arguments(fallback) if fallback is not None else []
+
+
 def expand_native(tool, options):
     from .adapters.native_args import BASE, expand
     from .core import Rejected
@@ -27,8 +40,11 @@ def expand_native(tool, options):
     adapter = get(tool)
     if hasattr(adapter, 'definition'):
         result = dict(options)
-        native_value = result.pop('prefix_flags', result.pop('native_args', result.get('native_extra', [])))
-        extra = raw_arguments(native_value)
+        explicit_native = 'prefix_flags' in result or 'native_args' in result
+        raw_prefix = result.pop('prefix_flags', None)
+        raw_native = result.pop('native_args', None)
+        fallback = None if explicit_native else result.get('native_extra', [])
+        extra = _select_native(raw_prefix, raw_native, fallback)
         controls = {option['flag']: (key, option) for key, option in adapter.definition['options'].items()}
         for index, token in enumerate(extra):
             flag, equal, inline = token.partition('=')
@@ -49,12 +65,14 @@ def expand_native(tool, options):
             raise Rejected('Use Prefix flags or Native flags, not both')
     try:
         return expand(tool, options)
-    except Rejected:
+    except Rejected as error:
         if 'native_args' not in options and 'prefix_flags' not in options:
             raise
+        if not getattr(error, 'unknown_native_flag', False):
+            raise
     result = dict(options)
-    raw = result.pop('prefix_flags', result.pop('native_args', None))
-    extra = raw_arguments(raw)
+    extra = _select_native(result.pop('prefix_flags', None),
+                           result.pop('native_args', None))
     result['native_extra'] = extra
     # Keep required file controls usable when an otherwise unfamiliar switch is
     # present. The complete original argv still reaches the native parser.

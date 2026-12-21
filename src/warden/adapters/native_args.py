@@ -309,7 +309,12 @@ def expand(tool, options):
         if binding is None:
             if not token.startswith('-'):
                 raise Rejected('Unexpected positional value in Native flags. Put the target in Warden’s target field and keep each flag with its value.')
-            raise Rejected(f'Native flag {flag!r} is not an exposed control for {tool}; inspect flags {tool}. Target, input, output, scope and child commands are managed by Warden.')
+            error = Rejected(
+                f'Native flag {flag!r} is not an exposed control for {tool}; '
+                f'inspect flags {tool}. Target, input, output, scope and child '
+                'commands are managed by Warden.')
+            error.unknown_native_flag = True
+            raise error
         key, rule, constant = binding
         if constant is not _ABSENT:
             if separator:

@@ -96,8 +96,15 @@ def decode_png(data: bytes) -> dict:
     if bit_depth != 8 or interlace != 0 or color_type not in {0, 2, 4, 6}:
         raise ImageError("only 8-bit non-interlaced PNG images are supported")
     channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+    expected = height * (width * channels + 1)
     try:
-        raw = zlib.decompress(bytes(compressed))
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(bytes(compressed), expected + 1)
+        if len(raw) > expected or decompressor.unconsumed_tail:
+            raise ImageError("PNG pixel data exceeds its dimensions")
+        raw += decompressor.flush()
+        if not decompressor.eof:
+            raise ImageError("PNG compression stream is incomplete")
     except zlib.error as exc:
         raise ImageError("PNG compression stream is invalid") from exc
     pixels = _unfilter(raw, width, height, channels)

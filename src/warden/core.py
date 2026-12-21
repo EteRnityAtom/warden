@@ -1717,6 +1717,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                  command_target: str | None = None, meter_proxy: str | None = None) -> tuple[dict, list[str]]:
         if self.closing:
             raise Rejected("daemon is shutting down")
+        if not self.authorized:
+            raise Rejected("authorization gate is closed")
         if not isinstance(options, dict):
             raise Rejected("options must be an object")
         options = dict(options)
@@ -1802,8 +1804,6 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             return options, [getattr(getattr(custom, 'spec', None), 'binary', tool), *tokens]
         native_extra = options.pop('native_extra', [])
         supplied_native_rate = 'rate' in options
-        if not self.authorized:
-            raise Rejected("authorization gate is closed")
         if not self.scope.allows(target):
             self.event("scope_block", target=target)
             raise Rejected("target is out of scope")
