@@ -153,8 +153,8 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(_probe(spec)["state"], "ready")
 
 
-def test_stage_wordlists_copies_system_tree_into_the_warden_folder(tmp_path, monkeypatch):
-    from warden.bootstrap import _stage_wordlists
+def test_wordlists_ready_accepts_system_tree_without_copying(tmp_path, monkeypatch):
+    from warden import bootstrap
 
     monkeypatch.setenv("WARDEN_HOME", str(tmp_path / "warden"))
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -162,15 +162,17 @@ def test_stage_wordlists_copies_system_tree_into_the_warden_folder(tmp_path, mon
     marker = system / "Discovery" / "Web-Content" / "common.txt"
     marker.parent.mkdir(parents=True)
     marker.write_text("admin\n", encoding="utf-8")
-    extra = system / "Passwords" / "top.txt"
-    extra.parent.mkdir(parents=True)
-    extra.write_text("secret\n", encoding="utf-8")
-    target = tmp_path / "warden" / "wordlists" / "seclists"
-    target.mkdir(parents=True)  # empty folder created by ensure_data_layout
-    with patch("warden.bootstrap.SYSTEM_SECLISTS", system):
-        assert _stage_wordlists() == target
-    assert (target / "Discovery" / "Web-Content" / "common.txt").is_file()
-    assert (target / "Passwords" / "top.txt").is_file()
+    with patch.object(bootstrap, "SYSTEM_SECLISTS", system):
+        assert bootstrap._wordlists_ready() is True
+        assert bootstrap._wordlists_root() == system
+    assert not (tmp_path / "warden" / "wordlists" / "seclists").exists()
+
+    managed = tmp_path / "warden" / "wordlists" / "seclists"
+    managed_marker = managed / "Discovery" / "Web-Content" / "common.txt"
+    managed_marker.parent.mkdir(parents=True)
+    managed_marker.write_text("admin\n", encoding="utf-8")
+    with patch.object(bootstrap, "SYSTEM_SECLISTS", tmp_path / "missing-seclists"):
+        assert bootstrap._wordlists_root() == managed
 
 
 def test_toolchain_environment_for_go_install_stays_inside_the_folder(tmp_path, monkeypatch):

@@ -30,7 +30,10 @@ def default_roots() -> tuple[Path, ...]:
 
 
 def seclist_path(value: str | Path) -> Path:
-    """Prefer the managed SecLists copy for a classic /usr/share path."""
+    """Resolve Warden's built-in SecLists defaults, preferring a managed copy.
+
+    Explicit operator paths bypass this helper and are used literally.
+    """
     path = Path(value).expanduser()
     try:
         relative = path.relative_to(LEGACY_SECLISTS)
@@ -58,7 +61,7 @@ def resolve_wordlist(selection: str) -> str:
             managed = seclists_dir() / relative
             path = managed if managed.is_file() else LEGACY_SECLISTS / relative
     else:
-        path = seclist_path(selection)
+        path = Path(selection).expanduser()
     if not path.is_file():
         raise Rejected(f"wordlist is unavailable: {selection}")
     return str(path.resolve())

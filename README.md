@@ -97,13 +97,17 @@ overrides it; `XDG_DATA_HOME` selects `<XDG_DATA_HOME>/warden` when
 | --- | --- |
 | `bin/`, `venv/`, `source/` | managed tools, Python environment and installed source |
 | `cache/`, `go/`, `cargo/`, `pipx/`, `tmp/`, `logs/` | installer and toolchain caches, temporary files and logs |
-| `plugins/`, `custom-tools/`, `presets/`, `resources/`, `wordlists/` | plugins, custom tool definitions, presets, staged inputs and the managed SecLists copy |
+| `plugins/`, `custom-tools/`, `presets/`, `resources/`, `wordlists/` | plugins, custom tool definitions, presets, staged inputs and operator wordlists (an optional SecLists copy can live under `wordlists/seclists/`) |
 | `templates/nuclei/`, `reports/`, `workspaces/` | pinned Nuclei templates, per-run reports and workspace state |
 | `targets/`, `results/current.sqlite`, `results/archive/` | persistent target folders, the live result database and earlier sessions |
 
-A clean startup moves the old `results/current.sqlite` into `results/archive/`
-and restores the newest archived session into the live daemon automatically.
-Use `warden daemon --fresh` to start empty and `warden results-sessions` (or
+Any wordlist path on the local system is accepted as given; Warden also
+recognises an optional copy under `wordlists/seclists/` and the distribution
+SecLists package without copying the whole tree into the folder.
+
+A startup moves the old `results/current.sqlite` into `results/archive/` and
+restores the newest archived session into the live daemon automatically. Use
+`warden daemon --fresh` to start empty and `warden results-sessions` (or
 `warden import-session`) to inspect or reopen any earlier session.
 Distribution packages for OS prerequisites are installed by the system package
 manager, not into the folder; build them from source when a fully folder-only

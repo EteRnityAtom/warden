@@ -224,16 +224,19 @@ export XDG_CACHE_HOME="$warden_home/cache"
 export PIP_CACHE_DIR="$warden_home/cache/pip"
 export UV_CACHE_DIR="$warden_home/cache/uv"
 export CARGO_HOME="$warden_home/cargo"
+export CARGO_TARGET_DIR="$warden_home/cargo/target"
 export GOPATH="$warden_home/go"
 export GOMODCACHE="$warden_home/go/pkg/mod"
 export GOCACHE="$warden_home/go/cache-build"
 export GOENV="$warden_home/config/go/env"
 export GOTMPDIR="$warden_home/tmp"
 export GOTELEMETRY=off
+export PIPX_HOME="$warden_home/pipx"
+export PIPX_BIN_DIR="$warden_home/bin"
 export TMPDIR="$warden_home/tmp"
 for layout in bin cache/pip cache/uv cargo config/go custom-tools go/bin go/pkg/mod logs \
   pipx plugins presets reports resources results/archive run targets templates tmp \
-  wordlists/seclists workspaces; do
+  wordlists workspaces; do
   mkdir -p -m 700 -- "$warden_home/$layout"
 done
 warden_venv="$warden_home/venv"
@@ -296,6 +299,20 @@ fi
 warden_home="\${WARDEN_HOME:-\$default_home}"
 export WARDEN_HOME="\$warden_home"
 export PATH="\$warden_home/bin:\$PATH"
+export XDG_CACHE_HOME="\$warden_home/cache"
+export PIP_CACHE_DIR="\$warden_home/cache/pip"
+export UV_CACHE_DIR="\$warden_home/cache/uv"
+export CARGO_HOME="\$warden_home/cargo"
+export CARGO_TARGET_DIR="\$warden_home/cargo/target"
+export GOPATH="\$warden_home/go"
+export GOMODCACHE="\$warden_home/go/pkg/mod"
+export GOCACHE="\$warden_home/go/cache-build"
+export GOENV="\$warden_home/config/go/env"
+export GOTMPDIR="\$warden_home/tmp"
+export GOTELEMETRY=off
+export PIPX_HOME="\$warden_home/pipx"
+export PIPX_BIN_DIR="\$warden_home/bin"
+export TMPDIR="\$warden_home/tmp"
 exec "\$warden_home/venv/bin/python" -m warden.cli "\$@"
 EOF
 install -m 755 -- "$launcher_temp" "$launcher"

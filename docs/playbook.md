@@ -44,7 +44,7 @@ this checkout and runs `warden setup`. The canonical launcher is
 `~/warden/bin/warden`; an external launcher is written only when
 `WARDEN_LAUNCHER_DIR` is set explicitly. Automatic tool installation uses the
 detected package manager for OS prerequisites and translates package names for
-it. Warden's own tools, caches, SecLists copy, templates, reports, target state
+it. Warden's own tools, caches, wordlists, templates, reports, target state
 and database stay inside the folder. Tools without an available distribution
 package use their pinned upstream source. A tool with no upstream source is
 listed as a permanent gap; a tool whose install was **attempted and failed**
@@ -74,11 +74,13 @@ bash warden.sh doctor          # optional Windows-kit report (--kit-root PATH)
 
 After an update, save the session, restart the daemon and reopen the TUI; both
 keep the code they started with. All state lives under
-`${WARDEN_HOME:-$HOME/warden}` — source, venv, managed tools, caches, SecLists,
+`${WARDEN_HOME:-$HOME/warden}` — source, venv, managed tools, caches, wordlists,
 templates, reports, candidate database, workspaces, persistent target folders,
 presets and sockets. `cache/`, `go/`, `cargo/`, `pipx/`, `tmp/` and `logs/` hold
 toolchain caches and logs; `plugins/`, `custom-tools/`, `presets/`, `resources/`
-and `wordlists/` hold shared configuration and inputs; `results/current.sqlite`
+and `wordlists/` hold shared configuration and inputs; any system wordlist path
+is accepted as given, with an optional SecLists copy under `wordlists/seclists/`;
+`results/current.sqlite`
 is the live database and `results/archive/` keeps earlier sessions. Give
 `install.sh` another folder or set `WARDEN_HOME` for a separate install, and
 move the directory aside when you want to start from nothing. Removing a

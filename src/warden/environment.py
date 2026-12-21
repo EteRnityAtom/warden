@@ -36,6 +36,8 @@ def data_root() -> Path:
 def ensure_data_root() -> Path:
     """Create the private state root, repairing a permissive existing directory."""
     root = data_root()
+    if root.is_symlink():
+        raise Rejected("Warden data directory must not be a symlink")
     root.mkdir(parents=True, mode=0o700, exist_ok=True)
     try:
         if root.stat().st_mode & 0o077:
@@ -49,7 +51,7 @@ LAYOUT_DIRS = (
     "bin", "cache/pip", "cache/uv", "cargo", "config/go", "custom-tools",
     "go/bin", "go/pkg/mod", "logs", "pipx", "plugins", "presets", "reports",
     "resources", "results/archive", "run", "targets", "templates", "tmp",
-    "wordlists/seclists", "workspaces",
+    "wordlists", "workspaces",
 )
 
 
@@ -62,15 +64,17 @@ def ensure_data_layout() -> Path:
     """
     root = ensure_data_root()
     for relative in LAYOUT_DIRS:
-        path = root / relative
-        if path.is_symlink():
-            raise Rejected(f"Warden data path must not be a symlink: {relative}")
-        path.mkdir(parents=True, mode=0o700, exist_ok=True)
-        try:
-            if path.stat().st_mode & 0o077:
-                path.chmod(0o700)
-        except OSError:
-            pass
+        path = root
+        for part in Path(relative).parts:
+            path = path / part
+            if path.is_symlink():
+                raise Rejected(f"Warden data path must not be a symlink: {path.relative_to(root)}")
+            path.mkdir(mode=0o700, exist_ok=True)
+            try:
+                if path.stat().st_mode & 0o077:
+                    path.chmod(0o700)
+            except OSError:
+                pass
     return root
 
 
@@ -110,7 +114,7 @@ def results_db_path() -> Path:
 
 
 def seclists_dir() -> Path:
-    """Managed copy of SecLists inside the Warden folder."""
+    """Optional operator-managed SecLists tree inside the Warden folder."""
     return data_root() / "wordlists" / "seclists"
 
 

@@ -1009,10 +1009,6 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
             needed.append("git")
     if not engine._wordlists_ready():
         needed.append("seclists")
-    try:
-        engine._stage_wordlists()
-    except Exception as exc:  # noqa: BLE001 - degraded, never fatal
-        return False, f"wordlist staging failed: {exc}"
     if not needed:
         return True, ""
     if progress:
@@ -1023,10 +1019,6 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
         return False, f"prerequisites failed: {exc}"
     if skipped:
         return False, f"prerequisites unavailable: {', '.join(skipped)}"
-    try:
-        engine._stage_wordlists()
-    except Exception as exc:  # noqa: BLE001 - degraded, never fatal
-        return False, f"wordlist staging failed: {exc}"
     return True, ""
 
 

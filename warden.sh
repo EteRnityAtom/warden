@@ -44,13 +44,28 @@ fi
 export WARDEN_HOME="$warden_home"
 export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="$warden_home/bin:$PATH"
+export XDG_CACHE_HOME="$warden_home/cache"
+export PIP_CACHE_DIR="$warden_home/cache/pip"
+export UV_CACHE_DIR="$warden_home/cache/uv"
+export CARGO_HOME="$warden_home/cargo"
+export CARGO_TARGET_DIR="$warden_home/cargo/target"
+export GOPATH="$warden_home/go"
+export GOMODCACHE="$warden_home/go/pkg/mod"
+export GOCACHE="$warden_home/go/cache-build"
+export GOENV="$warden_home/config/go/env"
+export GOTMPDIR="$warden_home/tmp"
+export GOTELEMETRY=off
+export PIPX_HOME="$warden_home/pipx"
+export PIPX_BIN_DIR="$warden_home/bin"
+export TMPDIR="$warden_home/tmp"
 warden_python="${WARDEN_PYTHON:-$warden_home/venv/bin/python}"
 if [[ ! -x "$warden_python" ]]; then
   echo "Warden is not installed at $warden_home/venv. Run: bash install.sh" >&2
   exit 1
 fi
 umask 077
-install -d -m 700 -- "$warden_home" "$warden_home/run" "$warden_home/targets"
+install -d -m 700 -- "$warden_home" "$warden_home/cache" "$warden_home/run" \
+  "$warden_home/targets" "$warden_home/tmp"
 if [[ "${1:-}" == "--python" ]]; then
   shift
   exec "$warden_python" "$@"

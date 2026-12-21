@@ -388,29 +388,45 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
         checkpoint_task = asyncio.create_task(checkpoint_heartbeat())
     if results_db is not None:
         destination = Path(results_db)
+        had_database = destination.exists() or destination.is_symlink()
         previous_archive = None
-        if clean_shutdown or (persistent_session and destination.is_file()):
-            # A clean start begins a new session, so the archive it replaces is
-            # moved under results/archive/ instead of being overwritten. A
-            # persistent target session archives its previous database on every
-            # restart, including one after a hard shutdown.
-            try:
-                from .environment import archive_previous_results
-
-                previous_archive = archive_previous_results(destination)
-            except OSError as exc:
-                controller.event("results_db_archive_error", error=str(exc)[:300])
-        try:
-            controller.start_results_archive(destination)
-        except Exception as exc:  # noqa: BLE001 - archive failure is reported, not fatal
+        if destination.is_symlink():
+            error = "results database path must not be a symlink"
             controller.results_db_status.update(enabled=True, path=str(destination),
-                                                state="error", error=str(exc)[:400])
-            controller.event("results_db_error", error=str(exc)[:400])
+                                                state="error", error=error)
+            controller.event("results_db_error", error=error)
+        else:
+            archive_error = None
+            if destination.is_file():
+                # Every start rotates an existing current.sqlite, whether the
+                # previous stop was clean or not, so a new session can never
+                # overwrite the previous database.
+                try:
+                    from .environment import archive_previous_results
+
+                    previous_archive = archive_previous_results(destination)
+                except OSError as exc:
+                    archive_error = str(exc)[:300]
+                    controller.event("results_db_archive_error", error=archive_error)
+            if archive_error is not None:
+                controller.results_db_status.update(
+                    enabled=True, path=str(destination), state="error",
+                    error="previous results archive could not be rotated; database left untouched")
+            else:
+                try:
+                    controller.start_results_archive(destination)
+                except Exception as exc:  # noqa: BLE001 - archive failure is reported, not fatal
+                    controller.results_db_status.update(enabled=True, path=str(destination),
+                                                        state="error", error=str(exc)[:400])
+                    controller.event("results_db_error", error=str(exc)[:400])
         if (destination.name == "current.sqlite" and resume is None
-                and resume_import and not controller.candidates):
+                and resume_import and not controller.candidates
+                and not destination.is_symlink()
+                and (previous_archive is not None or not had_database)):
             # Every startup finds this folder's latest completed session without
-            # a manual import. --fresh disables this path; archived files are
-            # read-only inputs and stay in results/archive/ untouched.
+            # a manual import. Never import an older archive over a database that
+            # was already present but could not be rotated. --fresh disables this
+            # path; archived files stay in results/archive/ untouched.
             try:
                 from .sessions import latest_archive
 

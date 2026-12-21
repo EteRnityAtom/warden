@@ -226,9 +226,14 @@ def test_installer_keeps_launcher_and_caches_inside_the_warden_folder():
     assert 'export PIP_CACHE_DIR="$warden_home/cache/pip"' in text
     assert 'export GOMODCACHE="$warden_home/go/pkg/mod"' in text
     assert 'export CARGO_HOME="$warden_home/cargo"' in text
+    assert 'export TMPDIR="$warden_home/tmp"' in text
+    assert 'export CARGO_TARGET_DIR="$warden_home/cargo/target"' in text
     assert "/usr/local/bin" not in text
     launcher = (project / "warden.sh").read_text(encoding="utf-8")
     assert 'export WARDEN_HOME="$warden_home"' in launcher
+    assert 'export XDG_CACHE_HOME="$warden_home/cache"' in launcher
+    assert 'export TMPDIR="$warden_home/tmp"' in launcher
+    assert 'export PIPX_HOME="$warden_home/pipx"' in launcher
 
 
 def test_installed_source_launcher_uses_its_own_folder():

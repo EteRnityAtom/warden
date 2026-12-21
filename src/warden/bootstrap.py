@@ -152,39 +152,16 @@ SYSTEM_SECLISTS = Path("/usr/share/seclists")
 SECLISTS_MARKER = Path("Discovery/Web-Content/common.txt")
 
 
+def _wordlists_root() -> Path | None:
+    """Return the SecLists tree in use: managed copy, then system package."""
+    for root in (seclists_dir(), SYSTEM_SECLISTS):
+        if (root / SECLISTS_MARKER).is_file():
+            return root
+    return None
+
+
 def _wordlists_ready() -> bool:
-    return ((seclists_dir() / SECLISTS_MARKER).is_file()
-            or (SYSTEM_SECLISTS / SECLISTS_MARKER).is_file())
-
-
-def _stage_wordlists() -> Path | None:
-    """Copy distribution SecLists into the Warden folder for self-contained use."""
-    target = seclists_dir()
-    if (target / SECLISTS_MARKER).is_file():
-        return target
-    source = SYSTEM_SECLISTS
-    if not (source / SECLISTS_MARKER).is_file():
-        return None
-    parent = target.parent
-    if parent.is_symlink() or target.is_symlink():
-        raise Rejected("wordlists directory must not be a symlink")
-    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if target.exists():
-        try:
-            target.rmdir()  # the empty folder created by ensure_data_layout
-        except OSError:
-            return None
-    staging = Path(tempfile.mkdtemp(prefix=".seclists-", dir=parent))
-    try:
-        shutil.copytree(source, staging, dirs_exist_ok=True, symlinks=True)
-        staging.chmod(0o700)
-        os.replace(staging, target)
-    except OSError:
-        return None
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
-    return target if (target / SECLISTS_MARKER).is_file() else None
+    return _wordlists_root() is not None
 
 
 def _private_root() -> Path:
@@ -437,7 +414,7 @@ def inspect_required(profile: str = "mvp") -> dict:
     return {"platform": require_linux(), "profile": profile,
             "tools": {spec.name: _probe(spec) for spec in _specs(profile)},
             "resources": {"seclists": {"state": "ready" if _wordlists_ready() else "missing",
-                                     "path": str(seclists_dir())},
+                                     "path": str(_wordlists_root() or SYSTEM_SECLISTS)},
                           # Nuclei is not launch-ready without a local template set;
                           # report it beside the tools instead of hiding it.
                           "nuclei-templates": {"state": "ready" if (templates / "http").is_dir()
@@ -538,11 +515,9 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
             if progress:
                 progress("Installing build prerequisites")
             _install_packages(package_prerequisites)
-        _stage_wordlists()
-        local_wordlists = (seclists_dir() / SECLISTS_MARKER).is_file()
         result["resources"]["seclists"] = {
-            "state": "ready" if local_wordlists else "missing",
-            "path": str(seclists_dir())}
+            "state": "ready" if _wordlists_ready() else "missing",
+            "path": str(_wordlists_root() or SYSTEM_SECLISTS)}
         if result["resources"]["seclists"]["state"] != "ready":
             result["ok"] = False
         if go_needed and not _go_compatible():

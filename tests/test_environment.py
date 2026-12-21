@@ -353,7 +353,7 @@ def test_data_layout_and_toolchain_environment_stay_in_the_folder(tmp_path, monk
     for relative in ('bin', 'cache/pip', 'cache/uv', 'config/go', 'custom-tools',
                      'go/pkg/mod', 'logs', 'pipx', 'plugins', 'presets', 'reports',
                      'resources', 'results/archive', 'run', 'targets', 'templates',
-                     'tmp', 'wordlists/seclists', 'workspaces'):
+                     'tmp', 'wordlists', 'workspaces'):
         assert (root / relative).is_dir(), relative
     environment = toolchain_env({'PATH': '/usr/bin'})
     for key in ('GOBIN', 'GOPATH', 'GOMODCACHE', 'GOCACHE', 'GOENV', 'GOTMPDIR',
@@ -363,7 +363,28 @@ def test_data_layout_and_toolchain_environment_stay_in_the_folder(tmp_path, monk
     assert environment['GOTELEMETRY'] == 'off'
 
 
-def test_managed_seclists_copy_is_used_before_the_system_tree(tmp_path, monkeypatch):
+def test_data_layout_rejects_symlinked_components(tmp_path, monkeypatch):
+    from warden.environment import ensure_data_layout
+
+    monkeypatch.setenv('WARDEN_HOME', str(tmp_path / 'warden'))
+    monkeypatch.delenv('XDG_DATA_HOME', raising=False)
+    root = tmp_path / 'warden'
+    root.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (root / 'cache').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(Rejected, match='symlink'):
+        ensure_data_layout()
+
+    linked = tmp_path / 'linked'
+    linked.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setenv('WARDEN_HOME', str(linked))
+    with pytest.raises(Rejected, match='symlink'):
+        ensure_data_layout()
+
+
+def test_managed_seclists_copy_is_used_for_defaults_but_explicit_paths_are_literal(
+        tmp_path, monkeypatch):
     from warden.inputs import default_input, default_resolvers
     from warden.wordlists import resolve_wordlist
 
@@ -382,13 +403,21 @@ def test_managed_seclists_copy_is_used_before_the_system_tree(tmp_path, monkeypa
     monkeypatch.setenv('WARDEN_HOME', str(root))
     monkeypatch.delenv('XDG_DATA_HOME', raising=False)
     assert resolve_wordlist('@common') == str((seclists / 'Discovery/Web-Content/common.txt').resolve())
-    assert resolve_wordlist('/usr/share/seclists/Discovery/Web-Content/big.txt') == str(
-        (seclists / 'Discovery/Web-Content/big.txt').resolve())
     assert default_input('ffuf', 'wordlist') == str(
         (seclists / 'Discovery/Web-Content/big.txt').resolve())
     assert default_input('x8', 'wordlist') == str(
         (seclists / 'Discovery/Web-Content/burp-parameter-names.txt').resolve())
     assert default_resolvers() == str((seclists / 'Miscellaneous/dns-resolvers.txt').resolve())
+    # An explicit operator path is never remapped into Warden's managed copy.
+    monkeypatch.setattr('warden.wordlists.LEGACY_SECLISTS', tmp_path / 'system-seclists')
+    system_big = tmp_path / 'system-seclists' / 'Discovery/Web-Content/big.txt'
+    system_big.parent.mkdir(parents=True)
+    system_big.write_text('admin\n', encoding='utf-8')
+    assert resolve_wordlist(str(system_big)) == str(system_big.resolve())
+    arbitrary = tmp_path / 'my lists' / 'custom words.txt'
+    arbitrary.parent.mkdir(parents=True)
+    arbitrary.write_text('admin\n', encoding='utf-8')
+    assert resolve_wordlist(str(arbitrary)) == str(arbitrary.resolve())
 
 
 def test_deep_crawler_lookup_prefers_the_managed_bin_folder(tmp_path, monkeypatch):

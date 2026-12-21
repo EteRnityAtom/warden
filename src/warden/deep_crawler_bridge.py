@@ -378,13 +378,26 @@ def emit_websocket(records: set[str], url: str) -> None:
     records.add(clean)
 
 
+def _temporary_directory():
+    """Keep crawler artifacts in Warden's scratch folder when available."""
+    try:
+        from .environment import ensure_data_root
+    except ImportError:
+        return tempfile.TemporaryDirectory(prefix="warden-deep-crawler-")
+    parent = ensure_data_root() / "tmp"
+    if parent.is_symlink():
+        raise RuntimeError("Warden tmp directory must not be a symlink")
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="warden-deep-crawler-", dir=parent)
+
+
 def run(args: argparse.Namespace) -> int:
     binary = find_binary()
     if binary is None:
         print("deep-crawler: executable not found; install it as deep_crawler on PATH "
               "or set WARDEN_DEEP_CRAWLER", file=sys.stderr)
         return 127
-    with tempfile.TemporaryDirectory(prefix="warden-deep-crawler-") as temporary:
+    with _temporary_directory() as temporary:
         return _run(args, binary, Path(temporary))
 
 

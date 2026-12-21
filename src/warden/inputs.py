@@ -101,7 +101,7 @@ def default_input(tool: str, key: str) -> str | None:
 
         if tool in DIRECTORY_BRUTEFORCE_TOOLS:
             # Every reviewed directory brute-force tool uses the same SecLists
-            # list, resolved inside the Warden folder before the system copy;
+            # default, preferring an optional managed copy over the system tree;
             # Warden's bundled fallback keeps it runnable when SecLists is absent.
             path = seclist_path(DEFAULT_DIRECTORY_WORDLIST)
             return str(path) if path.is_file() else default_wordlist()

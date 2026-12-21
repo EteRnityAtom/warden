@@ -242,6 +242,21 @@ def test_bridge_omits_timeout_zero_so_the_native_request_timeout_applies(
     assert command[command.index("--timeout") + 1] == "15"
 
 
+def test_deep_crawler_scratch_directory_stays_in_warden_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("WARDEN_HOME", str(tmp_path / "warden"))
+    monkeypatch.setattr(bridge, "find_binary", lambda: "/bin/true")
+    seen = []
+
+    def capture(args, binary, output):
+        seen.append(output)
+        return 0
+
+    monkeypatch.setattr(bridge, "_run", capture)
+    assert bridge.run(_bridge_args()) == 0
+    assert seen and seen[0].is_relative_to(tmp_path / "warden" / "tmp")
+    assert not seen[0].exists()
+
+
 def test_deep_crawler_bridge_emits_endpoints_and_sorted_parameter_candidates(tmp_path):
     binary = tmp_path / "deep_crawler"
     binary.write_text(
@@ -262,7 +277,8 @@ def test_deep_crawler_bridge_emits_endpoints_and_sorted_parameter_candidates(tmp
         "printf '%s' '[{\"type\":\"Google API Key\",\"value\":\"SUPERSECRET123\",\"severity\":\"high\",\"locations\":[{\"source\":\"js-regex\",\"url\":\"https://lab.test/app.js\"}]}]' > \"$out/lab.test/sensitive_findings_1.json\"\n"
     )
     binary.chmod(0o755)
-    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
+    env = {**os.environ, "WARDEN_HOME": str(tmp_path / "warden"),
+           "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
     result = subprocess.run(
         [sys.executable, "-m", "warden.deep_crawler_bridge",
          "--target", "https://lab.test", "--max-urls", "10", "--max-runtime", "1"],
@@ -385,7 +401,8 @@ def test_deep_crawler_bridge_emits_all_native_artifacts_and_websocket_urls(tmp_p
         "printf '%s' '{\"https://lab.test/dead\":\"timeout\"}' > \"$out/lab.test/fetch_errors_1.json\"\n"
     )
     binary.chmod(0o755)
-    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
+    env = {**os.environ, "WARDEN_HOME": str(tmp_path / "warden"),
+           "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
     result = subprocess.run(
         [sys.executable, "-m", "warden.deep_crawler_bridge",
          "--target", "https://lab.test", "--max-urls", "50", "--max-runtime", "1"],
@@ -483,7 +500,8 @@ def test_deep_crawler_bridge_reports_findings_without_the_secret(tmp_path):
         "printf '%s' '[{\"type\":\"Google API Key\",\"value\":\"SUPERSECRET123\",\"severity\":\"high\",\"locations\":[{\"source\":\"js-regex\",\"url\":\"https://lab.test/app.js\"}]}]' > \"$out/lab.test/sensitive_findings_1.json\"\n"
     )
     binary.chmod(0o755)
-    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
+    env = {**os.environ, "WARDEN_HOME": str(tmp_path / "warden"),
+           "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", "")}
     result = subprocess.run(
         [sys.executable, "-m", "warden.deep_crawler_bridge",
          "--target", "https://lab.test", "--max-urls", "10", "--max-runtime", "1"],

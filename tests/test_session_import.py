@@ -207,6 +207,48 @@ def test_standalone_daemon_restores_the_latest_previous_archive(tmp_path, monkey
     asyncio.run(scenario())
 
 
+def test_restart_with_existing_current_restores_it_instead_of_older_archive(tmp_path, monkeypatch):
+    async def scenario():
+        archive = await archived_session(tmp_path / "old.sqlite")
+        results = tmp_path / "results"
+        archived = results / "archive" / "warden-20260101-000000-abcdef.sqlite"
+        archived.parent.mkdir(parents=True)
+        archive.replace(archived)
+        current = results / "current.sqlite"
+        existing = Controller(Scope(["lab.invalid", "*.lab.invalid"]), True)
+        existing.candidates = [
+            {"job": "j", "tool": "subfinder", "kind": "asset",
+             "value": "existing.lab.invalid", "raw": "existing.lab.invalid",
+             "verified": False},
+        ]
+        await existing.save_async(str(current))
+        await existing.close()
+        scope = tmp_path / "scope.txt"
+        scope.write_text("lab.invalid\n*.lab.invalid\n")
+        socket = tmp_path / "run" / "warden.sock"
+        monkeypatch.setenv("WARDEN_HOME", str(tmp_path / "warden"))
+        monkeypatch.setenv("WARDEN_CANDIDATE_DB", str(tmp_path / "run" / "candidates.sqlite"))
+        service = asyncio.create_task(
+            serve(socket, scope, True, 1, 1, results_db=current, resume_import=True))
+        try:
+            await wait_for_socket(socket)
+            listing = await request(socket, {"cmd": "candidates", "limit": 10})
+            assert listing["ok"], listing
+            assert listing["result"]["total"] == 1
+            assert listing["result"]["rows"][0]["value"] == "existing.lab.invalid"
+            events = await request(socket, {"cmd": "events", "limit": 50})
+            restored = [row for row in events["result"]["events"]
+                        if row["kind"] == "session_restored"]
+            assert restored and restored[0]["candidates"] == 1
+        finally:
+            service.cancel()
+            await asyncio.gather(service, return_exceptions=True)
+        assert archived.is_file()
+        assert current.is_file()
+
+    asyncio.run(scenario())
+
+
 def test_standalone_daemon_fresh_start_skips_restoring_the_previous_archive(tmp_path, monkeypatch):
     async def scenario():
         archive = await archived_session(tmp_path / "old.sqlite")

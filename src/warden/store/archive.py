@@ -165,6 +165,10 @@ def read_osint(path: Path, scope, *, limit: int = MAX_OSINT, stats=None) -> list
     records = []
     try:
         with closing(_connect(path)) as db:
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='osint_records'").fetchone()
+            if table is None:
+                return records
             cursor = db.execute(
                 "SELECT kind,value,host,first_seen,last_seen,count,sources,hosts"
                 " FROM osint_records LIMIT ?", (int(limit) + 1,))

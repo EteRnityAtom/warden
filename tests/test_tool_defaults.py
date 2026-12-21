@@ -139,6 +139,18 @@ def test_daemon_readiness_merges_saved_defaults_so_the_tool_deck_is_not_blocked(
     assert missing['required_options'] == ['wordlist'] and missing['ready'] is False
 
 
+def test_any_local_wordlist_path_is_saved_literally(monkeypatch, tmp_path):
+    from warden.tool_defaults import apply_defaults, save_wordlist_default
+
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    wordlist = tmp_path / 'my lists' / 'custom words.txt'
+    wordlist.parent.mkdir()
+    wordlist.write_text('admin\n', encoding='utf-8')
+    saved = save_wordlist_default('ffuf', str(wordlist))
+    assert saved['options']['wordlist'] == str(wordlist.resolve())
+    assert apply_defaults('ffuf', {}) == {'wordlist': str(wordlist.resolve())}
+
+
 def test_prefix_flags_and_directory_wordlists_persist_without_losing_each_other(monkeypatch, tmp_path):
     from warden.tool_defaults import apply_defaults, save_wordlist_default
 

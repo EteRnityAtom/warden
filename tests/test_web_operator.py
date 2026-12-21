@@ -299,11 +299,9 @@ def test_workspace_action_waits_for_a_routine_workspace_list_refresh(tmp_path):
     dashboard.sessions.profiles['second'] = other
     try:
         dashboard.operation_lock.acquire()
-        dashboard.viewing_workspaces = True
 
         def finish_view():
             time.sleep(0.1)
-            dashboard.viewing_workspaces = False
             dashboard.operation_lock.release()
 
         worker = threading.Thread(target=finish_view)
