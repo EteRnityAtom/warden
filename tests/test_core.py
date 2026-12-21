@@ -603,6 +603,46 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["reason"] for e in ctrl.events if e["kind"] == "candidate_dropped"],
                          ["out of scope", "candidate buffer full"])
 
+    async def test_rotated_httpx_5xx_and_proxy_banner_are_not_target_evidence(self):
+        import json
+        from warden.core import Job
+
+        ctrl = Controller(Scope(["example.com", "*.example.com"]), True)
+        job = Job("a", "httpx", "example.com", [], options={"rotate_ip": True})
+        waf = Job("w", "httpx-waf", "example.com", [], options={"rotate_ip": True})
+        direct = Job("b", "httpx", "example.com", [])
+        ctrl._candidate(job, json.dumps({"url": "https://example.com/", "status_code": 200,
+                                        "webserver": "LiteSpeed"}))
+        ctrl._candidate(job, json.dumps({"url": "https://dead.example.com/", "status_code": 502,
+                                        "webserver": "nginx"}))
+        ctrl._candidate(job, json.dumps({"url": "http://fake.example.com/", "status_code": 200,
+                                        "webserver": "squid/4.10"}))
+        ctrl._candidate(waf, json.dumps({"url": "http://wafdown.example.com/", "status_code": 503,
+                                        "webserver": "nginx"}))
+        ctrl._candidate(direct, json.dumps({"url": "https://down.example.com/", "status_code": 502,
+                                           "webserver": "nginx"}))
+        self.assertEqual([row["value"] for row in ctrl.candidates],
+                         ["https://example.com/", "https://down.example.com/"])
+
+    async def test_rotated_httpx_cloudflare_409_is_not_target_evidence(self):
+        import json
+        from warden.core import Job
+
+        ctrl = Controller(Scope(["example.com", "*.example.com"]), True)
+        job = Job("a", "httpx", "example.com", [], options={"rotate_ip": True})
+        waf = Job("w", "httpx-waf", "example.com", [], options={"rotate_ip": True})
+        direct = Job("b", "httpx", "example.com", [])
+        ctrl._candidate(job, json.dumps({"url": "https://cf.example.com/", "status_code": 409,
+                                        "webserver": "cloudflare"}))
+        ctrl._candidate(job, json.dumps({"url": "https://cftech.example.com/", "status_code": 409,
+                                        "tech": ["Cloudflare"]}))
+        ctrl._candidate(waf, json.dumps({"url": "http://wafcf.example.com/", "status_code": 409,
+                                        "webserver": "cloudflare"}))
+        ctrl._candidate(direct, json.dumps({"url": "https://realcf.example.com/", "status_code": 409,
+                                           "webserver": "cloudflare"}))
+        self.assertEqual([row["value"] for row in ctrl.candidates],
+                         ["https://realcf.example.com/"])
+
     async def test_candidate_url_path_case_is_distinct(self):
         from warden.core import Job
         ctrl = Controller(Scope(["example.com"]), True)

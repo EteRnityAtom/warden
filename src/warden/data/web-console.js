@@ -514,7 +514,7 @@ async function copyText(value) {
 }
 function workspaceBusy() {
   const busy = state.mutations > 0 || state.remoteWorkspaceBusy;
-  for (const id of ['ws-select', 'ws-new', 'ws-new-inline']) {
+  for (const id of ['ws-select', 'ws-new', 'ws-new-inline', 'target-new', 'target-new-inline']) {
     if ($(id)) $(id).disabled = busy;
   }
   for (const id of ['ws-delete', 'ws-start']) {
@@ -1667,24 +1667,33 @@ function renderScope() {
   setText('scope-note', status?.scope_enforced
     ? 'Scope is read from the selected daemon. The browser cannot add, remove or bypass scope rules.'
     : 'This daemon does not report enforcement. Confirm scope before launching anything.');
-  const list = clear('workspace-list');
-  if (list) {
-    if (!state.workspaces.length) {
-      empty(list, 'No workspaces', 'Create a workspace to give this console its own scope and socket.');
-    } else {
-      for (const profile of state.workspaces) {
-        const card = node('div', 'preset-card');
-        const name = node('div', 'name', profile.name);
-        const meta = node('div', 'meta');
-        add(meta, tag(profile.state || 'unknown', statusTone(profile.state)), profile.selected ? tag('selected', 'green') : '');
-        const actions = node('div', 'actions');
-        const use = action(profile.selected ? 'Current' : 'Use', () => switchWorkspace(profile.name), { className: 'sm', disabled: profile.selected || profile.state === 'busy' });
-        add(actions, use);
-        add(card, name, meta, actions);
-        list.appendChild(card);
+  fill('workspace-list', state.workspaces, (row, profile) => {
+    const storage = profile.storage || null;
+    const last = storage?.last_scan || null;
+    cell(row, profile.name + (profile.kind === 'target' ? '  [target]' : ''), 'mono');
+    const stateCell = document.createElement('td');
+    stateCell.appendChild(tag(profile.state || 'unknown', statusTone(profile.state)));
+    if (profile.selected) stateCell.appendChild(tag('selected', 'green'));
+    row.appendChild(stateCell);
+    cell(row, profile.workflow || last?.workflow || '—', 'muted');
+    cell(row, profile.jobs ?? storage?.jobs ?? '—', 'muted');
+    cell(row, profile.candidates ?? storage?.candidates ?? '—', 'muted');
+    const dbCell = cell(row, '', 'mono tiny');
+    if (storage) {
+      dbCell.appendChild(node('div', '', storage.candidates_db || '—'));
+      dbCell.appendChild(node('div', 'muted', storage.results_db || '—'));
+      if (last) {
+        dbCell.appendChild(node('div', 'muted', 'last: ' + (last.workflow || 'scan') + ' ' + (last.state || '') + ' ' + timeValue(last.submitted_at)));
       }
+      dbCell.title = storage.directory || '';
+    } else {
+      dbCell.textContent = '—';
     }
-  }
+    const actions = document.createElement('td');
+    actions.className = 'actions';
+    actions.appendChild(action(profile.selected ? 'Current' : 'Use', () => switchWorkspace(profile.name), { className: 'sm', disabled: profile.selected || profile.state === 'busy' }));
+    row.appendChild(actions);
+  }, 'No targets or workspaces yet. Create a target to scan into its own folder.');
   const limits = clear('scope-limits');
   if (limits) {
     const values = status?.limits || {
@@ -2276,7 +2285,7 @@ function renderRotator() {
       kvRow(gatewayBox, 'Last exit IP', gateway.exit_ip || '—');
       kvRow(gatewayBox, 'Process', gateway.pid ? 'pid ' + gateway.pid : 'stopped');
       kvRow(gatewayBox, 'Restarts', gateway.restarts || 0);
-      kvRow(gatewayBox, 'HTTPS egress', gateway.https_egress || 'validated proxy per job');
+      kvRow(gatewayBox, 'HTTPS egress', gateway.https_egress || 'mubeng gateway (CONNECT)');
       kvRow(gatewayBox, 'Jobs through gateway', (gateway.jobs_ok || 0) + ' ok / ' + (gateway.jobs_failed || 0) + ' failed');
       kvRow(gatewayBox, 'Binary', gateway.binary || 'not found');
       kvRow(gatewayBox, 'Log', gateway.log || '—');
@@ -4492,6 +4501,59 @@ function runJob(run) {
   return ids.map(id => state.jobs.find(job => job.id === id)).find(Boolean) ||
     state.jobs.find(job => job.target === run.target) || null;
 }
+function targetWorkflowChoices() {
+  return (state.archetypes || []).filter(item => item.id && item.id !== 'exploitation-only');
+}
+function refreshTargetWorkflowNote() {
+  const select = $('target-workflow');
+  const note = $('target-workflow-note');
+  if (!select || !note) return;
+  const item = targetWorkflowChoices().find(entry => entry.id === select.value);
+  note.textContent = item ? (item.description || '') + ' (' + (item.pipeline?.nodes || []).length + ' stages)' : 'Choose a workflow.';
+}
+async function openTargetDialog() {
+  if (!state.archetypes.length) await loadArchetypes();
+  const select = $('target-workflow');
+  if (select) {
+    select.replaceChildren();
+    for (const item of targetWorkflowChoices()) {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = item.name || item.id;
+      select.appendChild(option);
+    }
+    const preferred = targetWorkflowChoices().find(item => item.id === 'deep-recon-2026');
+    select.value = preferred ? preferred.id : (targetWorkflowChoices()[0]?.id || '');
+    refreshTargetWorkflowNote();
+  }
+  if ($('target-rotate')) $('target-rotate').checked = true;
+  if ($('target-setup')) $('target-setup').checked = true;
+  if ($('target-switch')) $('target-switch').checked = true;
+  if ($('target-rescan')) $('target-rescan').checked = false;
+  openDialog('target-new-dialog');
+  $('target-name')?.focus();
+}
+async function createTarget() {
+  const payload = {
+    target: $('target-name').value.trim(),
+    workflow: $('target-workflow').value,
+    auto_setup: $('target-setup').checked,
+    rotate_ip: $('target-rotate').checked,
+    switch: $('target-switch').checked,
+    rescan: $('target-rescan').checked,
+    limits: {
+      parallel: number('target-parallel'),
+      host_parallel: number('target-host-parallel'),
+      rate_cap: number('target-rate-cap'),
+      host_rate_cap: number('target-host-rate-cap'),
+      max_candidates: number('target-max-candidates'),
+      max_output_lines: number('target-max-output-lines')
+    }
+  };
+  if (!payload.target) throw new Error('Enter a target host or domain');
+  await perform(reloadWorkspaceClients, 'target-new', payload);
+  closeDialog('target-new-dialog');
+}
 function openWorkspaceDialog() {
   if ($('new-enforce')) $('new-enforce').checked = true;
   openDialog('workspace-new-dialog');
@@ -4728,6 +4790,12 @@ function bindStaticEvents() {
   }, 'change');
   bind('ws-new', openWorkspaceDialog);
   bind('ws-new-inline', openWorkspaceDialog);
+  bind('target-new', openTargetDialog);
+  bind('target-new-inline', openTargetDialog);
+  bind('target-close', () => closeDialog('target-new-dialog'));
+  bind('target-cancel', () => closeDialog('target-new-dialog'));
+  bind('target-create', createTarget);
+  bind('target-workflow', refreshTargetWorkflowNote, 'change');
   bind('new-close', () => closeDialog('workspace-new-dialog'));
   bind('new-cancel', () => closeDialog('workspace-new-dialog'));
   bind('new-create', createWorkspace);

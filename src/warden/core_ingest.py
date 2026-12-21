@@ -699,6 +699,14 @@ class CandidateIngestionMixin:
         except Rejected:
             self._drop(job, "invalid candidate", value)
             return
+        if (job.tool in {"httpx", "httpx-waf"}
+                and job.options.get("rotate_ip") is True
+                and isinstance(parsed, dict)):
+            from .adapters.mvp import proxy_error_response
+
+            if proxy_error_response(parsed):
+                self._drop(job, "rotated proxy response is not target evidence", value)
+                return
         if '://' in value:
             from .meter import request_identity
 

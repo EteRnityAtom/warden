@@ -10,6 +10,7 @@ target registry and no target scan data outside the target folder.
 from __future__ import annotations
 
 import asyncio
+import copy
 import fcntl
 import hashlib
 import ipaddress
@@ -35,6 +36,8 @@ from .workspaces import WorkspaceManager
 HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
 SOCKET_PATH_BUDGET = 107
 DEFAULT_WORKFLOW = 'deep-recon-2026'
+# Exploitation-only needs a parameterized URL, not a host folder.
+NON_TARGET_WORKFLOWS = frozenset({'exploitation-only'})
 
 
 def normalize_target(value: str) -> str:
@@ -128,11 +131,18 @@ def target_folder_key(name: str, root: Path) -> str:
         base = shrunken
 
 
+def _workflow_name(value) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 120
+
+
 def _scan_entry(value) -> bool:
     if not isinstance(value, dict):
         return False
     if value.get('run') is not None and not isinstance(value.get('run'), str):
         return False
+    for key in ('workflow', 'state'):
+        if value.get(key) is not None and (not isinstance(value.get(key), str) or len(value[key]) > 120):
+            return False
     submitted = value.get('submitted_at')
     return type(submitted) in (int, float) and math.isfinite(submitted)
 
@@ -184,6 +194,7 @@ def target_storage_view(record: dict) -> dict:
         'results_db': str(current),
         'results_archives': [str(path) for path in archives],
         'checkpoints_db': str(checkpoints),
+        'workflow': record.get('workflow'),
         'last_scan': record.get('last_scan'),
     }
 
@@ -240,19 +251,27 @@ class TargetManager(WorkspaceManager):
         try:
             canonical = normalize_target(name)
             expected = self._directory(name)
+            if canonical != name or expected != directory:
+                raise Rejected('target folder does not match its target metadata')
+            rebased = False
+            if not super()._valid_record(name, record, directory):
+                candidate = self._rebase_record(name, record, directory)
+                if candidate is None:
+                    raise Rejected('invalid target metadata')
+                record = candidate
+                rebased = True
             workspace_limits(record.get('limits'))
-            valid = super()._valid_record(name, record, directory)
         except Rejected as exc:
             raise Rejected('invalid target metadata') from exc
-        if canonical != name or expected != directory:
-            raise Rejected('target folder does not match its target metadata')
-        if not valid:
-            raise Rejected('invalid target metadata')
         last_scan = record.get('last_scan')
+        workflow = record.get('workflow')
         if (record.get('kind') != 'target' or record.get('persistent_session') is not True
                 or record.get('enforce_scope') is not True
+                or workflow is not None and not _workflow_name(workflow)
                 or last_scan is not None and not _scan_entry(last_scan)):
             raise Rejected('invalid target metadata')
+        if rebased:
+            self._write_metadata(directory, record)
         return record
 
     @contextmanager
@@ -267,11 +286,30 @@ class TargetManager(WorkspaceManager):
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
+    @staticmethod
+    def _write_metadata(directory, record):
+        descriptor, temporary = tempfile.mkstemp(prefix='.target-', dir=directory)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                json.dump(record, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, directory / 'target.json')
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
     def _store(self, record):
         name = record.get('name')
         directory = self._directory(name)
         if record.get('directory') != str(directory):
             raise Rejected('target record does not match its folder')
+        workflow = record.get('workflow')
+        last_scan = record.get('last_scan')
+        if workflow is not None and not _workflow_name(workflow):
+            raise Rejected('invalid target workflow metadata')
+        if last_scan is not None and not _scan_entry(last_scan):
+            raise Rejected('invalid target scan metadata')
         self._private(directory)
         with self._target_lock():
             records = self.records()
@@ -279,24 +317,16 @@ class TargetManager(WorkspaceManager):
                 raise Rejected(f'target capacity is {MAX_WORKSPACES}')
             if record.get('kind') != 'target' or record.get('persistent_session') is not True:
                 raise Rejected('target record is missing persistent target fields')
-            descriptor, temporary = tempfile.mkstemp(prefix='.target-', dir=directory)
-            try:
-                os.fchmod(descriptor, 0o600)
-                with os.fdopen(descriptor, 'w') as output:
-                    json.dump(record, output, indent=2)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.replace(temporary, directory / 'target.json')
-            finally:
-                Path(temporary).unlink(missing_ok=True)
+            self._write_metadata(directory, record)
 
     def _augment_record(self, record):
-        record.update(kind='target', persistent_session=True, enforce_scope=True,
-                      last_scan=None)
+        record.setdefault('workflow', None)
+        record.setdefault('last_scan', None)
+        record.update(kind='target', persistent_session=True, enforce_scope=True)
         return record
 
     async def ensure(self, target, *, authorized: bool, auto_setup: bool = True,
-                     startup_timeout: float = 600):
+                     startup_timeout: float = 600, limits=None):
         """Create or reopen a target folder and return its running daemon."""
         if authorized is not True:
             raise Rejected('target scans require explicit authorization (--authorized)')
@@ -309,21 +339,41 @@ class TargetManager(WorkspaceManager):
             return await self.start(name, startup_timeout)
         try:
             return await self.create(name, target_scope_lines(name), True, auto_setup,
-                                     startup_timeout, enforce_scope=True)
+                                     startup_timeout, enforce_scope=True, limits=limits)
         except Rejected:
             if (await asyncio.to_thread(self.records)).get(name) is None:
                 raise
             return await self.start(name, startup_timeout)
 
-    async def record_scan(self, name, *, run=None):
+    async def record_scan(self, name, *, run=None, workflow=None, state='submitted'):
         """Record the last submitted scan in the target folder metadata."""
         canonical = normalize_target(name)
         record = (await asyncio.to_thread(self.records)).get(canonical)
         if record is None:
             raise Rejected('unknown target')
+        if workflow is not None:
+            if not _workflow_name(workflow):
+                raise Rejected('workflow must be a short name')
+            record['workflow'] = workflow
+        clean_state = state if isinstance(state, str) and 0 < len(state) <= 120 else 'submitted'
         record['last_scan'] = {'run': run if isinstance(run, str) else None,
+                               'workflow': record.get('workflow'),
+                               'state': clean_state,
                                'submitted_at': time.time()}
         await asyncio.to_thread(self._store, record)
+        return record
+
+    async def update_scan_state(self, name, run, state):
+        """Update the stored scan state without changing its submission time."""
+        canonical = normalize_target(name)
+        record = (await asyncio.to_thread(self.records)).get(canonical)
+        if record is None:
+            raise Rejected('unknown target')
+        last = record.get('last_scan')
+        if isinstance(last, dict) and last.get('run') == run:
+            last['state'] = (state if isinstance(state, str) and 0 < len(state) <= 120 else 'unknown')
+            record['last_scan'] = last
+            await asyncio.to_thread(self._store, record)
         return record
 
     async def list_targets(self) -> list[dict]:
@@ -367,16 +417,53 @@ class TargetManager(WorkspaceManager):
             os.close(operation)
 
 
-def target_recon_pipeline(target: str) -> dict:
-    """Build the recon-only full-surface pipeline for a target folder."""
+def clamp_pipeline_rates(spec: dict, limits=None) -> dict:
+    """Fit workflow rate options inside the target daemon's declared ceiling.
+
+    Archetype pipelines describe upstream defaults (often 100000 requests per
+    second). A managed target starts with its own limits, so submitting those
+    values unchanged made every workflow with a rate option fail validation.
+    Packet scanners keep their packet-rate band, which is separate from the
+    HTTP request ceiling.
+    """
+    normalized = workspace_limits(limits)
+    ceiling = max(1, min(normalized['rate_cap'], normalized['host_rate_cap']))
+    for node in spec.get('nodes', ()):
+        if not isinstance(node, dict) or node.get('tool') in {'naabu', 'masscan'}:
+            continue
+        options = node.get('options')
+        if not isinstance(options, dict):
+            continue
+        if type(options.get('rate')) is int and options['rate'] > ceiling:
+            options['rate'] = ceiling
+    return spec
+
+
+def target_pipeline(target: str, workflow: str = DEFAULT_WORKFLOW, *,
+                    rotate_ip: bool = False, limits=None) -> dict:
+    """Build a pipeline for one target folder and one selected workflow."""
     from .workflow_archetypes import get_archetype
 
     name = normalize_target(target)
-    archetype = get_archetype(DEFAULT_WORKFLOW)
-    spec = archetype['pipeline']
+    if not _workflow_name(workflow):
+        raise Rejected('workflow must be a short name')
+    if workflow in NON_TARGET_WORKFLOWS:
+        raise Rejected('exploitation-only requires a parameterized URL; use the exploitation action')
+    try:
+        archetype = get_archetype(workflow)
+    except ValueError as exc:
+        raise Rejected(f'unknown workflow: {workflow}') from exc
+    spec = copy.deepcopy(archetype['pipeline'])
     spec['target'] = name
-    spec['name'] = DEFAULT_WORKFLOW
-    return spec
+    spec['name'] = workflow
+    if rotate_ip is True:
+        spec['rotate_ip'] = True
+    return clamp_pipeline_rates(spec, limits)
+
+
+def target_recon_pipeline(target: str) -> dict:
+    """Build the recon-only full-surface pipeline for a target folder."""
+    return target_pipeline(target, DEFAULT_WORKFLOW)
 
 
 class UnifiedWorkspaceManager:
@@ -462,6 +549,6 @@ class UnifiedWorkspaceManager:
                                             enforce_scope=enforce_scope)
 
 
-__all__ = ['TargetManager', 'UnifiedWorkspaceManager', 'normalize_target',
-           'target_folder_key', 'target_recon_pipeline', 'target_scope_lines',
-           'target_storage_view']
+__all__ = ['TargetManager', 'UnifiedWorkspaceManager', 'clamp_pipeline_rates',
+           'normalize_target', 'target_folder_key', 'target_pipeline',
+           'target_recon_pipeline', 'target_scope_lines', 'target_storage_view']

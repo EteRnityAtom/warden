@@ -14,15 +14,20 @@ from .core import Rejected
 
 
 def data_root() -> Path:
-    """``<XDG_DATA_HOME>/warden``; a relative value is refused, not ignored.
+    """``~/warden`` by default; explicit roots remain available for isolation.
 
-    ``warden.sh`` and ``install.sh`` already reject a relative value. Falling
-    back here made the same mistake select ``~/.local/share`` instead of
-    failing, so the data root depended on which entry point ran.
+    ``WARDEN_HOME`` selects the root directly. ``XDG_DATA_HOME`` keeps its
+    historical ``<XDG_DATA_HOME>/warden`` meaning for tests. A relative value
+    is refused, never silently ignored.
     """
+    warden_home = os.environ.get("WARDEN_HOME")
+    if warden_home:
+        if not Path(warden_home).is_absolute():
+            raise Rejected(f"WARDEN_HOME must be an absolute path: {warden_home}")
+        return Path(warden_home)
     configured = os.environ.get("XDG_DATA_HOME")
     if not configured:
-        return Path.home() / ".local" / "share" / "warden"
+        return Path.home() / "warden"
     if not Path(configured).is_absolute():
         raise Rejected(f"XDG_DATA_HOME must be an absolute path: {configured}")
     return Path(configured) / "warden"
@@ -157,7 +162,10 @@ def configure_path() -> None:
     ``$HOME/go/bin`` is included as well: tools installed outside Warden's own
     GOBIN would otherwise be shadowed by unrelated executables earlier on PATH
     (the Python ``httpx`` client, for example, ships an ``httpx`` command that
-    rejects ProjectDiscovery's ``-u``).
+    rejects ProjectDiscovery's ``-u``). ``$HOME/.local/bin`` follows it so
+    pipx-installed tools are found even when the parent shell omitted that
+    directory from PATH; a managed Go binary still wins over a pipx tool of
+    the same name.
 
     Every launcher and script calls this before it does work, and the managed
     bin lives in the data root, so an unusable ``XDG_DATA_HOME`` is reported
@@ -168,10 +176,12 @@ def configure_path() -> None:
     except Rejected as exc:
         raise SystemExit(str(exc)) from exc
     gopath_bin = Path.home() / "go" / "bin"
+    local_bin = Path.home() / ".local" / "bin"
     entries = os.environ.get("PATH", "").split(os.pathsep)
     prefix = [directory]
-    if gopath_bin.is_dir():
-        prefix.append(str(gopath_bin))
+    for extra in (gopath_bin, local_bin):
+        if extra.is_dir():
+            prefix.append(str(extra))
     os.environ["PATH"] = os.pathsep.join(prefix + [entry for entry in entries if entry not in prefix])
 
 

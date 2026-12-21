@@ -18,6 +18,7 @@ from warden.targets import (
     TargetManager,
     normalize_target,
     target_folder_key,
+    target_pipeline,
     target_recon_pipeline,
     target_scope_lines,
 )
@@ -55,6 +56,57 @@ def test_target_normalization_scope_and_folder_keys():
     assert spec['target'] == 'apple.com' and spec['name'] == 'deep-recon-2026'
     assert 'subfinder' in tools and 'httpx' in tools
     assert not {'sqlmap', 'ghauri', 'dalfox', 'commix', 'nuclei'} & tools
+    for node in spec['nodes']:
+        options = node.get('options') or {}
+        if node['tool'] == 'naabu':
+            assert options.get('rate') == 100000
+        elif type(options.get('rate')) is int:
+            assert 1 <= options['rate'] <= 5
+
+    quick = target_pipeline('apple.com', 'quick-urls-inject', rotate_ip=True)
+    assert quick['name'] == 'quick-urls-inject' and quick['rotate_ip'] is True
+    assert {node['tool'] for node in quick['nodes']} != tools
+    with pytest.raises(Rejected, match='parameterized URL'):
+        target_pipeline('apple.com', 'exploitation-only')
+    with pytest.raises(Rejected, match='unknown workflow'):
+        target_pipeline('apple.com', 'no-such-workflow')
+
+
+def test_moved_target_folder_rebases_metadata_paths(tmp_path):
+    old_parent = tmp_path / 'old'
+    old_root = old_parent / 'targets'
+    manager = TargetManager(old_root)
+    directory = manager._directory('apple.com')
+    manager._private(manager.root)
+    manager._private(directory)
+    manager._private(directory / 'run')
+    content = 'apple.com\n*.apple.com\n'
+    scope = directory / 'scope.txt'
+    scope.write_text(content)
+    scope.chmod(0o600)
+    record = manager._augment_record({
+        'name': 'apple.com', 'directory': str(directory), 'scope': str(scope),
+        'target_file': str(directory / 'target.json'),
+        'socket': str(directory / 'run/warden.sock'), 'data': str(directory / 'data'),
+        'log': str(directory / 'daemon.log'),
+        'scope_sha256': hashlib.sha256(content.encode()).hexdigest(),
+        'auto_setup': False, 'pid': None, 'state': 'stopped', 'error': '',
+        'limits': workspace_limits(None), 'enforce_scope': True})
+    manager._write_metadata(directory, record)
+    new_parent = tmp_path / 'new'
+    old_parent.rename(new_parent)
+    moved = TargetManager(new_parent / 'targets')
+    loaded = moved.records()['apple.com']
+    expected = str(new_parent / 'targets' / directory.name)
+    assert loaded['directory'] == expected
+    assert loaded['scope'] == expected + '/scope.txt'
+    assert loaded['target_file'] == expected + '/target.json'
+    assert loaded['socket'] == expected + '/run/warden.sock'
+    assert loaded['data'] == expected + '/data'
+    assert loaded['log'] == expected + '/daemon.log'
+    saved = json.loads((moved.root / directory.name / 'target.json').read_text())
+    assert saved['directory'] == expected
+    assert (moved.root / directory.name / 'target.json').stat().st_mode & 0o077 == 0
 
 
 def test_target_names_cannot_escape_the_root_and_bad_folders_are_refused(tmp_path):
@@ -278,7 +330,7 @@ def test_cli_target_requires_authorization_and_wires_deep_recon(tmp_path, monkey
     tools = {node['tool'] for node in spec['nodes']}
     assert 'subfinder' in tools and 'httpx' in tools
     assert not {'sqlmap', 'ghauri', 'dalfox', 'commix', 'nuclei'} & tools
-    assert captured['scan'] == ('apple.com', {'run': 'run-1'})
+    assert captured['scan'] == ('apple.com', {'run': 'run-1', 'workflow': 'deep-recon-2026'})
 
     class FakeListManager:
         def __init__(self):

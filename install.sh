@@ -159,16 +159,49 @@ if [[ -z "$python_cmd" ]]; then
   exit 1
 fi
 
-data_base="${XDG_DATA_HOME:-${HOME}/.local/share}"
-if [[ "$data_base" != /* ]]; then
-  echo "XDG_DATA_HOME must be an absolute path: $data_base" >&2
-  exit 1
+if [[ -n "${WARDEN_HOME:-}" ]]; then
+  if [[ "$WARDEN_HOME" != /* ]]; then
+    echo "WARDEN_HOME must be an absolute path: $WARDEN_HOME" >&2
+    exit 1
+  fi
+  warden_home="$WARDEN_HOME"
+elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
+  if [[ "$XDG_DATA_HOME" != /* ]]; then
+    echo "XDG_DATA_HOME must be an absolute path: $XDG_DATA_HOME" >&2
+    exit 1
+  fi
+  warden_home="$XDG_DATA_HOME/warden"
+else
+  warden_home="$HOME/warden"
+  # Keep every earlier target, database and tool when the default root moves
+  # from ~/.local/share/warden to ~/warden. Never overwrite newer files.
+  legacy_home="$HOME/.local/share/warden"
+  if [[ -d "$legacy_home" ]]; then
+    if [[ ! -e "$warden_home" && ! -L "$warden_home" ]]; then
+      mv -- "$legacy_home" "$warden_home"
+      echo "Moved existing Warden data to: $warden_home" >&2
+    else
+      shopt -s dotglob nullglob
+      for item in "$legacy_home"/*; do
+        base="${item##*/}"
+        if [[ ! -e "$warden_home/$base" && ! -L "$warden_home/$base" ]]; then
+          mv -- "$item" "$warden_home/$base" || true
+        elif [[ -d "$item" && ! -L "$item" && -d "$warden_home/$base" && ! -L "$warden_home/$base" ]]; then
+          cp -a -n -- "$item"/. "$warden_home/$base"/ 2>/dev/null || true
+        fi
+      done
+      shopt -u nullglob dotglob
+      if [[ -d "$legacy_home" ]]; then
+        legacy_backup="${legacy_home}.migrated-$(date +%s)"
+        mv -- "$legacy_home" "$legacy_backup" || true
+        echo "Merged earlier Warden data into: $warden_home (kept $legacy_backup)" >&2
+      fi
+    fi
+  fi
 fi
-warden_venv="$data_base/warden/venv"
-mkdir -p -- "$(dirname -- "$warden_venv")"
-chmod 700 -- "$(dirname -- "$warden_venv")"
-mkdir -p -- "$(dirname -- "$warden_venv")/targets"
-chmod 700 -- "$(dirname -- "$warden_venv")/targets"
+warden_venv="$warden_home/venv"
+mkdir -p -- "$warden_home" "$warden_home/targets"
+chmod 700 -- "$warden_home" "$warden_home/targets"
 if [[ -x "$warden_venv/bin/python" ]] && ! "$warden_venv/bin/python" -m pip --version >/dev/null 2>&1; then
   # A system Python upgrade can leave the old interpreter symlink present while
   # its venv packages are no longer importable. Retain it for diagnosis.
@@ -192,11 +225,54 @@ fi
 # A source checkout also gets the test gate's tools. Installing runtime
 # dependencies alone left `python3 scripts/pytest_gate.py` with no pytest in a
 # development checkout, so the suite could not run against the installed code.
-install_target="$installer_dir"
-if [[ -e "$installer_dir/.git" ]]; then
-  install_target="$installer_dir[dev]"
+# Keep the reviewed source inside the user's Warden folder. The installed
+# package and the venv are isolated, so later source edits need a reinstall.
+source_dir="$warden_home/source"
+if [[ "$installer_dir" != "$source_dir" ]]; then
+  mkdir -p -- "$source_dir"
+  rm -rf -- "$source_dir/src"
+  cp -a -- "$installer_dir/src" "$source_dir/"
+  for extra in pyproject.toml README.md LICENSE install.sh warden.sh; do
+    if [[ -f "$installer_dir/$extra" ]]; then
+      cp -a -- "$installer_dir/$extra" "$source_dir/"
+    fi
+  done
+fi
+install_target="$source_dir"
+if [[ -e "$installer_dir/.git" && -f "$installer_dir/pyproject.toml" ]]; then
+  install_target="$source_dir[dev]"
 fi
 "$warden_venv/bin/python" -m pip install --disable-pip-version-check "$install_target"
+
+# Install a launcher on the system PATH so 'warden' works from any directory.
+launcher_dir="${WARDEN_LAUNCHER_DIR:-/usr/local/bin}"
+launcher="$launcher_dir/warden"
+launcher_temp="$(mktemp "${TMPDIR:-/tmp}/warden-launcher.XXXXXXXX")"
+cat > "$launcher_temp" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+warden_home="\${WARDEN_HOME:-$warden_home}"
+exec "\$warden_home/venv/bin/python" -m warden.cli "\$@"
+EOF
+chmod 755 -- "$launcher_temp"
+launcher_ok=0
+if [[ "$(id -u)" -eq 0 || -w "$launcher_dir" ]]; then
+  mkdir -p -- "$launcher_dir" && install -m 755 -- "$launcher_temp" "$launcher" && launcher_ok=1
+elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  sudo -n mkdir -p -- "$launcher_dir" && sudo -n install -m 755 -- "$launcher_temp" "$launcher" && launcher_ok=1
+fi
+if [[ "$launcher_ok" -ne 1 ]]; then
+  fallback_dir="${HOME}/.local/bin"
+  mkdir -p -- "$fallback_dir"
+  cp -- "$launcher_temp" "$fallback_dir/warden"
+  chmod 755 -- "$fallback_dir/warden"
+  echo "System launcher was not installed (need root to write $launcher_dir)." >&2
+  echo "A user launcher is at: $fallback_dir/warden" >&2
+  echo "Install the system launcher with: sudo install -m 755 $fallback_dir/warden $launcher" >&2
+else
+  echo "Launcher installed at: $launcher" >&2
+fi
+rm -f -- "$launcher_temp"
 
 # `warden setup` exits 0 whenever Warden itself can still run, so its status
 # says nothing about the tool roster. Read the report instead: printing
@@ -263,5 +339,6 @@ raise SystemExit(0)
   echo "The CLI itself is installed at: $warden_venv/bin/warden" >&2
   exit 1
 fi
-echo "Warden is installed at: $warden_venv/bin/warden"
+echo "Warden is installed at: $launcher"
+echo "Source and data live under: $warden_home"
 echo "Use this checkout with: bash warden.sh <command>"

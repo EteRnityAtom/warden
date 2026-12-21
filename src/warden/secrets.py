@@ -42,8 +42,12 @@ class SecretStore:
         from .environment import data_root
 
         root = data_root().resolve()
-        default = (Path.home() / ".local/share/warden").resolve()
-        self.service = SERVICE if root == default else SERVICE + ":" + hashlib.sha256(str(root).encode()).hexdigest()[:16]
+        # The legacy default root keeps the same keyring namespace after the
+        # installer moves it to ~/warden.
+        defaults = {(Path.home() / "warden").resolve(),
+                    (Path.home() / ".local/share/warden").resolve()}
+        self.service = (SERVICE if root in defaults else
+                        SERVICE + ":" + hashlib.sha256(str(root).encode()).hexdigest()[:16])
         self._values: dict[str, str] = {}
         self._storage: dict[str, str] = {}
         backend = _keyring()

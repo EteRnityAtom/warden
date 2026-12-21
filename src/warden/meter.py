@@ -34,6 +34,11 @@ HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 # start-up timeout says how long the parser may run, not how long the origin may
 # take to answer, and a shorter ceiling fails pages the meter would have fetched.
 REQUEST_TIMEOUT = 30
+# Per-job upstream pool. A rotated request can wait for a slow public proxy for
+# up to REQUEST_TIMEOUT; with a 16-connection pool the meter admitted requests
+# at the configured rate and then failed every one with PoolTimeout before the
+# gateway could answer. Size the pool for a whole job's parallel threads.
+UPSTREAM_POOL_CONNECTIONS = 512
 HOP_HEADERS = {b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive",
                b"transfer-encoding", b"te", b"trailer", b"upgrade", b"content-length"}
 
@@ -47,14 +52,24 @@ def request_identity(url):
     return hashlib.sha256(material.encode('utf-8', 'replace')).hexdigest()
 
 
-def upstream_context(ca_file: str | None) -> ssl.SSLContext:
+def upstream_context(ca_file: str | None, extra_ca: str | None = None) -> ssl.SSLContext:
     context = ssl.create_default_context()
-    if ca_file:
-        with Path(ca_file).open("rb") as stream:
+    custom_ca = False
+    for path in (ca_file, extra_ca):
+        if not path:
+            continue
+        with Path(path).open("rb") as stream:
             certificate = stream.read(1_000_001)
         if len(certificate) > 1_000_000:
             raise ValueError("upstream CA bundle exceeds 1 MB")
         context.load_verify_locations(cadata=certificate.decode("ascii"))
+        custom_ca = True
+    if custom_ca:
+        # mubeng's GoProxy CA has no keyUsage extension. OpenSSL 3.6 strict
+        # mode rejects it even though the chain signature and hostname match.
+        strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+        if strict:
+            context.verify_flags &= ~strict
     return context
 
 
@@ -234,7 +249,9 @@ class RequestMeter:
                 return httpx.AsyncClient(proxy=proxy, transport=transport,
                                          verify=self.upstream_tls, trust_env=False,
                                          follow_redirects=False, timeout=REQUEST_TIMEOUT,
-                                         limits=httpx.Limits(max_connections=16))
+                                         limits=httpx.Limits(
+                                             max_connections=UPSTREAM_POOL_CONNECTIONS,
+                                             max_keepalive_connections=32))
 
             if self.fuzzing:
                 # Raw-payload fuzzing has one transport. Pick the TLS-safe route
@@ -312,6 +329,17 @@ class RequestMeter:
         self.event('request_blocked', host=urlsplit(url).hostname or '',
                    uri_id=request_identity(url), **data)
 
+    def rejected(self, url, reason="request meter error response"):
+        """Mark a locally generated error page so it cannot be target evidence."""
+        if not url:
+            return
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            host = ""
+        self.event('request_rejected', host=host,
+                   uri_id=request_identity(url), reason=reason)
+
     @staticmethod
     async def headers(reader):
         data = await reader.readuntil(b"\r\n\r\n")
@@ -380,6 +408,7 @@ class RequestMeter:
         # the tool and a reset from the origin look the same in the error type
         # alone, so the event names the stage.
         stage = "client-request"
+        error_url = None
         try:
             async with asyncio.timeout(90):
                 first, headers = await self.headers(reader)
@@ -405,6 +434,7 @@ class RequestMeter:
                         # connection.
                         scheme = "https"
                     origin = origin._replace(scheme=scheme)
+                    error_url = origin._replace(scheme="https").geturl() + "/"
                     if not self.allowed(origin.geturl() + "/"):
                         self.held(origin.geturl() + '/', reason='scope or request policy')
                         await self.error(writer, 403)
@@ -423,6 +453,7 @@ class RequestMeter:
                     url = origin.geturl() + target
                 else:
                     url = target
+                error_url = url
                 if not self.allowed(url):
                     self.held(url, reason='outside configured scope filter')
                     await self.error(writer, 403)
@@ -479,6 +510,7 @@ class RequestMeter:
                 host_key = host_of(url)
                 if not await self.governor.acquire(host_key, self.job_bucket,
                                                     lambda: not self.rate_limited):
+                    self.rejected(url, "request meter rate limit")
                     await self.error(writer, 429)
                     return
                 self.requests += 1
@@ -535,6 +567,7 @@ class RequestMeter:
                 asyncio.LimitOverrunError, httpx.HTTPError, httpx.StreamError) as exc:
             self.event("request_meter_error", error=type(exc).__name__, stage=stage)
             if not sent_headers:
+                self.rejected(error_url)
                 try:
                     await self.error(writer, 502 if isinstance(exc, httpx.HTTPError) else 400)
                 except (OSError, RuntimeError):

@@ -11,6 +11,13 @@ from .base import Adapter, ParsedLine, Progress
 FFUF_PROGRESS = re.compile(r"Progress:\s*\[(\d{1,12})/(\d{1,12})\]")
 
 
+def _status(record: dict) -> int:
+    try:
+        return int(record.get("status_code") or record.get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def unresolved_error(record: dict) -> bool:
     """True when httpx reported no HTTP response for a name.
 
@@ -28,11 +35,37 @@ def unresolved_error(record: dict) -> bool:
         return False
     if record.get("error"):
         return True
-    try:
-        status = int(record.get("status_code") or record.get("status") or 0)
-    except (TypeError, ValueError):
+    return _status(record) >= 500
+
+
+PROXY_SERVER_MARKERS = ("squid", "tinyproxy", "mikrotik httpproxy", "privoxy",
+                        "polipo", "3proxy", "ccproxy")
+
+
+def proxy_error_response(record: dict) -> bool:
+    """True when a rotated HTTP probe record is proxy noise, not target evidence.
+
+    A public proxy answers 5xx when it cannot reach the origin, and some
+    proxies put their own software banner on a synthetic success page.
+    """
+    if not isinstance(record, dict):
         return False
-    return status >= 500
+    status = _status(record)
+    if 500 <= status <= 599:
+        return True
+    banners = [str(record.get("webserver") or "")]
+    tech = record.get("tech") or ()
+    if isinstance(tech, (str, dict)):
+        tech = [tech]
+    for item in tech:
+        if isinstance(item, dict):
+            banners.append(str(item.get("name") or item.get("value") or ""))
+        elif isinstance(item, str):
+            banners.append(item)
+    lowered = " ".join(banners).casefold()
+    if status == 409 and "cloudflare" in lowered:
+        return True
+    return any(marker in lowered for marker in PROXY_SERVER_MARKERS)
 
 
 class MvpAdapter(Adapter):

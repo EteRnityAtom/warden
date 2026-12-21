@@ -72,12 +72,14 @@ SPECS = (
 
 
 def data_plugins() -> Path:
-    """``<XDG_DATA_HOME>/warden/plugins``; mirrors ``environment.data_root()``."""
+    """``<data_root>/plugins``; mirrors ``environment.data_root()``."""
+    warden_home = os.environ.get("WARDEN_HOME")
+    if warden_home and Path(warden_home).is_absolute():
+        return Path(warden_home) / "plugins"
     configured = os.environ.get("XDG_DATA_HOME")
-    base = (Path(configured).expanduser()
-            if configured and Path(configured).is_absolute()
-            else Path.home() / ".local" / "share")
-    return base / "warden" / "plugins"
+    if configured and Path(configured).is_absolute():
+        return Path(configured) / "warden" / "plugins"
+    return Path.home() / "warden" / "plugins"
 
 
 def directories() -> list[Path]:

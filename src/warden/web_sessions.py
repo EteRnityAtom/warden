@@ -99,8 +99,17 @@ class WebSessions:
 
         async def row(name, socket):
             managed = next((key for key, record in records.items() if Path(record['socket']) == socket), None)
+            record = records[managed] if managed else None
+            storage = None
+            if record is not None and record.get('kind') == 'target':
+                from .targets import target_storage_view
+
+                storage = target_storage_view(record)
             result = {'name': name, 'socket': str(socket), 'managed': bool(managed), 'selected': socket == current,
-                      'state': 'offline', 'jobs': None, 'candidates': None, 'pid': None}
+                      'state': 'offline', 'jobs': None, 'candidates': None, 'pid': None,
+                      'kind': (record or {}).get('kind', 'workspace') if record else 'external',
+                      'workflow': storage.get('workflow') if storage else None,
+                      'storage': storage}
             async with gate:
                 try:
                     async with asyncio.timeout(1):
@@ -117,6 +126,9 @@ class WebSessions:
                         result['state'] = 'stopped' if self.manager._owned(records[managed]) is None else 'unavailable'
                         if result['state'] == 'stopped':
                             result['retained'] = retained_data(records[managed])
+                            if storage:
+                                result['jobs'] = storage.get('jobs')
+                                result['candidates'] = storage.get('candidates')
             return result
 
         return await asyncio.gather(*(row(name, socket) for name, socket in list(self.profiles.items())))

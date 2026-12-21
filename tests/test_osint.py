@@ -247,6 +247,28 @@ def test_crawler_feed_only_when_automatic_mode_is_enabled():
     asyncio.run(scenario())
 
 
+def test_feed_job_skips_strict_rotation_jobs_so_the_crawler_makes_no_direct_requests():
+    crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
+
+    class Job:
+        target = "https://lab.invalid/"
+        observed = {"https://lab.invalid/team"}
+        id = "job-rotated"
+        options = {"rotate_ip": True}
+
+    class DirectJob(Job):
+        options = {}
+
+    async def scenario():
+        crawler.start()
+        assert crawler.feed_job(Job()) == 0
+        assert list(crawler.queue) == []
+        assert crawler.feed_job(DirectJob()) == 2
+        await crawler.stop()
+
+    asyncio.run(scenario())
+
+
 def test_feed_job_skips_bridge_jobs_so_bridge_meters_stay_isolated():
     crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=lambda _url: None)
     assert BRIDGE_FEED_TOOLS == {"js-analyze", "framework-playbooks", "git-dumper",

@@ -314,6 +314,11 @@ class OsintCrawler:
         """Queue the target, and optionally every observed value of a recon job."""
         if not self.auto or getattr(job, "tool", "") in SKIP_FEED_TOOLS:
             return 0
+        if (getattr(job, "options", None) or {}).get("rotate_ip") is True:
+            # A strict-rotation run must not leak direct crawler requests.
+            # The operator can still start the crawler explicitly with
+            # osint-scan when a direct read-only crawl is authorized.
+            return 0
         values = [getattr(job, "target", "")]
         observed = getattr(job, "observed", ()) if include_observed else ()
         if isinstance(observed, (set, list, tuple)):

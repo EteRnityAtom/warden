@@ -2,13 +2,15 @@
 
 Warden harvests community proxy lists from GitHub, validates every candidate
 through the proxy itself, and hands only proxies with a global exit IP to a
-loopback ``mubeng`` gateway. mubeng rotates plain-HTTP requests per request;
-HTTPS is assigned one validated proxy per job so end-to-end TLS verification
-stays on. Warden never rotates a job's egress without an explicit opt-in.
+loopback ``mubeng`` gateway. mubeng rotates both plain HTTP requests and
+HTTPS CONNECT tunnels per request, and every rotated request goes through that
+gateway. Warden never rotates a job's egress without an explicit opt-in.
 
-Public proxies are untrusted infrastructure: they can observe or modify
-plaintext traffic. Warden keeps destination TLS verification enabled, binds the
-gateway to loopback only, and routes only jobs that ask for rotation.
+Public proxies are untrusted infrastructure: they can observe traffic and the
+mubeng gateway terminates TLS before forwarding it. The gateway stays bound to
+loopback only, and the meter trusts only the gateway certificate authority
+while destination verification remains enabled inside the meter for any
+non-gateway upstream.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -38,9 +41,10 @@ MUBENG_INSTALL_HINT = (
     "mubeng was not found; run 'bash warden.sh setup --profile extended' (or "
     f"'go install {MUBENG_MODULE}@{MUBENG_VERSION}') and start the rotator again."
 )
-WARNING = ("Public proxies are untrusted and can observe or modify traffic. mubeng rotates "
-           "plain-HTTP requests; HTTPS jobs use one validated proxy for the run so destination "
-           "TLS verification stays on. Use rotation only for authorized, low-sensitivity recon.")
+WARNING = ("Public proxies are untrusted and can observe traffic. mubeng rotates HTTP and "
+           "HTTPS requests through the loopback gateway; HTTPS is terminated by the gateway "
+           "and forwarded through a validated proxy. Use rotation only for authorized, "
+           "low-sensitivity recon.")
 
 # Each entry names a public repository and the raw file that repository
 # publishes. A failed source is reported in the console and does not stop the
@@ -170,6 +174,30 @@ async def _probe_exit(proxy: str, timeout: float = 8.0) -> str:
     return exit_ip
 
 
+MISSING_HOST_URL = "http://warden-proxy-check.invalid/"
+
+
+async def _invented_response(proxy: str, timeout: float = 8.0) -> bool:
+    """True when ``proxy`` answers a reserved nonexistent host with HTTP < 500.
+
+    An honest forward proxy fails DNS resolution for ``.invalid``. Some free
+    proxies instead answer every request with their own page or an error
+    cache; treating that as target evidence marked dead hosts live.
+    """
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(proxy=proxy, timeout=httpx.Timeout(timeout),
+                                     verify=True, trust_env=False,
+                                     follow_redirects=False) as client:
+            response = await client.get(MISSING_HOST_URL,
+                                        headers={"User-Agent": USER_AGENT,
+                                                 "Accept": "text/plain,*/*;q=0.5"})
+            return response.status_code < 500
+    except Exception:  # noqa: BLE001 - a working proxy fails DNS here
+        return False
+
+
 @dataclass
 class ProxyEntry:
     proxy: str
@@ -198,9 +226,9 @@ class MubengGateway:
 
     def __init__(self, *, binary: str | None = None, data_dir: Path | str | None = None,
                  host: str = "127.0.0.1", port: int | None = None,
-                 rotate_after: int = 1, method: str = "random", timeout: str = "30s",
+                 rotate_after: int = 1, method: str = "random", timeout: str = "8s",
                  resolver=None, spawn=None, probe=None, version_probe=None,
-                 startup_timeout: float = 30.0):
+                 ca_fetcher=None, startup_timeout: float = 30.0):
         if host != "127.0.0.1":
             raise ValueError("the mubeng gateway must bind 127.0.0.1")
         self._binary = binary
@@ -214,6 +242,7 @@ class MubengGateway:
         self.spawn = spawn
         self.probe = probe
         self.version_probe = version_probe
+        self.ca_fetcher = ca_fetcher
         self.startup_timeout = max(2.0, float(startup_timeout))
         self.process = None
         self.state = "stopped"
@@ -228,6 +257,7 @@ class MubengGateway:
         self._proxies_path: Path | None = None
         self._log_path: Path | None = None
         self._temporary_root: Path | None = None
+        self.ca_bundle: Path | None = None
 
     @property
     def running(self) -> bool:
@@ -347,6 +377,40 @@ class MubengGateway:
             return await self.probe(self.proxy)
         return await _probe_exit(self.proxy, timeout=8.0)
 
+    async def _load_ca(self) -> None:
+        """Save mubeng's CA bundle so the meter can verify its HTTPS certificates."""
+        if self.ca_fetcher is not None:
+            raw = await self.ca_fetcher(self.proxy)
+        else:
+            import httpx
+
+            async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(8.0),
+                                         follow_redirects=False) as client:
+                response = await client.get(f"http://{self.host}:{self.port}/cert")
+            if response.status_code != 200 or not response.content or len(response.content) > 65_536:
+                raise GatewayError(f"mubeng CA export failed with HTTP {response.status_code}")
+            raw = response.content
+        if isinstance(raw, str):
+            raw = raw.encode("ascii")
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            raise GatewayError("mubeng CA export returned no certificate")
+        try:
+            text = bytes(raw).decode("ascii")
+        except UnicodeDecodeError:
+            text = ssl.DER_cert_to_PEM_cert(bytes(raw))
+        if "-----BEGIN CERTIFICATE-----" not in text:
+            raise GatewayError("mubeng CA export was not a certificate")
+        root, _pool, _log = self._paths()
+        path = root / "mubeng-ca.pem"
+        temporary = path.with_suffix(".pem.tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        self.ca_bundle = path
+
     async def _wait_ready(self) -> None:
         deadline = time.monotonic() + self.startup_timeout
         last = ""
@@ -395,7 +459,6 @@ class MubengGateway:
         if self.write_pool(live) == 0:
             raise GatewayError("no live proxies are available for mubeng")
         if self.running:
-            self.state = "running"
             return self.view()
         if self.started_at is not None:
             self.restarts += 1
@@ -405,6 +468,7 @@ class MubengGateway:
         try:
             await self._spawn()
             await self._wait_ready()
+            await self._load_ca()
         except BaseException as exc:
             self.last_error = str(exc)[:500]
             await self._terminate()
@@ -442,6 +506,7 @@ class MubengGateway:
         self.state = "stopped"
         self.exit_ip = ""
         self.started_at = None
+        self.ca_bundle = None
         return self.view()
 
     def view(self) -> dict:
@@ -460,7 +525,8 @@ class MubengGateway:
             "proxies": self._pool_size,
             "restarts": self.restarts,
             "exit_ip": self.exit_ip,
-            "https_egress": "validated proxy per job",
+            "https_egress": "mubeng gateway (CONNECT)",
+            "ca_bundle": str(self.ca_bundle) if self.ca_bundle else "",
             "jobs_ok": self.jobs_ok,
             "jobs_failed": self.jobs_failed,
             "started_at": self.started_at,
@@ -477,7 +543,7 @@ class IpRotator:
     """
 
     def __init__(self, *, event=None, sources=DEFAULT_SOURCES, check_url: str = CHECK_URL,
-                 interval: int = 600, concurrency: int = 60, timeout: float = 6.0,
+                 interval: int = 600, concurrency: int = 200, timeout: float = 5.0,
                  max_candidates: int = MAX_CANDIDATES, max_pool: int = MAX_POOL,
                  fetcher=None, validator=None, gateway=None):
         self.event = event or (lambda kind, **data: None)
@@ -500,7 +566,6 @@ class IpRotator:
         self.last_refresh: float | None = None
         self.last_error = ""
         self.started_at: float | None = None
-        self.round = 0
         self.task: asyncio.Task | None = None
         self.manual_task: asyncio.Task | None = None
         self._refreshing = False
@@ -511,29 +576,20 @@ class IpRotator:
 
     @property
     def gateway_ready(self) -> bool:
-        return self.available and self.gateway.running
+        # running means the mubeng process exists; state becomes running only
+        # after the gateway passed its probe and exported its CA bundle.
+        return (self.available and self.gateway.running
+                and getattr(self.gateway, "state", "running") == "running")
 
-    def _next_pool_proxy(self) -> str | None:
-        if not self.pool:
-            return None
-        entries = sorted(self.pool.values(), key=lambda item: (item.latency_ms, item.proxy))
-        entry = entries[self.round % len(entries)]
-        self.round += 1
-        entry.uses += 1
-        return entry.proxy
+    def next_proxy(self) -> str | None:
+        """Return the running mubeng gateway for every rotated request.
 
-    def next_proxy(self, *, secure: bool = False) -> str | None:
-        """Return the mubeng gateway for plain HTTP, or a validated pool proxy.
-
-        mubeng intercepts HTTPS with goproxy's CA and does not verify the
-        destination, so HTTPS egress deliberately bypasses the gateway and uses
-        one validated upstream where end-to-end TLS verification still applies.
+        HTTP and HTTPS both use the loopback gateway. There is no per-job pool
+        proxy or direct fallback, so a tool cannot bypass mubeng.
         """
-        if not self.available:
+        if not self.gateway_ready:
             return None
-        if not secure and self.gateway.running:
-            return self.gateway.proxy or None
-        return self._next_pool_proxy()
+        return self.gateway.proxy or None
 
     def report(self, proxy: str, ok: bool) -> None:
         entry = self.pool.get(proxy)
@@ -587,6 +643,9 @@ class IpRotator:
     async def _manual_refresh(self) -> None:
         try:
             await self._harvest()
+            # Update mubeng's watched pool file now instead of at the next scheduled sync.
+            if self.gateway.running:
+                await self._sync_gateway()
         finally:
             if self.task is None or self.task.done():
                 self.state = "stopped"
@@ -777,5 +836,7 @@ class IpRotator:
     async def _http_validate(self, proxy: str) -> dict:
         started = time.monotonic()
         exit_ip = await _probe_exit(proxy, timeout=self.timeout)
+        if await _invented_response(proxy, timeout=self.timeout):
+            raise ValueError("proxy fabricated a response for a missing host")
         return {"proxy": proxy, "exit_ip": exit_ip,
                 "latency_ms": int((time.monotonic() - started) * 1000)}

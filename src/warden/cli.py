@@ -554,6 +554,9 @@ def parser():
                         help="confirm you are authorized to test this target")
     target.add_argument("--no-auto-setup", action="store_true",
                         help="start the target daemon without checking or installing tools")
+    target.add_argument("--workflow", default="deep-recon-2026", help="workflow archetype ID (default: deep-recon-2026)")
+    target.add_argument("--rotate-ip", action="store_true",
+                        help="route all HTTP/HTTPS stages through the live mubeng IP rotator")
     target.add_argument("--startup-timeout", type=float, default=600)
     targets = sub.add_parser("targets", help="list, reconcile or restore persistent target folders")
     targets.add_argument("action", nargs="?", default="list", choices=("list", "reconcile", "restore"))
@@ -1108,10 +1111,16 @@ def main():
             raise SystemExit(f"targets failed: {exc}") from exc
         return
     if args.cmd == "target":
-        from .targets import TargetManager, target_recon_pipeline, target_storage_view
+        from .targets import (DEFAULT_WORKFLOW, TargetManager, clamp_pipeline_rates,
+                              target_pipeline, target_recon_pipeline, target_storage_view)
 
         try:
-            spec = target_recon_pipeline(args.name)
+            if args.workflow == DEFAULT_WORKFLOW and not args.rotate_ip:
+                # Keep the documented recon helper as the default hook for
+                # callers and tests that replace it.
+                spec = target_recon_pipeline(args.name)
+            else:
+                spec = target_pipeline(args.name, args.workflow, rotate_ip=args.rotate_ip)
             name = spec["target"]
             if not args.authorized:
                 raise Rejected('target scans require explicit authorization (--authorized)')
@@ -1121,13 +1130,15 @@ def main():
                 record = await manager.ensure(name, authorized=args.authorized,
                                               auto_setup=not args.no_auto_setup,
                                               startup_timeout=args.startup_timeout)
+                clamp_pipeline_rates(spec, record.get('limits'))
                 reply = await request(Path(record["socket"]), {"cmd": "run-pipeline", "spec": spec})
                 if not reply.get("ok"):
                     raise Rejected(reply.get("error", "pipeline submission failed"))
                 result = reply.get("result") or {}
-                saved = await manager.record_scan(name, run=result.get("id"))
+                saved = await manager.record_scan(name, run=result.get("id"), workflow=args.workflow)
                 return {"target": name, "directory": record["directory"],
                         "state": record.get("state"), "pid": record.get("pid"),
+                        "workflow": args.workflow,
                         "run": result, "storage": target_storage_view(saved)}
 
             output = asyncio.run(target_scenario())

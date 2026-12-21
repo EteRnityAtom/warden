@@ -78,8 +78,10 @@ def test_arjun_does_not_accept_a_valid_prefix_of_a_bad_token():
 
 
 def test_path_priority_is_deterministic_and_idempotent(tmp_path):
-    managed, gobin, unrelated = tmp_path / 'private', tmp_path / 'go/bin', tmp_path / 'python/bin'
+    managed, gobin, localbin, unrelated = (tmp_path / 'private', tmp_path / 'go/bin',
+                                           tmp_path / '.local/bin', tmp_path / 'python/bin')
     gobin.mkdir(parents=True)
+    localbin.mkdir(parents=True)
     with (patch('warden.environment.managed_bin', return_value=managed),
           patch('warden.environment.Path.home', return_value=tmp_path),
           patch.dict(os.environ, {'PATH': os.pathsep.join(map(str, [unrelated, managed, gobin, managed]))})):
@@ -87,7 +89,20 @@ def test_path_priority_is_deterministic_and_idempotent(tmp_path):
         first = os.environ['PATH']
         configure_path()
         assert os.environ['PATH'] == first
-        assert first.split(os.pathsep) == list(map(str, [managed, gobin, unrelated]))
+        assert first.split(os.pathsep) == list(map(str, [managed, gobin, localbin, unrelated]))
+
+
+def test_path_adds_user_local_bin_even_when_parent_path_omits_it(tmp_path):
+    managed, unrelated = tmp_path / 'private', tmp_path / 'python/bin'
+    localbin = tmp_path / '.local/bin'
+    with (patch('warden.environment.managed_bin', return_value=managed),
+          patch('warden.environment.Path.home', return_value=tmp_path),
+          patch.dict(os.environ, {'PATH': str(unrelated)})):
+        configure_path()
+        assert os.environ['PATH'].split(os.pathsep) == list(map(str, [managed, unrelated]))
+        localbin.mkdir(parents=True)
+        configure_path()
+        assert os.environ['PATH'].split(os.pathsep) == list(map(str, [managed, localbin, unrelated]))
 
 
 def test_prompt_reply_cannot_replace_target_stdin():

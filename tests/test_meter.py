@@ -57,6 +57,27 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.servers.append(server)
         return server.sockets[0].getsockname()[1]
 
+    async def test_meter_error_page_marks_the_rejected_url(self):
+        from warden.meter import request_identity
+
+        port = await self.origin()
+        _meter, url = await self.meter(SharedGovernor(10, 10))
+        host, _, meter_port = url.partition("://")[2].partition(":")
+        target = f"http://127.0.0.1:{port}/"
+        reader, writer = await asyncio.open_connection(host, int(meter_port))
+        self.addCleanup(writer.close)
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: wrong.invalid\r\n\r\n".encode())
+        await writer.drain()
+        response = await asyncio.wait_for(reader.read(4096), 5)
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), 2)
+        self.assertIn(b"400 Rejected", response)
+        self.assertEqual(self.hits, [])
+        rejected = [data for kind, data in self.events if kind == "request_rejected"]
+        self.assertTrue(rejected)
+        self.assertEqual(rejected[-1]["uri_id"], request_identity(target))
+        self.assertFalse([data for kind, data in self.events if kind == "request_blocked"])
+
     async def test_a_short_upstream_body_records_the_stage_it_failed_in(self):
         port = await self.truncated_origin()
         _meter, url = await self.meter(SharedGovernor(10, 10))
@@ -245,6 +266,15 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(meter.secure_client)
         self.assertIsNot(meter.secure_client, meter.client)
 
+    async def test_upstream_pool_holds_a_parallel_rotated_job(self):
+        meter, _url = await self.meter(
+            SharedGovernor(10, 10),
+            upstream_proxy="http://127.0.0.1:9",
+            secure_upstream_proxy="http://127.0.0.1:10")
+        for client in (meter.client, meter.secure_client):
+            pool = client._transport._pool
+            self.assertGreaterEqual(pool._max_connections, 256)
+
     async def test_https_requests_use_the_tls_safe_upstream_client(self):
         meter = RequestMeter(SharedGovernor(10, 10), Scope(["127.0.0.1/32"]), 5,
                              lambda *args, **kwargs: None,
@@ -415,3 +445,33 @@ class CustomPortMeterTests(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
             authority.temporary.cleanup()
+
+    def test_upstream_context_accepts_a_gateway_ca_without_key_usage(self):
+        import tempfile
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+
+        from warden.meter import upstream_context
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "gateway CA")])
+        now = datetime.now(UTC)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(minutes=1))
+                .not_valid_after(now + timedelta(days=1))
+                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+                .sign(key, hashes.SHA256()))
+        with tempfile.TemporaryDirectory() as directory:
+            ca = Path(directory) / "gateway-ca.pem"
+            ca.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+            context = upstream_context(None, str(ca))
+        strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+        if strict:
+            self.assertFalse(context.verify_flags & strict)
+            self.assertTrue(upstream_context(None).verify_flags & strict)

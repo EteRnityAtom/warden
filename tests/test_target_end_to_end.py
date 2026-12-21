@@ -53,6 +53,8 @@ def setup_target_fixture(tmp_path, monkeypatch):
                            'output': 'asset', 'options': {}}]}
 
     monkeypatch.setattr('warden.targets.target_recon_pipeline', pipeline)
+    monkeypatch.setattr('warden.targets.target_pipeline',
+                        lambda target, workflow='deep-recon-2026', **kwargs: pipeline(target))
     return home, home / 'warden' / 'targets'
 
 
@@ -148,6 +150,109 @@ async def web_restore_scenario(socket, target_root):
             pass
         finally:
             dashboard.stop()
+
+
+def test_web_target_new_creates_folder_blocks_duplicate_and_lists_database(tmp_path, monkeypatch):
+    home, target_root = setup_target_fixture(tmp_path, monkeypatch)
+    manager = UnifiedWorkspaceManager()
+    try:
+        async def make_console():
+            return await manager.create('console', [], True, auto_setup=False, startup_timeout=30)
+
+        console = asyncio.run(make_console())
+        console_socket = Path(console['socket'])
+        dashboard = Dashboard(console_socket, workspace_manager=manager,
+                              profiles={'console': console_socket}).start()
+        token = dashboard.token
+
+        def post(payload, with_token):
+            connection = http.client.HTTPConnection('127.0.0.1', dashboard.port, timeout=60)
+            connection.request('POST', '/api/action', json.dumps(payload),
+                               headers={'Content-Type': 'application/json',
+                                        'X-Warden-Token': with_token})
+            response = connection.getresponse()
+            body = json.loads(response.read())
+            connection.close()
+            return response.status, body
+
+        def get(path, with_token):
+            connection = http.client.HTTPConnection('127.0.0.1', dashboard.port, timeout=30)
+            connection.request('GET', path, headers={'X-Warden-Token': with_token})
+            response = connection.getresponse()
+            body = json.loads(response.read())
+            connection.close()
+            return response.status, body
+
+        try:
+            payload = {'action': 'target-new', 'target': 'lab.invalid',
+                       'workflow': 'deep-recon-2026', 'rotate_ip': False,
+                       'auto_setup': False, 'switch': True, 'rescan': False,
+                       'limits': {'parallel': 2, 'host_parallel': 2, 'rate_cap': 5,
+                                  'host_rate_cap': 5, 'max_candidates': 1000,
+                                  'max_output_lines': 1000}}
+            status, body = post(payload, token)
+            assert status == 200, body
+            token = body.get('session_token') or token
+            result = body['result']
+            target_socket = Path(result['socket'])
+            directory = target_root / 'lab.invalid'
+            assert result['target'] == 'lab.invalid' and result['workflow'] == 'deep-recon-2026'
+            assert Path(result['directory']) == directory
+            assert (directory / 'target.json').is_file() and (directory / 'scope.txt').is_file()
+            run_id = result['run']['id']
+            stored = json.loads((directory / 'target.json').read_text())
+            assert stored['workflow'] == 'deep-recon-2026'
+            assert stored['last_scan']['run'] == run_id and stored['last_scan']['workflow'] == 'deep-recon-2026'
+
+            async def finished():
+                reply = await request(target_socket, {'cmd': 'run-get', 'run': run_id})
+                info = await request(target_socket, {'cmd': 'status'})
+                result = reply.get('result') or {}
+                return (reply.get('ok') and result.get('state') == 'succeeded'
+                        and (info.get('result') or {}).get('candidates', 0) >= 1)
+
+            assert asyncio.run(wait_for(finished, 30)), 'web target pipeline did not finish'
+            time.sleep(5.2)  # let the console watcher persist the terminal state
+            stored = json.loads((directory / 'target.json').read_text())
+            assert stored['last_scan']['state'] == 'succeeded'
+            assert Path(result['storage']['results_db']).is_file()
+            assert Path(result['storage']['candidates_db']).is_file()
+
+            status, body = post(payload, token)
+            assert status == 400 and 'already scanned' in body['error'], body
+
+            status, body = get('/api/targets', token)
+            assert status == 200, body
+            row = next(item for item in body['targets'] if item['target'] == 'lab.invalid')
+            assert row['workflow'] == 'deep-recon-2026' and row['candidates'] >= 1
+            assert Path(row['candidates_db']).is_file() and Path(row['results_db']).is_file()
+
+            status, body = get('/api/workspaces', token)
+            assert status == 200, body
+            profile = next(item for item in body['profiles'] if item['name'] == 'lab.invalid')
+            assert profile['kind'] == 'target' and profile['workflow'] == 'deep-recon-2026'
+            assert profile['storage']['results_db'] == row['results_db']
+            assert profile['candidates'] >= 1
+        finally:
+            dashboard.stop()
+    finally:
+        async def cleanup():
+            # A fresh manager has no subprocess objects tied to the console's
+            # closed event loop; it stops each daemon by PID and socket.
+            fresh = UnifiedWorkspaceManager()
+            for name in list(fresh.records()):
+                try:
+                    record = fresh.records()[name]
+                    if fresh._owned(record) is not None:
+                        await fresh.stop(name, discard=True)
+                except (OSError, ValueError):
+                    pass
+
+        try:
+            asyncio.run(cleanup())
+        except (OSError, ValueError):
+            pass
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def test_warden_target_then_tui_and_web_restore_after_hard_shutdown(tmp_path, monkeypatch, capsys):

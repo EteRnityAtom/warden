@@ -712,6 +712,12 @@ class Handler(BaseHTTPRequestHandler):
                                  'limit': _int(query, 'limit', 100, 1, 1000)})
         elif path == '/api/pipeline-schedules':
             reply = self._fetch({'cmd': 'pipeline-schedules'})
+        elif path == '/api/targets':
+            manager = self.dashboard.sessions.manager
+            targets = getattr(manager, 'targets', None)
+            if targets is None:
+                return {'targets': []}
+            return {'targets': self.dashboard.call(targets.list_targets(), 120)}
         elif path == '/api/workspaces':
             if self.dashboard.operation_lock.acquire(blocking=False):
                 try:
@@ -863,7 +869,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, reply, cookie_token=reply.get('session_token'))
 
     def _locked_action(self, action, payload, token):
-        workspace_action = action.startswith('workspace-')
+        workspace_action = action.startswith('workspace-') or action == 'target-new'
         if workspace_action and not self.dashboard.operation_lock.acquire(blocking=False):
             raise ValueError('a workspace operation is already in progress; status and Stop remain available')
         try:
@@ -1202,6 +1208,8 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "action": action, "result": result}
 
     def _local_action(self, action, payload):
+        if action == 'target-new':
+            return self._target_new(payload)
         if action in {'workflow-bind', 'workflow-unbind'}:
             name = _text_field(payload, 'profile', limit=32)
         elif action in {'tool-default-save', 'tool-default-remove', 'tool-wordlist-save'}:
@@ -1296,6 +1304,117 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('unknown local action')
         self.dashboard.record(action, True, json.dumps(result, default=str))
         reply = {'ok': True, 'action': action, 'result': result}
+        if token is not None:
+            reply['session_token'] = token
+        return reply
+
+    def _target_new(self, payload):
+        from .core import Rejected
+        from .daemon import request
+        from .targets import (DEFAULT_WORKFLOW, normalize_target, target_pipeline,
+                              target_storage_view)
+
+        name = normalize_target(_text_field(payload, 'target', limit=4096))
+        workflow = _optional_field(payload, 'workflow', 120) or DEFAULT_WORKFLOW
+        target_pipeline(name, workflow)
+        rotate_ip = _bool_field({'rotate_ip': payload.get('rotate_ip', True)}, 'rotate_ip')
+        auto_setup = _bool_field({'auto_setup': payload.get('auto_setup', True)}, 'auto_setup')
+        rescan = _bool_field({'rescan': payload.get('rescan', False)}, 'rescan')
+        switch = _bool_field({'switch': payload.get('switch', True)}, 'switch')
+        limits = payload.get('limits')
+        if limits is not None:
+            from .capacity import workspace_limits
+
+            workspace_limits(limits)
+        manager = self.dashboard.sessions.manager
+        targets = getattr(manager, 'targets', None)
+        if targets is None:
+            raise ValueError('target folders require the unified workspace manager')
+
+        async def scenario():
+            records = await asyncio.to_thread(targets.records)
+            existing = records.get(name)
+            if existing is not None and not rescan:
+                last = existing.get('last_scan') or {}
+                if last.get('workflow') == workflow:
+                    state = str(last.get('state') or '')
+                    details = await targets.status(name)
+                    if details.get('status') is not None and last.get('run'):
+                        try:
+                            async with asyncio.timeout(5):
+                                reply = await request(Path(existing['socket']),
+                                                      {'cmd': 'run-get', 'run': last['run']})
+                            if reply.get('ok'):
+                                state = str((reply.get('result') or {}).get('state') or state)
+                        except (OSError, ConnectionError, TimeoutError, ValueError):
+                            pass
+                    if state not in {'failed', 'cancelled', 'killed', 'stopped', 'interrupted'}:
+                        raise Rejected(f'{name} was already scanned with {workflow} (run {last.get("run")}); '
+                                       'open the stored target or choose another workflow, or enable Rescan')
+            record = await targets.ensure(name, authorized=True, auto_setup=auto_setup,
+                                          startup_timeout=600, limits=limits)
+            socket = Path(record['socket'])
+            if rotate_ip:
+                reply = await request(socket, {'cmd': 'iprotator'})
+                view = (reply.get('result') or {}) if reply.get('ok') else {}
+                if not view.get('gateway_ready'):
+                    if not view.get('running'):
+                        start_reply = await request(socket, {'cmd': 'iprotator-start'})
+                        if not start_reply.get('ok'):
+                            raise Rejected(start_reply.get('error', 'could not start the IP rotator'))
+                    deadline = time.monotonic() + 300
+                    while time.monotonic() < deadline:
+                        await asyncio.sleep(1)
+                        reply = await request(socket, {'cmd': 'iprotator'})
+                        view = (reply.get('result') or {}) if reply.get('ok') else {}
+                        if view.get('gateway_ready'):
+                            break
+                        if not view.get('running') and view.get('state') == 'failed':
+                            raise Rejected('IP rotator failed: ' + str(view.get('last_error') or 'no live proxy'))
+                        if (not view.get('refreshing') and view.get('last_error')
+                                and not view.get('gateway_ready')):
+                            raise Rejected('IP rotator failed: ' + str(view.get('last_error')))
+                    if not view.get('gateway_ready'):
+                        raise Rejected('IP rotator is not ready yet; wait for the mubeng gateway and retry the target')
+            spec = target_pipeline(name, workflow, rotate_ip=rotate_ip,
+                                   limits=record.get('limits'))
+            reply = await request(socket, {'cmd': 'run-pipeline', 'spec': spec})
+            if not reply.get('ok'):
+                raise Rejected(reply.get('error', 'pipeline submission failed'))
+            result = reply.get('result') or {}
+            run_id = result.get('id')
+            saved = await targets.record_scan(name, run=run_id, workflow=workflow, state='running')
+
+            async def watch():
+                # Persist the terminal run state in target.json so a later
+                # console restart can report it without a live daemon.
+                terminal = {'succeeded', 'partial', 'empty', 'failed', 'cancelled',
+                            'killed', 'interrupted'}
+                for _ in range(17280):
+                    await asyncio.sleep(5)
+                    try:
+                        async with asyncio.timeout(5):
+                            check = await request(socket,
+                                                  {'cmd': 'run-get', 'run': run_id})
+                        state = str(((check.get('result') or {}).get('state') if check.get('ok') else '') or '')
+                        if state in terminal:
+                            await targets.update_scan_state(name, run_id, state)
+                            return
+                    except (OSError, ConnectionError, TimeoutError, ValueError, Rejected):
+                        return
+
+            if isinstance(run_id, str) and run_id:
+                asyncio.create_task(watch())
+            return {'target': name, 'name': name, 'directory': record['directory'],
+                    'socket': record['socket'], 'state': record.get('state'),
+                    'workflow': workflow, 'run': result, 'storage': target_storage_view(saved)}
+
+        result = self.dashboard.call(scenario(), 600)
+        socket = Path(result['socket'])
+        self.dashboard.sessions.profiles[name] = socket
+        token = self.dashboard.select(socket) if switch else None
+        self.dashboard.record('target-new', True, json.dumps(result, default=str), socket)
+        reply = {'ok': True, 'action': 'target-new', 'result': result}
         if token is not None:
             reply['session_token'] = token
         return reply
@@ -1570,7 +1689,7 @@ ACTION_COMMANDS = {action: frozenset({{'prepare': 'prepare-run', 'stop-job': 'ki
     'set-parallel': 'parallel', 'custom-tool-reload': 'tool-reload', 'custom-tool-save': 'tool-save',
     'custom-tool-remove': 'tool-remove', 'custom-tool-install': 'tool-install'}.get(action, action)})
     for action in _DIRECT_ACTIONS}
-LOCAL_ACTIONS = frozenset({'workspace-new', 'workspace-switch', 'workspace-inspect-delete', 'workspace-delete',
+LOCAL_ACTIONS = frozenset({'target-new', 'workspace-new', 'workspace-switch', 'workspace-inspect-delete', 'workspace-delete',
     'tool-default-save', 'tool-default-remove', 'tool-wordlist-save', 'workflow-bind', 'workflow-unbind',
                            'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run',
                            'exploit-url'})
@@ -1592,7 +1711,7 @@ GET_COMMANDS = {path: frozenset({command}) for path, command in {
 # host evidence, because older daemons report neither in their surface payload.
 GET_COMMANDS['/api/surface'] = frozenset({'surface', 'status', 'osint'})
 GET_COMMANDS['/api/tools'] = frozenset({'tool-list', 'readiness'})
-LOCAL_GET_ROUTES = frozenset({'/api/audit', '/api/workspaces', '/api/presets', '/api/preset',
+LOCAL_GET_ROUTES = frozenset({'/api/audit', '/api/targets', '/api/workspaces', '/api/presets', '/api/preset',
                               '/api/results-sessions', '/api/results-session',
                               '/api/tool-defaults', '/api/workflow-archetypes',
                               '/api/param-catalog', '/api/param-attacks', '/api/tool-compatibility',

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -36,6 +38,23 @@ class ProviderError(RuntimeError):
         super().__init__(message)
         self.retry_after = retry_after
         self.status = status
+
+
+def _rotation_context(ca_file: str) -> ssl.SSLContext:
+    """SSL context for mubeng's gateway CA, which has no keyUsage extension."""
+    context = ssl.create_default_context(cafile=ca_file)
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        context.verify_flags &= ~strict
+    return context
+
+
+def _rotation_opener():
+    ca_file = os.environ.get("WARDEN_ROTATION_CA")
+    if not ca_file:
+        return None
+    context = _rotation_context(ca_file)
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=context)).open
 
 
 def clean_hostname(raw) -> str | None:
@@ -265,8 +284,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     domain = args.domain.strip().lower().rstrip(".")
     try:
-        hosts, _provider = collect(domain)
-    except ProviderError as exc:
+        opener = _rotation_opener()
+        hosts, _provider = (collect(domain, opener=opener) if opener is not None
+                            else collect(domain))
+    except (ProviderError, OSError) as exc:
         print("[X] Information not available!")
         print(f"ctfr: Certificate Transparency providers failed: {exc}", file=sys.stderr)
         print("[X] Information not available!", file=sys.stderr)

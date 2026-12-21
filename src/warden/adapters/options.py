@@ -33,7 +33,7 @@ class OptionMeta:
 
 # One contract for every tool: core, declarative adapters, CLI, TUI and IPC all
 # accept these names, so a shared runtime setting never depends on the tool kind.
-COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'prefix_flags', 'meter_http', 'exact_args'})
+COMMON_OPTIONS = frozenset({"timeout", "stall_timeout", "attempt_timeout", "profile", "sensitive_approved", 'native_extra', 'prefix_flags', 'meter_http', 'exact_args', 'rotate_ip'})
 
 
 def probe_preset_conflict(options: dict) -> str | None:

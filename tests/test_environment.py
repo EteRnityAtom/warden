@@ -106,13 +106,32 @@ def test_platform_info_rejects_missing_os_release(tmp_path, monkeypatch):
         environment.platform_info()
 
 
-def test_data_root_follows_the_selected_absolute_directory(tmp_path, monkeypatch):
+def test_data_root_defaults_to_home_warden_and_honours_explicit_roots(tmp_path, monkeypatch):
     monkeypatch.delenv('XDG_DATA_HOME', raising=False)
+    monkeypatch.delenv('WARDEN_HOME', raising=False)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    assert data_root() == tmp_path / 'home' / '.local' / 'share' / 'warden'
+    assert data_root() == tmp_path / 'home' / 'warden'
 
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'selected'))
     assert data_root() == tmp_path / 'selected' / 'warden'
+
+    monkeypatch.setenv('WARDEN_HOME', str(tmp_path / 'explicit'))
+    assert data_root() == tmp_path / 'explicit'
+
+
+def test_relative_warden_home_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('WARDEN_HOME', 'relative/warden')
+    with pytest.raises(Rejected, match='WARDEN_HOME must be an absolute path'):
+        data_root()
+    environment = {**os.environ, 'HOME': str(tmp_path / 'home'),
+                   'WARDEN_HOME': 'relative/warden',
+                   'PYTHONPATH': str(PROJECT / 'src')}
+    completed = subprocess.run([sys.executable, '-m', 'warden', 'status'],
+                               env=environment, text=True, capture_output=True, timeout=60)
+    assert completed.returncode == 1
+    assert 'WARDEN_HOME must be an absolute path: relative/warden' in completed.stderr
+    assert not (tmp_path / 'home' / 'warden').exists()
 
 
 def test_relative_data_root_is_refused_instead_of_falling_back(tmp_path, monkeypatch):
@@ -316,3 +335,10 @@ def test_launcher_refuses_the_same_relative_value(tmp_path):
     assert completed.returncode == 1
     assert 'XDG_DATA_HOME must be an absolute path: relative/warden' in completed.stderr
     assert not (tmp_path / 'home' / '.local').exists()
+
+
+def test_plugin_directory_follows_the_selected_data_root(tmp_path, monkeypatch):
+    from warden.adapters.plugins import data_plugins
+
+    monkeypatch.setenv('WARDEN_HOME', str(tmp_path / 'explicit'))
+    assert data_plugins() == tmp_path / 'explicit' / 'plugins'

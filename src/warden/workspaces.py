@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import fcntl
 import hashlib
 import json
@@ -68,7 +69,55 @@ class WorkspaceManager:
                         or not all(isinstance(arg, str) for arg in record['command'])
                         or not isinstance(record.get('identity'), str)))
 
-    def records(self):
+    def _rebase_record(self, name, record, directory):
+        """Rewrite a record whose data root was moved to its new folder.
+
+        Migration keeps every relative path and private file intact, but records
+        store absolute paths. When the old root is replaced by this one, map
+        those paths onto the matching folder only. Anything that does not match
+        exactly stays invalid instead of being guessed.
+        """
+        if not isinstance(record, dict) or record.get('name') != name:
+            return None
+        old = record.get('directory')
+        if not isinstance(old, str) or not old.startswith('/'):
+            return None
+        old_path = Path(old)
+        if old_path.name != directory.name or old == str(directory):
+            return None
+        candidate = copy.deepcopy(record)
+        old_base, new_base = old.rstrip('/'), str(directory).rstrip('/')
+        prefix, new_prefix = old_base + '/', new_base + '/'
+
+        def mapped(value):
+            if value == old_base:
+                return new_base
+            if isinstance(value, str) and value.startswith(prefix):
+                return new_prefix + value[len(prefix):]
+            return value
+
+        for key in ('directory', 'scope', 'socket', 'data', 'log', 'target_file'):
+            if key in candidate:
+                candidate[key] = mapped(candidate[key])
+        if isinstance(candidate.get('command'), list):
+            candidate['command'] = [mapped(arg) for arg in candidate['command']]
+        if candidate.get('state') in ('running', 'starting'):
+            candidate.update(state='stopped', pid=None, error=INTERRUPTED)
+        return candidate if self._valid_record(name, candidate, directory) else None
+
+    def _write_registry(self, records):
+        descriptor, temporary = tempfile.mkstemp(prefix='.registry-', dir=self.root)
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
+                json.dump(records, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.root / 'registry.json')
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+    def _read_records(self, persist_migrated=True):
         path = self.root / 'registry.json'
         if not path.exists() and not path.is_symlink():
             return {}
@@ -79,12 +128,22 @@ class WorkspaceManager:
         records = read_json(path)
         if not isinstance(records, dict) or len(records) > MAX_WORKSPACES:
             raise Rejected('invalid workspace registry')
-        for name, record in records.items():
+        migrated = False
+        for name, record in list(records.items()):
             directory = self._directory(name)
             if not self._valid_record(name, record, directory):
-                raise Rejected('workspace registry contains an invalid record')
-            workspace_limits(record.get('limits'))
+                rebased = self._rebase_record(name, record, directory)
+                if rebased is None or not self._valid_record(name, rebased, directory):
+                    raise Rejected('workspace registry contains an invalid record')
+                records[name] = rebased
+                migrated = True
+            workspace_limits(records[name].get('limits'))
+        if migrated and persist_migrated:
+            self._write_registry(records)
         return records
+
+    def records(self):
+        return self._read_records(persist_migrated=True)
 
     def _store(self, record):
         self._private(self.root)
@@ -94,17 +153,11 @@ class WorkspaceManager:
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise Rejected('workspace registry lock must be private and owned')
             fcntl.flock(lock, fcntl.LOCK_EX)
-            records = self.records()
+            records = self._read_records(persist_migrated=False)
             if record['name'] not in records and len(records) >= MAX_WORKSPACES:
                 raise Rejected(f'workspace capacity is {MAX_WORKSPACES}')
             records[record['name']] = record
-            descriptor, temporary = tempfile.mkstemp(prefix='.registry-', dir=self.root)
-            try:
-                with os.fdopen(descriptor, 'w') as output:
-                    json.dump(records, output, indent=2)
-                os.replace(temporary, self.root / 'registry.json')
-            finally:
-                Path(temporary).unlink(missing_ok=True)
+            self._write_registry(records)
 
     def _operation_lock(self, directory):
         descriptor = os.open(directory / '.operation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -422,7 +475,7 @@ class WorkspaceManager:
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                     raise Rejected('workspace registry lock must be owned and private')
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                records = self.records()
+                records = self._read_records(persist_migrated=False)
                 record = records.get(name)
                 if record is None or self.revision(record) != revision or self._owned(record) is not None:
                     raise Rejected('workspace changed or restarted; deletion cancelled')

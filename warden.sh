@@ -2,12 +2,42 @@
 # Run Warden from this checkout with its own tools, data directory and socket.
 set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-data_home="${XDG_DATA_HOME:-${HOME}/.local/share}"
-if [[ "$data_home" != /* ]]; then
-  echo "XDG_DATA_HOME must be an absolute path: $data_home" >&2
-  exit 1
+if [[ -n "${WARDEN_HOME:-}" ]]; then
+  if [[ "$WARDEN_HOME" != /* ]]; then
+    echo "WARDEN_HOME must be an absolute path: $WARDEN_HOME" >&2
+    exit 1
+  fi
+  warden_home="$WARDEN_HOME"
+elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
+  if [[ "$XDG_DATA_HOME" != /* ]]; then
+    echo "XDG_DATA_HOME must be an absolute path: $XDG_DATA_HOME" >&2
+    exit 1
+  fi
+  warden_home="$XDG_DATA_HOME/warden"
+else
+  warden_home="$HOME/warden"
+  # Match install.sh: move earlier data once so a checkout launch cannot hide it.
+  legacy_home="$HOME/.local/share/warden"
+  if [[ -d "$legacy_home" ]]; then
+    if [[ ! -e "$warden_home" && ! -L "$warden_home" ]]; then
+      mv -- "$legacy_home" "$warden_home"
+    else
+      shopt -s dotglob nullglob
+      for item in "$legacy_home"/*; do
+        base="${item##*/}"
+        if [[ ! -e "$warden_home/$base" && ! -L "$warden_home/$base" ]]; then
+          mv -- "$item" "$warden_home/$base" || true
+        elif [[ -d "$item" && ! -L "$item" && -d "$warden_home/$base" && ! -L "$warden_home/$base" ]]; then
+          cp -a -n -- "$item"/. "$warden_home/$base"/ 2>/dev/null || true
+        fi
+      done
+      shopt -u nullglob dotglob
+      if [[ -d "$legacy_home" ]]; then
+        mv -- "$legacy_home" "${legacy_home}.migrated-$(date +%s)" || true
+      fi
+    fi
+  fi
 fi
-warden_home="$data_home/warden"
 export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="$warden_home/bin:$PATH"
 warden_python="${WARDEN_PYTHON:-$warden_home/venv/bin/python}"
@@ -21,6 +51,6 @@ if [[ "${1:-}" == "--python" ]]; then
   shift
   exec "$warden_python" "$@"
 fi
-# No --socket here: the CLI default is <XDG_DATA_HOME>/warden/run/warden.sock,
-# the path prepared above, so the launcher and the tests resolve one path.
+# No --socket here: the CLI default lives under the same resolved data root
+# prepared above, so the launcher and the tests resolve one path.
 exec "$warden_python" -m warden.cli "$@"

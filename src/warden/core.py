@@ -375,6 +375,11 @@ HTTP_TOOLS = {"httpx", "ffuf", "nuclei", "katana", "whatweb"}
 # Cloudflare.
 ALWAYS_METERED_TOOLS = frozenset({"subjs", "linkfinder", "secretfinder", "js-analyze",
                                    "framework-playbooks", "git-dumper", "githack"})
+# Passive provider collectors query third-party APIs that are intentionally out
+# of scope (crt.sh, archives and similar). Under rotate_ip they use the mubeng
+# gateway directly through a proxy flag or proxy environment, with the gateway
+# CA trusted; the scope-gated meter would block their provider requests.
+ROTATION_GATEWAY_TOOLS = frozenset({"subfinder", "gau", "ctfr"})
 SENSITIVE_OVERRIDABLE = {"ffuf", "nuclei", "katana", "httpx", "whatweb"}
 TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx", "ffuf", "nuclei", "katana", "whatweb", "naabu"}
 TOOL_OPTIONS = {
@@ -1720,29 +1725,27 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
             if not _raw_socket_available():
                 raise Rejected("masscan needs raw socket privileges; run the daemon as root or grant CAP_NET_RAW")
-        rotate_ip = options.pop("rotate_ip", False)
+        rotate_ip = options.get("rotate_ip", False)
         if type(rotate_ip) is not bool and rotate_ip is not None:
             raise Rejected("rotate_ip must be true or false")
+        if rotate_ip is not True:
+            options.pop("rotate_ip", None)
         if rotate_ip:
-            # A retry reuses the exits assigned to the job; a new submission
-            # advances the round-robin so one job never changes IP mid-run.
-            # Metered jobs may use mubeng for plain HTTP; HTTPS always uses a
-            # validated upstream so destination TLS verification stays on.
-            proxy = options.get("proxy") if isinstance(options.get("proxy"), str) else None
-            secure = options.get("secure_proxy") if isinstance(options.get("secure_proxy"), str) else None
-            if proxy is None and not self.rotator.available:
-                raise Rejected("IP rotator is not running or has no validated proxies; start it first")
-            metered = self._metered(tool, {key: value for key, value in options.items()
-                                           if key not in {"upstream_ca", "secure_proxy"}})
+            # Every rotated request uses the running loopback mubeng gateway for
+            # both HTTP and HTTPS. Ignore any supplied proxy and never fall back
+            # to a per-job pool proxy or a direct connection.
+            if options.get("exact_args"):
+                raise Rejected("rotate_ip requires the metered HTTP route; exact_args cannot use it")
+            if not (self._metered(tool, {"rotate_ip": True}) or tool in ROTATION_GATEWAY_TOOLS):
+                raise Rejected(f"{tool} cannot be routed through mubeng; run it without rotate_ip")
+            if not self.rotator.gateway_ready:
+                raise Rejected("IP rotator is not running or mubeng is not ready; start it first")
+            proxy = self.rotator.next_proxy()
             if proxy is None:
-                proxy = self.rotator.next_proxy(secure=not metered)
-            if secure is None:
-                secure = self.rotator.next_proxy(secure=True) if metered else proxy
-            if proxy is None or secure is None:
-                raise Rejected("IP rotator has no validated proxies; start it and wait for a live pool")
+                raise Rejected("IP rotator has no live mubeng gateway; start it and wait for a live pool")
             options = {**{key: value for key, value in options.items()
                           if key not in {"proxy", "secure_proxy"}},
-                       "proxy": proxy, "secure_proxy": secure}
+                       "proxy": proxy, "secure_proxy": proxy}
         prefix_override = None
         raw_prefix = options.get('prefix_flags', options.get('native_args'))
         if raw_prefix is not None and not options.get('exact_args'):
@@ -2799,6 +2802,29 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raise
             self.event('subzy_fingerprints', job=job.id, sha256=fingerprint)
         metered_job = job.use_meter if job.use_meter is not None else self._metered(job.tool, job.options)
+        if (not metered_job and job.options.get("rotate_ip") is True
+                and job.tool in ROTATION_GATEWAY_TOOLS):
+            # Provider APIs are out of scope by design. These collectors use
+            # only mubeng for HTTP and HTTPS, with the gateway CA exported by
+            # the running gateway; never let an inherited proxy bypass it.
+            gateway = getattr(self.rotator, "gateway", None)
+            gateway_url = getattr(gateway, "proxy", "") if getattr(gateway, "running", False) else ""
+            if not gateway_url:
+                raise Rejected("IP rotator mubeng gateway is not running")
+            for key in list(env):
+                if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}:
+                    env.pop(key)
+            env.update(http_proxy=gateway_url, https_proxy=gateway_url,
+                       HTTP_PROXY=gateway_url, HTTPS_PROXY=gateway_url,
+                       no_proxy="", NO_PROXY="")
+            ca_bundle = getattr(gateway, "ca_bundle", None)
+            if ca_bundle and Path(ca_bundle).is_file():
+                for key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+                            "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO"):
+                    env[key] = str(ca_bundle)
+                # Warden's Python CT bridge relaxes OpenSSL strict mode for the
+                # gateway CA, which has no keyUsage extension.
+                env["WARDEN_ROTATION_CA"] = str(ca_bundle)
         if metered_job:
             from .adapters.registry import get as adapter_for
             from .meter import RequestMeter, upstream_context
@@ -2812,6 +2838,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 if rotation is not None:
                     self.event("rotation_enabled", job=job.id, provider=rotation.provider,
                                client_signoff=rotation.client_signoff, binding_sha256=rotation.fingerprint)
+                gateway = getattr(self.rotator, "gateway", None)
+                gateway_ca = None
+                if (gateway is not None and getattr(gateway, "running", False)
+                        and getattr(gateway, "proxy", "") in {
+                            job.options.get("proxy"), job.options.get("secure_proxy")}):
+                    gateway_ca = getattr(gateway, "ca_bundle", None)
                 job.meter = RequestMeter(self.request_governor, self.scope, job.rate,
                                          lambda kind, **data: self._meter_event(job, kind, **data),
                                          allow_sensitive=bool(job.options.get("sensitive_approved")),
@@ -2824,7 +2856,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                                          capture=(lambda **data: self._capture_http(job, **data))
                                          if job.options.get("capture_evidence") else None,
                                          upstream_tls=await asyncio.to_thread(
-                                             upstream_context, job.options.get("upstream_ca")))
+                                             upstream_context, job.options.get("upstream_ca"), gateway_ca))
                 job.meter_url = await job.meter.start()
             job.meter.job_bucket.rate = job.rate
             job.meter.rate_limited = False
@@ -3345,8 +3377,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             job.rate_limit_hits += 1
             job.stderr.append("HTTP status: 429 from request meter")
             self._stop_process(job)
-        elif kind == "request_blocked":
-            job.requests_held += 1
+        elif kind in {"request_blocked", "request_rejected"}:
+            if kind == "request_blocked":
+                job.requests_held += 1
             if data.get('uri_id'):
                 job.held_urls[data['uri_id']] = None
                 job.held_urls.move_to_end(data['uri_id'])
@@ -3431,6 +3464,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         return self._uses_meter(tool) and (not self.native_mode or self.default_meter_http
             or options.get('meter_http') is True or options.get('capture_evidence') is True
             or options.get('rotation') is not None or options.get('upstream_ca') is not None
+            or options.get('rotate_ip') is True
             or options.get('profile', 'unauth') != 'unauth')
 
     def _keeps_native_rate(self, tool, options=None, supplied_native_rate=False):
@@ -4360,9 +4394,17 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         from .store.checkpoints import CheckpointError
 
         try:
+            # A rotated job's proxy fields are generated from the live loopback
+            # gateway at prepare time, not operator input. Persist the stable
+            # request (rotate_ip) instead of the ephemeral gateway URL, or the
+            # checkpoint safety filter would block every strict-rotation job.
+            checkpoint_options = job.options
+            if isinstance(job.options, dict) and job.options.get('rotate_ip') is True:
+                checkpoint_options = {key: value for key, value in job.options.items()
+                                      if key not in {'proxy', 'secure_proxy'}}
             stored = self.checkpoints.start_job(
                 job_id=job.id, run_id=run_id, node_id=node_id, tool=job.tool,
-                target=job.target, options=job.options, command=job.command,
+                target=job.target, options=checkpoint_options, command=job.command,
                 profile=job.profile, input_id=input_id)
         except CheckpointError as exc:
             job.state, job.reason = "failed", "checkpoint store rejected launch"

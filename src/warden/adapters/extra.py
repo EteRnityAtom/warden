@@ -291,8 +291,8 @@ SPECS = (
               "is an asset candidate",
     ),
     # ctfr queries crt.sh Certificate Transparency logs for a domain's subdomains.
-    # Fully passive toward the target (it talks to crt.sh, not the target), so
-    # http=False and no meter route is needed.
+    # It is passive toward the target: its provider traffic must stay out of the
+    # scope-gated meter. Strict rotation routes it by HTTPS_PROXY to mubeng.
     ToolSpec(
         "ctfr", "ctfr",
         ctfr_command,
@@ -300,6 +300,7 @@ SPECS = (
         ignored_line=ctfr_ignored,
         options=frozenset(),
         http=False,
+        proxy_env=True,
         notes="passive CT-log subdomain enumeration via crt.sh with a Cert Spotter "
               "fallback when crt.sh errors; each in-scope subdomain is an asset candidate",
     ),

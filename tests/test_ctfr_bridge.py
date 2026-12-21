@@ -216,3 +216,45 @@ def test_ctfr_adapter_uses_the_bridge_and_keeps_the_reviewed_domain_arguments():
     command = ADAPTERS["ctfr"].build_cmd("example.com", {"rate": 1}, 5)
     assert "warden.ctfr_bridge" in command
     assert command[-2:] == ["-d", "example.com"]
+
+
+def test_rotation_opener_accepts_the_gateway_ca_without_key_usage(tmp_path):
+    import ssl
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "gateway CA")])
+    now = datetime.now(UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    ca = tmp_path / "gateway-ca.pem"
+    ca.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    context = bridge._rotation_context(str(ca))
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        assert not context.verify_flags & strict
+
+
+def test_bridge_main_uses_the_rotation_opener_when_gateway_ca_is_set(monkeypatch, capsys):
+    monkeypatch.setenv("WARDEN_ROTATION_CA", "/unused/gateway-ca.pem")
+    sentinel = object()
+    seen = {}
+    monkeypatch.setattr(bridge, "_rotation_opener", lambda: sentinel)
+
+    def fake_collect(domain, opener=None):
+        seen["opener"] = opener
+        return ["api.example.com"], "crt.sh"
+
+    monkeypatch.setattr(bridge, "collect", fake_collect)
+    assert bridge.main(["-d", "example.com"]) == 0
+    assert seen["opener"] is sentinel
+    assert capsys.readouterr().out.strip() == "[-] api.example.com"

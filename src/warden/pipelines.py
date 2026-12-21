@@ -312,7 +312,7 @@ def validate(controller, specification: dict, *, check_tools=True,
 
     if not controller.authorized:
         raise Rejected("authorization gate is closed")
-    allowed = {"version", "target", "nodes", "max_targets", "max_jobs", "timeout", "params_only", "name", "confirm_attack_repairs"}
+    allowed = {"version", "target", "nodes", "max_targets", "max_jobs", "timeout", "params_only", "name", "confirm_attack_repairs", "rotate_ip"}
     if not isinstance(specification, dict) or set(specification) - allowed:
         raise Rejected("pipeline contains unknown fields")
     spec = copy.deepcopy(specification)
@@ -337,6 +337,10 @@ def validate(controller, specification: dict, *, check_tools=True,
     if type(spec.get("params_only", False)) is not bool:
         raise Rejected("params_only must be a boolean")
     spec.setdefault("params_only", False)
+    if type(spec.get("rotate_ip", False)) is not bool:
+        raise Rejected("rotate_ip must be a boolean")
+    if spec.get("rotate_ip") is not True:
+        spec.pop("rotate_ip", None)
     if type(spec.get("confirm_attack_repairs", False)) is not bool:
         raise Rejected("confirm_attack_repairs must be a boolean")
     if not isinstance(spec.get("name", "pipeline"), str) or len(spec.get("name", "pipeline")) > 120:
@@ -705,6 +709,86 @@ def url_params(target: str, tools: list[str], options=None, max_targets=0, timeo
             "params_only": True, "max_targets": max_targets, "timeout": timeout}
 
 
+# Local filters and snapshot readers that open no network connection, so
+# strict rotation can run them without a proxy. Every other stage that cannot
+# meter through mubeng is skipped instead of leaking a direct request.
+LOCAL_ONLY_TOOLS = frozenset({"url-triage", "openintel-subs"})
+
+
+def _bypass_skipped_inputs(spec: dict, skipped: dict[str, str]) -> None:
+    """Feed later stages from the live inputs of stages strict rotation skipped."""
+    nodes = {node["id"]: node for node in spec.get("nodes", ())}
+
+    def expand(ref: str, seen: frozenset[str]) -> tuple[list[str], bool]:
+        node = nodes.get(ref, {})
+        if ref not in skipped:
+            return [ref], False
+        if ref in seen or ref not in nodes:
+            return [], False
+        source = node.get("input", "target")
+        if source == "target":
+            return [], True
+        live: list[str] = []
+        needs_target = source.get("include_target") is True
+        for parent in source.get("from") or ():
+            found, target = expand(parent, seen | {ref})
+            for item in found:
+                if item not in live:
+                    live.append(item)
+            needs_target = needs_target or target
+        return live, needs_target
+
+    for node in spec.get("nodes", ()):
+        if node["id"] in skipped:
+            continue
+        source = node.get("input")
+        if not isinstance(source, dict):
+            continue
+        refs = source.get("from") or []
+        if not any(ref in skipped for ref in refs):
+            continue
+        live: list[str] = []
+        needs_target = source.get("include_target") is True
+        for ref in refs:
+            found, target = expand(ref, frozenset())
+            for item in found:
+                if item not in live:
+                    live.append(item)
+            needs_target = needs_target or target
+        source["from"] = live
+        if needs_target:
+            source["include_target"] = True
+
+
+def apply_strict_rotation(controller, spec: dict) -> tuple[dict, dict[str, str]]:
+    """Enable rotation on every metered stage and skip unrouteable leak paths.
+
+    A skipped stage produces no rows, so later HTTP stages are rewired to the
+    skipped stage's own live inputs (or the target). This keeps deep recon
+    useful without ever running a direct, unmetered network request.
+    """
+    from .core import ROTATION_GATEWAY_TOOLS
+
+    skipped: dict[str, str] = {}
+    for node in spec.get("nodes", ()):
+        tool = node.get("tool")
+        if tool in GENERATED_STAGE_TOOLS:
+            # Name guesses need a DNS resolver, and every resolver is
+            # unrouteable under strict rotation.
+            skipped[node["id"]] = (f"{tool} generates names that need DNS "
+                                   "resolution; skipped by strict rotation")
+        elif tool in LOCAL_ONLY_TOOLS:
+            continue
+        elif controller._metered(tool, {"rotate_ip": True}) or tool in ROTATION_GATEWAY_TOOLS:
+            node.setdefault("options", {})["rotate_ip"] = True
+        else:
+            skipped[node["id"]] = (f"{tool} cannot be routed through mubeng; "
+                                   "skipped by strict rotation")
+    if skipped:
+        _bypass_skipped_inputs(spec, skipped)
+    return spec, skipped
+
+
 async def start(controller, specification, *, resume=None, resume_of=None):
     from .core import Rejected
     from .pipeline_inspect import sample_target
@@ -721,6 +805,11 @@ async def start(controller, specification, *, resume=None, resume_of=None):
     # longer installed; only stages that will actually launch are validated.
     spec = with_tool_defaults(validate(controller, specification, skip_tool_ids=preserved),
                               controller)
+    rotation_skips = {}
+    if spec.get("rotate_ip") is True:
+        spec, rotation_skips = apply_strict_rotation(controller, spec)
+        for node_id, reason in rotation_skips.items():
+            controller.event("pipeline_warning", node=node_id, reason=reason)
     spec, archive_repairs, archive_warnings = repair_archive_inputs(spec)
     spec, budget_repairs = repair_stage_budgets(spec)
     repairs = archive_repairs + budget_repairs
@@ -731,12 +820,13 @@ async def start(controller, specification, *, resume=None, resume_of=None):
                          reason="stored preset stages repaired for this run")
     for row in archive_warnings:
         controller.event("pipeline_warning", node=row["node"], reason=row["reason"])
-    unready = {}
+    unready = dict(rotation_skips)
     try:
         async with (asyncio.timeout(max(0, deadline - time.monotonic()))
                     if deadline is not None else nullcontext()):
             for node in spec['nodes']:
-                if node['id'] in preserved or node['tool'] == 'url-triage':
+                if (node['id'] in preserved or node['id'] in rotation_skips
+                        or node['tool'] == 'url-triage'):
                     continue
                 target = sample_target(controller, spec, node)
                 try:
