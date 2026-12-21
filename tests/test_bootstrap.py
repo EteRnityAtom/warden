@@ -151,3 +151,37 @@ class BootstrapTests(unittest.TestCase):
                     return_value=CompletedProcess(["bbot", "--version"], 0,
                                                   "BBOT 2.7.1", ""))):
             self.assertEqual(_probe(spec)["state"], "ready")
+
+
+def test_stage_wordlists_copies_system_tree_into_the_warden_folder(tmp_path, monkeypatch):
+    from warden.bootstrap import _stage_wordlists
+
+    monkeypatch.setenv("WARDEN_HOME", str(tmp_path / "warden"))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    system = tmp_path / "system-seclists"
+    marker = system / "Discovery" / "Web-Content" / "common.txt"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("admin\n", encoding="utf-8")
+    extra = system / "Passwords" / "top.txt"
+    extra.parent.mkdir(parents=True)
+    extra.write_text("secret\n", encoding="utf-8")
+    target = tmp_path / "warden" / "wordlists" / "seclists"
+    target.mkdir(parents=True)  # empty folder created by ensure_data_layout
+    with patch("warden.bootstrap.SYSTEM_SECLISTS", system):
+        assert _stage_wordlists() == target
+    assert (target / "Discovery" / "Web-Content" / "common.txt").is_file()
+    assert (target / "Passwords" / "top.txt").is_file()
+
+
+def test_toolchain_environment_for_go_install_stays_inside_the_folder(tmp_path, monkeypatch):
+    from warden.bootstrap import _install_one
+
+    monkeypatch.setenv("WARDEN_HOME", str(tmp_path / "warden"))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    spec = next(item for item in EXTENDED_REQUIRED if item.name == "deep-crawler")
+    with (patch("warden.bootstrap._command") as command,
+          patch("warden.bootstrap._link_managed")):
+        _install_one(spec)
+    environment = command.call_args.kwargs["env"]
+    for key in ("GOBIN", "GOPATH", "GOMODCACHE", "GOCACHE", "GOTMPDIR", "PIP_CACHE_DIR"):
+        assert environment[key].startswith(str(tmp_path / "warden")), key

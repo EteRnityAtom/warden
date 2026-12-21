@@ -1,12 +1,13 @@
 """Session archives are discoverable, readable and never overwritten."""
 
+import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from warden.environment import archive_previous_results, results_db_path
-from warden.sessions import list_sessions, read_candidates, resolve
+from warden.sessions import latest_archive, list_sessions, read_candidates, resolve
 from warden.store.model import SCHEMA
 
 
@@ -101,9 +102,26 @@ def test_managed_workspace_keeps_a_stable_archive(tmp_path, monkeypatch):
     monkeypatch.delenv("WARDEN_MANAGED_WORKSPACE_ID", raising=False)
     standalone = results_db_path()
     assert standalone.parent.name == "results"
-    assert standalone.name.startswith("warden-") and standalone.name.endswith(".sqlite")
+    assert standalone.name == "current.sqlite"
     monkeypatch.setenv("WARDEN_MANAGED_WORKSPACE_ID", "abc")
     assert results_db_path().name == "current.sqlite"
+
+
+def test_latest_archive_ignores_the_live_database_and_prefers_archive_folder(tmp_path):
+    results = tmp_path / "results"
+    archive = results / "archive"
+    archive.mkdir(parents=True)
+    _archive(results / "current.sqlite", candidates=5)
+    old = archive / "warden-20260101-000000-aaaaaa.sqlite"
+    new = archive / "warden-20260102-000000-bbbbbb.sqlite"
+    _archive(old, candidates=1)
+    _archive(new, candidates=2)
+    os.utime(old, (1000, 1000))
+    os.utime(new, (2000, 2000))
+    loose = results / "warden-20260103-000000-cccccc.sqlite"
+    _archive(loose, candidates=3)
+    assert latest_archive(results) == new
+    assert latest_archive(tmp_path / "missing") is None
 
 
 def test_corrupt_or_incomplete_archive_raises_a_clear_value_error(tmp_path):

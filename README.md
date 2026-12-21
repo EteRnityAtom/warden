@@ -74,15 +74,40 @@ bash warden.sh setup --check
 `install.sh` runs on Linux with a supported package manager: `apt-get` (Debian,
 Ubuntu, Kali), `dnf`/`yum` (Fedora, RHEL, Rocky, AlmaLinux), `pacman` (Arch,
 Manjaro), `zypper` (openSUSE, SUSE), or `apk` (Alpine), in WSL or on a normal
-Linux host. It creates a venv under `~/.local/share/warden`, installs this
-checkout and runs `warden setup`. Automatic tool installation uses the detected
-package manager and translates package names for it. Tools without an available
-distribution package use their pinned upstream source when one is declared; a
-tool with neither is listed as a permanent gap. On a distribution with no
-supported package manager, install this checkout or a wheel manually as shown
-below. Tools it cannot install are listed as gaps; a tool whose install was
-attempted and failed makes the installer exit non-zero. Run every command through
-`bash warden.sh <command>`.
+Linux host. It creates one self-contained folder at `~/warden` (or the folder
+given as the first argument), installs this checkout and runs `warden setup`.
+The canonical launcher is `~/warden/bin/warden`; the installer does not write to
+`/usr/local/bin` unless `WARDEN_LAUNCHER_DIR` is set explicitly. Automatic tool
+installation uses the detected package manager for OS prerequisites and keeps
+Warden's own tools, caches, wordlists, templates, reports, target state and
+database inside the folder. Tools without an available distribution package
+use their pinned upstream source when one is declared; a tool with neither is
+listed as a permanent gap. On a distribution with no supported package manager,
+install this checkout or a wheel manually as shown below. Tools it cannot
+install are listed as gaps; a tool whose install was attempted and failed makes
+the installer exit non-zero. Run installed commands as
+`~/warden/bin/warden <command>`, or use `bash warden.sh <command>` from the
+checkout.
+
+Everything Warden manages lives under the selected folder (`WARDEN_HOME`
+overrides it; `XDG_DATA_HOME` selects `<XDG_DATA_HOME>/warden` when
+`WARDEN_HOME` is unset):
+
+| Folder | Contents |
+| --- | --- |
+| `bin/`, `venv/`, `source/` | managed tools, Python environment and installed source |
+| `cache/`, `go/`, `cargo/`, `pipx/`, `tmp/`, `logs/` | installer and toolchain caches, temporary files and logs |
+| `plugins/`, `custom-tools/`, `presets/`, `resources/`, `wordlists/` | plugins, custom tool definitions, presets, staged inputs and the managed SecLists copy |
+| `templates/nuclei/`, `reports/`, `workspaces/` | pinned Nuclei templates, per-run reports and workspace state |
+| `targets/`, `results/current.sqlite`, `results/archive/` | persistent target folders, the live result database and earlier sessions |
+
+A clean startup moves the old `results/current.sqlite` into `results/archive/`
+and restores the newest archived session into the live daemon automatically.
+Use `warden daemon --fresh` to start empty and `warden results-sessions` (or
+`warden import-session`) to inspect or reopen any earlier session.
+Distribution packages for OS prerequisites are installed by the system package
+manager, not into the folder; build them from source when a fully folder-only
+toolchain is required.
 
 `setup --check` prints exactly one JSON document on stdout and exits 0 once the
 roster was read. Its `ready`, `unready` and `missing` lists (and the
@@ -105,20 +130,20 @@ one, and the `*` stands for that release's version — then install it into the
 venv Warden expects:
 
 ```bash
-python3 -m venv ~/.local/share/warden/venv
-~/.local/share/warden/venv/bin/pip install ~/Downloads/warden_recon-*-cp313-cp313-linux_x86_64.whl
-~/.local/share/warden/venv/bin/warden setup
+python3 -m venv ~/warden/venv
+~/warden/venv/bin/pip install ~/Downloads/warden_recon-*-cp313-cp313-linux_x86_64.whl
+~/warden/venv/bin/warden setup
 ```
 
 A wheel comes without `install.sh` or `warden.sh` — those belong to a checkout —
-so run `~/.local/share/warden/venv/bin/warden <command>` directly. pip refuses a
-wheel built for another interpreter or platform, which is what the
-`cp311` to `cp314` and `linux_x86_64` tags are for.
+so run `~/warden/venv/bin/warden <command>` directly. pip refuses a wheel built
+for another interpreter or platform, which is what the `cp311` to `cp314` and
+`linux_x86_64` tags are for.
 
 To update, pull and reinstall (or install the new release's wheel over the old
 one), then restart the daemon and TUI — an already running daemon keeps the code
-it started with. `bash warden.sh health` checks the environment; the playbook
-covers data locations and a clean start.
+it started with. `~/warden/bin/warden health` checks the environment; the
+playbook covers data locations and a clean start.
 
 ## Quick start
 
@@ -133,12 +158,16 @@ bash warden.sh web --port 8765     # prints the token URL to open
 bash warden.sh run httpx https://example.com --rate 1
 ```
 
-An apex and its wildcard are separate scope rules. To keep installs apart, point
-`XDG_DATA_HOME` at another data root.
+An apex and its wildcard are separate scope rules. The installed launcher is
+`~/warden/bin/warden` (or `bash warden.sh` in the checkout). To keep installs
+apart, run `bash install.sh /path/to/folder` or point `WARDEN_HOME` at another
+folder; `XDG_DATA_HOME` selects `<XDG_DATA_HOME>/warden` when `WARDEN_HOME` is
+unset.
 
 Two example TUI profiles ship in `tui-profiles.example.json`: `recon` maps to
 `~/.local/share/warden-recon/warden/run/warden.sock` and `sqli` to
-`~/.local/share/warden-sqli/warden/run/warden.sock`.
+`~/.local/share/warden-sqli/warden/run/warden.sock`, two separate
+`XDG_DATA_HOME` data roots for the same checkout.
 
 ## Persistent target folders
 
@@ -149,9 +178,9 @@ bash warden.sh targets restore                 # restart targets interrupted by 
 ```
 
 `warden target` accepts a hostname, IP address or `http(s)://host/` URL, requires
-`--authorized`, creates or reopens
-`${XDG_DATA_HOME:-$HOME/.local/share}/warden/targets/apple.com/`, and submits
-the recon-only `deep-recon-2026` pipeline. Domains get `host` and `*.host`
+`--authorized`, creates or reopens `${WARDEN_HOME:-$HOME/warden}/targets/apple.com/`
+(or `${XDG_DATA_HOME:-$HOME/.local/share}/warden/targets/apple.com/` when only
+`XDG_DATA_HOME` is set), and submits the recon-only `deep-recon-2026` pipeline. Domains get `host` and `*.host`
 scope rules; IP addresses get an exact rule. Use `--no-auto-setup` to skip tool
 checking in that daemon. `warden targets restore` and the TUI/web console startup
 restart target daemons that were interrupted by a system shutdown. A cleanly

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .core import Controller, Rejected, Scope
 from .environment import checklist_index as bundled_checklist_index
-from .environment import data_root, ensure_data_root, kit_root as default_kit_root
+from .environment import data_root, ensure_data_layout, kit_root as default_kit_root
 from .harness import HarnessReader
 from .wordlists import list_wordlists
 
@@ -274,7 +274,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
     if problem:
         raise Rejected(problem)
     if results_db is not None:
-        ensure_data_root()
+        ensure_data_layout()
     checklist_index = checklist_index or bundled_checklist_index()
     kit_root = kit_root or default_kit_root()
     scope = await asyncio.to_thread(load_scope_file, scope_file, enforce_scope)
@@ -387,7 +387,9 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
 
         checkpoint_task = asyncio.create_task(checkpoint_heartbeat())
     if results_db is not None:
-        if clean_shutdown or (persistent_session and Path(results_db).is_file()):
+        destination = Path(results_db)
+        previous_archive = None
+        if clean_shutdown or (persistent_session and destination.is_file()):
             # A clean start begins a new session, so the archive it replaces is
             # moved under results/archive/ instead of being overwritten. A
             # persistent target session archives its previous database on every
@@ -395,15 +397,34 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             try:
                 from .environment import archive_previous_results
 
-                archive_previous_results(Path(results_db))
+                previous_archive = archive_previous_results(destination)
             except OSError as exc:
                 controller.event("results_db_archive_error", error=str(exc)[:300])
         try:
-            controller.start_results_archive(results_db)
+            controller.start_results_archive(destination)
         except Exception as exc:  # noqa: BLE001 - archive failure is reported, not fatal
-            controller.results_db_status.update(enabled=True, path=str(results_db),
+            controller.results_db_status.update(enabled=True, path=str(destination),
                                                 state="error", error=str(exc)[:400])
             controller.event("results_db_error", error=str(exc)[:400])
+        if (destination.name == "current.sqlite" and resume is None
+                and resume_import and not controller.candidates):
+            # Every startup finds this folder's latest completed session without
+            # a manual import. --fresh disables this path; archived files are
+            # read-only inputs and stay in results/archive/ untouched.
+            try:
+                from .sessions import latest_archive
+
+                source = previous_archive or await asyncio.to_thread(
+                    latest_archive, destination.parent)
+                if source is not None and Path(source).is_file():
+                    restored = await controller.session_import(str(source))
+                    controller.event("session_restored", archive=restored["path"],
+                                     candidates=restored["candidates"],
+                                     osint=restored["osint"],
+                                     osint_hosts=restored["osint_hosts"])
+            except Exception as exc:  # noqa: BLE001 - restore must not stop the daemon
+                controller.event("session_restore_failed",
+                                 error=f"{type(exc).__name__}: {exc}"[:300])
     # Tool availability at startup; a degraded environment is reported, never fatal.
     controller.environment = startup or {}
     instance_id = uuid.uuid4().hex

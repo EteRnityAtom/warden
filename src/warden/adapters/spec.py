@@ -171,10 +171,15 @@ def threads(values: dict, default: int = 5, ceiling: int = 100) -> int:
 def wordlist(values: dict, tool: str) -> str:
     from warden.core import Rejected
 
+    from warden.wordlists import resolve_wordlist
+
     path = values.get("wordlist")
-    if not isinstance(path, str) or not Path(path).is_file():
+    if not isinstance(path, str):
         raise Rejected(f"{tool} requires an existing wordlist")
-    return str(Path(path).resolve())
+    try:
+        return resolve_wordlist(path)
+    except Rejected as exc:
+        raise Rejected(f"{tool} requires an existing wordlist") from exc
 
 
 def dmarc_db(values: dict, tool: str) -> str:

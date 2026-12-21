@@ -38,12 +38,17 @@ bash warden.sh setup --check   # launch this checkout, inspect the tool roster
 `install.sh` requires Linux with a supported package manager: `apt-get`
 (Debian, Ubuntu, Kali), `dnf`/`yum` (Fedora, RHEL, Rocky, AlmaLinux), `pacman`
 (Arch, Manjaro), `zypper` (openSUSE, SUSE), or `apk` (Alpine), in WSL or on a
-normal Linux host. It creates `~/.local/share/warden/venv`, installs this
-checkout and runs `warden setup`. Automatic tool installation uses the detected
-package manager and translates package names for it. Tools without an available
-distribution package use their pinned upstream source. A tool with no upstream
-source is listed as a permanent gap; a tool whose install was **attempted and
-failed** makes the installer exit non-zero instead of reporting success.
+normal Linux host. It creates one self-contained folder at `~/warden` (or the
+folder given as the first argument: `bash install.sh /path/to/folder`), installs
+this checkout and runs `warden setup`. The canonical launcher is
+`~/warden/bin/warden`; an external launcher is written only when
+`WARDEN_LAUNCHER_DIR` is set explicitly. Automatic tool installation uses the
+detected package manager for OS prerequisites and translates package names for
+it. Warden's own tools, caches, SecLists copy, templates, reports, target state
+and database stay inside the folder. Tools without an available distribution
+package use their pinned upstream source. A tool with no upstream source is
+listed as a permanent gap; a tool whose install was **attempted and failed**
+makes the installer exit non-zero instead of reporting success.
 
 Every command goes through the wrapper:
 
@@ -52,9 +57,11 @@ bash warden.sh <command>
 ```
 
 It selects this checkout's source, managed-tool PATH, data directory and socket
-under `~/.local/share/warden`. `XDG_DATA_HOME` keeps installs apart;
-`WARDEN_PYTHON` selects an existing interpreter. An already-running daemon does
-not reload edited Python — save its state, then restart it.
+under `~/warden`. `WARDEN_HOME` keeps installs apart; `XDG_DATA_HOME` selects
+`<XDG_DATA_HOME>/warden` when `WARDEN_HOME` is unset. `WARDEN_PYTHON` selects an
+existing interpreter. The installed launcher is `~/warden/bin/warden`; it finds
+its own folder, so the folder can be moved as one unit. An already-running daemon
+does not reload edited Python — save its state, then restart it.
 
 ### Updating, health and a clean start
 
@@ -67,11 +74,16 @@ bash warden.sh doctor          # optional Windows-kit report (--kit-root PATH)
 
 After an update, save the session, restart the daemon and reopen the TUI; both
 keep the code they started with. All state lives under
-`${XDG_DATA_HOME:-$HOME/.local/share}/warden` — venv, managed tools, candidate
-database, workspaces, persistent target folders, presets and sockets. Point
-`XDG_DATA_HOME` somewhere else for a separate install, and move the directory
-aside when you want to start from nothing. Removing a workspace from the
-selector archives its files under `.deleted` instead of erasing them.
+`${WARDEN_HOME:-$HOME/warden}` — source, venv, managed tools, caches, SecLists,
+templates, reports, candidate database, workspaces, persistent target folders,
+presets and sockets. `cache/`, `go/`, `cargo/`, `pipx/`, `tmp/` and `logs/` hold
+toolchain caches and logs; `plugins/`, `custom-tools/`, `presets/`, `resources/`
+and `wordlists/` hold shared configuration and inputs; `results/current.sqlite`
+is the live database and `results/archive/` keeps earlier sessions. Give
+`install.sh` another folder or set `WARDEN_HOME` for a separate install, and
+move the directory aside when you want to start from nothing. Removing a
+workspace from the selector archives its files under `.deleted` instead of
+erasing them.
 
 ### Persistent target folders
 
@@ -84,7 +96,7 @@ bash warden.sh targets restore                 # start target daemons interrupte
 `warden target` normalizes a hostname, IP address or `http(s)://host/` URL,
 requires `--authorized`, and uses the recon-only `deep-recon-2026` pipeline.
 Each target gets a private folder at
-`${XDG_DATA_HOME:-$HOME/.local/share}/warden/targets/<target>/`. The folder name
+`${WARDEN_HOME:-$HOME/warden}/targets/<target>/`. The folder name
 is readable (`apple.com`) unless it must be shortened or hashed for an IP
 address or the 107-byte UNIX socket path limit.
 
@@ -196,7 +208,7 @@ required acknowledgement, and a scope you authorize is enforced: the daemon
 reports `scope_enforced: true`. `--enforce-scope` remains an explicit synonym.
 Starting with `--scope` but without `--authorized` prints a warning that the
 file is loaded but not applied, and `--authorized` without `--scope` is refused.
-The default socket is `~/.local/share/warden/run/warden.sock`.
+The default socket is `~/warden/run/warden.sock` (under `WARDEN_HOME` when set).
 
 **4 — Check the session from terminal 2.**
 
@@ -673,8 +685,8 @@ bash warden.sh tool-output JOB_ID --export /new/path/report.bin
 
 ### Plugins (code) — one `ToolSpec` per tool
 
-Plugins live in `$WARDEN_PLUGINS` or `<XDG_DATA_HOME>/warden/plugins`
-(`~/.local/share/warden/plugins`), must be owned by you and not group/world
+Plugins live in `$WARDEN_PLUGINS` or `<data-root>/plugins`
+(`~/warden/plugins`), must be owned by you and not group/world
 writable; symlinked plugin files are rejected and files starting with `_` are
 ignored. Plugins run Python with daemon privileges — validation is not a sandbox.
 
@@ -1219,7 +1231,7 @@ templates, which cannot finish inside a job timeout at the default meter, so a
 run without `--templates` uses the subset. Pass a reviewed path to scan more:
 
 ```bash
-bash warden.sh run nuclei https://example.com --templates "$HOME/.local/share/warden/templates/nuclei/http/cves" \
+bash warden.sh run nuclei https://example.com --templates "$HOME/warden/templates/nuclei/http/cves" \
   --templates-approved
 ```
 
@@ -1267,18 +1279,23 @@ lists script observations and redacted secret-shaped candidates, and the
 `<data-root>/screenshots`; the authenticated screenshot route accepts only
 stored relative paths. Offline reports expose the same JS report summaries.
 
-**Restart history.** A restart rotates the previous results archive aside and
-starts a new one, so `jobs --archived` counts this session only. The rotated
-archive stays on disk; name it to read its jobs or reopen its candidates:
+**Restart history.** The live database is `results/current.sqlite`. A clean
+restart moves it into `results/archive/` and starts a new one, then restores the
+newest archived session into the live daemon automatically, so previous
+candidates and OSINT appear on startup without a manual import. Use
+`daemon --fresh` to start empty; `jobs --archived` still counts this session
+only. Every archive stays on disk; name one to read its jobs or reopen its
+candidates:
 
 ```bash
 bash warden.sh results-sessions                          # names every archive
 bash warden.sh jobs --archived --file archive/warden-20260101-000000-aaaaaa.sqlite
-bash warden.sh import-session /path/to/archive.sqlite    # reopen it in this daemon
+bash warden.sh import-session /path/to/archive.sqlite    # reopen another archive
 ```
 
-`import-session` replaces the live candidate log with the archive's in-scope
-rows and merges its OSINT; it refuses while jobs exist.
+`daemon --fresh` skips automatic restore. `import-session` replaces the live
+candidate log with the archive's in-scope rows and merges its OSINT; it refuses
+while jobs exist.
 
 ---
 
@@ -1329,7 +1346,7 @@ bash warden.sh results prune --keep 5 --dry-run
 bash warden.sh mcp --archive results.sqlite
 bash warden.sh skill export --output warden-skill.md --archive results.sqlite
 bash warden.sh external shodan example.com --limit 50
-bash warden.sh screenshots groups --root ~/.local/share/warden/screenshots --json
+bash warden.sh screenshots groups --root ~/warden/screenshots --json
 bash warden.sh screenshots diff before.png after.png --output diff.png
 ```
 

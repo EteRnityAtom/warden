@@ -44,11 +44,12 @@ def default_resolvers() -> str | None:
     """The resolver list setup stages, then the SecLists and Trickest fallbacks."""
     from .config.trickest_assets import resolve_asset
     from .environment import data_root
+    from .wordlists import seclist_path
 
     staged = data_root() / DEFAULT_RESOLVERS
     if staged.is_file():
         return str(staged)
-    system = Path(SYSTEM_RESOLVERS)
+    system = seclist_path(SYSTEM_RESOLVERS)
     if system.is_file():
         return str(system)
     try:
@@ -96,17 +97,18 @@ def default_input(tool: str, key: str) -> str | None:
     """The file Warden would use for one required option, or None."""
     if key == "wordlist":
         from .prefix_flags import DEFAULT_DIRECTORY_WORDLIST, DIRECTORY_BRUTEFORCE_TOOLS
+        from .wordlists import seclist_path
 
         if tool in DIRECTORY_BRUTEFORCE_TOOLS:
             # Every reviewed directory brute-force tool uses the same SecLists
-            # web-content list; Warden's bundled fallback keeps it runnable
-            # when SecLists is absent.
-            path = Path(DEFAULT_DIRECTORY_WORDLIST)
+            # list, resolved inside the Warden folder before the system copy;
+            # Warden's bundled fallback keeps it runnable when SecLists is absent.
+            path = seclist_path(DEFAULT_DIRECTORY_WORDLIST)
             return str(path) if path.is_file() else default_wordlist()
         if tool == "x8":
             # x8 needs parameter names, not directory names. SecLists ships a
             # dedicated parameter list; no unlike-format fallback is offered.
-            path = Path(DEFAULT_PARAMETER_WORDLIST)
+            path = seclist_path(DEFAULT_PARAMETER_WORDLIST)
             return str(path) if path.is_file() else None
         if tool in TEXT_WORDLIST_TOOLS:
             return default_wordlist()

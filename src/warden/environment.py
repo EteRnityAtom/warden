@@ -45,6 +45,35 @@ def ensure_data_root() -> Path:
     return root
 
 
+LAYOUT_DIRS = (
+    "bin", "cache/pip", "cache/uv", "cargo", "config/go", "custom-tools",
+    "go/bin", "go/pkg/mod", "logs", "pipx", "plugins", "presets", "reports",
+    "resources", "results/archive", "run", "targets", "templates", "tmp",
+    "wordlists/seclists", "workspaces",
+)
+
+
+def ensure_data_layout() -> Path:
+    """Create every Warden-managed subfolder inside the private data root.
+
+    All installs, caches, plugin paths, reports, target state and session
+    archives live under this one folder, so moving or deleting it moves or
+    deletes the complete Warden installation data.
+    """
+    root = ensure_data_root()
+    for relative in LAYOUT_DIRS:
+        path = root / relative
+        if path.is_symlink():
+            raise Rejected(f"Warden data path must not be a symlink: {relative}")
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            if path.stat().st_mode & 0o077:
+                path.chmod(0o700)
+        except OSError:
+            pass
+    return root
+
+
 def targets_root() -> Path:
     """Root that holds one persistent folder per target."""
     return data_root() / "targets"
@@ -70,17 +99,19 @@ def results_dir() -> Path:
 
 
 def results_db_path() -> Path:
-    """Session archive path.
+    """Stable live session archive inside this folder (``results/current.sqlite``).
 
-    A managed workspace keeps one stable file (``current.sqlite``) so the
-    console can list and reopen its sessions by name; a clean start archives
-    the previous one. A standalone daemon keeps a timestamped file per launch,
-    because several of them may share one data root.
+    A clean startup moves the previous file into ``results/archive/`` and
+    restores its candidates into the new live session by default. The stable
+    filename lets every startup, the console and the CLI find the same data
+    folder without guessing a timestamp.
     """
-    if os.environ.get("WARDEN_MANAGED_WORKSPACE_ID"):
-        return results_dir() / "current.sqlite"
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-    return results_dir() / f"warden-{stamp}-{uuid.uuid4().hex[:6]}.sqlite"
+    return results_dir() / "current.sqlite"
+
+
+def seclists_dir() -> Path:
+    """Managed copy of SecLists inside the Warden folder."""
+    return data_root() / "wordlists" / "seclists"
 
 
 def archive_previous_results(path: Path) -> Path | None:
@@ -122,6 +153,30 @@ def managed_bin() -> Path:
     return data_root() / "bin"
 
 
+def toolchain_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment that keeps installer and toolchain caches inside the folder."""
+    root = data_root()
+    result = dict(os.environ if env is None else env)
+    result.update({
+        "GOBIN": str(root / "bin"),
+        "GOPATH": str(root / "go"),
+        "GOMODCACHE": str(root / "go" / "pkg" / "mod"),
+        "GOCACHE": str(root / "go" / "cache-build"),
+        "GOENV": str(root / "config" / "go" / "env"),
+        "GOTMPDIR": str(root / "tmp"),
+        "GOTELEMETRY": "off",
+        "CARGO_HOME": str(root / "cargo"),
+        "CARGO_TARGET_DIR": str(root / "cargo" / "target"),
+        "PIP_CACHE_DIR": str(root / "cache" / "pip"),
+        "UV_CACHE_DIR": str(root / "cache" / "uv"),
+        "XDG_CACHE_HOME": str(root / "cache"),
+        "PIPX_HOME": str(root / "pipx"),
+        "PIPX_BIN_DIR": str(root / "bin"),
+        "TMPDIR": str(root / "tmp"),
+    })
+    return result
+
+
 def nuclei_templates_dir() -> Path:
     """Pinned template checkout provisioned by setup, not by a scan."""
     return data_root() / "templates" / "nuclei"
@@ -159,13 +214,10 @@ def installed_binary(name: str) -> str | None:
 def configure_path() -> None:
     """Make Warden-installed executables visible without shell startup files.
 
-    ``$HOME/go/bin`` is included as well: tools installed outside Warden's own
-    GOBIN would otherwise be shadowed by unrelated executables earlier on PATH
-    (the Python ``httpx`` client, for example, ships an ``httpx`` command that
-    rejects ProjectDiscovery's ``-u``). ``$HOME/.local/bin`` follows it so
-    pipx-installed tools are found even when the parent shell omitted that
-    directory from PATH; a managed Go binary still wins over a pipx tool of
-    the same name.
+    Warden's own ``bin`` folder comes first, so tools installed inside the
+    folder always win over older copies elsewhere. ``$HOME/go/bin`` and
+    ``$HOME/.local/bin`` stay as read-only legacy fallbacks for installations
+    made before self-contained setup; new installs always target the folder.
 
     Every launcher and script calls this before it does work, and the managed
     bin lives in the data root, so an unusable ``XDG_DATA_HOME`` is reported

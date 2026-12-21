@@ -342,3 +342,65 @@ def test_plugin_directory_follows_the_selected_data_root(tmp_path, monkeypatch):
 
     monkeypatch.setenv('WARDEN_HOME', str(tmp_path / 'explicit'))
     assert data_plugins() == tmp_path / 'explicit' / 'plugins'
+
+
+def test_data_layout_and_toolchain_environment_stay_in_the_folder(tmp_path, monkeypatch):
+    from warden.environment import ensure_data_layout, toolchain_env
+
+    monkeypatch.setenv('WARDEN_HOME', str(tmp_path / 'warden'))
+    monkeypatch.delenv('XDG_DATA_HOME', raising=False)
+    root = ensure_data_layout()
+    for relative in ('bin', 'cache/pip', 'cache/uv', 'config/go', 'custom-tools',
+                     'go/pkg/mod', 'logs', 'pipx', 'plugins', 'presets', 'reports',
+                     'resources', 'results/archive', 'run', 'targets', 'templates',
+                     'tmp', 'wordlists/seclists', 'workspaces'):
+        assert (root / relative).is_dir(), relative
+    environment = toolchain_env({'PATH': '/usr/bin'})
+    for key in ('GOBIN', 'GOPATH', 'GOMODCACHE', 'GOCACHE', 'GOENV', 'GOTMPDIR',
+                'CARGO_HOME', 'CARGO_TARGET_DIR', 'PIP_CACHE_DIR', 'UV_CACHE_DIR',
+                'XDG_CACHE_HOME', 'PIPX_HOME', 'PIPX_BIN_DIR', 'TMPDIR'):
+        assert Path(environment[key]).is_relative_to(root), key
+    assert environment['GOTELEMETRY'] == 'off'
+
+
+def test_managed_seclists_copy_is_used_before_the_system_tree(tmp_path, monkeypatch):
+    from warden.inputs import default_input, default_resolvers
+    from warden.wordlists import resolve_wordlist
+
+    root = tmp_path / 'warden'
+    seclists = root / 'wordlists' / 'seclists'
+    files = {
+        'Discovery/Web-Content/common.txt': 'admin\n',
+        'Discovery/Web-Content/big.txt': 'admin\nlogin\n',
+        'Discovery/Web-Content/burp-parameter-names.txt': 'id\n',
+        'Miscellaneous/dns-resolvers.txt': '1.1.1.1\n',
+    }
+    for relative, content in files.items():
+        path = seclists / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8')
+    monkeypatch.setenv('WARDEN_HOME', str(root))
+    monkeypatch.delenv('XDG_DATA_HOME', raising=False)
+    assert resolve_wordlist('@common') == str((seclists / 'Discovery/Web-Content/common.txt').resolve())
+    assert resolve_wordlist('/usr/share/seclists/Discovery/Web-Content/big.txt') == str(
+        (seclists / 'Discovery/Web-Content/big.txt').resolve())
+    assert default_input('ffuf', 'wordlist') == str(
+        (seclists / 'Discovery/Web-Content/big.txt').resolve())
+    assert default_input('x8', 'wordlist') == str(
+        (seclists / 'Discovery/Web-Content/burp-parameter-names.txt').resolve())
+    assert default_resolvers() == str((seclists / 'Miscellaneous/dns-resolvers.txt').resolve())
+
+
+def test_deep_crawler_lookup_prefers_the_managed_bin_folder(tmp_path, monkeypatch):
+    from warden.deep_crawler_bridge import find_binary
+
+    root = tmp_path / 'warden'
+    binary = root / 'bin' / 'deep_crawler'
+    binary.parent.mkdir(parents=True)
+    binary.write_text('#!/bin/sh\n', encoding='utf-8')
+    binary.chmod(0o700)
+    monkeypatch.setenv('WARDEN_HOME', str(root))
+    monkeypatch.delenv('XDG_DATA_HOME', raising=False)
+    monkeypatch.delenv('WARDEN_DEEP_CRAWLER', raising=False)
+    monkeypatch.setattr('warden.deep_crawler_bridge.shutil.which', lambda _name: None)
+    assert find_binary() == str(binary)

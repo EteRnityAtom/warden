@@ -16,8 +16,14 @@ from .errors import Rejected
 
 class Reports:
     def __init__(self, directory=None):
-        self.directory = (Path(directory) if directory is not None
-                          else Path(tempfile.mkdtemp(prefix="warden-reports-")))
+        if directory is None:
+            from .environment import data_root
+
+            parent = data_root() / "reports"
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.directory = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
+        else:
+            self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             os.chmod(self.directory, 0o700)
@@ -108,6 +114,7 @@ class Reports:
             self.directory.rmdir()
         except OSError:
             shutil.rmtree(self.directory, ignore_errors=True)
+
 
 
 def read_report(path):

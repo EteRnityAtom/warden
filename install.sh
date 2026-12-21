@@ -159,7 +159,23 @@ if [[ -z "$python_cmd" ]]; then
   exit 1
 fi
 
-if [[ -n "${WARDEN_HOME:-}" ]]; then
+if [[ $# -gt 1 ]]; then
+  echo 'Usage: bash install.sh [INSTALL_FOLDER]' >&2
+  exit 2
+fi
+if [[ $# -eq 1 ]]; then
+  case "$1" in
+    -*) echo 'Usage: bash install.sh [INSTALL_FOLDER]' >&2; exit 2 ;;
+    '~') requested_home="$HOME" ;;
+    '~/'*) requested_home="$HOME/${1#\~/}" ;;
+    *) requested_home="$1" ;;
+  esac
+  if [[ "$requested_home" != /* ]]; then
+    requested_home="$(pwd -P)/$requested_home"
+  fi
+  mkdir -p -- "$requested_home"
+  warden_home="$(cd -- "$requested_home" && pwd -P)"
+elif [[ -n "${WARDEN_HOME:-}" ]]; then
   if [[ "$WARDEN_HOME" != /* ]]; then
     echo "WARDEN_HOME must be an absolute path: $WARDEN_HOME" >&2
     exit 1
@@ -199,9 +215,28 @@ else
     fi
   fi
 fi
+export WARDEN_HOME="$warden_home"
+# Keep tool and package-manager caches inside the Warden folder too.
+umask 077
+mkdir -p -m 700 -- "$warden_home"
+chmod 700 -- "$warden_home" 2>/dev/null || true
+export XDG_CACHE_HOME="$warden_home/cache"
+export PIP_CACHE_DIR="$warden_home/cache/pip"
+export UV_CACHE_DIR="$warden_home/cache/uv"
+export CARGO_HOME="$warden_home/cargo"
+export GOPATH="$warden_home/go"
+export GOMODCACHE="$warden_home/go/pkg/mod"
+export GOCACHE="$warden_home/go/cache-build"
+export GOENV="$warden_home/config/go/env"
+export GOTMPDIR="$warden_home/tmp"
+export GOTELEMETRY=off
+export TMPDIR="$warden_home/tmp"
+for layout in bin cache/pip cache/uv cargo config/go custom-tools go/bin go/pkg/mod logs \
+  pipx plugins presets reports resources results/archive run targets templates tmp \
+  wordlists/seclists workspaces; do
+  mkdir -p -m 700 -- "$warden_home/$layout"
+done
 warden_venv="$warden_home/venv"
-mkdir -p -- "$warden_home" "$warden_home/targets"
-chmod 700 -- "$warden_home" "$warden_home/targets"
 if [[ -x "$warden_venv/bin/python" ]] && ! "$warden_venv/bin/python" -m pip --version >/dev/null 2>&1; then
   # A system Python upgrade can leave the old interpreter symlink present while
   # its venv packages are no longer importable. Retain it for diagnosis.
@@ -244,35 +279,42 @@ if [[ -e "$installer_dir/.git" && -f "$installer_dir/pyproject.toml" ]]; then
 fi
 "$warden_venv/bin/python" -m pip install --disable-pip-version-check "$install_target"
 
-# Install a launcher on the system PATH so 'warden' works from any directory.
-launcher_dir="${WARDEN_LAUNCHER_DIR:-/usr/local/bin}"
-launcher="$launcher_dir/warden"
-launcher_temp="$(mktemp "${TMPDIR:-/tmp}/warden-launcher.XXXXXXXX")"
+# Install the canonical launcher inside the Warden folder. It finds its own
+# folder, so the complete installation stays relocatable. An external launcher
+# is optional and is written only when WARDEN_LAUNCHER_DIR is set explicitly.
+launcher="$warden_home/bin/warden"
+launcher_temp="$(mktemp "$warden_home/tmp/warden-launcher.XXXXXXXX")"
 cat > "$launcher_temp" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-warden_home="\${WARDEN_HOME:-$warden_home}"
+script_dir="\$(cd -- "\$(dirname -- "\${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -x "\$script_dir/../venv/bin/python" ]]; then
+  default_home="\$(cd -- "\$script_dir/.." && pwd -P)"
+else
+  default_home="$warden_home"
+fi
+warden_home="\${WARDEN_HOME:-\$default_home}"
+export WARDEN_HOME="\$warden_home"
+export PATH="\$warden_home/bin:\$PATH"
 exec "\$warden_home/venv/bin/python" -m warden.cli "\$@"
 EOF
-chmod 755 -- "$launcher_temp"
-launcher_ok=0
-if [[ "$(id -u)" -eq 0 || -w "$launcher_dir" ]]; then
-  mkdir -p -- "$launcher_dir" && install -m 755 -- "$launcher_temp" "$launcher" && launcher_ok=1
-elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-  sudo -n mkdir -p -- "$launcher_dir" && sudo -n install -m 755 -- "$launcher_temp" "$launcher" && launcher_ok=1
-fi
-if [[ "$launcher_ok" -ne 1 ]]; then
-  fallback_dir="${HOME}/.local/bin"
-  mkdir -p -- "$fallback_dir"
-  cp -- "$launcher_temp" "$fallback_dir/warden"
-  chmod 755 -- "$fallback_dir/warden"
-  echo "System launcher was not installed (need root to write $launcher_dir)." >&2
-  echo "A user launcher is at: $fallback_dir/warden" >&2
-  echo "Install the system launcher with: sudo install -m 755 $fallback_dir/warden $launcher" >&2
-else
-  echo "Launcher installed at: $launcher" >&2
-fi
+install -m 755 -- "$launcher_temp" "$launcher"
 rm -f -- "$launcher_temp"
+echo "Launcher installed at: $launcher" >&2
+if [[ -n "${WARDEN_LAUNCHER_DIR:-}" ]]; then
+  external_dir="$WARDEN_LAUNCHER_DIR"
+  if [[ "$(id -u)" -eq 0 || -w "$external_dir" || ( ! -e "$external_dir" && -w "$(dirname -- "$external_dir")" ) ]]; then
+    mkdir -p -- "$external_dir"
+    install -m 755 -- "$launcher" "$external_dir/warden"
+    echo "External launcher installed at: $external_dir/warden" >&2
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    sudo -n mkdir -p -- "$external_dir"
+    sudo -n install -m 755 -- "$launcher" "$external_dir/warden"
+    echo "External launcher installed at: $external_dir/warden" >&2
+  else
+    echo "Could not write external launcher folder: $external_dir" >&2
+  fi
+fi
 
 # `warden setup` exits 0 whenever Warden itself can still run, so its status
 # says nothing about the tool roster. Read the report instead: printing
@@ -281,7 +323,7 @@ rm -f -- "$launcher_temp"
 # knowingly incompatible with this image, so no privileged install can ever be
 # complete. Those are reported loudly and still exit 0; only tools that were
 # attempted and came out broken fail the installer.
-setup_report="$(mktemp "${TMPDIR:-/tmp}/warden-setup.XXXXXXXX")"
+setup_report="$(mktemp "$warden_home/tmp/warden-setup.XXXXXXXX")"
 trap 'rm -f -- "$setup_report"' EXIT
 if ! "$warden_venv/bin/warden" setup >"$setup_report"; then
   cat -- "$setup_report" >&2
@@ -340,5 +382,6 @@ raise SystemExit(0)
   exit 1
 fi
 echo "Warden is installed at: $launcher"
-echo "Source and data live under: $warden_home"
+echo "Source, tools, data and database live under: $warden_home"
+echo "Run: $launcher --help"
 echo "Use this checkout with: bash warden.sh <command>"

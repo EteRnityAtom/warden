@@ -74,6 +74,34 @@ def describe(path: Path) -> dict:
     return row
 
 
+def latest_archive(root: Path) -> Path | None:
+    """Newest archived session under a results folder, for automatic restore.
+
+    Archived files under ``archive/`` win over old timestamped files in the
+    root. The live ``current.sqlite`` is never returned.
+    """
+    root = Path(root)
+    files: list[tuple[int, Path]] = []
+    archive_root = root / "archive"
+    pools = [archive_root.rglob("*.sqlite") if archive_root.is_dir() else (), root.glob("*.sqlite")]
+    for pool in pools:
+        for path in pool:
+            if path.name == "current.sqlite" or path.is_symlink():
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                files.append((info.st_mtime_ns, path))
+        if files:
+            break
+    if not files:
+        return None
+    files.sort(key=lambda entry: entry[0], reverse=True)
+    return files[0][1]
+
+
 def list_sessions(root: Path) -> dict:
     """Every archive under ``root``, newest first; read-only on purpose."""
     root = Path(root)

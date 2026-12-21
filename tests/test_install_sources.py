@@ -213,3 +213,27 @@ def test_private_home_is_declared_on_the_tool_that_stages_its_files():
 
     assert get("subzy").spec.private_home is True
     assert get("amass").spec.private_home is False
+
+
+def test_installer_keeps_launcher_and_caches_inside_the_warden_folder():
+    from pathlib import Path
+
+    project = Path(__file__).resolve().parents[1]
+    text = (project / "install.sh").read_text(encoding="utf-8")
+    assert 'launcher="$warden_home/bin/warden"' in text
+    assert 'export WARDEN_HOME="$warden_home"' in text
+    assert 'WARDEN_LAUNCHER_DIR' in text
+    assert 'export PIP_CACHE_DIR="$warden_home/cache/pip"' in text
+    assert 'export GOMODCACHE="$warden_home/go/pkg/mod"' in text
+    assert 'export CARGO_HOME="$warden_home/cargo"' in text
+    assert "/usr/local/bin" not in text
+    launcher = (project / "warden.sh").read_text(encoding="utf-8")
+    assert 'export WARDEN_HOME="$warden_home"' in launcher
+
+
+def test_installed_source_launcher_uses_its_own_folder():
+    from pathlib import Path
+
+    launcher = (Path(__file__).resolve().parents[1] / "warden.sh").read_text(encoding="utf-8")
+    assert '"${project_root##*/}" == source' in launcher
+    assert 'project_root/../venv/bin/python' in launcher

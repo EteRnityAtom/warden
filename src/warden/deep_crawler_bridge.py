@@ -35,13 +35,20 @@ def find_binary() -> str | None:
         path = Path(override).expanduser()
         if path.is_file():
             return str(path)
+    candidates = []
+    try:
+        from .environment import managed_bin
+
+        candidates.append(managed_bin() / "deep_crawler")
+    except Exception:  # noqa: BLE001 - standalone bridge can run without the package
+        pass
     found = shutil.which("deep_crawler")
     if found:
         return found
-    candidates = (
+    candidates.extend((
         Path.home() / ".local" / "share" / "warden" / "bin" / "deep_crawler",
         Path.home() / "deep-crawler-go" / "deep_crawler",
-    )
+    ))
     for path in candidates:
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)

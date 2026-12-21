@@ -71,6 +71,7 @@ class Dashboard:
         self.socket = current if current in self.sessions.profiles.values() else next(iter(self.sessions.profiles.values()), None)
         self.preset_store = preset_store if preset_store is not None else PresetStore()
         self.operation_lock = threading.Lock()
+        self.viewing_workspaces = False
         self.state_lock = threading.RLock()
         self._watch_tasks: set[asyncio.Task] = set()
         self.epoch = 0
@@ -725,10 +726,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/workspaces':
             if self.dashboard.operation_lock.acquire(blocking=False):
                 try:
+                    self.dashboard.viewing_workspaces = True
                     profiles = self.dashboard.call(self.dashboard.sessions.view(self.bound_socket))
                     self.dashboard.workspace_rows = profiles
                     busy = False
                 finally:
+                    self.dashboard.viewing_workspaces = False
                     self.dashboard.operation_lock.release()
             else:
                 profiles, busy = self.dashboard.workspace_rows, True
@@ -874,8 +877,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _locked_action(self, action, payload, token):
         workspace_action = action.startswith('workspace-') or action == 'target-new'
-        if workspace_action and not self.dashboard.operation_lock.acquire(blocking=False):
-            raise ValueError('a workspace operation is already in progress; status and Stop remain available')
+        if workspace_action:
+            acquired = self.dashboard.operation_lock.acquire(blocking=False)
+            if not acquired and self.dashboard.viewing_workspaces:
+                # A routine workspace-list refresh can hold the lock briefly.
+                # Wait for that read to finish instead of rejecting a user click.
+                acquired = self.dashboard.operation_lock.acquire(timeout=2.0)
+            if not acquired:
+                raise ValueError('a workspace operation is already in progress; status and Stop remain available')
         try:
             with self.dashboard.state_lock:
                 if not self._token_matches(token):

@@ -26,7 +26,7 @@ from pathlib import Path
 
 from . import bootstrap as engine
 from . import package_manager
-from .environment import configure_path, managed_bin, nuclei_templates_dir
+from .environment import configure_path, managed_bin, nuclei_templates_dir, toolchain_env
 
 # Upstream sources for tools Kali does not package (or packages too old to keep
 # the reviewed CLI contract). Verified by execution, not by reputation: a tool
@@ -104,8 +104,8 @@ MANUAL_SOURCES: dict[str, str] = {
     "smuggler": "clone https://github.com/defparam/smuggler and put smuggler.py on "
                 "PATH; Warden keeps it unlaunchable until malformed HTTP can be "
                 "metered and scope-gated",
-    "httpx-waf": "build the TBHM httpx-waf fork and put it on PATH: "
-                 "cd httpx-waf && go build -o ~/.local/bin/httpx-waf ./cmd/httpx",
+    "httpx-waf": "build the TBHM httpx-waf fork into your Warden bin folder: "
+                 "cd httpx-waf && go build -o \"${WARDEN_HOME:-$HOME/warden}/bin/httpx-waf\" ./cmd/httpx",
     "semgrep": "install the Semgrep CLI (pipx install semgrep or the official binary) "
                "and optionally set WARDEN_SEMGREP_CONFIG to a reviewed local rules file",
     "opengrep": "install the Opengrep CLI and put it on PATH; optionally set "
@@ -386,7 +386,7 @@ def _go_install(name: str, module: str) -> None:
     if name == "amass":
         _install_amass(module)
         return
-    env = os.environ.copy()
+    env = toolchain_env(os.environ)
     env["GOBIN"] = str(managed_bin())
     env["GOTOOLCHAIN"] = "auto"
     env["CGO_ENABLED"] = "1"
@@ -411,7 +411,8 @@ def _install_amass(module_source: str) -> None:
         raise Rejected("amass source must be a pinned Go module")
     module_path = package.rsplit("/cmd/", 1)[0]
     result = subprocess.run(["go", "mod", "download", "-json", module_path + "@" + version],
-                            capture_output=True, text=True, timeout=180, check=False)
+                            capture_output=True, text=True, timeout=180, check=False,
+                            env=toolchain_env(os.environ))
     if result.returncode or len(result.stdout) > 100_000:
         raise Rejected("cannot obtain pinned amass source")
     downloaded = json.loads(result.stdout)
@@ -441,7 +442,7 @@ def _install_amass(module_source: str) -> None:
         (build / "enum" / "input.go").write_text(input_text)
         (build / "resources" / "scripts" / "cert" / "crtsh.ads").write_text(crtsh_text)
         binary = Path(temporary) / "amass"
-        env = {**os.environ, "GOTOOLCHAIN": "auto", "CGO_ENABLED": "1"}
+        env = {**toolchain_env(os.environ), "GOTOOLCHAIN": "auto", "CGO_ENABLED": "1"}
         engine._command(["go", "-C", str(build), "build", "-trimpath", "-o", str(binary),
                          "./cmd/amass"], env=env, timeout=1800)
         probe = subprocess.run([str(binary), "-version"], stdin=subprocess.DEVNULL,
@@ -455,7 +456,7 @@ def _install_amass(module_source: str) -> None:
 
 
 def _pipx_install(module: str) -> None:
-    env = os.environ.copy()
+    env = toolchain_env(os.environ)
     env["PIPX_HOME"] = str(engine.data_root() / "pipx")
     env["PIPX_BIN_DIR"] = str(managed_bin())
     # uv refuses to create a venv where an interrupted install left one, so a
@@ -474,7 +475,7 @@ def _cargo_install(name: str, source: str) -> None:
 
     repository, revision = source.rsplit('@', 1)
     with tempfile.TemporaryDirectory(prefix='warden-cargo-', dir=engine._private_root()) as stage:
-        env = os.environ.copy()
+        env = toolchain_env(os.environ)
         env.update(CARGO_NET_GIT_FETCH_WITH_CLI='true', GIT_TERMINAL_PROMPT='0',
                    CARGO_TARGET_DIR=str(Path(stage) / 'target'), CARGO_BUILD_JOBS=str(min(4, os.cpu_count() or 1)))
         checkout = Path(stage) / 'source'
@@ -508,7 +509,7 @@ def _install_metered_kxss() -> None:
 
     module = "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840"
     result = subprocess.run(["go", "mod", "download", "-json", module], capture_output=True,
-                            text=True, timeout=180, check=False)
+                            text=True, timeout=180, check=False, env=toolchain_env(os.environ))
     if result.returncode or len(result.stdout) > 100_000:
         raise Rejected("cannot obtain the pinned kxss source")
     import json
@@ -533,7 +534,7 @@ def _install_metered_kxss() -> None:
             if (source / name).is_file():
                 shutil.copyfile(source / name, build / name)
         output = build / "warden-kxss"
-        env = {**os.environ, "GOTOOLCHAIN": "auto", "CGO_ENABLED": "0"}
+        env = {**toolchain_env(os.environ), "GOTOOLCHAIN": "auto", "CGO_ENABLED": "0"}
         engine._command(["go", "-C", str(build), "build", "-trimpath", "-o", str(output), "."], env=env)
         target = managed_bin() / "warden-kxss"
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -557,7 +558,8 @@ def _install_metered_subzy() -> None:
     from .core import Rejected
 
     result = subprocess.run(['go', 'mod', 'download', '-json', GO_MODULES['subzy']],
-                            capture_output=True, text=True, timeout=180, check=False)
+                            capture_output=True, text=True, timeout=180, check=False,
+                            env=toolchain_env(os.environ))
     if result.returncode or len(result.stdout) > 100_000:
         raise Rejected('cannot obtain pinned Subzy source')
     source = Path(json.loads(result.stdout)['Dir'])
@@ -571,7 +573,7 @@ def _install_metered_subzy() -> None:
         patch_source(build)
         binary = Path(temporary) / 'warden-subzy'
         engine._command(['go', '-C', str(build), 'build', '-trimpath', '-o', str(binary), '.'],
-                         env={**os.environ, 'GOTOOLCHAIN': 'auto', 'CGO_ENABLED': '0'})
+                         env={**toolchain_env(os.environ), 'GOTOOLCHAIN': 'auto', 'CGO_ENABLED': '0'})
         # Dataset acquisition happens only during setup, never during a scan.
         with urllib.request.urlopen(FINGERPRINT_URL, timeout=30) as response:
             content = response.read(2_000_001)
@@ -1007,6 +1009,10 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
             needed.append("git")
     if not engine._wordlists_ready():
         needed.append("seclists")
+    try:
+        engine._stage_wordlists()
+    except Exception as exc:  # noqa: BLE001 - degraded, never fatal
+        return False, f"wordlist staging failed: {exc}"
     if not needed:
         return True, ""
     if progress:
@@ -1017,6 +1023,10 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
         return False, f"prerequisites failed: {exc}"
     if skipped:
         return False, f"prerequisites unavailable: {', '.join(skipped)}"
+    try:
+        engine._stage_wordlists()
+    except Exception as exc:  # noqa: BLE001 - degraded, never fatal
+        return False, f"wordlist staging failed: {exc}"
     return True, ""
 
 

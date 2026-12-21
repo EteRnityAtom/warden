@@ -248,13 +248,13 @@ def parser():
                    help="start without the default required-tool check and installation")
     d.add_argument('--journal', type=Path, help='explicitly journal bounded events to a private file')
     d.add_argument('--results-db', type=Path,
-                   help='SQLite result archive path (default: a new file under the private data root)')
+                   help='SQLite result archive path (default: <data_root>/results/current.sqlite)')
     d.add_argument('--no-results-db', action='store_true', help='disable the live SQLite result archive')
     d.add_argument('--checkpoints', type=Path,
                    help='private resume checkpoint store (default: <data_root>/resume/checkpoints.sqlite)')
     d.add_argument('--no-checkpoints', action='store_true', help='disable durable resume checkpointing')
     d.add_argument('--fresh', action='store_true',
-                   help='start an empty live session instead of resuming the last imported one')
+                   help='start an empty live session instead of restoring this folder\'s previous session')
     d.add_argument('--reset-candidates', action='store_true',
                    help='delete the previous session candidate log instead of rotating it aside')
     d.add_argument('--persistent-session', action='store_true',
@@ -827,11 +827,11 @@ def main():
         return
     if args.cmd == "setup":
         from .bootstrap import inspect_required, install_required
-        from .environment import ensure_targets_root
+        from .environment import ensure_data_layout
 
         if not args.check:
             try:
-                ensure_targets_root()
+                ensure_data_layout()
             except Rejected as exc:
                 raise SystemExit(f"setup failed: {exc}") from exc
         if args.profile == "auto":

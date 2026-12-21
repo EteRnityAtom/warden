@@ -21,7 +21,7 @@ from . import package_manager
 from .core import Rejected
 from .doctor import FLAGS, check_tool
 from .environment import (configure_path, data_root, managed_bin, nuclei_templates_dir,
-                          require_linux)
+                          require_linux, seclists_dir, toolchain_env)
 
 
 @dataclass(frozen=True)
@@ -148,8 +148,43 @@ BBOT_MODULE_PACKAGES = {
 BBOT_REQUIRED_MODULES = ("asyncpg",)
 
 
+SYSTEM_SECLISTS = Path("/usr/share/seclists")
+SECLISTS_MARKER = Path("Discovery/Web-Content/common.txt")
+
+
 def _wordlists_ready() -> bool:
-    return Path("/usr/share/seclists/Discovery/Web-Content/common.txt").is_file()
+    return ((seclists_dir() / SECLISTS_MARKER).is_file()
+            or (SYSTEM_SECLISTS / SECLISTS_MARKER).is_file())
+
+
+def _stage_wordlists() -> Path | None:
+    """Copy distribution SecLists into the Warden folder for self-contained use."""
+    target = seclists_dir()
+    if (target / SECLISTS_MARKER).is_file():
+        return target
+    source = SYSTEM_SECLISTS
+    if not (source / SECLISTS_MARKER).is_file():
+        return None
+    parent = target.parent
+    if parent.is_symlink() or target.is_symlink():
+        raise Rejected("wordlists directory must not be a symlink")
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if target.exists():
+        try:
+            target.rmdir()  # the empty folder created by ensure_data_layout
+        except OSError:
+            return None
+    staging = Path(tempfile.mkdtemp(prefix=".seclists-", dir=parent))
+    try:
+        shutil.copytree(source, staging, dirs_exist_ok=True, symlinks=True)
+        staging.chmod(0o700)
+        os.replace(staging, target)
+    except OSError:
+        return None
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return target if (target / SECLISTS_MARKER).is_file() else None
 
 
 def _private_root() -> Path:
@@ -171,6 +206,7 @@ def _command(command: list[str], *, env: dict[str, str] | None = None,
              timeout: int = 1800, cwd: Path | None = None) -> None:
     """Run a fixed argument vector and keep only a bounded error tail."""
     directory = _private_root()
+    env = toolchain_env(env)
     with tempfile.TemporaryFile(mode="w+b", dir=directory) as log:
         try:
             result = subprocess.run(command, stdin=subprocess.DEVNULL,
@@ -268,8 +304,8 @@ def _uv_binary() -> str | None:
     found = shutil.which("uv")
     if found:
         return found
-    for candidate in (Path.home() / ".local" / "bin" / "uv", Path("/usr/local/bin/uv"),
-                      Path("/usr/bin/uv")):
+    for candidate in (managed_bin() / "uv", Path.home() / ".local" / "bin" / "uv",
+                      Path("/usr/local/bin/uv"), Path("/usr/bin/uv")):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
@@ -401,7 +437,7 @@ def inspect_required(profile: str = "mvp") -> dict:
     return {"platform": require_linux(), "profile": profile,
             "tools": {spec.name: _probe(spec) for spec in _specs(profile)},
             "resources": {"seclists": {"state": "ready" if _wordlists_ready() else "missing",
-                                     "path": "/usr/share/seclists"},
+                                     "path": str(seclists_dir())},
                           # Nuclei is not launch-ready without a local template set;
                           # report it beside the tools instead of hiding it.
                           "nuclei-templates": {"state": "ready" if (templates / "http").is_dir()
@@ -442,7 +478,7 @@ def _install_packages(packages: list[str]) -> list[str]:
 
 def _install_one(spec: InstallSpec) -> list[str]:
     if spec.method == "go":
-        env = os.environ.copy()
+        env = toolchain_env(os.environ)
         env["GOBIN"] = str(managed_bin())
         env["GOTOOLCHAIN"] = "auto"
         _command(["go", "install", spec.source], env=env)
@@ -452,7 +488,7 @@ def _install_one(spec: InstallSpec) -> list[str]:
     if spec.method == "package":
         return _install_packages([spec.source])
     if spec.method == "pipx":
-        env = os.environ.copy()
+        env = toolchain_env(os.environ)
         env["PIPX_HOME"] = str(data_root() / "pipx")
         env["PIPX_BIN_DIR"] = str(managed_bin())
         # A venv left behind by an interrupted install makes uv refuse to create
@@ -502,9 +538,11 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
             if progress:
                 progress("Installing build prerequisites")
             _install_packages(package_prerequisites)
+        _stage_wordlists()
+        local_wordlists = (seclists_dir() / SECLISTS_MARKER).is_file()
         result["resources"]["seclists"] = {
-            "state": "ready" if _wordlists_ready() else "missing",
-            "path": "/usr/share/seclists"}
+            "state": "ready" if local_wordlists else "missing",
+            "path": str(seclists_dir())}
         if result["resources"]["seclists"]["state"] != "ready":
             result["ok"] = False
         if go_needed and not _go_compatible():

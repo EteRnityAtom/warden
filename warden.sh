@@ -2,6 +2,9 @@
 # Run Warden from this checkout with its own tools, data directory and socket.
 set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -z "${WARDEN_HOME:-}" && -z "${XDG_DATA_HOME:-}" && "${project_root##*/}" == source && -x "$project_root/../venv/bin/python" ]]; then
+  export WARDEN_HOME="$(cd -- "$project_root/.." && pwd -P)"
+fi
 if [[ -n "${WARDEN_HOME:-}" ]]; then
   if [[ "$WARDEN_HOME" != /* ]]; then
     echo "WARDEN_HOME must be an absolute path: $WARDEN_HOME" >&2
@@ -38,6 +41,7 @@ else
     fi
   fi
 fi
+export WARDEN_HOME="$warden_home"
 export PYTHONPATH="$project_root/src${PYTHONPATH:+:$PYTHONPATH}"
 export PATH="$warden_home/bin:$PATH"
 warden_python="${WARDEN_PYTHON:-$warden_home/venv/bin/python}"

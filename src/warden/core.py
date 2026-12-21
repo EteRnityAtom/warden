@@ -993,9 +993,15 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if tool == "ffuf":
         from .ffuf import template
 
+        from .wordlists import resolve_wordlist
+
         wordlist = opts.get("wordlist")
-        if not isinstance(wordlist, str) or not Path(wordlist).is_file():
+        if not isinstance(wordlist, str):
             raise Rejected("ffuf requires an existing wordlist")
+        try:
+            wordlist = resolve_wordlist(wordlist)
+        except Rejected as exc:
+            raise Rejected("ffuf requires an existing wordlist") from exc
         url, body, headers, verb = template(target, opts)
         if not isinstance(verb, str) or not re.fullmatch(r"[A-Z]{3,10}", verb):
             raise Rejected("verb must be an uppercase HTTP method")

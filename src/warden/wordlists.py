@@ -6,8 +6,9 @@ import asyncio
 from pathlib import Path
 
 from .core import Rejected
-from .environment import data_root, kit_root
+from .environment import data_root, kit_root, seclists_dir
 
+LEGACY_SECLISTS = Path("/usr/share/seclists")
 PACKAGED = Path(__file__).with_name("data") / "wordlists"
 NAMED = {
     "common": Path("Discovery/Web-Content/common.txt"),
@@ -24,8 +25,19 @@ PACKAGED_NAMED = {
 
 def default_roots() -> tuple[Path, ...]:
     """Resolve search roots per call: importing this module must read no data root."""
-    return (Path("/usr/share/seclists"), PACKAGED, kit_root() / "wordlists",
+    return (seclists_dir(), LEGACY_SECLISTS, PACKAGED, kit_root() / "wordlists",
             data_root() / "trickest" / "wordlists")
+
+
+def seclist_path(value: str | Path) -> Path:
+    """Prefer the managed SecLists copy for a classic /usr/share path."""
+    path = Path(value).expanduser()
+    try:
+        relative = path.relative_to(LEGACY_SECLISTS)
+    except ValueError:
+        return path
+    managed = seclists_dir() / relative
+    return managed if managed.is_file() else path
 
 
 def resolve_wordlist(selection: str) -> str:
@@ -43,9 +55,10 @@ def resolve_wordlist(selection: str) -> str:
             relative = NAMED.get(name)
             if relative is None:
                 raise Rejected(f"unknown named wordlist: {selection}")
-            path = Path("/usr/share/seclists") / relative
+            managed = seclists_dir() / relative
+            path = managed if managed.is_file() else LEGACY_SECLISTS / relative
     else:
-        path = Path(selection).expanduser()
+        path = seclist_path(selection)
     if not path.is_file():
         raise Rejected(f"wordlist is unavailable: {selection}")
     return str(path.resolve())
@@ -70,7 +83,7 @@ async def list_wordlists(search: str = "", limit: int = 100,
                     rows.append({"path": str(path), "source": str(root),
                                  "bytes": path.stat().st_size,
                                  "name": next((name for name, relative in NAMED.items()
-                                               if root == Path("/usr/share/seclists") and
+                                               if root in (seclists_dir(), LEGACY_SECLISTS) and
                                                path == root / relative),
                                               next((name for name, candidate in PACKAGED_NAMED.items()
                                                     if path == candidate), None)),

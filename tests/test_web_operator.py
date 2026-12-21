@@ -4,6 +4,8 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -288,6 +290,31 @@ def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path
         code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
         assert json.loads(raw)['options'] == {}
     finally:
+        dashboard.stop()
+
+
+def test_workspace_action_waits_for_a_routine_workspace_list_refresh(tmp_path):
+    dashboard = isolated_dashboard(tmp_path)
+    other = tmp_path / 'second.sock'
+    dashboard.sessions.profiles['second'] = other
+    try:
+        dashboard.operation_lock.acquire()
+        dashboard.viewing_workspaces = True
+
+        def finish_view():
+            time.sleep(0.1)
+            dashboard.viewing_workspaces = False
+            dashboard.operation_lock.release()
+
+        worker = threading.Thread(target=finish_view)
+        worker.start()
+        code, reply = post(dashboard, {'action': 'workspace-switch', 'name': 'second'})
+        worker.join(5)
+        assert code == 200, reply
+        assert dashboard.socket == other
+    finally:
+        if dashboard.operation_lock.locked():
+            dashboard.operation_lock.release()
         dashboard.stop()
 
 
