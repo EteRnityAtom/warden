@@ -351,9 +351,11 @@ if ! "$warden_venv/bin/python" -c '
 import json
 import sys
 
-# No source to install from, or reviewed as incompatible with this image:
-# a privileged rerun cannot change these, so they never fail the install.
+# No source to install from, reviewed as incompatible with this image, or an
+# optional manual build: a privileged rerun cannot change these, so they never
+# fail the install.
 PERMANENT = {"unavailable", "incompatible", "missing", "skipped"}
+OPTIONAL = {"optional"}
 OK = {"ready", "installed"}
 
 
@@ -375,14 +377,19 @@ if not isinstance(rows, dict) or not rows:
     raise SystemExit(1)
 ready = [(name, row) for name, row in rows.items() if (row or {}).get("state") in OK]
 gaps = [(name, row) for name, row in rows.items() if (row or {}).get("state") in PERMANENT]
+optional = [(name, row) for name, row in rows.items() if (row or {}).get("state") in OPTIONAL]
 broken = [(name, row) for name, row in rows.items()
-          if (row or {}).get("state") not in OK | PERMANENT]
+          if (row or {}).get("state") not in OK | PERMANENT | OPTIONAL]
 print(f"warden setup: {len(ready)}/{len(rows)} tools ready", file=sys.stderr)
 if gaps:
     print("", file=sys.stderr)
     print("PERMANENT GAPS - no upstream source, or incompatible with this image:", file=sys.stderr)
     print("These are not install failures; Warden runs and their jobs fail on their own.", file=sys.stderr)
     describe(gaps)
+if optional:
+    print("", file=sys.stderr)
+    print("OPTIONAL GAPS - manual tools not required for the rest of Warden:", file=sys.stderr)
+    describe(optional)
 if broken:
     print("", file=sys.stderr)
     print("INSTALL FAILED - these tools were attempted and are not runnable:", file=sys.stderr)
