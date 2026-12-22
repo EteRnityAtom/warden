@@ -5,25 +5,13 @@ import os
 from urllib.request import Request, urlopen
 
 import pytest
+from browser_support import browser_available
 
 from warden.daemon import serve
 from warden.presets import PresetStore
 from warden.web import Dashboard
+from warden.wordlists import resolve_wordlist
 from warden.workspaces import WorkspaceManager
-
-
-def _browser_available() -> bool:
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return False
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(args=["--no-sandbox"])
-            browser.close()
-        return True
-    except Exception:  # noqa: BLE001 - any launch failure means "no browser here"
-        return False
 
 
 def _get_json(dashboard, path):
@@ -33,7 +21,7 @@ def _get_json(dashboard, path):
         return json.loads(response.read())
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
     # Windows PATH mounts under /mnt are slow to scan for every readiness row.
@@ -43,6 +31,7 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
     words = tmp_path / 'words.txt'
     words.write_text('admin\nlogin\n')
     saved_wordlist = str(words.resolve())
+    quick_hits = str(resolve_wordlist('@quick-hits'))
 
     async def scenario():
         sock = tmp_path / 'external.sock'
@@ -113,11 +102,15 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
                     await wait_for(editable_prefix_default, 'editable prefix default')
                     assert await page.locator('#prefix-managed').is_hidden()
 
-                    async def schema_note_contains(fragment):
-                        return fragment in (await page.locator('#schema-note').text_content() or '')
+                    async def default_quick_hits_loaded():
+                        return await page.locator('#tool-option-wordlist').input_value() == quick_hits
 
-                    # The default big.txt path is prefilled when it exists; the
-                    # operator can still type another wordlist and auto-save it.
+                    # FFUF prefills the bundled quick-hits list. A custom path
+                    # can still be saved, but prepare and run stay locked to
+                    # the bundled list and one worker.
+                    await wait_for(default_quick_hits_loaded, 'default quick-hits wordlist')
+                    note = await page.locator('#schema-note').text_content() or ''
+                    assert 'Wordlist:' in note and quick_hits in note
                     await page.locator('#tool-option-wordlist').fill(str(words))
                     await page.locator('#tool-option-wordlist').press('Tab')
                     await wait_for(lambda: saved_has('wordlist', saved_wordlist),
@@ -141,17 +134,30 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
                     assert await page.locator('#tool-option-wordlist').input_value() == saved_wordlist
 
                     # Edits apply to this prepare without changing the saved
-                    # default. The wordlist also reaches the command.
+                    # default. FFUF strips the edited -t flag and uses the
+                    # bundled wordlist, so the receipt shows -mc 201 and -t 1.
                     await page.locator('#a-native').fill('-mc 201 -t 3')
                     await page.locator('#a-target').fill('https://example.com/')
                     await page.locator('#btn-prepare').click()
 
-                    async def prepared_with_edited_prefix():
-                        result = await page.locator('#action-result').text_content() or ''
-                        return ('-mc' in result and '201' in result and '-t' in result
-                                and '3' in result and saved_wordlist in result)
+                    async def prepared_receipt():
+                        raw = await page.locator('#action-result').text_content() or ''
+                        if not raw.startswith('prepare\n'):
+                            return None
+                        try:
+                            return json.loads(raw.split('\n', 1)[1])
+                        except ValueError:
+                            return None
 
-                    await wait_for(prepared_with_edited_prefix, 'prepare receipt with edited prefix')
+                    receipt = await wait_for(prepared_receipt, 'prepare receipt with edited prefix')
+                    assert receipt['options']['wordlist'] == quick_hits
+                    assert receipt['options']['threads'] == 1
+                    argv = receipt['argv']
+                    assert argv[argv.index('-mc') + 1] == '201'
+                    assert argv[argv.index('-w') + 1] == quick_hits
+                    assert argv[argv.index('-t') + 1] == '1'
+                    assert saved_wordlist not in argv
+                    assert '-t 3' not in ' '.join(argv)
                     assert (await api('/api/tool-defaults?tool=ffuf'))['options']['prefix_flags'] == '-mc 200 -t 2'
 
                     # Resetting the editable field to its built-in default
@@ -161,19 +167,19 @@ def test_web_prefix_and_wordlist_persistence_flow(tmp_path, monkeypatch):
                     await wait_for(lambda: options_are({'wordlist': saved_wordlist}),
                                    'prefix reset while keeping wordlist')
 
-                    async def wordlist_restored_or_cleared():
+                    async def default_wordlist_restored():
                         value = await page.locator('#tool-option-wordlist').input_value()
-                        return value in ('', '/usr/share/seclists/Discovery/Web-Content/big.txt')
+                        return value == quick_hits
 
                     page.once('dialog', lambda dialog: asyncio.create_task(dialog.accept()))
                     await page.locator('#tool-default-clear').click()
                     await wait_for(lambda: options_are({}), 'clear saved defaults')
-                    await wait_for(wordlist_restored_or_cleared, 'cleared wordlist field')
+                    await wait_for(default_wordlist_restored, 'default quick-hits field restored')
                     note = await page.locator('#schema-note').text_content() or ''
-                    assert 'Enter the wordlist file path for ffuf' in note or 'Wordlist:' in note
+                    assert 'Wordlist:' in note and quick_hits in note
                     assert await page.locator('#prefix-managed').is_hidden()
 
-                    # Clearing the tool hides the previous tool's pinned note.
+                    # Clearing the tool keeps no stale pinned note.
                     await page.locator('#a-tool').fill('')
                     await page.locator('#a-tool').dispatch_event('change')
                     await wait_for(lambda: page.locator('#prefix-managed').is_hidden(),

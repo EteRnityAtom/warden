@@ -518,13 +518,16 @@ path and candidate store as external binaries:
 **Save as default**, the web Launch panel and pipeline stages. Each tool loads
 researched editable **Prefix flags** in the web form; edit them for one run, or
 click **Save as default** to keep a custom value until it is changed or cleared.
-Fixed Warden-managed switches appear separately as read-only flags, so they do
-not look editable while being ignored. **Clear default** restores the built-in
-prefix flags. Directory brute-force tools (`ffuf`, `feroxbuster`, `dirsearch`,
-`gobuster`, `wfuzz`) require a wordlist path; the web form prompts for it and
-saves the path for that tool until it is changed. Defaults only pre-fill: preview and submit revalidate
-everything. A saved `rate` above the daemon's cap is dropped for that launch
-rather than failing the run.
+All reviewed prefix flags are editable in the single field; there are no hidden
+read-only switches. **Clear default** restores the built-in prefix flags.
+Directory brute-force tools (`ffuf`, `feroxbuster`, `dirsearch`, `gobuster`,
+`wfuzz`) require a wordlist path; the web form pre-fills and saves it for that
+tool until it is changed. FFUF is locked at launch to the bundled `@quick-hits`
+canary list with one worker; recon archetypes also feed it live HTTP origins
+only. Saved custom FFUF wordlists or `-w`/`-t` flags are stored for editing but
+do not widen the launched scan.
+Defaults only pre-fill: preview and submit revalidate everything. A saved `rate`
+above the daemon's cap is dropped for that launch rather than failing the run.
 
 ### Known limitations
 
@@ -787,10 +790,10 @@ URL:
    and **Expected kind**, plus the per-tool form when the tool has one;
    **Prefix flags** and **Advanced options JSON** are the escape hatches for
    anything the form does not model. Edit the editable prefix flags before
-   **Prepare** or **Run**, or click **Save as default** to persist them. Fixed
-   Warden-managed flags appear below the field and cannot be edited. Directory
-   brute-force tools focus the required wordlist path field and save it when
-   changed.
+   **Prepare** or **Run**, or click **Save as default** to persist them. All
+   reviewed prefix flags are editable; FFUF locks its wordlist and worker count
+   at launch. Directory brute-force tools focus the required wordlist path
+   field and save it when changed.
 4. **Prepare (no launch)** builds and validates argv — readiness is
    `result.valid`, not the HTTP status; the receipt also carries the argv, plan
    hash and readiness reasons.
@@ -1079,19 +1082,23 @@ The Deep Recon 2026 archetype is the research-backed full-surface extension. Its
 stage map, rationale and sources are in
 [recon-2026-methodology.md](recon-2026-methodology.md).
 
-Recon archetypes keep full enumeration coverage (no stage target caps, full port
-range, unlimited crawl depth, full wordlists) with no wall-clock or stall timeout
-on any stage, maximum native rate/thread settings and no result limits. No recon
-archetype contains an exploitation tool. Use **Exploitation Only**, or the
-endpoint **Send to exploitation** action, for an authorized parameterized URL.
-Exploitation stages use Warden's maximum native levels and thread counts, with
-no cap on tested paths, parameters or payloads and no wall-clock or stall
-timeout. Results remain candidates until `candidate-verify`. WhatWeb defaults to
-aggression 3 in direct runs and the archetypes: its 0.6.4 level 4 (heavy) can
-spin indefinitely on a responsive target; an explicit aggression 4 is still
-accepted on a manually edited node. IDOR, SSRF, open
-redirect, generic, traversal and NoSQL buckets are manual-review queues with no
-automatic validator.
+Recon archetypes keep broad enumeration coverage inside explicit per-stage caps
+for launching stages and finite wall-clock and stall timeouts (default 1800 s
+and 300 s). Crawl depth
+is bounded to 3 for Katana and 1 for Gospider/Hakrawler; deep-crawler is capped
+at 40 URLs and one minute; Naabu scans the top 1,000 ports; and FFUF uses only
+the bundled 419-path `@quick-hits` canary list with one worker on live HTTP
+hosts. No recon archetype contains an exploitation tool. Use **Exploitation
+Only**, or the endpoint **Send to exploitation** action, for an authorized
+parameterized URL. Exploitation stages use Warden's reviewed native levels and
+thread counts with explicit per-stage caps and finite timeouts; xss-chrome keeps
+its finite default parameter and payload budgets (20 parameters, 60 payloads),
+framework-playbooks is bounded to 25 paths, and results remain candidates until
+`candidate-verify`. WhatWeb defaults to aggression 3 in direct runs and the
+archetypes: its 0.6.4 level 4 (heavy) can spin indefinitely on a responsive
+target; an explicit aggression 4 is still accepted on a manually edited node.
+IDOR, SSRF, open redirect, generic, traversal and NoSQL buckets are
+manual-review queues with no automatic validator.
 
 `@quick-hits` is a bundled 419-path canary list, available without a SecLists
 checkout; `@common` and other SecLists names report a missing prerequisite when
@@ -1175,15 +1182,16 @@ positive output cap stops the producer and marks the job `output_capped`.
 | Custom tool reports | 8 MB each, 128 reports, 32 MB | export before eviction |
 
 There is no run-wide job budget: every stage input launches unless the preset
-or builder sets that stage's own `max_targets`. The archetypes ship without
-per-stage caps and without alterx or waymore result limits; an operator can add
-caps in a builder or preset. Remaining adapter ceilings are tool-native maxima
-(levels, risk, native thread counts), Warden platform caps (threads 100, HTTP
-rate 100,000, workspace parallel 256) and per-request transport timeouts.
-xss-chrome parameter and payload budgets are unlimited in the workflows
-(`max_params=0`, `max_payloads=0`), framework-playbooks has no path cap
-(`max_paths=0`), and deep-crawler/js-analyze keep no URL, runtime, file or byte
-cap.
+or builder sets that stage's own `max_targets`. The archetypes ship with
+explicit per-stage caps and finite timeouts: alterx is capped at 100
+permutations, waymore at 1,000 results, deep-crawler at 40 URLs and one minute,
+js-analyze at 200 files and 2 MB per file, and framework-playbooks at 25 paths.
+xss-chrome keeps its finite default parameter and payload budgets (20
+parameters, 60 payloads). FFUF stays locked to `@quick-hits` with one worker.
+Remaining adapter ceilings are tool-native maxima (levels, risk, native thread
+counts), Warden platform caps (threads 100, HTTP rate 100,000, workspace
+parallel 256) and per-request transport timeouts. An operator can add tighter
+caps in a builder or preset.
 
 SQLmap, Ghauri and Commix get private tmpfs home/data/cache/working directories so
 their default session files are cleaned instead of escaping the save flow.
@@ -1582,6 +1590,19 @@ bash warden.sh --python scripts/verify_adapters.py
 from a source checkout, so `scripts/pytest_gate.py` has its runner. A pip
 install of a release stays runtime-only; add `pip install -e '.[dev]'` to a
 development venv yourself.
+
+Browser tests (13) need Playwright and Chromium. Install them in the development
+venv and run the gate:
+
+```bash
+pip install -e '.[dev,xss]'
+python -m playwright install --with-deps chromium
+WARDEN_REQUIRE_BROWSER=1 python3 scripts/pytest_gate.py
+```
+
+Without the browser the 13 browser tests skip locally. CI installs the `xss`
+extra and Chromium and sets `WARDEN_REQUIRE_BROWSER=1`, so a missing browser
+fails the gate instead of silently skipping those tests.
 
 The screenshot script serves a loopback fixture, starts a throwaway daemon, runs
 five tools plus a pipeline, and captures the console pages through Firefox

@@ -293,6 +293,81 @@ def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path
         dashboard.stop()
 
 
+def test_ffuf_web_schema_defaults_and_prepare_are_locked_to_quick_hits(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    from warden.wordlists import resolve_wordlist
+
+    quick_hits = str(resolve_wordlist('@quick-hits'))
+    words = tmp_path / 'words.txt'
+    words.write_text('admin\nlogin\n')
+    custom_wordlist = str(words.resolve())
+
+    async def scenario():
+        sock = tmp_path / 'external.sock'
+        daemon = asyncio.create_task(serve(sock, None, True, 3, 5, native_mode=True,
+                                           enforce_scope=False))
+        dashboard = None
+        try:
+            for _ in range(300):
+                if sock.exists():
+                    break
+                await asyncio.sleep(.02)
+            assert sock.exists(), 'daemon socket did not appear'
+            dashboard = Dashboard(
+                sock, workspace_manager=WorkspaceManager(tmp_path / 'managed'),
+                profiles={'external': sock}, preset_store=PresetStore(tmp_path / 'presets')).start()
+
+            code, _, raw = await asyncio.to_thread(
+                _get, dashboard, '/api/tool-schema?tool=ffuf', token=dashboard.token)
+            schema = json.loads(raw)
+            assert code == 200
+            assert schema['default_inputs']['wordlist'] == quick_hits
+            assert schema['default_prefix_flags'] == '-json -noninteractive'
+            assert schema['pinned_prefix_flags'] == ''
+
+            async def action(payload):
+                return await asyncio.to_thread(post, dashboard, payload)
+
+            code, reply = await action({'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                        'wordlist': custom_wordlist})
+            assert code == 200 and reply['result']['options']['wordlist'] == custom_wordlist
+            code, reply = await action({'action': 'tool-default-save', 'tool': 'ffuf',
+                                        'options': {'wordlist': custom_wordlist,
+                                                    'prefix_flags': '-mc 200 -t 2'}})
+            assert code == 200 and reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+
+            code, reply = await action({
+                'action': 'prepare', 'tool': 'ffuf', 'target': 'https://example.com/',
+                'native': '-mc 201 -t 3', 'options': {'wordlist': custom_wordlist},
+                'timeout': 3600})
+            assert code == 200, reply
+            receipt = reply['result']
+            assert receipt['options']['wordlist'] == quick_hits
+            assert receipt['options']['threads'] == 1
+            argv = receipt['argv']
+            assert argv[argv.index('-mc') + 1] == '201'
+            assert argv[argv.index('-w') + 1] == quick_hits
+            assert argv[argv.index('-t') + 1] == '1'
+            assert custom_wordlist not in argv
+            assert '-t 3' not in ' '.join(argv)
+
+            code, reply = await action({'action': 'tool-default-remove', 'tool': 'ffuf'})
+            assert code == 200
+            code, _, raw = await asyncio.to_thread(
+                _get, dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+            assert code == 200 and json.loads(raw)['options'] == {}
+            code, _, raw = await asyncio.to_thread(
+                _get, dashboard, '/api/tool-schema?tool=ffuf', token=dashboard.token)
+            assert code == 200 and json.loads(raw)['default_inputs']['wordlist'] == quick_hits
+        finally:
+            if dashboard is not None:
+                dashboard.stop()
+            daemon.cancel()
+            await asyncio.gather(daemon, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_workspace_action_waits_for_a_routine_workspace_list_refresh(tmp_path):
     dashboard = isolated_dashboard(tmp_path)
     other = tmp_path / 'second.sock'

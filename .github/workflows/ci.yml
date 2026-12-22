@@ -84,7 +84,7 @@ jobs:
           cache-dependency-path: pyproject.toml
 
       - name: Install project and dev tools
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,xss]"
 
       # The suite shells out to a real ffuf for one native-workflow test and
       # skips that test when the binary is missing; ffuf ships in noble/universe.
@@ -93,8 +93,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ffuf
 
+      # Browser tests skip themselves when Playwright or Chromium is missing.
+      # Install both and require them below so the gate cannot silently lose
+      # that coverage.
+      - name: Install Playwright Chromium
+        run: python -m playwright install --with-deps chromium
+
       - name: Pyflakes
         run: python -m pyflakes src
 
       - name: Pytest
+        env:
+          WARDEN_REQUIRE_BROWSER: "1"
         run: python scripts/pytest_gate.py

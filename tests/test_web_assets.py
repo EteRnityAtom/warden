@@ -216,7 +216,7 @@ def test_endpoint_exploitation_dialog_is_wired_to_parameterized_urls():
     assert "'exploit-url'" in script
     assert "query parameter before sending it to exploitation" in script
     assert "#exploit-tools input[name=\"exploit-tool\"]:checked" in script
-    assert 'no wall-clock or stall timeout on the workflow' in html
+    assert 'finite per-stage timeouts and caps' in html
 
 
 def test_settings_key_datalist_matches_the_session_key_allowlist():

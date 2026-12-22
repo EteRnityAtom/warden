@@ -183,7 +183,7 @@ def test_deep_recon_covers_the_broad_haddix_recon_surface_and_bucket_handoff():
     assert preparams["options"]["rank_params"] is True
     assert nodes["params"]["input"] == {"from": ["preparams"],
                                         "kind": "endpoint", "transform": "url"}
-    # No stage cap cuts discovered inputs and no run-wide job budget stops them.
+    # Each launching stage carries an explicit positive cap; no stage is uncapped.
     for identity in ("preparams", "params", "triage", "bucket-sqli", "bucket-xss",
                      "bucket-ssti", "bucket-cmdi", "bucket-crlf"):
         if nodes[identity]["tool"] != "url-triage":
@@ -375,8 +375,8 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
     assert deepjs["no_params"] is True
     assert "params_discovery" not in deepjs
     assert nodes["ports"]["options"]["top_ports"] == 1000
-    # Full-port coverage belongs to the dedicated naabu stage (top_ports=0).
-    # The httpx alive gate must not scan all 65,535 ports per host.
+    # The dedicated naabu stage is bounded to the top 1,000 ports; the httpx
+    # alive gate must not scan all 65,535 ports per host.
     assert "ports" not in nodes["probe"]["options"]
     assert nodes["probe"]["options"]["match_codes"] == "200-500"
     assert nodes["waybackurls"]["options"]["include_subdomains"] is True

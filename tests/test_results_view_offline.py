@@ -7,7 +7,6 @@ import contextlib
 import csv
 import hashlib
 import http.client
-import importlib.util
 import io
 import json
 import sqlite3
@@ -19,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from browser_support import browser_available
 
 from warden import cli
 from warden import results_view
@@ -323,8 +323,7 @@ def test_cli_offline_export_report_and_web_offline_parser(tmp_path, monkeypatch)
     assert args.keep == 3 and args.dry_run is True
 
 
-@pytest.mark.skipif(importlib.util.find_spec("playwright") is None,
-                    reason="Playwright is not installed")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_offline_viewer_and_static_report_in_headless_browser(tmp_path):
     archive = _make_archive(tmp_path / "browser.sqlite")
     root = _make_js_report(tmp_path / "root")

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import http.client
-import importlib.util
 import json
 import threading
 import time
@@ -12,6 +11,7 @@ import urllib.parse
 from unittest.mock import patch
 
 import pytest
+from browser_support import browser_available
 
 from warden import environment, screenshots
 from warden.core import Controller, Scope
@@ -113,8 +113,7 @@ def test_api_screenshots_groups_real_screenshot_files(tmp_path, monkeypatch):
         dashboard.stop()
 
 
-@pytest.mark.skipif(importlib.util.find_spec("playwright") is None,
-                    reason="Playwright is not installed")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_screenshot_groups_gallery_in_headless_browser(tmp_path, monkeypatch):
     _root, rows, _files = _screenshot_fixture(tmp_path, monkeypatch)
     controller = Controller(Scope(["lab.test"]), True)

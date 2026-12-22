@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import http.server
-import importlib.util
 import io
 import json
 import threading
 from pathlib import Path
 
 import pytest
+from browser_support import browser_available
 
 from warden.adapters import registry
 from warden.core import Controller, Scope
@@ -89,8 +89,7 @@ def test_browser_options_are_adapter_visible_and_always_metered():
     assert controller._metered("js-analyze", {"browser": True})
 
 
-@pytest.mark.skipif(importlib.util.find_spec("playwright") is None,
-                    reason="Playwright is not installed")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_optional_browser_mode_captures_scroll_loaded_chunk_and_blocks_scope(tmp_path, monkeypatch):
     monkeypatch.delenv("HTTP_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)

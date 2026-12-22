@@ -2942,7 +2942,7 @@ function renderWorkflows() {
   const quick = state.archetypes.find(item => item.id === 'quick-urls-inject');
   const exploit = state.archetypes.find(item => item.id === 'exploitation-only');
   setText('archetype-note', count + ' curated archetype(s). ' +
-    (deep ? 'Recon archetypes are enumeration-only and keep full coverage with no stage target caps or job time limits: deep recon covers ASN, DNS, ports, TLS, archive/crawl, JavaScript, technology, WAF/GraphQL hints, directories and parameters. ' : '') +
+    (deep ? 'Recon archetypes are enumeration-only and use explicit per-stage caps and finite timeouts: deep recon covers ASN, DNS, ports, TLS, archive/crawl, JavaScript, technology, WAF/GraphQL hints, directories and parameters. ' : '') +
     (app ? 'Application Deep Dive stays on one app and maps its JavaScript, content and hidden parameters before manual review. ' : '') +
     (quick ? 'Quick URLs skips broad discovery and starts from gau/katana/JavaScript. ' : '') +
     (exploit ? 'Exploitation Only contains only exploitation tools and takes one parameterized URL; send one from an endpoint detail or the parameter index. ' : '') +

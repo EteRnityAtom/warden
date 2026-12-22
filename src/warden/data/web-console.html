@@ -1142,7 +1142,7 @@ dialog.launch{width:min(900px,95vw)}
       <label class="check"><input type="checkbox" name="exploit-tool" value="xss-chrome"> xss-chrome (browser XSS proof)</label>
       <label class="check"><input type="checkbox" name="exploit-tool" value="nuclei"> nuclei (vulnerability templates)</label>
     </div>
-    <p class="notice" id="exploit-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Only the selected tools run, with no wall-clock or stall timeout on the workflow. Scope, readiness and daemon rate caps are enforced by the daemon. This action is for URLs with query parameters that you are authorized to test.</span></p>
+    <p class="notice" id="exploit-note"><svg class="icon icon-sm"><use href="#i-shield"/></svg><span>Only the selected tools run, with finite per-stage timeouts and caps. Scope, readiness and daemon rate caps are enforced by the daemon. This action is for URLs with query parameters that you are authorized to test.</span></p>
   </div>
   <div class="dialog-foot"><button class="btn primary" id="exploit-run" type="button">Start exploitation run</button><button class="btn" id="exploit-cancel" type="button">Cancel</button></div>
 </dialog>

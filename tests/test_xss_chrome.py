@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from browser_support import browser_available
 
 from warden import xss_chrome
 
@@ -199,20 +200,6 @@ def test_a_payload_family_starts_with_its_own_context():
     assert xss_chrome.payloads_for("attr_dq", library)[0]["payload"].startswith("<script>")
 
 
-def _browser_available() -> bool:
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return False
-    try:
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(args=["--no-sandbox"])
-            browser.close()
-        return True
-    except Exception:  # noqa: BLE001 - any launch failure means "no browser here"
-        return False
-
-
 @pytest.fixture()
 def echo_server():
     class Handler(BaseHTTPRequestHandler):
@@ -295,7 +282,7 @@ def tls_echo_server(tmp_path):
         server.server_close()
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_the_browser_accepts_the_meter_authority_on_https(tls_echo_server, capsys):
     from warden.core import Scope
     from warden.meter import RequestMeter, SharedGovernor
@@ -325,7 +312,7 @@ def _records(output: str) -> list[dict]:
     return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_a_raw_reflection_gives_one_confirmed_dialog(echo_server, capsys):
     url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
     code = xss_chrome.main(["--url", url, "--max-payloads", "4", "--timeout", "10"])
@@ -342,7 +329,7 @@ def test_a_raw_reflection_gives_one_confirmed_dialog(echo_server, capsys):
 
 
 @pytest.mark.parametrize("context,quote", (("attr_dq", '"'), ("attr_sq", "'")))
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_an_attribute_context_confirms(echo_server, capsys, context, quote):
     echo_server.template = (f'<html><body><input name="q" value={quote}{{value}}{quote}>'
                             "</body></html>")
@@ -359,7 +346,7 @@ def test_an_attribute_context_confirms(echo_server, capsys, context, quote):
     assert record["payload"].startswith(quote), record
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_a_double_quoted_javascript_string_context_confirms(echo_server, capsys):
     echo_server.template = '<html><body><script>var q = "{value}";</script></body></html>'
     url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
@@ -373,7 +360,7 @@ def test_a_double_quoted_javascript_string_context_confirms(echo_server, capsys)
     assert record["proof"].startswith("dialog:alert(WX")
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_a_single_quoted_javascript_string_context_confirms(echo_server, capsys):
     echo_server.template = "<html><body><script>var q = '{value}';</script></body></html>"
     url = f"http://127.0.0.1:{echo_server.server_port}/echo?q=1"
@@ -388,7 +375,7 @@ def test_a_single_quoted_javascript_string_context_confirms(echo_server, capsys)
     assert record["payload"].startswith("';"), record
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_an_escaped_reflection_is_never_reported(echo_server, capsys):
     # The parameter is reflected, so the scanner tests it; the page encodes it,
     # so the browser must never open a dialog.
@@ -399,7 +386,7 @@ def test_an_escaped_reflection_is_never_reported(echo_server, capsys):
     assert _records(capsys.readouterr().out) == []
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_the_browser_reaches_the_page_through_the_warden_meter(echo_server, capsys):
     from warden.core import Scope
     from warden.meter import RequestMeter, SharedGovernor
@@ -567,7 +554,7 @@ def test_the_cli_and_tui_give_the_xss_tool_a_short_entry_point():
                        "options": {"max_payloads": 5}}
 
 
-@pytest.mark.skipif(not _browser_available(), reason="Playwright and Chromium are required")
+@pytest.mark.skipif(not browser_available(), reason="Playwright and Chromium are required")
 def test_a_post_form_field_confirms(echo_server, capsys):
     echo_server.template = ('<html><body><form method="post" action="/save">'
                             '<input name="q"></form></body></html>')

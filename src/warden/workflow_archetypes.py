@@ -525,7 +525,7 @@ def _app_deep_nodes():
         # The deep crawl starts from a probed URL, not the bare target.
         # arjun/x8 cover hidden parameters, so skip the slow hidden-parameter
         # sweep and keep its recursive JS crawl and JS/URL extraction. The
-        # unlimited pass removes its URL and runtime caps.
+        # bounded pass limits it to 40 URLs and one minute.
         _node("deepjs", "deep-crawler",
               _from("probe", kind="endpoint", transform="url"),
               output="endpoint", max_targets=1,
@@ -598,8 +598,8 @@ def _research_recon_nodes():
     The extra stages close the blind spots the public recon methodologies keep
     repeating: a second independent passive source (CT logs), takeover
     screening as soon as names resolve, certificate SAN pivots from live
-    hosts, analytics/pixel correlation, a fast 419-path canary pass before the
-    full wordlist and a second parameter engine. Every active per-host stage
+    hosts, analytics/pixel correlation, two bounded 419-path canary passes and
+    a second parameter engine. Every active per-host stage
     consumes the live HTTP probe and every optional stage skips cleanly when
     its tool is not ready. Exploitation tools are not part of this recon graph.
     """
@@ -643,8 +643,8 @@ def _research_recon_nodes():
         # later active stage. include_target keeps an exact-host engagement
         # runnable when passive sources return nothing.
         # The gate checks the default HTTP ports to keep the alive gate fast;
-        # the dedicated naabu ports stage below scans all 65,535 ports on every
-        # live host. Putting that full range on httpx made one host wait on tens
+        # the dedicated naabu ports stage below scans the top 1,000 ports on
+        # every live host. Putting 65,535 ports on httpx made one host wait on tens
         # of thousands of filtered TCP connects, and one job per host exhausted
         # memory when 85 hosts ran together.
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
@@ -742,7 +742,7 @@ def _research_recon_nodes():
                     "waybackurls", "urlfinder", kind="endpoint", transform="javascript"),
               output="endpoint", on_upstream_failure="continue"),
         # High-signal canary pass first: 419 paths complete quickly and catch
-        # admin/API/config/source-control paths before the big wordlist runs.
+        # admin/API/config/source-control paths before the autocalibrated pass.
         _node("quickdirs", "ffuf", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="skip",
               options={"wordlist": "@quick-hits", "threads": 1,
@@ -927,7 +927,8 @@ _ARCHETYPES = (
              "tool is part of this recon workflow."),
             "Every finding remains a candidate until manual verification.",
         ),
-        # No stage target truncation and no run-wide job budget.
+        # Per-stage caps live on every launchable node; the pipeline itself has
+        # no run-wide job budget.
         "pipeline": {"version": 1, "name": "haddix-deep-recon", "max_targets": 0,
                      "timeout": 0, "nodes": _deep_recon_nodes()},
     },
@@ -1051,8 +1052,8 @@ _ARCHETYPES = (
             "Enumeration-only full-surface methodology from public recon playbooks: ASN, "
             "passive and CT discovery, DNS, takeover screening, an HTTP alive gate, "
             "TLS/SAN, ports, technology, WAF/GraphQL, tracking-ID correlation, "
-            "multi-provider archives, crawl, deep JavaScript and secrets, canary then full "
-            "content discovery, Arjun plus x8 parameters, triage and parameter-bucket review queues."
+            "multi-provider archives, crawl, deep JavaScript and secrets, two bounded FFUF "
+            "canary passes, Arjun plus x8 parameters, triage and parameter-bucket review queues."
         ),
         "phases": (
             {"id": "seeds", "name": "ASN, passive/CT, GitHub/OpenINTEL/DMARC seeds; DNS and takeover screening", "nodes": (
@@ -1089,8 +1090,8 @@ _ARCHETYPES = (
              "seed is probed even when passive sources return nothing."),
             ("CT logs, takeover screening, SAN scraping, tracking IDs and the second parameter "
              "engine are optional stages: an unready tool is skipped with its readiness reason."),
-            ("Every stage has an explicit input cap and finite timeouts (default 1800 s, stall "
-             "300 s); crawls and deep-crawler are bounded, and FFUF runs only the bundled "
+            ("Every launching stage has an explicit input cap and finite timeouts (default "
+             "1800 s, stall 300 s); crawls and deep-crawler are bounded, and FFUF runs only the bundled "
              "@quick-hits canary list with one worker on live HTTP hosts. Scope and rate caps "
              "remain daemon-enforced."),
             ("This archetype is enumeration-only and contains no sqlmap, ghauri, dalfox, sstimap, "
