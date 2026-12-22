@@ -1956,8 +1956,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             # apex redirects stay inside the reviewed allow-list.
             allowed_domains = self.scope.crawler_allow_domains(
                 not options.get("no_subdomains", False))
-            if not allowed_domains and self.scope.allows(host):
-                allowed_domains = [host]
+            if self.scope.allows(host) and not any(
+                    host == domain or host.endswith("." + domain)
+                    for domain in allowed_domains):
+                allowed_domains = [*allowed_domains, host]
             options["allow_domains"] = ",".join(allowed_domains)
         if tool == 'ffuf':
             from .ffuf import scoped

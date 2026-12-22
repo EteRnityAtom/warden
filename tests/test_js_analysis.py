@@ -224,6 +224,15 @@ def test_adapter_is_always_metered_scope_pinned_and_parses_json_records():
     assert options["no_subdomains"] is False and "--no-subdomains" not in command
     assert options["allow_domains"] == "lab.test"
 
+    mixed = Controller(Scope(["127.0.0.1", "lab.test", "*.lab.test"]), True, native_mode=True)
+    try:
+        options, command = mixed._prepare("js-analyze", "http://127.0.0.1:8080/", {})
+    finally:
+        asyncio.run(mixed.close())
+    assert options["no_subdomains"] is True
+    assert "127.0.0.1" in options["allow_domains"].split(",")
+    assert command.count("--allow-domain") == len(options["allow_domains"].split(","))
+
 
 def test_every_archetype_wires_js_analysis_nodes_and_phases():
     for archetype in list_archetypes():
