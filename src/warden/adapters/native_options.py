@@ -437,6 +437,10 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if key not in options:
             continue
         value = options[key]
+        if tool in {'gospider', 'hakrawler'} and key == 'depth' and value <= 0:
+            # These crawlers advertise 0 as unlimited; map it to the bounded
+            # depth 1 instead of letting a job recurse without a limit.
+            value = 1
         if tool == 'dalfox' and key == 'skip_headless':
             # The dalfox argv builder owns this switch: v2 gets --skip-headless
             # by default (headless chromedp panics when no browser exists), v3

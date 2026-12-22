@@ -38,6 +38,12 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                             re.IGNORECASE), "missing"),),
     "nuclei": ((re.compile(r"could not load templates", re.IGNORECASE), "bad_input"),),
     "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
+    "whatweb": ((re.compile(r"error opening|execution expired|request failure", re.IGNORECASE), "network"),),
+    "wafw00f": ((re.compile(r"site appears (?:to be )?down|request failure", re.IGNORECASE), "network"),),
+    "ffuf": ((re.compile(r"::\s*error|request failure", re.IGNORECASE), "network"),),
+    "graphw00f": ((re.compile(r"connection refused|no such host|timed out|temporary failure|"
+                            r"dial tcp|network is unreachable|failed to connect|request failure",
+                            re.IGNORECASE), "network"),),
 }
 
 # A crash whose circumstances are known: the cause stays "crash" so the job is

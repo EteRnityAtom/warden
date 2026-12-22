@@ -278,6 +278,7 @@ def _probe(name: str, binary: str) -> dict:
                 default_fingerprints,
                 validate_fingerprints,
             )
+            from .core import Rejected
 
             version = subprocess.run([path, '--version'], stdin=subprocess.DEVNULL,
                                      capture_output=True, text=True, timeout=10, check=False)
@@ -285,8 +286,9 @@ def _probe(name: str, binary: str) -> dict:
                 return {'state': 'incompatible', 'path': path, 'detail': 'reviewed proxy-required Subzy build is missing'}
             try:
                 validate_fingerprints(read_text(default_fingerprints(), 2_000_000))
-            except ValueError:
-                return {'state': 'incompatible', 'path': path, 'detail': 'local Subzy fingerprint data is missing or invalid'}
+            except (ValueError, Rejected, OSError) as exc:
+                return {'state': 'incompatible', 'path': path,
+                        'detail': f'local Subzy fingerprint data is missing or invalid: {exc}'[:300]}
         if name == "testssl-openssl":
             with Path(path).open("rb") as stream:
                 prefix = stream.read(512)
@@ -527,6 +529,7 @@ def _install_metered_kxss() -> None:
     },'''
     main = main.replace(marker, marker + callback, 1)
     directory = engine._private_root()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="warden-kxss-build-", dir=directory) as temporary:
         build = Path(temporary)
         (build / "main.go").write_text(main)
@@ -564,6 +567,7 @@ def _install_metered_subzy() -> None:
         raise Rejected('cannot obtain pinned Subzy source')
     source = Path(json.loads(result.stdout)['Dir'])
     private = engine._private_root()
+    private.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='warden-subzy-build-', dir=private) as temporary:
         build = Path(temporary) / 'source'
         shutil.copytree(source, build, copy_function=shutil.copyfile)
@@ -1135,6 +1139,7 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             report["notes"].append(reason)
 
         plans: dict[str, dict] = {}
+        repair_notes: dict[str, str] = {}
         for name in names:
             binary = mapping.get(name, name)
             from .adapters.registry import get
@@ -1173,7 +1178,9 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                 checked = _probe(name, binary)
                 if checked["state"] != "ready":
                     plan = _source_plan(name, binary, {}, repair=True)
-                    report["notes"].append(f"{name} launcher is present but broken; repair requested")
+                    note = f"{name} launcher is present but broken; repair requested"
+                    report["notes"].append(note)
+                    repair_notes[name] = note
                 elif _stale_bundled_script(name):
                     # The launcher works; the script it launches is an older
                     # copy than this checkout ships, so staging must run again.
@@ -1295,6 +1302,9 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                                              "binary": plan["binary"], "path": found,
                                              "launch": "ready"}
                     report["installed"].append(name)
+                    warning = repair_notes.get(name)
+                    if warning and warning in report["notes"]:
+                        report["notes"].remove(warning)
                 elif found:
                     # On PATH but it never launched cleanly: present is not compatible.
                     report["tools"][name] = {"state": "incompatible", "method": plan["method"],

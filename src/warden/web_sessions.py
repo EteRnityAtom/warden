@@ -133,10 +133,12 @@ class WebSessions:
 
         return await asyncio.gather(*(row(name, socket) for name, socket in list(self.profiles.items())))
 
-    async def create(self, name, scope_lines, auto_setup, limits, enforce_scope):
+    async def create(self, name, scope_lines, auto_setup, limits, enforce_scope,
+                     meter_http=False):
         if name in self.profiles:
             raise ValueError('workspace name already exists')
-        record = await self.manager.create(name, scope_lines, True, auto_setup, limits=limits, enforce_scope=enforce_scope)
+        record = await self.manager.create(name, scope_lines, True, auto_setup, limits=limits,
+                                           enforce_scope=enforce_scope, meter_http=meter_http)
         self.profiles[name] = Path(record['socket'])
         return {'name': name, 'socket': record['socket'], 'state': record['state']}
 

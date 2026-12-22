@@ -415,7 +415,8 @@ SPECS = (
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
                               "-t", str(threads(o, default=100)), "-c", str(threads(o, default=100)),
-                              "-d", str(o.get("depth", 0)), "-k", str(o.get("delay_seconds", 0)),
+                              "-d", str(o.get("depth") if type(o.get("depth")) is int and o.get("depth") > 0 else 1),
+                              "-k", str(o.get("delay_seconds", 0)),
                               "--no-redirect", "--whitelist-domain",
                               urlsplit(t).hostname or ""],
              url_line,
@@ -423,14 +424,16 @@ SPECS = (
              options=frozenset({"threads"}),
              proxy_flag="-p",
              http=True,
-             notes="crawler; unlimited depth (0) and 100 workers by default; crawls only the submitted in-scope URL"),
+             notes="bounded crawler; depth 1 by default (0 or missing maps to 1); crawls only the submitted in-scope URL"),
     # The maintained hakrawler has no -i/-dr: TLS verification is -insecure and
-    # source display is -s, so -u (unique URLs only) replaces them.
+    # source display is -s, so -u (unique URLs only) replaces them. Depth 1 and
+    # one worker are the defaults so a crawl cannot fan out without a bound.
     ToolSpec("hakrawler", "hakrawler",
-             lambda t, o, r: ["hakrawler", "-d", str(o.get("depth", 0)),
-                              "-t", str(threads(o, default=100)), "-u"], url_line,
+             lambda t, o, r: ["hakrawler",
+                              "-d", str(o.get("depth") if type(o.get("depth")) is int and o.get("depth") > 0 else 1),
+                              "-t", str(threads(o, default=1)), "-u"], url_line,
              options=frozenset(), stdin=True, stdin_kind="url", http=True, proxy_flag="-proxy",
-             notes="unlimited depth (0) and 100 workers by default; stdin takes full URLs"),
+             notes="depth 1 and one worker by default (0 or missing depth maps to 1); stdin takes full URLs"),
     # masscan understands socket addresses only: a hostname is resolved once here
     # instead of being handed to the scanner (which would fail and quarantine).
     ToolSpec("masscan", "masscan",

@@ -402,11 +402,14 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
+    max_urls = args.max_urls if type(args.max_urls) is int and args.max_urls > 0 else 40
+    max_runtime = (args.max_runtime if type(args.max_runtime) is int and args.max_runtime > 0
+                   else 1)
     command = [
         binary,
         "--output", str(output),
-        "--max-urls", str(args.max_urls),
-        "--max-runtime", str(args.max_runtime),
+        "--max-urls", str(max_urls),
+        "--max-runtime", str(max_runtime),
         "--param-max-endpoints", str(args.param_max_endpoints),
         "--concurrency", str(args.concurrency),
         "--rate-limit", str(args.rate_limit),
@@ -438,8 +441,7 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
     stderr_chunks = []
     returncode = 0
     started = time.monotonic()
-    deadline = (started + max(120, args.max_runtime * 60 + 300)
-                if args.max_runtime > 0 else None)
+    deadline = started + max(120, max_runtime * 60 + 300)
     try:
         process = subprocess.Popen(
             command,
@@ -476,7 +478,7 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
     next_heartbeat = started + 10
     while process.poll() is None:
         now = time.monotonic()
-        if deadline is not None and now >= deadline:
+        if now >= deadline:
             timed_out = True
             returncode = 124
             process.kill()
@@ -485,9 +487,8 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
             # The native crawler may print nothing until it exits. A periodic
             # stderr line keeps Warden's stall watchdog informed and shows the
             # job is alive in Activity.
-            runtime = f"{args.max_runtime}m" if args.max_runtime > 0 else "unbounded"
             print(f"deep-crawler: running ({int(now - started)}s elapsed; "
-                  f"max_runtime={runtime})", file=sys.stderr, flush=True)
+                  f"max_runtime={max_runtime}m)", file=sys.stderr, flush=True)
             next_heartbeat = now + 10
         time.sleep(0.5)
     try:
@@ -550,17 +551,14 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
                     if parameterized:
                         emit(records, parameterized, name)
 
-    # A positive --max-urls caps emitted candidates; 0 emits everything the
-    # crawl found to its fixpoint. No hidden ceiling truncates a requested cap.
-    limit = args.max_urls if args.max_urls > 0 else None
-    emitted = sorted(records) if limit is None else sorted(records)[:limit]
-    for url, parameter in emitted:
+    # The bridge always enforces a finite record cap. 0 maps to the bounded
+    # default of 40 URLs; a positive operator value is kept as requested.
+    for url, parameter in sorted(records)[:max_urls]:
         record = {"type": "ENDPOINT", "url": url, "source": "deep-crawler-go"}
         if parameter:
             record["parameter"] = parameter
         print(json.dumps(record, separators=(",", ":")))
-    websocket_rows = sorted(websockets) if limit is None else sorted(websockets)[:limit]
-    for url in websocket_rows:
+    for url in sorted(websockets)[:max_urls]:
         print(json.dumps({"type": "WEBSOCKET", "url": url,
                           "source": "deep-crawler-go"}, separators=(",", ":")))
     for finding in finding_records:
@@ -569,9 +567,9 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
                          key=lambda row: (row["type"], row.get("url", ""),
                                           json.dumps(row, sort_keys=True))):
         print(json.dumps(record, separators=(",", ":")))
-    if limit is not None and len(records) > limit:
-        print(f"deep-crawler: {len(records) - limit} candidates beyond the "
-              f"{limit}-record cap were not emitted", file=sys.stderr)
+    if len(records) > max_urls:
+        print(f"deep-crawler: {len(records) - max_urls} candidates beyond the "
+              f"{max_urls}-record cap were not emitted", file=sys.stderr)
 
     if timed_out:
         if records or websockets or finding_records or extra_records:
@@ -598,8 +596,8 @@ def _run(args: argparse.Namespace, binary: str, output: Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Warden bridge for deep-crawler-go")
     parser.add_argument("--target", required=True)
-    parser.add_argument("--max-urls", type=int, default=0)
-    parser.add_argument("--max-runtime", type=int, default=0)
+    parser.add_argument("--max-urls", type=int, default=40)
+    parser.add_argument("--max-runtime", type=int, default=1)
     parser.add_argument("--param-max-endpoints", type=int, default=0)
     parser.add_argument("--concurrency", type=int, default=5)
     parser.add_argument("--rate-limit", type=int, default=1)
@@ -612,10 +610,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--render-js", action="store_true")
     parser.add_argument("--method-probe", action="store_true")
     args = parser.parse_args(argv)
-    if (args.max_urls < 0 or args.max_runtime < 0 or args.param_max_endpoints < 0
-            or args.timeout < 0):
+    if args.param_max_endpoints < 0 or args.timeout < 0:
         print("deep-crawler: invalid output/runtime bound", file=sys.stderr)
         return 2
+    if args.max_urls <= 0:
+        args.max_urls = 40
+    if args.max_runtime <= 0:
+        args.max_runtime = 1
     for domain in args.allow_domain:
         if (not isinstance(domain, str) or len(domain) > 253
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", domain)):

@@ -1151,14 +1151,14 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         _options, command = ctrl._prepare("alterx", "example.com", {"result_limit": 0})
         self.assertEqual(command[command.index("-limit") + 1], "0")
 
-    def test_zero_depth_and_full_port_scan_are_unlimited(self):
+    def test_zero_depth_maps_to_a_bounded_crawl_and_full_port_scan_is_kept(self):
         ctrl = Controller(Scope(["example.com"]), True)
         _options, command = ctrl._prepare("katana", "https://example.com/", {"depth": 0})
-        self.assertEqual(command[command.index("-d") + 1], "2147483647")
+        self.assertEqual(command[command.index("-d") + 1], "3")
         _options, command = ctrl._prepare("gospider", "https://example.com/", {"depth": 0})
-        self.assertEqual(command[command.index("-d") + 1], "0")
+        self.assertEqual(command[command.index("-d") + 1], "1")
         _options, command = ctrl._prepare("hakrawler", "https://example.com/", {"depth": 0})
-        self.assertEqual(command[command.index("-d") + 1], "0")
+        self.assertEqual(command[command.index("-d") + 1], "1")
         _options, command = ctrl._prepare("naabu", "example.com", {"top_ports": 0})
         self.assertEqual(command[command.index("-top-ports") + 1], "full")
         _options, command = ctrl._prepare("naabu", "example.com", {"ports": "1-65535"})

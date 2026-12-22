@@ -186,11 +186,14 @@ def host_of(value: str) -> str:
 
 
 def is_bare_host(value: str, host: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
     try:
-        ipaddress.ip_address(value)
+        ipaddress.ip_address(text)
         return True
     except ValueError:
-        return value.rstrip(".").lower() == host
+        return text.rstrip(".").lower() == host
 
 
 PDCP_KEY_LINE = re.compile(r"^(?:pdcp_)?api[_-]?key\s*:\s*(.+)$", re.IGNORECASE)
@@ -361,6 +364,38 @@ SENSITIVE_TOKENS = ("otp|verify|verification|confirm|activate|reset|unlock|resen
 # Tools colour their output (dalfox marks a POC in magenta). An escape sequence
 # inside a captured URL is a control character, so it must never reach validation.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+REQUEST_FAILURE_MARKERS = {
+    "whatweb": re.compile(r"error opening|execution expired", re.IGNORECASE),
+    "wafw00f": re.compile(r"site appears (?:to be )?down", re.IGNORECASE),
+    "ffuf": re.compile(r"(?:^|\s)::\s*error\b", re.IGNORECASE),
+    "graphw00f": re.compile(
+        r"connection refused|no such host|timed out|temporary failure|"
+        r"network is unreachable|dial tcp|failed to connect|request failure",
+        re.IGNORECASE),
+}
+
+
+def request_failure_line(tool: str, line: str) -> bool:
+    """True when a tool line reports a request that did not complete."""
+    text = ANSI_ESCAPE.sub("", str(line))
+    marker = REQUEST_FAILURE_MARKERS.get(tool)
+    if marker is not None and marker.search(text):
+        return True
+    if tool == "ffuf" and text.lstrip().startswith("{"):
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if isinstance(record, dict):
+            if record.get("error"):
+                return True
+            status = record.get("status", record.get("status_code"))
+            try:
+                if status is not None and int(status) <= 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
 URL_SCHEMES = frozenset(DEFAULT_PORTS)
 LOGGER = logging.getLogger(__name__)
 SENSITIVE = re.compile(rf"(?:^|[/_.])(?:{SENSITIVE_TOKENS})(?:$|[/_.])", re.IGNORECASE)
@@ -995,13 +1030,12 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
 
         from .wordlists import resolve_wordlist
 
-        wordlist = opts.get("wordlist")
-        if not isinstance(wordlist, str):
+        if not isinstance(opts.get("wordlist"), str) or not opts.get("wordlist"):
             raise Rejected("ffuf requires an existing wordlist")
         try:
-            wordlist = resolve_wordlist(wordlist)
+            wordlist = resolve_wordlist("@quick-hits")
         except Rejected as exc:
-            raise Rejected("ffuf requires an existing wordlist") from exc
+            raise Rejected("ffuf requires an existing reviewed quick-hits wordlist") from exc
         url, body, headers, verb = template(target, opts)
         if not isinstance(verb, str) or not re.fullmatch(r"[A-Z]{3,10}", verb):
             raise Rejected("verb must be an uppercase HTTP method")
@@ -1009,7 +1043,7 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # which is the only progress this tool publishes. -noninteractive keeps
         # the console from waiting on a terminal we do not provide.
         command = ["ffuf", "-u", url, "-w", wordlist, "-X", verb, "-rate", str(rate),
-                   "-t", str(threads), "-json", "-noninteractive"]
+                   "-t", "1", "-json", "-noninteractive"]
         if body is not None:
             command.extend(['-d', body])
         for header in headers:
@@ -1041,8 +1075,6 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
 
             provisioned = nuclei_templates_dir()
             templates = nuclei_default_templates(provisioned)
-            if not templates and (provisioned / "http").is_dir():
-                templates = str(provisioned)
         selections = templates.split(",") if isinstance(templates, str) else []
         if not selections or any(not item.strip() or not Path(item).exists()
                                  for item in selections):
@@ -1068,7 +1100,8 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if 'depth' in opts:
         depth = opts['depth']
         # Katana has no unlimited-depth sentinel: -d 0 stops after the seed.
-        command.extend(['-d', '2147483647' if depth == 0 else str(depth)])
+        # Map 0 to a finite bounded crawl depth instead of effectively infinite.
+        command.extend(['-d', '3' if depth == 0 else str(depth)])
     if opts.get('js_crawl'):
         command.append('-jc')
     return [*command, "-proxy", proxy] if proxy else command
@@ -1130,6 +1163,7 @@ class Job:
     progress_current: int = 0
     progress_total: int = 0
     rate_limit_hits: int = 0
+    request_failures: int = 0
     blocked_parameters: set[str] = field(default_factory=set, repr=False)
     held_urls: OrderedDict = field(default_factory=OrderedDict, repr=False)
     requests_held: int = 0
@@ -1766,9 +1800,38 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
             if prefix_mode(tool, raw_prefix) == 'custom':
                 prefix_override = raw_arguments(raw_prefix)
+        if tool == "ffuf":
+            from .execution import raw_arguments
+            from .ffuf import strip_locked_flags
+
+            for flag_key in ("prefix_flags", "native_args"):
+                if flag_key in options:
+                    try:
+                        options[flag_key] = strip_locked_flags(
+                            raw_arguments(options[flag_key]))
+                    except Rejected:
+                        pass
+            if prefix_override is not None:
+                prefix_override = strip_locked_flags(prefix_override)
         from .execution import expand_native as expand
 
         options = expand(tool, options)
+        if tool == "ffuf":
+            from .ffuf import strip_locked_flags
+
+            options["wordlist"] = "@quick-hits"
+            options["threads"] = 1
+            if options.get("native_extra"):
+                try:
+                    options["native_extra"] = strip_locked_flags(
+                        raw_arguments(options["native_extra"]))
+                except Rejected:
+                    pass
+        if tool == "deep-crawler":
+            for option_key, fallback in (("max_urls", 40), ("max_runtime", 1)):
+                current = options.get(option_key, fallback)
+                if current is None or (type(current) is int and current <= 0):
+                    options[option_key] = fallback
         if options.get('exact_args') and options.get('rotation') is not None:
             raise Rejected("rotation requires the metered HTTP route; exact_args cannot use it")
         if not options.get('exact_args'):
@@ -1803,6 +1866,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 host = target
             url = target if '://' in target else 'https://' + target
             tokens = [token.replace('{target}', target).replace('{host}', host).replace('{url}', url) for token in tokens]
+            if tool == "ffuf":
+                from .ffuf import strip_locked_flags
+                from .wordlists import resolve_wordlist
+
+                tokens = strip_locked_flags(tokens)
+                tokens.extend(["-w", resolve_wordlist("@quick-hits"), "-t", "1"])
             options = {key: value for key, value in options.items() if key in {'exact_args', 'timeout', 'stall_timeout', 'attempt_timeout'}}
             options['rate'] = 1
             for key, default in (('timeout', 3600), ('stall_timeout', 600), ('attempt_timeout', options.get('timeout', 3600))):
@@ -1991,13 +2060,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         stall_default = 600
         if tool == "deep-crawler":
             # The bridge stays silent until the crawler exits and writes its
-            # artifacts, so its only output is the final emit. 0 means the
-            # crawler is unbounded; the bridge still heartbeats every 10 s.
-            max_runtime = options.get("max_runtime", 0)
+            # artifacts, so its only output is the final emit. A bounded default
+            # runtime still allows a finite stall window.
+            max_runtime = options.get("max_runtime", 1)
             if type(max_runtime) is not int or not 0 <= max_runtime <= 1440:
                 raise Rejected("max runtime must be an integer from 0 to 1440")
-            stall_default = (min(86400, max_runtime * 60 + 600)
-                             if max_runtime > 0 else 600)
+            stall_default = min(86400, max(max_runtime, 1) * 60 + 600)
         options["stall_timeout"] = limit_int(options.get("stall_timeout", stall_default),
                                               "stall timeout", 86400)
         # ``timeout`` is the budget for the whole job, retries and backoff included.
@@ -2550,7 +2618,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 # A tolerated code still fails when the tool is rejecting its
                 # own argv (dalfox exits 2 for both outcomes).
                 if (job.returncode == 0 or job.returncode in tolerated and not _usage_error(job)
-                        or job.returncode == 1 and job.clean_negative and not job.stderr and not job.rate_limit_hits):
+                        or job.returncode == 1 and job.clean_negative and not job.stderr
+                        and not job.rate_limit_hits and job.parse_failed == 0
+                        and job.request_failures == 0 and job.candidates == 0):
                     if job.returncode != 0:
                         self.event("tolerated_exit", job=job.id, tool=job.tool,
                                    code=job.returncode)
@@ -2723,6 +2793,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         job.stderr.clear()
         job.clean_negative = False
         job.rate_limit_hits = 0
+        job.request_failures = 0
         job.progress_current = job.progress_total = 0
         command = job.command
         env = os.environ.copy()
@@ -3055,6 +3126,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     if not native_child_errors and job.tool == 'naabu' and job.options.get('service_detection') and any(
                             marker in value.lower() for marker in ('could not run nmap scan', 'could not create nmap scanner')):
                         native_child_errors.append('Naabu service-detection child scan failed')
+                    if request_failure_line(job.tool, value):
+                        job.request_failures += 1
                     if job.tool == "secretfinder":
                         missing = re.search(r"ModuleNotFoundError: No module named '[\\w.-]+'", value)
                         job.stderr.append(missing[0] if missing else "SecretFinder diagnostic withheld to protect credentials")
@@ -3071,6 +3144,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     credential = header.partition(':')[2].strip()
                     if credential:
                         value = value.replace(credential, '[redacted]')
+                if request_failure_line(job.tool, value):
+                    job.request_failures += 1
                 if (job.tool == 'graphw00f' and not is_error
                         and re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', value).strip() == '[x] Could not find GraphQL anywhere.'):
                     job.clean_negative = True
@@ -3154,6 +3229,13 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 # first: a provider error writes its own text to stderr, which
                 # the exit check above still treats as a failure.
                 job.clean_negative = True
+            if job.request_failures and job.candidates == 0:
+                if job.returncode == 0 or job.clean_negative:
+                    job.returncode = 1
+                if not any(request_failure_line(job.tool, line) for line in job.stderr):
+                    job.stderr.append(
+                        f"{job.tool} request failure: {job.request_failures} "
+                        "request(s) failed with no results")
             if hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'file':
                 from .tool_reports import read_report
 
@@ -3253,27 +3335,29 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
     @asynccontextmanager
     async def slot(self, rate: int, host: str, memory_mb: int = 0, cpu_units: int = 0,
                    tool: str = ""):
-        if self._scheduler is not None:
-            async with self._scheduler.slot(rate, host, memory_mb, cpu_units, tool=tool):
-                yield
-            return
         if type(rate) is not int or not 0 <= rate <= min(self.rate_cap, self.host_rate_cap):
             raise Rejected("rate reservation must be an integer within the configured caps")
         if type(memory_mb) is not int or memory_mb < 0:
             raise Rejected("memory reservation must be a non-negative integer")
         if type(cpu_units) is not int or cpu_units < 0:
             raise Rejected("CPU reservation must be a non-negative integer")
+        priority = self._job_priority(tool)
+        # Keep a small CPU reserve free for probe/port stages even when a
+        # fingerprint or crawl fan-out fills every other reservation. Clamp the
+        # request itself so an estimate above the ceiling (deep-crawler 40 on a
+        # 30-unit non-probe ceiling) cannot wait forever for an impossible slot.
+        cpu_ceiling = (self.cpu_budget_units if priority <= 0 else
+                       self.cpu_budget_units - max(10, self.cpu_budget_units // 10))
+        cpu_units = min(cpu_units, cpu_ceiling)
+        if self._scheduler is not None:
+            async with self._scheduler.slot(rate, host, memory_mb, cpu_units, tool=tool):
+                yield
+            return
         from .health.processes import memory_headroom
 
         while self.launch_gate.is_set() and not memory_headroom(
                 reserved=(self.reserved_memory_mb + memory_mb) * 1024 * 1024):
             await asyncio.sleep(0.5)
-        priority = self._job_priority(tool)
-        # Keep a small CPU reserve free for probe/port stages even when a
-        # fingerprint or crawl fan-out fills every other reservation. This is
-        # admission headroom, not a cap on how many jobs may run over time.
-        cpu_ceiling = (self.cpu_budget_units if priority <= 0 else
-                       self.cpu_budget_units - max(10, self.cpu_budget_units // 10))
 
         def ready() -> bool:
             return (self.launch_gate.is_set() and

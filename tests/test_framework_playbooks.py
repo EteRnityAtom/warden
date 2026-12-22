@@ -175,7 +175,7 @@ def test_framework_adapter_is_always_metered_scope_pinned_and_in_workflow():
     nodes = {node["id"]: node for node in checked["nodes"]}
     assert nodes["playbooks"]["tool"] == "framework-playbooks"
     assert set(nodes["playbooks"]["input"]["from"]) == {"probe", "tech"}
-    assert nodes["playbooks"]["options"]["max_paths"] == 0
+    assert nodes["playbooks"]["options"]["max_paths"] == 25
     phase_ids = [node_id for phase in archetype["phases"] for node_id in phase["nodes"]]
     assert "playbooks" in phase_ids
     assert len(phase_ids) == len(set(phase_ids)) == len(nodes)

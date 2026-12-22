@@ -50,14 +50,12 @@ def test_attack_tool_repairs_need_explicit_confirmation(tmp_path):
             "nodes": [{"id": "sqli", "tool": "sqlmap", "input": "target",
                        "output": "finding_candidate"}]}
     checked, repairs = repair_stage_budgets(spec)
-    assert repairs == []
-    assert "max_targets" not in checked["nodes"][0]
-    # The confirmation gate still refuses a repair the operator did not approve.
-    manual = [{"node": "sqli", "tool": "sqlmap", "max_targets": 5,
-               "requires_confirmation": True}]
+    assert checked["nodes"][0]["max_targets"] == 5
+    assert repairs[0]["node"] == "sqli" and repairs[0]["requires_confirmation"] is True
+    # The confirmation gate refuses a repair the operator did not approve.
     with pytest.raises(Rejected, match="confirm_attack_repairs"):
-        require_repair_confirmation(checked, manual)
-    require_repair_confirmation({**checked, "confirm_attack_repairs": True}, manual)
+        require_repair_confirmation(checked, repairs)
+    require_repair_confirmation({**checked, "confirm_attack_repairs": True}, repairs)
 
 
 def test_legacy_job_budget_does_not_leave_a_wide_stage_unstarted(tmp_path):

@@ -62,7 +62,7 @@ def test_directory_wordlists_parameter_wordlist_and_nuclei_templates_have_defaul
             assert inputs.default_input(tool, 'wordlist') == str(words), tool
     with patch('warden.prefix_flags.DEFAULT_DIRECTORY_WORDLIST', str(tmp_path / 'missing')):
         for tool in sorted(DIRECTORY_BRUTEFORCE_TOOLS):
-            assert inputs.default_input(tool, 'wordlist') == '/fallback/common.txt', tool
+            assert inputs.default_input(tool, 'wordlist') is None, tool
 
     params = tmp_path / 'params.txt'
     params.write_text('q\n', encoding='utf-8')
@@ -80,7 +80,7 @@ def test_directory_wordlists_parameter_wordlist_and_nuclei_templates_have_defaul
         assert inputs.supply_defaults('nuclei', {})['templates'] == str(curated)
     with patch('warden.environment.nuclei_templates_dir', return_value=root), \
          patch('warden.environment.nuclei_default_templates', return_value=''):
-        assert inputs.default_input('nuclei', 'templates') == str(root)
+        assert inputs.default_input('nuclei', 'templates') is None
 
 
 def test_dmarc_recon_requires_its_db_path(tmp_path):

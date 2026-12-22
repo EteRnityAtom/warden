@@ -322,24 +322,31 @@ class TargetManager(WorkspaceManager):
     def _augment_record(self, record):
         record.setdefault('workflow', None)
         record.setdefault('last_scan', None)
+        record.setdefault('meter_http', False)
         record.update(kind='target', persistent_session=True, enforce_scope=True)
         return record
 
     async def ensure(self, target, *, authorized: bool, auto_setup: bool = True,
-                     startup_timeout: float = 600, limits=None):
+                     startup_timeout: float = 600, limits=None, meter_http: bool = False):
         """Create or reopen a target folder and return its running daemon."""
         if authorized is not True:
             raise Rejected('target scans require explicit authorization (--authorized)')
+        if type(meter_http) is not bool:
+            raise Rejected('meter_http must be true or false')
         name = normalize_target(target)
         existing = (await asyncio.to_thread(self.records)).get(name)
         if existing is not None:
+            if existing.get('meter_http') != meter_http:
+                existing['meter_http'] = meter_http
+                await asyncio.to_thread(self._store, existing)
             details = await self.status(name)
             if self._owned(existing) is not None and details['state'] in ('running', 'closed'):
                 return details['record']
             return await self.start(name, startup_timeout)
         try:
             return await self.create(name, target_scope_lines(name), True, auto_setup,
-                                     startup_timeout, enforce_scope=True, limits=limits)
+                                     startup_timeout, enforce_scope=True, limits=limits,
+                                     meter_http=meter_http)
         except Rejected:
             if (await asyncio.to_thread(self.records)).get(name) is None:
                 raise
@@ -581,12 +588,12 @@ class UnifiedWorkspaceManager:
 
     async def create(self, name, scope_lines: list[str], authorized: bool,
                      auto_setup: bool = True, startup_timeout: float = 600, *,
-                     limits=None, enforce_scope=False):
+                     limits=None, enforce_scope=False, meter_http: bool = False):
         if name in self.targets.records():
             raise Rejected('workspace name conflicts with a persistent target folder')
         return await self.workspaces.create(name, scope_lines, authorized, auto_setup,
                                             startup_timeout, limits=limits,
-                                            enforce_scope=enforce_scope)
+                                            enforce_scope=enforce_scope, meter_http=meter_http)
 
 
 __all__ = ['TargetManager', 'UnifiedWorkspaceManager', 'clamp_pipeline_rates',

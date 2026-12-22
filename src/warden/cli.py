@@ -554,6 +554,8 @@ def parser():
                         help="confirm you are authorized to test this target")
     target.add_argument("--no-auto-setup", action="store_true",
                         help="start the target daemon without checking or installing tools")
+    target.add_argument("--meter-http", action="store_true",
+                        help="persist shared HTTP request metering for this target daemon")
     target.add_argument("--workflow", default="deep-recon-2026", help="workflow archetype ID (default: deep-recon-2026)")
     target.add_argument("--rotate-ip", action="store_true",
                         help="route all HTTP/HTTPS stages through the live mubeng IP rotator")
@@ -1130,7 +1132,8 @@ def main():
             async def target_scenario():
                 record = await manager.ensure(name, authorized=args.authorized,
                                               auto_setup=not args.no_auto_setup,
-                                              startup_timeout=args.startup_timeout)
+                                              startup_timeout=args.startup_timeout,
+                                              meter_http=args.meter_http)
                 clamp_pipeline_rates(spec, record.get('limits'))
                 if args.rotate_ip:
                     await ensure_rotator_ready(Path(record["socket"]))

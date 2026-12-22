@@ -149,6 +149,7 @@ def test_real_workspace_unsaved_state_requires_choice_and_failed_save_retains_da
 
 def test_managed_daemon_outlives_short_lived_manager_and_loop(tmp_path, monkeypatch):
     import gc
+    import signal
     import time
 
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
@@ -159,20 +160,59 @@ def test_managed_daemon_outlives_short_lived_manager_and_loop(tmp_path, monkeypa
         await manager.create('brief', ['lab.invalid'], True, False, 30)
         return manager.records()['brief']
 
-    record = asyncio.run(start_once())
-    # The CLI closes its loop and drops the manager right after startup. An
-    # asyncio subprocess transport used to kill the daemon during collection.
-    gc.collect()
-    time.sleep(.3)
     manager = WorkspaceManager(tmp_path / 'workspaces')
+    record = None
+    failure = None
     try:
+        record = asyncio.run(start_once())
+        # The CLI closes its loop and drops the manager right after startup. An
+        # asyncio subprocess transport used to kill the daemon during collection.
+        gc.collect()
+        time.sleep(.3)
         assert manager._owned(record) is not None
         status = asyncio.run(manager.status('brief'))
         assert status['state'] == 'running'
+    except BaseException as exc:  # noqa: BLE001 - cleanup must still run
+        failure = exc
     finally:
         async def cleanup_brief():
-            await manager.stop('brief', discard=True)
-        asyncio.run(cleanup_brief())
+            current = manager.records().get('brief') or record
+            assert current is not None
+            try:
+                await manager.stop('brief', discard=True)
+            except Exception:
+                # Interrupted or failed stop: kill the recorded process group
+                # only after proving the PID still belongs to this workspace.
+                owned = manager._owned(current)
+                if owned is None:
+                    raise
+                try:
+                    os.killpg(owned.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and manager._owned(current) is not None:
+                    await asyncio.sleep(.05)
+                if manager._owned(current) is not None:
+                    try:
+                        os.killpg(owned.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and manager._owned(current) is not None:
+                        await asyncio.sleep(.05)
+                if manager._owned(current) is not None:
+                    raise RuntimeError('test cleanup could not stop the managed daemon')
+                await asyncio.to_thread(
+                    manager._store, {**current, 'pid': None, 'state': 'stopped', 'error': ''})
+
+        try:
+            asyncio.run(cleanup_brief())
+        except Exception as exc:  # noqa: BLE001 - keep the original test failure
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
 
 
 def test_workspace_invalid_inputs_and_startup_failure_are_clean():

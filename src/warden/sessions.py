@@ -8,6 +8,7 @@ results directory and read one back without ever opening it for writing.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import stat
 import time
@@ -160,6 +161,50 @@ def archived_jobs(path: Path, *, limit: int = 200, offset: int = 0,
             "dropped,attempts,reason FROM jobs" + where +
             " ORDER BY started DESC, rowid DESC LIMIT ? OFFSET ?", (*params, limit, offset))
         jobs = [{**dict(row), "archived": True} for row in rows]
+        wanted = {job["id"] for job in jobs if isinstance(job.get("id"), str)}
+        observed = {job_id: [] for job_id in wanted}
+        observed_total = {job_id: 0 for job_id in wanted}
+        if wanted:
+            try:
+                marks = ",".join("?" for _ in wanted)
+                candidate_rows = database.execute(
+                    f"SELECT job, evidence FROM candidates WHERE job IN ({marks}) "
+                    "OR evidence LIKE '%observations%'", tuple(sorted(wanted)))
+                for row in candidate_rows:
+                    raw = row["evidence"]
+                    if not isinstance(raw, str) or "observations" not in raw:
+                        continue
+                    try:
+                        evidence = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    entries = evidence.get("observations") if isinstance(evidence, dict) else None
+                    if not isinstance(entries, list):
+                        continue
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        job_id = entry.get("job")
+                        if job_id not in observed:
+                            continue
+                        try:
+                            count = max(1, int(entry.get("count") or 1))
+                        except (TypeError, ValueError):
+                            count = 1
+                        observed_total[job_id] += count
+                        if len(observed[job_id]) < MAX_ROWS:
+                            observed[job_id].append({
+                                key: entry[key] for key in
+                                ("job", "tool", "profile", "time", "count", "last_time",
+                                 "signature", "severity", "finding_id", "source", "snapshot_sha256")
+                                if key in entry})
+            except sqlite3.Error:
+                pass
+        for job in jobs:
+            entries = observed.get(job.get("id"), [])
+            if entries:
+                job["observations"] = entries
+                job["observation_count"] = observed_total.get(job.get("id"), len(entries))
     except sqlite3.Error as exc:
         return {"path": str(path), "jobs": [], "total": 0, "error": str(exc)[:200]}
     finally:
@@ -176,7 +221,15 @@ def resolve(root: Path, name: str) -> Path:
     candidate = (requested if requested.is_absolute() else root / requested).resolve()
     if candidate != root and root not in candidate.parents:
         raise ValueError("session file is outside the results directory")
-    if candidate.suffix != ".sqlite" or not candidate.is_file():
+    if candidate.suffix != ".sqlite":
+        raise ValueError("unknown session file")
+    if not candidate.is_file() and not requested.is_absolute() and requested.parent == Path("."):
+        archived = (root / "archive" / requested).resolve()
+        if archived == root or root not in archived.parents:
+            raise ValueError("session file is outside the results directory")
+        if archived.suffix == ".sqlite" and archived.is_file():
+            candidate = archived
+    if not candidate.is_file():
         raise ValueError("unknown session file")
     return candidate
 

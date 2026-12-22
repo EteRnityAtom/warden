@@ -30,7 +30,7 @@ def test_thread_count_followed_by_comma_and_status_range(text, tmp_path):
     assert values['threads'] == 11
     assert values['match_codes'] == '200-299,301'
     command = get('ffuf').build_cmd('http://127.0.0.1', values, 5)
-    assert command[command.index('-t') + 1] == '11'
+    assert command[command.index('-t') + 1] == '1'
     assert command[command.index('-mc') + 1] == '200-299,301'
 
 
@@ -186,11 +186,18 @@ def test_regexes_and_quoted_paths_are_not_comma_normalized(tmp_path):
 
 
 @pytest.mark.parametrize('text', ['-mc200,,201 -fs0', '-mc -fs0', '-fs0,-input-cmd arbitrary',
-                                '-fr "unterminated', '-t1,-w /missing', '--not-a-real-flag 0'])
+                                '-fr "unterminated', '--not-a-real-flag 0'])
 def test_malformed_values_and_unmanaged_flags_still_fail(text):
     with pytest.raises(Rejected):
         values = expand('ffuf', {'native_args': text})
         get('ffuf').build_cmd('http://127.0.0.1', values, 5)
+
+
+def test_ffuf_ignores_native_wordlist_and_thread_overrides():
+    values = expand('ffuf', {'native_args': '-t1,-w /missing'})
+    command = get('ffuf').build_cmd('http://127.0.0.1', values, 5)
+    assert command[command.index('-t') + 1] == '1'
+    assert command[command.index('-w') + 1].endswith('quick-hits.txt')
 
 
 @pytest.mark.parametrize('options', [{'request_delay': '2-1'}, {'request_delay': '61'},

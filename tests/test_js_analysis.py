@@ -244,11 +244,11 @@ def test_every_archetype_wires_js_analysis_nodes_and_phases():
             assert {"jsmap", "jsbundles"} <= analysis
         for identity in analysis:
             options = nodes[identity]["options"]
-            assert options["timeout"] == 0 and options["stall_timeout"] == 0
-            assert options["max_files"] == 0
-            assert options["max_file_bytes"] == 0
+            assert options["timeout"] > 0 and options["stall_timeout"] > 0
+            assert options["max_files"] > 0
+            assert options["max_file_bytes"] > 0
             assert "stage_concurrency" not in options
-            assert "max_targets" not in nodes[identity]
+            assert nodes[identity]["max_targets"] > 0
         phase_ids = [node_id for phase in archetype["phases"] for node_id in phase["nodes"]]
         assert set(phase_ids) == set(nodes), archetype["id"]
         assert len(phase_ids) == len(set(phase_ids)), archetype["id"]

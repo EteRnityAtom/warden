@@ -84,14 +84,14 @@ class AsnmapOutcome(unittest.IsolatedAsyncioTestCase):
 
 
 class StageBounds(unittest.TestCase):
-    def test_permutation_stage_carries_the_tools_own_generation_limit(self):
+    def test_permutation_stage_carries_stage_and_generation_limits(self):
         from warden.workflow_archetypes import get_archetype
 
         nodes = {node["id"]: node for node in get_archetype("haddix-deep-recon")["pipeline"]["nodes"]}
-        self.assertNotIn("max_targets", nodes["permutations"])
-        self.assertNotIn("result_limit", nodes["permutations"].get("options", {}))
+        self.assertEqual(nodes["permutations"]["max_targets"], 10)
+        self.assertEqual(nodes["permutations"].get("options", {}).get("result_limit"), 100)
 
-    def test_an_uncapped_stored_preset_is_not_rewritten_at_run_time(self):
+    def test_an_uncapped_stored_preset_gets_bounded_at_run_time(self):
         from warden.pipelines import repair_stage_budgets
 
         spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0,
@@ -99,9 +99,9 @@ class StageBounds(unittest.TestCase):
                            "output": "asset"}]}
         checked, repairs = repair_stage_budgets(spec)
         node = checked["nodes"][0]
-        self.assertNotIn("max_targets", node)
-        self.assertNotIn("options", node)
-        self.assertEqual(repairs, [])
+        self.assertEqual(node["max_targets"], 10)
+        self.assertEqual(node["options"]["result_limit"], 100)
+        self.assertTrue(repairs)
 
 
 class DmarcDatabase(unittest.TestCase):

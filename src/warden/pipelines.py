@@ -221,6 +221,41 @@ def observed_statuses(controller, run) -> dict[str, int]:
     return statuses
 
 
+def _host_key(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    from .core import host_of
+
+    try:
+        return host_of(value)
+    except Exception:
+        try:
+            return (urlsplit(value).hostname or "").lower()
+        except ValueError:
+            return ""
+
+
+def live_http_hosts(controller, run) -> set[str]:
+    """Hosts this run proved alive with an HTTP 200-500 answer."""
+    job_ids = set(run.get("job_ids") or ())
+    for node in (run.get("nodes") or {}).values():
+        if isinstance(node, dict):
+            job_ids.update(node.get("jobs") or ())
+    hosts: set[str] = set()
+    for job_id in job_ids:
+        job = controller.jobs.get(job_id)
+        statuses = getattr(job, "observed_status", None) if job is not None else None
+        if not isinstance(statuses, dict):
+            continue
+        for url, code in statuses.items():
+            if (isinstance(code, int) and not isinstance(code, bool)
+                    and 200 <= code <= 500):
+                host = _host_key(url)
+                if host:
+                    hosts.add(host)
+    return hosts
+
+
 def crawlable_urls(probes) -> set[str]:
     """Probe URLs that answered 2xx/3xx and are worth crawling.
 
@@ -544,7 +579,8 @@ def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
 # budget before coverage stages get a turn.
 # Attack validators get a lowered cap only after the operator sees it in the
 # repair banner; the marker travels with every repair so the UI can require it.
-ATTACK_REPAIR_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "sstimap", "commix", "crlfuzz"})
+ATTACK_REPAIR_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "sstimap", "commix",
+                                  "crlfuzz", "nuclei", "kxss", "xss-chrome"})
 STAGE_BUDGETS = {"alterx": 10, "dnsgen": 25, "gotator": 25,
                  "dnsx": 1000, "puredns": 500, "shuffledns": 500,
                  # A crawl of a large site produces thousands of endpoints. The
@@ -553,12 +589,16 @@ STAGE_BUDGETS = {"alterx": 10, "dnsgen": 25, "gotator": 25,
                  # (10512 JavaScript inputs launched 57 jobs of the 1000 and
                  # left sqlmap/dalfox/commix with nothing on a real run).
                  "subjs": 300, "linkfinder": 100, "secretfinder": 50,
-                 "whatweb": 100, "arjun": 50,
+                 "whatweb": 100, "arjun": 50, "x8": 50,
+                 "katana": 50, "gospider": 20, "hakrawler": 20,
+                 "deep-crawler": 5, "ffuf": 20, "js-analyze": 50,
+                 "framework-playbooks": 50,
                  # Validation is one job per matched parameter URL; bound it so
                  # an old preset without a stage cap cannot spend the budget in
                  # one bucket either.
                  "sqlmap": 5, "ghauri": 5, "dalfox": 20, "sstimap": 5,
-                 "commix": 5, "crlfuzz": 10}
+                 "commix": 5, "crlfuzz": 10, "nuclei": 20, "kxss": 50,
+                 "xss-chrome": 10}
 # A seed cap alone does not bound a permutation stage: every seed expands into
 # its own result set, and alterx used to emit ~14k names from 25 seeds before
 # DNS ran. These are the tools' own generation limits, applied per job.
@@ -575,15 +615,83 @@ ORIGIN_STAGE_TOOLS = frozenset({"whatweb", "wafw00f", "graphw00f", "tlsx",
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
-    """Leave stage inputs alone; only the operator's preset caps apply.
+    """Restore the reviewed bounds that old stored presets may have lost.
 
-    Warden used to add hidden max_targets to expansion, crawl-fed and attack
-    stages at run time, which silently cut thousands of discovered inputs and
-    made the stored preset describe a different graph from the one that ran.
-    There is no run-wide job budget: every stage input is launched unless the
-    preset or builder sets its own max_targets.
+    Explicit positive node caps are kept. Missing stage caps receive
+    ``STAGE_BUDGETS`` unless the pipeline itself has a positive max_targets,
+    and generation limits, FFUF's small list/one worker and deep-crawler's
+    40-URL/one-minute bounds are repaired on every run. Attack-stage cap
+    repairs carry ``requires_confirmation`` for the preview/run consent gate.
     """
-    return spec, []
+    repairs: list[dict] = []
+    if not isinstance(spec, dict) or not isinstance(spec.get("nodes"), list):
+        return spec, repairs
+    pipeline_cap = spec.get("max_targets")
+    pipeline_capped = type(pipeline_cap) is int and pipeline_cap > 0
+    for node in spec["nodes"]:
+        if not isinstance(node, dict):
+            continue
+        tool = node.get("tool")
+        identity = node.get("id")
+        options = node.get("options")
+        if options is None:
+            options = {}
+            node["options"] = options
+        if not isinstance(options, dict):
+            continue
+        if tool == "ffuf":
+            previous = {"wordlist": options.get("wordlist"), "threads": options.get("threads")}
+            changed = False
+            if options.get("wordlist") != "@quick-hits":
+                options["wordlist"] = "@quick-hits"
+                changed = True
+            if options.get("threads") != 1:
+                options["threads"] = 1
+                changed = True
+            if changed:
+                repairs.append({"node": identity, "tool": tool, "option": "wordlist/threads",
+                                "value": "@quick-hits/1", "previous": previous,
+                                "requires_confirmation": False,
+                                "reason": "ffuf is locked to the bundled small wordlist and one worker"})
+        if tool == "deep-crawler":
+            previous = {"max_urls": options.get("max_urls"),
+                        "max_runtime": options.get("max_runtime")}
+            changed = False
+            max_urls = options.get("max_urls")
+            if not (type(max_urls) is int and 0 < max_urls <= 40):
+                options["max_urls"] = 40
+                changed = True
+            max_runtime = options.get("max_runtime")
+            if not (type(max_runtime) is int and 0 < max_runtime <= 1):
+                options["max_runtime"] = 1
+                changed = True
+            if changed:
+                repairs.append({"node": identity, "tool": tool,
+                                "option": "max_urls/max_runtime", "value": "40/1",
+                                "max_urls": 40, "max_runtime": 1, "previous": previous,
+                                "requires_confirmation": False,
+                                "reason": "deep-crawler is bounded to 40 URLs and one minute"})
+        for limited_tool, (option, limit) in GENERATION_LIMITS.items():
+            if tool != limited_tool:
+                continue
+            current = options.get(option)
+            if not (type(current) is int and 0 < current <= limit):
+                options[option] = limit
+                repairs.append({"node": identity, "tool": tool, "option": option,
+                                "value": limit, "previous": current,
+                                "requires_confirmation": False,
+                                "reason": f"{tool} generation limit capped at {limit}"})
+        budget = STAGE_BUDGETS.get(tool)
+        if budget and not pipeline_capped:
+            current = node.get("max_targets")
+            if not (type(current) is int and current > 0):
+                node["max_targets"] = budget
+                repairs.append({"node": identity, "tool": tool,
+                                "max_targets": budget,
+                                "previous": current if current is not None else 0,
+                                "requires_confirmation": tool in ATTACK_REPAIR_TOOLS,
+                                "reason": f"{tool} stage input capped at {budget}"})
+    return spec, repairs
 
 
 def require_repair_confirmation(spec: dict, repairs: list[dict]) -> None:
@@ -1085,6 +1193,16 @@ async def execute(controller, run, spec, *, resume=None):
             if added:
                 controller.event("pipeline_archive_fallback", run=run["id"],
                                  node=identity, stored=added, inputs=len(transformed))
+        if tool == "ffuf" and transformed:
+            live_hosts = live_http_hosts(controller, run)
+            kept = {value for value in transformed
+                    if _host_key(value) in live_hosts}
+            dropped = len(transformed) - len(kept)
+            if dropped:
+                controller.event("pipeline_input_dropped", run=run["id"], node=identity,
+                                 reason="ffuf only runs on live HTTP hosts",
+                                 dropped=dropped, total=len(transformed))
+            transformed = kept
         if tool in ORIGIN_STAGE_TOOLS and transformed:
             from .triage import normalize as normalize_url
 

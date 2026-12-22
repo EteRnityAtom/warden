@@ -257,24 +257,26 @@ def test_archived_jobs_reads_history_after_a_restart(tmp_path):
 
 def test_nuclei_uses_the_provisioned_template_directory(tmp_path):
     templates = tmp_path / "templates" / "nuclei"
-    (templates / "http").mkdir(parents=True)
+    curated = templates / "http" / "takeovers"
+    curated.mkdir(parents=True)
     with patch("warden.environment.nuclei_templates_dir", return_value=templates):
         command = command_for("nuclei", "https://lab.invalid", {}, 5)
-    assert command[command.index("-t") + 1] == str(templates / "http")
+    assert command[command.index("-t") + 1] == str(curated)
 
 
-def test_nuclei_defaults_to_every_http_template(tmp_path):
+def test_nuclei_defaults_to_every_curated_http_directory(tmp_path):
     templates = tmp_path / "nuclei"
     for name in environment.NUCLEI_DEFAULT_TEMPLATE_DIRS:
         (templates / name).mkdir(parents=True)
-    # The complete HTTP tree, including CVEs and technologies, is the default;
-    # no family of HTTP templates is silently omitted.
+    # Only the reviewed curated directories are selected; the full HTTP tree
+    # (CVEs, technologies, fuzz templates) is never added implicitly.
     (templates / "http" / "cves").mkdir(parents=True)
     with patch("warden.environment.nuclei_templates_dir", return_value=templates):
         command = command_for("nuclei", "https://lab.invalid", {}, 5)
     selection = command[command.index("-t") + 1]
     chosen = selection.split(",")
-    assert chosen == [str(templates / "http")]
+    assert chosen == [str(templates / name)
+                      for name in environment.NUCLEI_DEFAULT_TEMPLATE_DIRS]
     assert all(Path(item).is_dir() for item in chosen)
 
 
@@ -536,9 +538,8 @@ def test_delete_confirmation_token_survives_process_state_changes():
     # A restart is a new session and must still invalidate the confirmation.
     assert workspace_revision(base) != workspace_revision({**base, "identity": "other"})
 
-def test_uncapped_expansion_and_dns_stages_are_not_capped_at_run_time():
-    # Stage caps were removed: the stored preset describes the graph that runs,
-    # and there is no run-wide job budget.
+def test_expansion_and_dns_stages_get_finite_run_time_caps():
+    # A missing cap is repaired at run time; an explicit operator cap stays.
     from warden.pipelines import repair_stage_budgets
 
     spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
@@ -549,17 +550,17 @@ def test_uncapped_expansion_and_dns_stages_are_not_capped_at_run_time():
     ]}
     checked, repairs = repair_stage_budgets(spec)
     nodes = {node["id"]: node for node in checked["nodes"]}
-    assert "max_targets" not in nodes["permutations"]
-    assert "result_limit" not in nodes["permutations"].get("options", {})
-    assert "max_targets" not in nodes["dns"]
+    assert nodes["permutations"]["max_targets"] > 0
+    assert nodes["permutations"].get("options", {}).get("result_limit") == 100
+    assert nodes["dns"]["max_targets"] == 1000
     assert nodes["dns-bounded"]["max_targets"] == 5
-    assert repairs == []
+    assert repairs
 
 
 def test_crawl_fed_and_validation_stages_get_a_run_time_budget():
-    # A crawl of a large site emits thousands of endpoints; no runtime repair
-    # adds hidden stage caps to the stages that consume them.
-    from warden.pipelines import repair_stage_budgets
+    # Crawl-fed and validation stages get finite input caps. Instrumented
+    # attack stages require explicit confirmation before the repair runs.
+    from warden.pipelines import repair_stage_budgets, require_repair_confirmation
 
     spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0, "nodes": [
         {"id": "scripts", "tool": "subjs", "input": "target", "output": "endpoint"},
@@ -569,9 +570,15 @@ def test_crawl_fed_and_validation_stages_get_a_run_time_budget():
     ]}
     checked, repairs = repair_stage_budgets(spec)
     nodes = {node["id"]: node for node in checked["nodes"]}
-    for identity in ("scripts", "jslinks", "tech", "xss"):
-        assert "max_targets" not in nodes[identity], identity
-    assert repairs == []
+    assert nodes["scripts"]["max_targets"] == 300
+    assert nodes["jslinks"]["max_targets"] == 100
+    assert nodes["tech"]["max_targets"] == 100
+    assert nodes["xss"]["max_targets"] == 20
+    assert any(item.get("requires_confirmation") for item in repairs)
+    with pytest.raises(Rejected):
+        require_repair_confirmation(checked, repairs)
+    checked["confirm_attack_repairs"] = True
+    require_repair_confirmation(checked, repairs)
 
 
 def test_pipeline_wide_target_cap_leaves_stage_budgets_alone():
@@ -623,9 +630,9 @@ def test_deep_recon_bounds_expansion_and_marks_asn_optional():
     from warden.workflow_archetypes import list_archetypes
 
     nodes = {node["id"]: node for node in list_archetypes()[0]["pipeline"]["nodes"]}
-    assert "max_targets" not in nodes["permutations"]
-    assert "result_limit" not in nodes["permutations"].get("options", {})
-    assert "max_targets" not in nodes["dns"]
+    assert nodes["permutations"]["max_targets"] == 10
+    assert nodes["permutations"].get("options", {}).get("result_limit") == 100
+    assert nodes["dns"]["max_targets"] == 1000
     # An unreachable ASNmap API must not fail the whole run.
     assert nodes["asn"]["on_upstream_failure"] == "skip"
     assert nodes["ports"]["options"]["scan_type"] == "connect"

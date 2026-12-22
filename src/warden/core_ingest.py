@@ -242,22 +242,26 @@ class CandidateIngestionMixin:
         from .core import host_of
         from .triage import normalize as triage_normalize
 
-        if "://" in value:
-            normalized = triage_normalize(value)
-            if normalized is not None:
-                return normalized
-            try:
-                canonical_host = host_of(value)
-            except Rejected:
-                return value.strip().lower()
-            parts = urlsplit(value.strip())
-            authority = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
-            scheme = parts.scheme.lower()
-            port = parts.port
-            if port is not None and port != DEFAULT_PORTS[scheme]:
-                authority += f":{port}"
-            return urlunsplit((scheme, authority, parts.path or "/", parts.query, ""))
-        return value.strip().lower()
+        text = str(value).strip()
+        try:
+            if "://" in text:
+                normalized = triage_normalize(text)
+                if normalized is not None:
+                    return normalized
+                try:
+                    canonical_host = host_of(text)
+                except Rejected:
+                    return text.lower()
+                parts = urlsplit(text)
+                authority = f"[{canonical_host}]" if ":" in canonical_host else canonical_host
+                scheme = parts.scheme.lower()
+                port = parts.port
+                if port is not None and port != DEFAULT_PORTS[scheme]:
+                    authority += f":{port}"
+                return urlunsplit((scheme, authority, parts.path or "/", parts.query, ""))
+        except Exception:  # noqa: BLE001 - normalization must not drop a line
+            pass
+        return text.lower()
 
     @classmethod
     def _candidate_key(cls, tool: str, profile: str, value: str,
@@ -351,25 +355,46 @@ class CandidateIngestionMixin:
     def _record_observation(self, candidate: dict, job, **details) -> None:
         """Attach a repeat sighting to the surviving candidate."""
         job.observations += 1
-        if candidate.get("job") == job.id:
-            self.candidates.persist(candidate)
-            return
+        now = time.time()
+        extra = {key: value for key, value in details.items()
+                 if value not in (None, "")}
         entry = {"job": job.id, "tool": job.tool, "profile": job.profile,
-                 "time": time.time(), **{key: value for key, value in details.items()
-                                         if value not in (None, "")}}
-        observations = candidate.setdefault("observations", [])
-        if any(row.get("job") == job.id for row in observations):
-            self.candidates.persist(candidate)
-            return
-        observations.append(entry)
+                 "time": now, "count": 1, "last_time": now, **extra}
+        observations = candidate.get("observations")
+        if not isinstance(observations, list):
+            observations = []
+            candidate["observations"] = observations
+        existing = next((row for row in observations if isinstance(row, dict)
+                         and row.get("job") == job.id), None)
+        if existing is None:
+            observations.append(entry)
+        else:
+            existing["count"] = int(existing.get("count") or 0) + 1
+            existing["last_time"] = now
+            existing.update(extra)
+            entry = existing
+        candidate["repeat_count"] = int(candidate.get("repeat_count") or 0) + 1
         evidence = candidate.get("evidence")
-        if isinstance(evidence, dict):
-            mirrored = evidence.setdefault("observations", [])
-            if not any(row.get("job") == job.id for row in mirrored):
-                mirrored.append(dict(entry))
+        if not isinstance(evidence, dict):
+            evidence = {}
+            candidate["evidence"] = evidence
+        evidence["repeat_count"] = candidate["repeat_count"]
+        mirrored = evidence.get("observations")
+        if not isinstance(mirrored, list):
+            mirrored = []
+            evidence["observations"] = mirrored
+        mirror = next((row for row in mirrored if isinstance(row, dict)
+                       and row.get("job") == job.id), None)
+        if mirror is None:
+            mirrored.append(dict(entry))
+        else:
+            mirror["count"] = entry["count"]
+            mirror["last_time"] = now
+            mirror.update(extra)
         self.candidates.persist(candidate)
         self.event("candidate_repeated", job=job.id, tool=job.tool,
-                   value=str(candidate.get("value", ""))[:500])
+                   value=str(candidate.get("value", ""))[:500],
+                   count=candidate["repeat_count"])
 
     def _drop(self, job, reason: str, value: str):
         from .core import DROP_ADVICE, DROP_NAME_LIMIT, drop_category
@@ -447,6 +472,9 @@ class CandidateIngestionMixin:
                                    wildcard_checked=wildcard_checked)
         except Rejected as exc:
             self._drop(job, f"rejected candidate: {exc}", line)
+        except Exception as exc:  # noqa: BLE001 - one bad line must not fail the job
+            detail = " ".join(str(exc).split()) or type(exc).__name__
+            self._drop(job, f"rejected candidate: {detail}"[:300], line)
 
     def _flush_deferred_candidates(self, job):
         """Ingest FFUF results held back until the wildcard filter finished."""
@@ -629,6 +657,17 @@ class CandidateIngestionMixin:
                     value = self._extract_value(parsed)
         except json.JSONDecodeError:
             pass
+        if job.tool == "ffuf" and isinstance(parsed, dict):
+            status_value = parsed.get("status", parsed.get("status_code"))
+            bad_status = False
+            try:
+                bad_status = status_value is not None and int(status_value) <= 0
+            except (TypeError, ValueError):
+                pass
+            if parsed.get("error") or bad_status:
+                detail = str(parsed.get("error") or f"HTTP status {status_value}")[:200]
+                self._drop(job, f"rejected candidate: ffuf request failed: {detail}", line)
+                return
         if not value:
             self._drop(job, "no candidate field", line)
             return

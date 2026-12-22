@@ -1946,9 +1946,11 @@ class Scanner:
         self._emit(report)
         if browser_error:
             print(f"js-analyze: {browser_error}", file=sys.stderr, flush=True)
-            return 1
+            return 1 if not self.assets else 0
         if target_failed and not self.assets:
-            return 1
+            print("js-analyze: target fetch failed with no assets; treating as empty result",
+                  file=sys.stderr, flush=True)
+            return 0
         return 0
 
     # -- report and records ----------------------------------------------

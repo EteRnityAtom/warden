@@ -288,6 +288,12 @@ HOST_PORT = re.compile(r"(?<![A-Za-z0-9_.:-])(\[[0-9A-Fa-f:.]+\]|(?:\d{1,3}\.){3
                        r"(?=[A-Za-z0-9.-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9.-]*):(\d{1,5})\b")
 
 
+def sslscan_argv(target: str, options: dict, _rate: int) -> list[str]:
+    """Bound every TLS connection so one stalled handshake cannot hang the job."""
+    return ["sslscan", "--no-colour", "--timeout=5", "--connect-timeout=5",
+            host_port(target, "sslscan")]
+
+
 def sslscan_line(line: str) -> ParsedLine | None:
     match = SSLSCAN_ENDPOINT.search(line)
     return _service_line(match[1], match[2]) if match else None
@@ -349,7 +355,8 @@ def _dalfox_major_version(path: str, mtime_ns: int, size: int) -> int:
                                     capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.TimeoutExpired, UnicodeError):
             continue
-        match = re.search(r"\bv(\d+)\.", (result.stdout or "") + (result.stderr or ""))
+        match = re.search(r"\bv?(\d+)\.\d+", (result.stdout or "") + (result.stderr or ""),
+                          re.IGNORECASE)
         if match:
             return int(match.group(1))
     return 2
@@ -582,12 +589,13 @@ SPECS = (
              http=True,
              notes="TLS scan; sslyze takes host:port, not a URL"),
     ToolSpec("sslscan", "sslscan",
-             lambda t, o, r: ["sslscan", "--no-colour", host_port(t, "sslscan")],
+             sslscan_argv,
              sslscan_line,
              ignored_line=sslscan_ignored,
              options=frozenset(),
              http=True,
-             notes="TLS scan of one host:port"),
+             notes="TLS scan of one host:port with bounded socket and connect timeouts; "
+                   "set skip_cipher_suites for a faster protocol/certificate pass"),
     ToolSpec("kiterunner", "kiterunner",
              lambda t, o, r: ["kiterunner", "scan", http_url(t, "kiterunner"),
                               "-w", kite_wordlist(o, "kiterunner"), "-q",

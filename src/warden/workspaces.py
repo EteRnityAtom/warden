@@ -61,6 +61,7 @@ class WorkspaceManager:
                     or not isinstance(record.get('scope_sha256'), str)
                     or not re.fullmatch(r'[0-9a-f]{64}', record['scope_sha256'])
                     or type(record.get('auto_setup')) is not bool
+                    or 'meter_http' in record and type(record.get('meter_http')) is not bool
                     or record.get('state') not in {'stopped', 'starting', 'running', 'failed'}
                     or not isinstance(record.get('error'), str)
                     or record.get('pid') is not None and (
@@ -202,7 +203,10 @@ class WorkspaceManager:
         return value
 
     async def create(self, name, scope_lines: list[str], authorized: bool, auto_setup: bool = True,
-                     startup_timeout: float = 600, *, limits=None, enforce_scope=False):
+                     startup_timeout: float = 600, *, limits=None, enforce_scope=False,
+                     meter_http: bool = False):
+        if type(meter_http) is not bool:
+            raise Rejected('meter_http must be true or false')
         if (not isinstance(scope_lines, list) or len(scope_lines) > 1000 or
                 any(not isinstance(line, str) for line in scope_lines) or
                 len('\n'.join(scope_lines).encode()) > 32768 or type(auto_setup) is not bool):
@@ -231,6 +235,7 @@ class WorkspaceManager:
         record = {'name': name, 'directory': str(directory), 'scope': str(path), 'socket': str(socket),
                   'data': str(directory / 'data'), 'log': str(directory / 'daemon.log'),
                   'scope_sha256': hashlib.sha256(content.encode()).hexdigest(), 'auto_setup': auto_setup,
+                  'meter_http': meter_http,
                   'pid': None, 'state': 'stopped', 'error': '', 'limits': limits, 'enforce_scope': enforce_scope}
         record = self._augment_record(record)
         try:
@@ -271,6 +276,8 @@ class WorkspaceManager:
                 command.extend(['--' + key.replace('_', '-'), str(value)])
             if not record['auto_setup']:
                 command.append('--no-auto-setup')
+            if record.get('meter_http') is True:
+                command.append('--meter-http')
             env = {**os.environ, 'XDG_DATA_HOME': record['data'], 'WARDEN_MANAGED_WORKSPACE_ID': identity,
                    'PYTHONPATH': str(Path(__file__).resolve().parents[1]), 'PYTHONUNBUFFERED': '1',
                    'WARDEN_PLUGINS': os.environ.get('WARDEN_PLUGINS', str(data_root() / 'plugins')),
