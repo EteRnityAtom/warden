@@ -787,7 +787,10 @@ class WardenApp(App):
             result = await self._rpc(socket, {'cmd': 'candidates', 'limit': 200, 'offset': offset, **filters})
             if not self.is_running or epoch != self._epoch or filters != self._candidate_options() or offset != self.cand_offset:
                 return
-            if any(value is not None and value is not False for value in filters.values()) and result.get('filters') != filters:
+            active_filters = {key: value for key, value in filters.items()
+                              if value is not None and value is not False}
+            if active_filters and any(result.get('filters', {}).get(key) != value
+                                     for key, value in active_filters.items()):
                 raise RuntimeError('daemon does not support candidate filters; save state and restart the updated daemon')
             self._sync_table('candidates', [(str(r['index']), [str(r['index']), r['kind'], r['value']]) for r in result['rows']])
             self._cand_next = result['next_offset']

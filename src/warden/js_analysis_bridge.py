@@ -1976,7 +1976,7 @@ class Scanner:
         params = {name: sorted(urls) for name, urls in sorted(self.params.items())}
         gadget_map = []
         sources_by_url: dict[str, set[str]] = {}
-        for (url, kind), entry in self.gadget_sources.items():
+        for url, kind in self.gadget_sources:
             sources_by_url.setdefault(url, set()).add(kind)
         for sink in self.sinks.values():
             gadgets = sorted(sources_by_url.get(sink["source_url"], set()))
@@ -2071,7 +2071,7 @@ class Scanner:
     def _emit(self, report: dict) -> None:
         records: list[dict] = []
         endpoints: dict[str, dict] = {}
-        for url, entry in self.endpoint_info.items():
+        for url in self.endpoint_info:
             endpoints[url] = {"type": "ENDPOINT", "url": url, "source": "js-analyze"}
         for asset in self.assets:
             if asset["kind"] in {"script", "sourcemap"} and self.allowed(asset["url"]):

@@ -230,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("target must be a ws:// or wss:// URL")
         if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_target):
             raise ValueError("target must not contain control or space characters")
-        parts.port
+        _ = parts.port  # raises ValueError for a non-numeric or out-of-range port
     except ValueError as exc:
         print(f"ws-fuzz: invalid target: {exc}", file=sys.stderr)
         return 2

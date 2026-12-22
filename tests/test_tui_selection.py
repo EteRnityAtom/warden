@@ -52,7 +52,9 @@ class ConsoleDaemon:
             result = []
         elif cmd == 'candidates':
             result = {'rows': [], 'total': 0, 'next_offset': 0, 'has_more': False,
-                      'filters': {key: data.get(key) for key in ('kind', 'params_only', 'job')}}
+                      'filters': {'kind': data.get('kind'), 'params_only': data.get('params_only', False),
+                                  'job': data.get('job'), 'scripts': data.get('scripts', False),
+                                  **({'run': data['run']} if data.get('run') is not None else {})}}
         elif cmd == 'why':
             result = next(job.view() for job in self.jobs if job.id == data['job'])
             result['stderr'] = []
