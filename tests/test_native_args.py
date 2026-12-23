@@ -139,7 +139,8 @@ def test_native_form_saves_effective_options_and_never_launches_by_itself():
 
 
 def test_native_argument_payload_bounds():
-    for invalid in ([123], ['-sV'] * 257, 'x' * 32769, '"unclosed'):
+    assert tokens(['-sV'] * 257) == ['-sV'] * 257
+    for invalid in ([123], 'x' * 32769, '"unclosed'):
         with pytest.raises(Rejected):
             tokens(invalid)
 

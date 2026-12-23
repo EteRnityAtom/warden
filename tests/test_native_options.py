@@ -97,15 +97,28 @@ def test_units_repeat_values_and_conflicting_native_defaults(tmp_path):
     ('ffuf', {'filter_size': '2-1'}), ('ffuf', {'extensions': '../../outside'}),
     ('tlsx', {'min_tls_version': 'tls13', 'max_tls_version': 'tls12'}),
     ('sqlmap', {'threads': 11}), ('subzy', {'threads': True}),
-    ('naabu', {'native_timeout_ms': 0}), ('nmap', {'packet_rate': 100001}),
+    ('naabu', {'native_timeout_ms': 0}),
     ('dirsearch', {'minimum_response_size': 100, 'maximum_response_size': 1}),
-    ('feroxbuster', {'filter_size': '1-10000000'}), ('feroxbuster', {'match_codes': '100-599'}),
+    ('feroxbuster', {'filter_size': '1-10000000'}),
     ('feroxbuster', {'match_codes': '200', 'filter_codes': '404'}),
     ('gobuster', {'match_codes': '200', 'filter_codes': '404'}),
 ])
 def test_invalid_native_controls_rejected_before_execution(tool, options):
     with pytest.raises(Rejected):
         apply(tool, [tool], options)
+
+
+def test_nmap_packet_rate_has_no_warden_ceiling():
+    command = apply('nmap', ['nmap', '-sT', '127.0.0.1'], {'packet_rate': 100001})
+    assert command[command.index('--max-rate') + 1] == '100001'
+
+
+def test_status_code_ranges_have_no_warden_count_ceiling():
+    command = apply('feroxbuster', ['feroxbuster', '-u', 'http://127.0.0.1/'],
+                    {'match_codes': '100-599'})
+    assert command.count('--status-codes') == 500
+    command = apply('httpx', ['httpx', '-u', 'http://127.0.0.1'], {'match_codes': '100-599'})
+    assert command[command.index('-mc') + 1].count(',') == 499
 
 
 def test_unsupported_flags_stay_rejected_and_inspector_is_honest():

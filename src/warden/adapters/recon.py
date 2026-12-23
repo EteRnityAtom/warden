@@ -37,6 +37,28 @@ NMAP = re.compile(r"Host:\s+(\S+)\s+\([^)]*\)\s+Ports:\s+(.+?)(?:\s+Ignored Stat
 RUSTSCAN = re.compile(r"^(\S+)\s*->\s*\[([^\]]*)\]")
 
 
+def waymore_command(target: str, options: dict, rate_cap: int) -> list[str]:
+    """Build a waymore URL-mode command for old and new CLI builds."""
+    from warden.waymore_bridge import ALL_WAYMORE_PROVIDERS, waymore_capabilities
+
+    capabilities = waymore_capabilities()
+    command = ["waymore", "-i", bare_host(target, "waymore"), "-mode", "U"]
+    if capabilities["stream"]:
+        command.append("--stream")
+    command.extend(["-v", "-t", "30", "-r", "1"])
+    if capabilities["rate_retry"]:
+        command.extend(["-wrlr", "0"])
+    if capabilities["urlscan_retry"]:
+        command.extend(["-urlr", "0"])
+    command.extend(["-lr", "2"])
+    if capabilities["providers"]:
+        supported = [name for name in ALL_WAYMORE_PROVIDERS
+                     if name in capabilities["supported"]]
+        if supported:
+            command.extend(["--providers", ",".join(supported)])
+    return command
+
+
 def waymore_line(line: str) -> ParsedLine | None:
     """Keep the URL lines waymore writes to its -oU stream.
 
@@ -392,31 +414,26 @@ SPECS = (
              proxy_flag="-proxy",
              notes="passive URL archive query; no packets reach the target"),
     # waymore consumes stdin whenever it is not a TTY, so the target is fed on
-    # stdin and -i is only a fallback. --stream prints each URL to stdout as a
-    # page is parsed, so a bounded lane keeps partial results and a timeout
-    # still returns what was found; -oU is not used with --stream because it
-    # would only write the same set again at the end. -v keeps provider error
-    # lines on stderr (stream mode hides them otherwise). The archive CDX API
-    # often answers in 10-30 s and returns transient 503s, so keep waymore's
-    # 30 s request timeout and one retry; the bridge's lane cap bounds them.
+    # stdin and -i is only a fallback. Old waymore 3.x/6.1 builds reject
+    # --stream or --providers, so the command is built from the installed
+    # build's help text: new builds stream and select providers explicitly,
+    # old builds use their default provider set or exclusion flags via the
+    # bridge. -v keeps provider error lines on stderr; the archive CDX API
+    # often answers in 10-30 s, so keep waymore's 30 s request timeout and one
+    # retry.
     ToolSpec("waymore", "waymore",
-             lambda t, o, r: ["waymore", "-i", bare_host(t, "waymore"), "-mode", "U",
-                              "--stream", "-v",
-                              "-t", "30", "-r", "1", "-wrlr", "0", "-urlr", "0",
-                              "-lr", "2", "--providers",
-                              "wayback,commoncrawl,otx,urlscan,virustotal,intelx,ghostarchive"],
+             waymore_command,
              waymore_line,
              options=frozenset(),
              stdin=True,
-             notes="passive archive query; URLs stream to stdout as pages parse, "
-                   "provider errors go to stderr, and the process exits 0 even when "
-                   "every provider failed; each provider runs in a bounded lane with "
-                   "one request retry and rate-limit waits disabled"),
+             notes="passive archive query; compatible with both new (--stream/"
+                   "--providers) and old (exclusion flags, -oU) waymore builds; "
+                   "each provider runs in its own lane, provider errors go to "
+                   "stderr, and the process exits 0 even when every provider failed"),
     ToolSpec("gospider", "gospider",
              lambda t, o, r: ["gospider", "-s", http_url(t, "gospider"), "-q",
                               "-t", str(threads(o, default=100)), "-c", str(threads(o, default=100)),
-                              "-d", str(o.get("depth") if type(o.get("depth")) is int and o.get("depth") > 0 else 1),
-                              "-k", str(o.get("delay_seconds", 0)),
+                              "-d", str(o.get("depth", 0)), "-k", str(o.get("delay_seconds", 0)),
                               "--no-redirect", "--whitelist-domain",
                               urlsplit(t).hostname or ""],
              url_line,
@@ -424,16 +441,14 @@ SPECS = (
              options=frozenset({"threads"}),
              proxy_flag="-p",
              http=True,
-             notes="bounded crawler; depth 1 by default (0 or missing maps to 1); crawls only the submitted in-scope URL"),
+             notes="crawler; unlimited depth (0) and 100 workers by default; crawls only the submitted in-scope URL"),
     # The maintained hakrawler has no -i/-dr: TLS verification is -insecure and
-    # source display is -s, so -u (unique URLs only) replaces them. Depth 1 and
-    # one worker are the defaults so a crawl cannot fan out without a bound.
+    # source display is -s, so -u (unique URLs only) replaces them.
     ToolSpec("hakrawler", "hakrawler",
-             lambda t, o, r: ["hakrawler",
-                              "-d", str(o.get("depth") if type(o.get("depth")) is int and o.get("depth") > 0 else 1),
-                              "-t", str(threads(o, default=1)), "-u"], url_line,
+             lambda t, o, r: ["hakrawler", "-d", str(o.get("depth", 0)),
+                              "-t", str(threads(o, default=100)), "-u"], url_line,
              options=frozenset(), stdin=True, stdin_kind="url", http=True, proxy_flag="-proxy",
-             notes="depth 1 and one worker by default (0 or missing depth maps to 1); stdin takes full URLs"),
+             notes="unlimited depth (0) and 100 workers by default; stdin takes full URLs"),
     # masscan understands socket addresses only: a hostname is resolved once here
     # instead of being handed to the scanner (which would fail and quarantine).
     ToolSpec("masscan", "masscan",
@@ -443,7 +458,7 @@ SPECS = (
              options=frozenset({"ports", "rate"}),
              rate_unit="packets",
              notes="SYN scan needs raw socket privileges; --rate is packets/sec with its "
-                   "own band (default 1000) and reserves one scheduler slot; ports capped at 1000"),
+                   "own band (default 1000) and reserves one scheduler slot; ports accept a full TCP list or range"),
     # -sT (connect scan) rather than the default SYN scan: on WSL/containers the
     # SYN scan reports a genuinely listening loopback port as "filtered", while
     # -sT reports it open, and -sT also works without raw-socket privileges.

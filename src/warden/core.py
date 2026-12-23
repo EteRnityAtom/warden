@@ -67,12 +67,10 @@ __all__ = ["_body_asn", "_body_hash", "_body_waf", "_merge_tracking_ids",
 # URLs, and some sites simply have no archived rows.  The bridge bounds each
 # lane so an unavailable archive cannot hold the whole job open.
 ALL_GAU_PROVIDERS = ("wayback", "commoncrawl", "otx", "urlscan")
-GAU_PROVIDER_TIMEOUT = 30
-# waymore asks archive.org for the page count before it fetches a page, and
-# each CDX request can take 10-30 s, so a 30 s lane cap often killed it before
-# any URL streamed out. 60 s still bounds every provider lane in workflows
-# that have no job timeout.
-WAYMORE_PROVIDER_TIMEOUT = 60
+GAU_PROVIDER_TIMEOUT = 0
+ALL_WAYMORE_PROVIDERS = ("wayback", "commoncrawl", "otx", "urlscan",
+                         "virustotal", "intelx", "ghostarchive")
+WAYMORE_PROVIDER_TIMEOUT = 0
 
 
 class StallError(TimeoutError):
@@ -499,7 +497,7 @@ def drop_details(jobs) -> list[dict]:
         for reason, count in job.drop_reasons.items():
             totals[reason] += count
     result = []
-    for reason, count in sorted(totals.items(), key=lambda item: (-item[1], item[0]))[:30]:
+    for reason, count in sorted(totals.items(), key=lambda item: (-item[1], item[0])):
         category = drop_category(reason)
         cause, remediation = DROP_ADVICE.get(category, DROP_ADVICE["other"])
         result.append({"reason": reason, "category": category, "count": count,
@@ -511,11 +509,6 @@ def drop_details(jobs) -> list[dict]:
 # amass prints "131.9.166.129.in-addr.arpa (FQDN) --> ptr_record --> host", so
 # the arpa side is an address lookup artifact rather than a host anywhere.
 REVERSE_DNS_SUFFIXES = (".in-addr.arpa", ".ip6.arpa")
-
-# Names kept per job to split out-of-scope drops; beyond this the remainder is
-# still counted, just not attributed to a reference or a host.
-DROP_NAME_LIMIT = 20_000
-
 
 def drop_buckets(jobs) -> dict[str, int]:
     """Bucket counts for why a set of jobs dropped records.
@@ -603,19 +596,30 @@ MONITOR_TOOLS = {"subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "http
                  "whatweb", "urlfinder"}
 
 
-def positive_int(value, name: str, ceiling: int) -> int:
-    if type(value) is not int or not 1 <= value <= ceiling:
-        raise Rejected(f"{name} must be an integer from 1 to {ceiling}")
+def positive_int(value, name: str, ceiling: int | None = None) -> int:
+    if ceiling is not None and ceiling <= 0:
+        ceiling = None
+    if type(value) is not int or value < 1 or (ceiling is not None and value > ceiling):
+        bounds = f"an integer from 1 to {ceiling}" if ceiling is not None else "a positive integer"
+        raise Rejected(f"{name} must be {bounds}")
     return value
 
 
-def rate_int(value, ceiling: int, name: str = "rate") -> int:
+def non_negative_int(value, name: str) -> int:
+    """Non-negative integer; 0 disables the corresponding limit."""
+    if type(value) is not int or value < 0:
+        raise Rejected(f"{name} must be a non-negative integer")
+    return value
+
+
+def rate_int(value, ceiling: int | None, name: str = "rate") -> int:
     """A request rate inside the daemon's declared ceiling.
 
-    The ceiling is a startup setting (``--rate-cap``), so an over-cap value can
-    never be admitted by the scheduler. Say how to raise it instead of only
-    repeating the range the operator already exceeded.
+    A ceiling of 0 or None means the daemon has no hard maximum, so any
+    positive request rate is allowed.
     """
+    if ceiling in (None, 0):
+        return positive_int(value, name)
     if type(value) is not int or not 1 <= value <= ceiling:
         raise Rejected(
             f"{name} must be an integer from 1 to {ceiling}; this daemon's "
@@ -623,10 +627,11 @@ def rate_int(value, ceiling: int, name: str = "rate") -> int:
     return value
 
 
-def limit_int(value, name: str, ceiling: int) -> int:
+def limit_int(value, name: str, ceiling: int | None = None) -> int:
     """Non-negative integer; 0 means no limit."""
-    if type(value) is not int or not 0 <= value <= ceiling:
-        raise Rejected(f"{name} must be an integer from 0 to {ceiling} (0 means unlimited)")
+    if type(value) is not int or value < 0 or (ceiling is not None and value > ceiling):
+        bounds = f"an integer from 0 to {ceiling}" if ceiling is not None else "a non-negative integer"
+        raise Rejected(f"{name} must be {bounds} (0 means unlimited)")
     return value
 
 
@@ -689,8 +694,8 @@ def scan_wordlist(path: str, allow_sensitive: bool = False, cancelled=None,
 
 
 def validated_ports(value: str) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9,-]{1,100}", value):
-        raise Rejected("ports must be a short comma-separated TCP port list")
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9,-]+", value):
+        raise Rejected("ports must be a comma-separated TCP port list")
     for item in value.split(","):
         parts = item.split("-")
         if len(parts) > 2 or any(not part for part in parts):
@@ -789,7 +794,7 @@ def command_for(tool: str, target: str, opts: dict, rate_cap: int) -> list[str]:
 
 
 def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int) -> list[str]:
-    """Build a bounded gau command for the selected providers."""
+    """Build a per-provider gau command for the selected providers."""
     providers = tuple(dict.fromkeys(
         part.strip() for part in str(options.get("providers", "")).split(",")
         if part.strip()
@@ -798,18 +803,17 @@ def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int
         raise Rejected("gau requires at least one provider")
     raw_threads = options.get("threads", 100)
     if isinstance(raw_threads, bool) or not isinstance(raw_threads, (int, str)):
-        raise Rejected("gau threads must be an integer from 1 to 100")
+        raise Rejected("gau threads must be a positive integer")
     try:
         threads = int(raw_threads)
     except ValueError as error:
-        raise Rejected("gau threads must be an integer from 1 to 100") from error
+        raise Rejected("gau threads must be a positive integer") from error
     if isinstance(raw_threads, str) and str(threads) != raw_threads.strip():
-        raise Rejected("gau threads must be an integer from 1 to 100")
-    if not 1 <= threads <= 100:
-        raise Rejected("gau threads must be between 1 and 100")
+        raise Rejected("gau threads must be a positive integer")
+    if threads < 1:
+        raise Rejected("gau threads must be a positive integer")
     concurrency = max(1, min(threads, len(providers)))
-    provider_timeout = (GAU_PROVIDER_TIMEOUT if total_timeout == 0
-                        else max(1, min(GAU_PROVIDER_TIMEOUT, total_timeout)))
+    provider_timeout = 0
     base_options = {key: value for key, value in options.items()
                     if key not in {"providers", "threads"}}
     base_options["threads"] = threads
@@ -827,7 +831,7 @@ def _gau_fanout_command(target: str, options: dict, cap: int, total_timeout: int
 
 def _waymore_fanout_command(target: str, options: dict, cap: int, total_timeout: int,
                             adapter=None) -> list[str]:
-    """Build bounded per-provider waymore lanes from the reviewed adapter argv."""
+    """Build per-provider waymore lanes from the reviewed adapter argv."""
     from .adapters.registry import get as adapter_for
 
     if adapter is None:
@@ -835,25 +839,18 @@ def _waymore_fanout_command(target: str, options: dict, cap: int, total_timeout:
     if adapter is None:
         raise Rejected("waymore adapter is unavailable")
     base_command = adapter.build_cmd(target, options, cap)
-    if not isinstance(base_command, list) or "--providers" not in base_command:
-        raise Rejected("waymore command must select providers")
-    index = base_command.index("--providers")
-    if index + 1 >= len(base_command):
-        raise Rejected("waymore provider list is missing")
-    providers = tuple(dict.fromkeys(
-        part.strip() for part in str(base_command[index + 1]).split(",") if part.strip()
-    ))
-    if not providers:
-        raise Rejected("waymore requires at least one provider")
-    base_args = base_command[:index] + base_command[index + 2:]
-    provider_timeout = (WAYMORE_PROVIDER_TIMEOUT if total_timeout == 0
-                        else max(1, min(WAYMORE_PROVIDER_TIMEOUT, total_timeout)))
-    concurrency = max(1, min(len(providers), 7))
+    if not isinstance(base_command, list) or not base_command:
+        raise Rejected("waymore command is unavailable")
+    base_args = list(base_command)
+    if "--providers" in base_args:
+        index = base_args.index("--providers")
+        del base_args[index:index + 2]
+    providers = ALL_WAYMORE_PROVIDERS
     return [sys.executable, "-u", "-m", "warden.waymore_bridge",
             "--target", target,
             "--providers", ",".join(providers),
-            "--concurrency", str(concurrency),
-            "--provider-timeout", str(provider_timeout),
+            "--concurrency", str(len(providers)),
+            "--provider-timeout", "0",
             "--command-json", json.dumps(base_args, separators=(",", ":"))]
 
 
@@ -873,13 +870,14 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         OPTION_META[name].validate(opts[name])
     fixed_slot = tool in {"assetfinder", "gau", "waybackurls", "whatweb"}
     default_threads = 1 if tool in {"assetfinder", "waybackurls"} else 100
-    threads = positive_int(opts.get("threads", default_threads), "threads", 100)
+    threads = positive_int(opts.get("threads", default_threads), "threads")
     if tool == "naabu":
         # Naabu's -rate is packets/second, not HTTP requests/second. It has
         # its own band and does not inherit the small HTTP rate ceiling.
-        rate = positive_int(opts.get("rate", 100_000), "packet rate", 100_000)
+        rate = positive_int(opts.get("rate", 100_000), "packet rate")
     else:
-        rate = rate_int(opts.get("rate", 1 if fixed_slot else rate_cap), rate_cap)
+        default_rate = 1 if fixed_slot else (rate_cap if rate_cap and rate_cap > 0 else MAX_RATE_CAP)
+        rate = rate_int(opts.get("rate", default_rate), rate_cap)
     proxy = validated_proxy(opts.get("proxy")) if "proxy" in TOOL_OPTIONS[tool] else None
     host = host_of(target)
     if "://" in target:
@@ -909,8 +907,8 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if tool == "gau":
         if not is_bare_host(target, host) or rate != 1:
             raise Rejected("gau requires a bare domain and rate=1")
-        if not 1 <= threads <= 100:
-            raise Rejected("gau threads must be between 1 and 100")
+        if threads < 1:
+            raise Rejected("gau threads must be a positive integer")
         try:
             ipaddress.ip_address(host)
         except ValueError:
@@ -1033,9 +1031,9 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         if not isinstance(opts.get("wordlist"), str) or not opts.get("wordlist"):
             raise Rejected("ffuf requires an existing wordlist")
         try:
-            wordlist = resolve_wordlist("@quick-hits")
+            wordlist = resolve_wordlist(opts["wordlist"])
         except Rejected as exc:
-            raise Rejected("ffuf requires an existing reviewed quick-hits wordlist") from exc
+            raise Rejected("ffuf requires an existing wordlist") from exc
         url, body, headers, verb = template(target, opts)
         if not isinstance(verb, str) or not re.fullmatch(r"[A-Z]{3,10}", verb):
             raise Rejected("verb must be an uppercase HTTP method")
@@ -1043,7 +1041,7 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # which is the only progress this tool publishes. -noninteractive keeps
         # the console from waiting on a terminal we do not provide.
         command = ["ffuf", "-u", url, "-w", wordlist, "-X", verb, "-rate", str(rate),
-                   "-t", "1", "-json", "-noninteractive"]
+                   "-t", str(threads), "-json", "-noninteractive"]
         if body is not None:
             command.extend(['-d', body])
         for header in headers:
@@ -1075,6 +1073,8 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
 
             provisioned = nuclei_templates_dir()
             templates = nuclei_default_templates(provisioned)
+            if not templates and (provisioned / "http").is_dir():
+                templates = str(provisioned)
         selections = templates.split(",") if isinstance(templates, str) else []
         if not selections or any(not item.strip() or not Path(item).exists()
                                  for item in selections):
@@ -1100,8 +1100,7 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if 'depth' in opts:
         depth = opts['depth']
         # Katana has no unlimited-depth sentinel: -d 0 stops after the seed.
-        # Map 0 to a finite bounded crawl depth instead of effectively infinite.
-        command.extend(['-d', '3' if depth == 0 else str(depth)])
+        command.extend(['-d', '2147483647' if depth == 0 else str(depth)])
     if opts.get('js_crawl'):
         command.append('-jc')
     return [*command, "-proxy", proxy] if proxy else command
@@ -1260,8 +1259,8 @@ class Job:
 
 class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                  PipelineOrchestrationMixin, SurfaceMixin):
-    def __init__(self, scope: Scope, authorized: bool, parallel: int = 3, rate_cap: int = 5,
-                 host_parallel: int = 3, max_candidates: int | None = None,
+    def __init__(self, scope: Scope, authorized: bool, parallel: int = 0, rate_cap: int = 0,
+                 host_parallel: int = 0, max_candidates: int | None = None,
                  backoff_base: float = 1.0,
                  checklist_index: Path | None = None,
                  host_rate_cap: int | None = None,
@@ -1288,46 +1287,43 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
         self.evidence = EvidenceStore(self.secrets.redact)
         self.profiles = scheduler.profiles if scheduler is not None else ProfileStore()
-        from .capacity import (DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_OUTPUT_LINES,
-                               MAX_PARALLEL, MAX_RATE_CAP)
+        from .capacity import DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_OUTPUT_LINES
 
-        self.parallel = positive_int(parallel, "parallel", MAX_PARALLEL)
-        self.rate_cap = positive_int(rate_cap, "rate cap", MAX_RATE_CAP)
-        self.host_rate_cap = positive_int(host_rate_cap if host_rate_cap is not None else rate_cap,
-                                          "host rate cap", MAX_RATE_CAP)
+        self.parallel = non_negative_int(parallel, "parallel")
+        self.rate_cap = non_negative_int(rate_cap, "rate cap")
+        self.host_rate_cap = non_negative_int(host_rate_cap if host_rate_cap is not None else rate_cap,
+                                              "host rate cap")
         from .meter import Bucket, SharedGovernor
 
         self.request_governor = (scheduler.request_governor if scheduler is not None
                                  else SharedGovernor(self.rate_cap, self.host_rate_cap))
         self._osint_bucket = Bucket(self.rate_cap)
-        self.host_parallel = positive_int(host_parallel, "host parallel", MAX_PARALLEL)
-        # Discovery is bounded by default so a wide engagement cannot grow the
-        # candidate log without limit. None selects the workspace default and an
-        # explicit 0 is the opt-out that keeps every discovery.
+        self.host_parallel = non_negative_int(host_parallel, "host parallel")
+        # Discovery and per-job output are unlimited by default. A positive
+        # operator value sets a cap; None selects the workspace default (0).
         cap = DEFAULT_MAX_CANDIDATES if max_candidates is None else max_candidates
         self.max_candidates = (None if cap == 0
-                               else positive_int(cap, "candidate cap", 10_000_000))
-        # Handoffs are independently bounded so a full shared buffer cannot
-        # withhold a stage's own discoveries from the next pipeline stage.
+                               else positive_int(cap, "candidate cap"))
+        # Handoffs follow a positive candidate cap so a full shared buffer
+        # cannot withhold a stage's own discoveries from the next stage.
         self.max_job_outputs = (None if self.max_candidates is None
                                 else max(1_000, self.max_candidates))
-        # A job may not keep streaming long after the candidate buffer is full.
-        # The default follows the operator's candidate cap, with a small floor
-        # so a one-candidate smoke run still has room for diagnostics. An
-        # unlimited candidate cap still bounds output at the workspace default;
-        # an explicit 0 for output lines limits the producer by its timeout only.
+        # Per-job output lines are unlimited by default. When the operator sets
+        # a positive candidate cap without a line cap, the line cap follows it
+        # with a small floor so a one-candidate smoke run still has diagnostic room.
         if max_output_lines is None:
-            self.max_output_lines = (DEFAULT_MAX_OUTPUT_LINES if self.max_candidates is None
-                                     else max(100, self.max_candidates))
+            lines = (DEFAULT_MAX_OUTPUT_LINES if self.max_candidates is None
+                     else max(100, self.max_candidates))
+            self.max_output_lines = lines or None
         elif max_output_lines == 0:
             self.max_output_lines = None
         else:
-            self.max_output_lines = positive_int(max_output_lines, "output line cap", 10_000_000)
+            self.max_output_lines = positive_int(max_output_lines, "output line cap")
         self.backoff_base = backoff_base
         self.jobs: dict[str, Job] = {}
-        # Job history is unbounded by default; runs/monitors/schedules keep
-        # their small UI-state caps. A positive jobs value restores a hard cap.
-        self.state_limits = {"jobs": 0, "runs": 1000, "monitors": 100, "schedules": 100}
+        # Job, run, monitor and schedule history are unbounded by default; a
+        # positive value restores a hard cap.
+        self.state_limits = {"jobs": 0, "runs": 0, "monitors": 0, "schedules": 0}
         self.events= EventLog()
         from .tool_reports import Reports
 
@@ -1597,10 +1593,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         return result
 
     async def set_parallel(self, parallel: int, host_parallel: int | None = None) -> dict:
-        from .capacity import MAX_PARALLEL
-
-        value = positive_int(parallel, "parallel", MAX_PARALLEL)
-        host_value = (positive_int(host_parallel, "host parallel", MAX_PARALLEL)
+        value = non_negative_int(parallel, "parallel")
+        host_value = (non_negative_int(host_parallel, "host parallel")
                       if host_parallel is not None else self.host_parallel)
         async with self.rate_condition:
             self.parallel = value
@@ -1703,10 +1697,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         only_right = right_values - left_values
         return {"target": target, "tool": tool, "left": left, "right": right,
                 "left_job": first.id, "right_job": second.id,
-                "only_left": sorted(only_left)[:200],
-                "only_right": sorted(only_right)[:200],
+                "only_left": sorted(only_left),
+                "only_right": sorted(only_right),
                 "only_left_count": len(only_left), "only_right_count": len(only_right),
-                "display_truncated": len(only_left) > 200 or len(only_right) > 200,
+                "display_truncated": False,
                 "common": len(left_values & right_values),
                 "left_total": len(left_values), "right_total": len(right_values),
                 "incomplete": first.dropped > 0 or second.dropped > 0 or
@@ -1800,38 +1794,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
             if prefix_mode(tool, raw_prefix) == 'custom':
                 prefix_override = raw_arguments(raw_prefix)
-        if tool == "ffuf":
-            from .execution import raw_arguments
-            from .ffuf import strip_locked_flags
-
-            for flag_key in ("prefix_flags", "native_args"):
-                if flag_key in options:
-                    try:
-                        options[flag_key] = strip_locked_flags(
-                            raw_arguments(options[flag_key]))
-                    except Rejected:
-                        pass
-            if prefix_override is not None:
-                prefix_override = strip_locked_flags(prefix_override)
         from .execution import expand_native as expand
 
         options = expand(tool, options)
-        if tool == "ffuf":
-            from .ffuf import strip_locked_flags
-
-            options["wordlist"] = "@quick-hits"
-            options["threads"] = 1
-            if options.get("native_extra"):
-                try:
-                    options["native_extra"] = strip_locked_flags(
-                        raw_arguments(options["native_extra"]))
-                except Rejected:
-                    pass
-        if tool == "deep-crawler":
-            for option_key, fallback in (("max_urls", 40), ("max_runtime", 1)):
-                current = options.get(option_key, fallback)
-                if current is None or (type(current) is int and current <= 0):
-                    options[option_key] = fallback
         if options.get('exact_args') and options.get('rotation') is not None:
             raise Rejected("rotation requires the metered HTTP route; exact_args cannot use it")
         if not options.get('exact_args'):
@@ -1849,8 +1814,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             if custom.definition['input']['kind'] in {'url', 'host'} and not self.scope.allows(options['input_value']):
                 raise Rejected('tool input is outside the operator-configured scope filter')
             options.setdefault('rate', 1)
-            for key, default in (('timeout', 3600), ('stall_timeout', 600)):
-                limit_int(options.get(key, default), key, 86400)
+            for key, default in (('timeout', 0), ('stall_timeout', 0)):
+                limit_int(options.get(key, default), key)
             return options, command
         if self.native_mode and options.get('exact_args'):
             from .execution import raw_arguments
@@ -1866,17 +1831,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 host = target
             url = target if '://' in target else 'https://' + target
             tokens = [token.replace('{target}', target).replace('{host}', host).replace('{url}', url) for token in tokens]
-            if tool == "ffuf":
-                from .ffuf import strip_locked_flags
-                from .wordlists import resolve_wordlist
-
-                tokens = strip_locked_flags(tokens)
-                tokens.extend(["-w", resolve_wordlist("@quick-hits"), "-t", "1"])
             options = {key: value for key, value in options.items() if key in {'exact_args', 'timeout', 'stall_timeout', 'attempt_timeout'}}
             options['rate'] = 1
-            for key, default in (('timeout', 3600), ('stall_timeout', 600), ('attempt_timeout', options.get('timeout', 3600))):
-                limit_int(options.get(key, default), key, 86400)
-            total_timeout = options.get('timeout', 3600)
+            for key, default in (('timeout', 0), ('stall_timeout', 0), ('attempt_timeout', options.get('timeout', 0))):
+                limit_int(options.get(key, default), key)
+            total_timeout = options.get('timeout', 0)
             attempt_timeout = options.get('attempt_timeout', total_timeout)
             if total_timeout > 0 and attempt_timeout > total_timeout:
                 raise Rejected('attempt timeout must not exceed the job timeout')
@@ -2010,18 +1969,20 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raise Rejected('an auth profile requires a full HTTP(S) URL to bind its origin')
             self.profiles.headers(profile)
         native_unmetered = self.native_mode and not self._metered(tool, options)
-        cap = MAX_RATE_CAP if native_unmetered else min(self.rate_cap, self.host_rate_cap)
+        caps = [value for value in (self.rate_cap, self.host_rate_cap) if value > 0]
+        effective_cap = min(caps) if caps else 0
+        base_cap = MAX_RATE_CAP if native_unmetered else effective_cap
+        unlimited_rate = native_unmetered or effective_cap == 0
         fixed_rate = tool in {"assetfinder", "gau", "waybackurls", "whatweb"} or (
             spec is not None and "rate" not in spec.options)
         if self._metered(tool, options):
             fixed_rate = False
         supplied_rate = "rate" in options
-        # Native tools are not paced by the shared request governor, so the
-        # native cap is their default. Dividing it by parallel only applied a
-        # hidden per-job throttle (for example 390 instead of 100000).
+        # The native default is a generous working rate, not a hard ceiling:
+        # an explicit operator rate is never rejected by an artificial maximum.
         options.setdefault("rate", 1 if fixed_rate
-                           else cap if native_unmetered
-                           else max(1, cap // self.parallel))
+                           else MAX_RATE_CAP if unlimited_rate
+                           else max(1, base_cap // max(1, self.parallel)))
         # Packet-rate tools are not HTTP request streams: naabu and masscan
         # send packets/sec, and the HTTP rate cap would make a port scan
         # unusable. They keep their own band (default 1000 packets/sec) and
@@ -2034,17 +1995,20 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raw_packet_rate = options["rate"]
             else:
                 raw_packet_rate = 100_000
-            options["rate"] = positive_int(raw_packet_rate, "packet rate", 100_000)
+            options["rate"] = positive_int(raw_packet_rate, "packet rate")
+        elif unlimited_rate:
+            options["rate"] = positive_int(options["rate"], "rate")
         else:
             # Reject an over-cap rate here instead of carrying it into the job: slot()
             # can only ever admit rates within the cap, so an oversized reservation
             # would queue forever rather than fail. The stored rate and the command
             # rate must therefore be this one effective value.
-            options["rate"] = rate_int(options["rate"], cap)
+            options["rate"] = rate_int(options["rate"], base_cap)
+        cap = max(MAX_RATE_CAP, options["rate"]) if unlimited_rate else base_cap
         if not supplied_rate and not fixed_rate and self._rate_controlled(tool):
             learned = self.adaptive.get((tool, host_of(target)))
             if learned:
-                options["rate"] = max(1, min(learned, cap))
+                options["rate"] = max(1, min(learned, cap)) if not unlimited_rate else learned
         if tool in {"assetfinder", "waybackurls"}:
             options.setdefault("threads", 1)
         elif tool == "whatweb":
@@ -2058,23 +2022,24 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             # default goes through the bounded per-provider bridge.
             options.setdefault("threads", 100)
             options.setdefault("providers", ",".join(ALL_GAU_PROVIDERS))
-        total_timeout = limit_int(options.get("timeout", 3600), "timeout", 86400)
-        stall_default = 600
+        total_timeout = limit_int(options.get("timeout", 0), "timeout")
+        stall_default = 0
         if tool == "deep-crawler":
             # The bridge stays silent until the crawler exits and writes its
-            # artifacts, so its only output is the final emit. A bounded default
-            # runtime still allows a finite stall window.
-            max_runtime = options.get("max_runtime", 1)
-            if type(max_runtime) is not int or not 0 <= max_runtime <= 1440:
-                raise Rejected("max runtime must be an integer from 0 to 1440")
-            stall_default = min(86400, max(max_runtime, 1) * 60 + 600)
+            # artifacts, so its only output is the final emit. 0 means the
+            # crawler is unbounded; the bridge still heartbeats every 10 s.
+            max_runtime = options.get("max_runtime", 0)
+            if type(max_runtime) is not int or max_runtime < 0:
+                raise Rejected("max runtime must be a non-negative integer")
+            stall_default = (max_runtime * 60 + 600
+                             if max_runtime > 0 else 0)
         options["stall_timeout"] = limit_int(options.get("stall_timeout", stall_default),
-                                              "stall timeout", 86400)
+                                              "stall timeout")
         # ``timeout`` is the budget for the whole job, retries and backoff included.
         # A shorter per-attempt cap may be supplied, never a longer one. Zero
         # disables the wall-clock or no-output limit.
         if "attempt_timeout" in options:
-            attempt_timeout = limit_int(options["attempt_timeout"], "attempt timeout", 86400)
+            attempt_timeout = limit_int(options["attempt_timeout"], "attempt timeout")
             if total_timeout > 0 and attempt_timeout > total_timeout:
                 raise Rejected("attempt timeout must not exceed the job timeout")
         native_proxy = ("proxy" in TOOL_OPTIONS.get(tool, set()) or
@@ -2103,7 +2068,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             # A full custom prefix replaces reviewed defaults, not only adds to
             # them. Compose below inserts these exact tokens; strip first.
             native_extra = prefix_override
-        # Route every structured gau run through the bounded bridge, including
+        # Route every structured gau run through the per-provider bridge, including
         # explicit single-provider runs such as a Wayback-only job.  Raw native
         # argument runs are handled above and must keep their exact argv.
         fanout = tool == "gau" and not native_extra
@@ -2222,11 +2187,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         rotate_ip = isinstance(options, dict) and options.get("rotate_ip") is True
         if isinstance(options, dict) and options.get("rotate_ip") not in (None, True, False):
             raise Rejected("rotate_ip must be true or false")
-        raw_timeout = options.get("timeout", 3600) if isinstance(options, dict) else 3600
+        raw_timeout = options.get("timeout", 0) if isinstance(options, dict) else 0
         if raw_timeout == 0:
             guard = None
         else:
-            guard = raw_timeout if type(raw_timeout) is int and 0 < raw_timeout <= 86400 else 3600
+            guard = raw_timeout if type(raw_timeout) is int and raw_timeout > 0 else None
         try:
             async with (asyncio.timeout(guard) if guard is not None else contextlib.nullcontext()):
                 options, command, resolved_ips = await self._prepare_target(tool, target, options)
@@ -2280,8 +2245,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             if job.stdin_data is None and tool != "httpx":
                 raise Rejected(f"{tool} does not read a target list on stdin")
             values = [str(value) for value in stdin_values]
-            if not 1 <= len(values) <= 1000:
-                raise Rejected("a batched job needs 1 to 1000 stdin targets")
+            if not values:
+                raise Rejected("a batched job needs at least one stdin target")
             url_stdin = (tool in {"hakrawler", "subjs", "httpx"}
                          or getattr(adapter, "stdin_kind", "host") == "url")
             lines = []
@@ -2338,7 +2303,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             self._checkpoint_start_job(job, checkpoint_run_id, checkpoint_node_id,
                                        checkpoint_input_id)
         self.event("queued", job=job.id, tool=tool, target=target)
-        budget = options.get("timeout", 3600)
+        budget = options.get("timeout", 0)
         job.task = asyncio.create_task(self._run(
             job, budget, None if budget == 0 else submitted_at + budget))
         return job.view()
@@ -2356,8 +2321,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             path = resolver_list(options, tool, 'trusted_resolvers')
             def check_trusted():
                 entries = [entry for entry in read_text(path).splitlines() if entry]
-                if not entries or len(entries) > 10000:
-                    raise Rejected('Shuffledns needs 1–10000 trusted resolver IPs')
+                if not entries:
+                    raise Rejected('Shuffledns needs at least 1 trusted resolver IP')
                 for entry in entries:
                     if not entry:
                         continue
@@ -2390,15 +2355,15 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         except OSError as exc:
             raise Rejected(f'cannot read wordlist: {exc}') from exc
 
-    async def submit_source(self, tool: str, path: str, source_root: str, timeout: int = 300) -> dict:
+    async def submit_source(self, tool: str, path: str, source_root: str, timeout: int = 0) -> dict:
         from . import source_jobs
 
         if not self.authorized or self.closing:
             raise Rejected("authorization gate is closed or daemon is shutting down")
         if tool not in source_jobs.TOOLS:
             raise Rejected("source jobs support gitleaks and trufflehog")
-        if type(timeout) is not int or not 0 <= timeout <= 86400:
-            raise Rejected("timeout must be an integer from 0 to 86400")
+        if type(timeout) is not int or timeout < 0:
+            raise Rejected("timeout must be a non-negative integer")
         limit = self.state_limits["jobs"]
         if limit and len(self.jobs) >= limit:
             raise Rejected("job history is full; save and start a new daemon")
@@ -2433,8 +2398,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         adapter = get(tool)
         if adapter is None or getattr(adapter, "stdin_kind", "host") != "url":
             raise Rejected("tool must declare URL stdin support")
-        if not isinstance(urls, list) or not 1 <= len(urls) <= 100:
-            raise Rejected("URL-list jobs require 1 to 100 explicit URLs")
+        if not isinstance(urls, list) or not urls:
+            raise Rejected("URL-list jobs require at least one explicit URL")
         if options is not None and not isinstance(options, dict):
             raise Rejected("URL-list options must be an object")
         if any(not isinstance(url, str) or "://" not in url for url in urls):
@@ -2667,9 +2632,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     job.command = self._prepare(job.tool, job.target, job.options)[1]
                     self._learn(job, host, -1)
                 if cause == "stall":
-                    job.options["stall_timeout"] = min(
-                        86400, job.options.get("stall_timeout", 600) * 2)
-                if cause == "resource":
+                    job.options["stall_timeout"] = job.options.get("stall_timeout", 0) * 2
+                if cause == "resource" and self.parallel > 0:
                     self.parallel = max(1, self.parallel // 2)
                     self.event("parallel_reduced", job=job.id, parallel=self.parallel)
                     thread_flag = {"httpx": "-t", "ffuf": "-t", "dnsx": "-t",
@@ -3200,7 +3164,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
         readers = [asyncio.create_task(read(job.process.stdout, False)),
                    asyncio.create_task(read(job.process.stderr, True))]
-        supervisor = Supervisor(job.options.get("stall_timeout", 600))
+        supervisor = Supervisor(job.options.get("stall_timeout", 0))
 
         async def watchdog():
             while job.process.returncode is None:
@@ -3337,7 +3301,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
     @asynccontextmanager
     async def slot(self, rate: int, host: str, memory_mb: int = 0, cpu_units: int = 0,
                    tool: str = ""):
-        if type(rate) is not int or not 0 <= rate <= min(self.rate_cap, self.host_rate_cap):
+        if (type(rate) is not int or rate < 0
+                or (self.rate_cap > 0 and rate > self.rate_cap)
+                or (self.host_rate_cap > 0 and rate > self.host_rate_cap)):
             raise Rejected("rate reservation must be an integer within the configured caps")
         if type(memory_mb) is not int or memory_mb < 0:
             raise Rejected("memory reservation must be a non-negative integer")
@@ -3363,10 +3329,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
         def ready() -> bool:
             return (self.launch_gate.is_set() and
-                    self.running_jobs < self.parallel and
-                    self.host_running_jobs.get(host, 0) < self.host_parallel and
-                    self.reserved_rate + rate <= self.rate_cap and
-                    self.host_reserved_rate.get(host, 0) + rate <= self.host_rate_cap and
+                    (self.parallel == 0 or self.running_jobs < self.parallel) and
+                    (self.host_parallel == 0 or self.host_running_jobs.get(host, 0) < self.host_parallel) and
+                    (self.rate_cap == 0 or self.reserved_rate + rate <= self.rate_cap) and
+                    (self.host_rate_cap == 0 or self.host_reserved_rate.get(host, 0) + rate <= self.host_rate_cap) and
                     self.reserved_cpu_units + cpu_units <= cpu_ceiling and
                     memory_headroom(reserved=(self.reserved_memory_mb + memory_mb) * 1024 * 1024))
 
@@ -3483,8 +3449,6 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                        and len(job.held_urls) > self.max_candidates):
                     job.held_urls.popitem(last=False)
             for name in data.get("parameter_names", []):
-                if len(job.blocked_parameters) >= 1000:
-                    break
                 job.blocked_parameters.add(name)
 
     def _capture_http(self, job: Job, **data):
@@ -3530,7 +3494,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if direction < 0:
             self.adaptive[key] = max(1, current // 2)
         else:
-            self.adaptive[key] = max(1, min(self.rate_cap, current + 1))
+            caps = [value for value in (self.rate_cap, self.host_rate_cap) if value > 0]
+            ceiling = min(caps) if caps else None
+            self.adaptive[key] = max(1, current + 1 if ceiling is None
+                                      else min(ceiling, current + 1))
 
     @staticmethod
     def _uses_meter(tool: str) -> bool:
@@ -3702,7 +3669,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("candidate offset must be a nonnegative integer")
         if type(scripts) is not bool:
             raise Rejected("candidate scripts filter must be a boolean")
-        positive_int(limit, "candidate limit", 200)
+        positive_int(limit, "candidate limit")
         pool = self._filtered_candidates(kind, params_only, job, run, scripts)
         rows, size = [], 0
         for index, candidate in pool[offset:offset + limit]:
@@ -3965,7 +3932,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         return shared_tracking_ids(self.candidates, limit=limit, shared_only=shared_only)
 
     async def monitor_start(self, tool: str, target: str, options: dict, interval: int = 3600) -> dict:
-        positive_int(interval, "monitor interval", 86400)
+        positive_int(interval, "monitor interval")
         if tool not in (TOOLS if self.native_mode else MONITOR_TOOLS):
             raise Rejected("unknown scheduled tool")
         if not isinstance(options, dict):
@@ -4097,7 +4064,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         """
         from .pipelines import validate
 
-        positive_int(interval, "pipeline schedule interval", 86400)
+        positive_int(interval, "pipeline schedule interval")
         if name is not None and (not isinstance(name, str) or not name.strip()
                                  or len(name) > 120):
             raise Rejected("pipeline schedule name must be short text")
@@ -4237,10 +4204,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                            changed_count=len(changed),
                            added_samples=added[:10], removed_samples=removed[:10],
                            changed_samples=changed[:10], incomplete=incomplete)
-        # Both snapshots are bounded with the same order of magnitude as the
-        # candidate store; no unbounded per-schedule history is retained.
-        schedule["_snapshot"] = set(sorted(current)[:10000])
-        schedule["_hash_snapshot"] = dict(sorted(current_metadata.items())[:10000])
+        schedule["_snapshot"] = current
+        schedule["_hash_snapshot"] = dict(current_metadata)
 
     @staticmethod
     def _schedule_view(schedule: dict) -> dict:
@@ -4638,14 +4603,13 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 self.failures.pop(key)
         self.event("manual_fix", job=job.id, action="relaunch requested")
         if job.tool == "bbot":
-            return await self.launch_bbot(job.target, job.options.get("timeout", 3600),
+            return await self.launch_bbot(job.target, job.options.get("timeout", 0),
                                           job.options.get("profile", "passive-subdomains"),
                                           job.options.get("rate"),
                                           job.options.get("keep_raw", False),
                                           job.options.get("skip_keyless", True))
         if job.cause == "stall":
-            job.options["stall_timeout"] = min(
-                86400, job.options.get("stall_timeout", 600) * 2)
+            job.options["stall_timeout"] = job.options.get("stall_timeout", 0) * 2
         return await self.submit(job.tool, job.target, job.options)
 
     async def smoke(self, tool: str, target: str, options: dict,
@@ -4678,7 +4642,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("invalid expected candidate kind")
         if self._long_running(tool):
             raise Rejected("continuous collectors require an explicit run and cannot use a finite smoke")
-        isolated = Controller(self.scope, True, 1, min(self.rate_cap, self.host_rate_cap, 5), 1,
+        smoke_caps = [value for value in (self.rate_cap, self.host_rate_cap, 5) if value > 0]
+        isolated = Controller(self.scope, True, 1, min(smoke_caps) if smoke_caps else 0, 1,
                               checklist_index=self.coverage.index_path, scheduler=self,
                               native_mode=self.native_mode, meter_http=self.default_meter_http,
                               rotator=self.rotator)
@@ -4703,7 +4668,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
     async def launch_trickest(self, binding_path: str, seeds: list[str],
                               cloud_approved: bool, client_signoff: str,
-                              timeout: int = 7200) -> dict:
+                              timeout: int = 0) -> dict:
         """Run one reviewed hosted workflow; its inputs and outputs are scope gated."""
         from .trickest_hosted import checked_seeds, load_binding
 
@@ -4711,7 +4676,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("hosted execution requires authorization and cloud_approved=true")
         if not isinstance(client_signoff, str) or not 3 <= len(client_signoff.strip()) <= 200:
             raise Rejected("client sign-off reference is required for cloud execution")
-        positive_int(timeout, "timeout", 86400)
+        limit_int(timeout, "timeout")
         if shutil.which("trickest-cli") is None:
             raise Rejected("Trickest CLI executable is missing")
         if not self.secrets.get("TRICKEST_TOKEN"):
@@ -5093,7 +5058,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         job.task = asyncio.create_task(tail())
         return job.view()
 
-    async def launch_bbot(self, target: str, timeout: int = 3600,
+    async def launch_bbot(self, target: str, timeout: int = 0,
                           profile: str = "passive-subdomains", rate: int | None = None,
                           keep_raw: bool = False, skip_keyless: bool = True) -> dict:
         """Run a constrained stock BBOT profile and stream its JSON lines.
@@ -5113,7 +5078,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             raise Rejected("target is out of scope")
         if type(keep_raw) is not bool or type(skip_keyless) is not bool:
             raise Rejected("keep_raw and skip_keyless must be true or false")
-        limit_int(timeout, "timeout", 86400)
+        limit_int(timeout, "timeout")
         host = host_of(target)
         bare = is_bare_host(target, host)
         if profile == "passive-subdomains" and not bare:
@@ -5136,8 +5101,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             command = ["bbot", "-t", host, "-f", "subdomain-enum", "-rf", "passive",
                        "--no-deps", "--json", "-y"]
         elif profile == "active-http":
+            caps = [value for value in (self.rate_cap, self.host_rate_cap) if value > 0]
             declared_rate = positive_int(rate if rate is not None else 1, "rate",
-                                         min(self.rate_cap, self.host_rate_cap))
+                                         min(caps) if caps else None)
             command = ["bbot", "-t", target, "-m", "httpx", "-rf", "active", "safe",
                        "--no-deps", "--json", "-y", "-c",
                        "web.spider_distance=0", "web.http_max_redirects=0",

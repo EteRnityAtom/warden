@@ -9,31 +9,8 @@ import re
 from urllib.parse import unquote, urlsplit
 
 KEYWORD = 'FUZZ'
-LOCKED_WORDLIST = '@quick-hits'
-LOCKED_THREADS = 1
 FORBIDDEN_HEADERS = {'content-length', 'transfer-encoding', 'connection', 'proxy-authorization',
                      'proxy-connection', 'upgrade', 'authorization', 'cookie', 'x-api-key', 'api-key'}
-_LOCKED_FLAGS = frozenset({'-w', '-t', '--wordlist', '--threads'})
-_LOCKED_INLINE = ('--wordlist=', '--threads=', '-w=', '-t=')
-
-
-def strip_locked_flags(tokens):
-    """Remove native wordlist/thread flags so FFUF cannot widen its bounds."""
-    result = []
-    skip = False
-    for token in tokens:
-        if skip:
-            skip = False
-            continue
-        if token in _LOCKED_FLAGS:
-            skip = True
-            continue
-        if any(token.startswith(prefix) for prefix in _LOCKED_INLINE):
-            continue
-        if re.fullmatch(r'-t\d+', token):
-            continue
-        result.append(token)
-    return result
 
 
 def headers(options):

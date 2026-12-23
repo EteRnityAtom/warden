@@ -80,11 +80,11 @@ def tokens(value):
             value = shlex.split(value)
         except ValueError as exc:
             raise Rejected('Native flags contain an unclosed quote') from exc
-    if (not isinstance(value, list) or len(value) > 256 or
+    if (not isinstance(value, list) or
             any(not isinstance(item, str) or not item or len(item) > 4096 or
                 any(ord(char) < 32 or ord(char) == 127 for char in item) for item in value) or
             sum(map(len, value)) > 32768):
-        raise Rejected('Native flags must be a bounded string or list of text arguments')
+        raise Rejected('Native flags must be a list of text arguments')
     return list(value)
 
 
@@ -269,8 +269,6 @@ def expand(tool, options):
 
     index = 0
     while index < len(args):
-        if len(args) > 256:
-            raise Rejected('Native flags expand to more than 256 arguments')
         token = args[index]
         if token == ',' and index > 0:
             # This position follows a complete option. A comma here is a
@@ -288,8 +286,6 @@ def expand(tool, options):
             if switch and parts[-1] == '':
                 parts[-1] = ','
             if switch and all(part == ',' or _is_flag(tool, part, rules) for part in parts):
-                if len(args) + len(parts) - 1 > 256:
-                    raise Rejected('Native flags expand to more than 256 arguments')
                 args[index:index + 1] = parts
                 token = args[index]
         flag, separator, inline = token.partition('=')

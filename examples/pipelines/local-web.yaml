@@ -1,8 +1,8 @@
 version: 1
 name: local-web
 target: http://127.0.0.1:8000/
-max_targets: 10
-timeout: 120
+max_targets: 0
+timeout: 0
 nodes:
   - id: web-probe
     tool: httpx
@@ -18,5 +18,3 @@ nodes:
       transform: url
     on_upstream_failure: skip
     output: endpoint
-    options:
-      depth: 2

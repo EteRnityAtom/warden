@@ -88,10 +88,10 @@ class _SurfaceHost:
         row = {"host": self.host, "assets": self.assets, "services": self.services,
                "endpoints": self.endpoints, "findings": self.findings,
                "priority": self.priority,
-               "parameters": sorted(self.parameters)[:20] if self.parameters else [],
-               "technologies": _sorted_technologies(self.technologies, 30),
-               "asn": sorted(self.asn)[:5] if self.asn else [],
-               "waf": sorted(self.waf)[:5] if self.waf else [],
+               "parameters": sorted(self.parameters) if self.parameters else [],
+               "technologies": _sorted_technologies(self.technologies),
+               "asn": sorted(self.asn) if self.asn else [],
+               "waf": sorted(self.waf) if self.waf else [],
                "samples": list(self.samples) if self.samples else []}
         if self.status is not None:
             row["status"] = self.status
@@ -126,24 +126,25 @@ def _surface_preferred_status(current: int | None, code: int) -> int:
     return min(current, code, key=_surface_status_key)
 
 
-def _sorted_technologies(values, limit: int) -> list:
-    """Technology records sorted by name then version, keeping ``limit`` rows."""
+def _sorted_technologies(values, limit: int | None = None) -> list:
+    """Technology records sorted by name then version."""
     if not values:
         return []
     rows = values.values() if isinstance(values, dict) else values
-    return sorted(rows, key=lambda item: (item["name"].casefold(),
-                                          item["version"].casefold()))[:limit]
+    ordered = sorted(rows, key=lambda item: (item["name"].casefold(),
+                                             item["version"].casefold()))
+    return ordered if limit is None else ordered[:limit]
 
 
-def _compact_technologies(values, limit: int,
+def _compact_technologies(values,
                           shared: dict[str, str]) -> tuple[_SurfaceTechnology, ...]:
-    """One host's fingerprints as compact records, sorted and capped."""
+    """One host's fingerprints as compact records, sorted."""
     return tuple(
         _SurfaceTechnology(name=shared.setdefault(item["name"], item["name"]),
                            version=shared.setdefault(item["version"], item["version"]),
                            source=shared.setdefault(item["source"], item["source"]),
                            url=item["url"])
-        for item in _sorted_technologies(values, limit))
+        for item in _sorted_technologies(values))
 
 
 def _surface_endpoint_probe(candidate: dict) -> tuple[int | None, int | None]:
@@ -360,7 +361,7 @@ class SurfaceMixin:
         def add_sample(values, value: str):
             if values is None:
                 return [value]
-            if len(values) < 5 and value not in values:
+            if value not in values:
                 values.append(value)
             return values
 
@@ -444,10 +445,8 @@ class SurfaceMixin:
                                         "name": shared_name, "endpoints": 0,
                                         "hosts": set(), "examples": []}
                                 stat["endpoints"] += 1
-                                if len(stat["hosts"]) < 25:
-                                    stat["hosts"].add(shared_host)
-                                if len(stat["examples"]) < 3:
-                                    stat["examples"].append(normalized)
+                                stat["hosts"].add(shared_host)
+                                stat["examples"].append(normalized)
                     if kind == "endpoint":
                         entry = endpoint_rows.get(normalized)
                         if entry is None:
@@ -532,10 +531,10 @@ class SurfaceMixin:
             subdomains.append(_SurfaceSubdomain(
                 host=name, domain=domain, assets=row.assets, services=row.services,
                 endpoints=row.endpoints, findings=row.findings,
-                parameters=tuple(sorted(row.parameters)[:20]) if row.parameters else (),
-                technologies=_compact_technologies(row.technologies, 20, tech_text),
-                asn=tuple(sorted(row.asn)[:5]) if row.asn else (),
-                waf=tuple(sorted(row.waf)[:5]) if row.waf else (),
+                parameters=tuple(sorted(row.parameters)) if row.parameters else (),
+                technologies=_compact_technologies(row.technologies, tech_text),
+                asn=tuple(sorted(row.asn)) if row.asn else (),
+                waf=tuple(sorted(row.waf)) if row.waf else (),
                 priority=row.priority, status=row.status))
         domains = []
         for aggregate in domains_by_name.values():
@@ -544,12 +543,12 @@ class SurfaceMixin:
                 "host_count": aggregate["host_count"], "subdomains": aggregate["subdomains"],
                 "assets": aggregate["assets"], "services": aggregate["services"],
                 "endpoints": aggregate["endpoints"], "findings": aggregate["findings"],
-                "parameters": sorted(aggregate["parameters"])[:30],
+                "parameters": sorted(aggregate["parameters"]),
                 "technologies": sorted(aggregate["technologies"].values(),
                                        key=lambda item: (item["name"].casefold(),
-                                                         item["version"].casefold()))[:30],
-                "asn": sorted(aggregate["asn"])[:5],
-                "waf": sorted(aggregate["waf"])[:5],
+                                                         item["version"].casefold())),
+                "asn": sorted(aggregate["asn"]),
+                "waf": sorted(aggregate["waf"]),
                 "priority": aggregate["priority"],
             })
         domains.sort(key=lambda row: (-row["priority"], row["domain"]))
@@ -601,7 +600,7 @@ class SurfaceMixin:
                 if shared_name is None or shared_name not in parameter_index:
                     continue
                 bucket = active_examples.setdefault(shared_name, [])
-                if len(bucket) < 3 and key not in bucket:
+                if key not in bucket:
                     bucket.append(key)
         if endpoint_limit == 0:
             page_keys = endpoint_keys[endpoint_offset:]
@@ -613,8 +612,8 @@ class SurfaceMixin:
         for key in page_keys:
             entry = endpoint_rows[key]
             row = {"url": key, "host": entry.host,
-                   "params": sorted(params_cache[key])[:20],
-                   "technologies": _sorted_technologies(entry.technologies, 20)}
+                   "params": sorted(params_cache[key]),
+                   "technologies": _sorted_technologies(entry.technologies)}
             if entry.size is not None:
                 row["size"] = entry.size
             if entry.status is not None:
@@ -626,22 +625,19 @@ class SurfaceMixin:
             endpoint_page.append(row)
         technology_rows = []
         for key in all_endpoint_keys:
-            if len(technology_rows) >= 1000:
-                break
             entry = endpoint_rows[key]
-            for item in _sorted_technologies(entry.technologies, 20):
+            for item in _sorted_technologies(entry.technologies):
                 technology_rows.append({"host": entry.host, "url": key,
                                         "status": entry.status, **item})
         parameter_rows = []
         for item in sorted(parameter_index.values(),
                            key=lambda row: (-row["endpoints"], row["name"].casefold())):
             examples = list(active_examples.get(item["name"], []))
-            if len(examples) < 3:
-                examples.extend(example for example in item["examples"]
-                                if example not in examples)
+            examples.extend(example for example in item["examples"]
+                            if example not in examples)
             parameter_rows.append({
                 "name": item["name"], "endpoints": item["endpoints"],
-                "hosts": sorted(item["hosts"]), "examples": examples[:3]})
+                "hosts": sorted(item["hosts"]), "examples": examples})
         parameters_total = len(parameter_rows)
         if parameter_limit:
             parameter_page = parameter_rows[:parameter_limit]
@@ -650,7 +646,7 @@ class SurfaceMixin:
         open_port_rows = sorted(
             open_ports.values(),
             key=lambda item: (item["host"], item["port"], item["protocol"]))
-        open_ports_page = open_port_rows[:1000]
+        open_ports_page = open_port_rows
         return {"total": len(hosts), "truncated": len(hosts) > limit,
                 "hosts": hosts_page, "endpoints": endpoint_page,
                 "endpoints_total": len(endpoint_rows),
@@ -665,11 +661,11 @@ class SurfaceMixin:
                 "parameters_truncated": parameters_total > len(parameter_page),
                 "open_ports": open_ports_page,
                 "open_ports_total": len(open_port_rows),
-                "open_ports_truncated": len(open_port_rows) > len(open_ports_page),
+                "open_ports_truncated": False,
                 "technologies": technology_rows, "technologies_total": technology_pairs,
-                "technologies_truncated": technology_pairs > 1000,
-                "domains": domains[:500], "domains_total": len(domains_by_name),
-                "domains_truncated": len(domains_by_name) > 500,
+                "technologies_truncated": False,
+                "domains": domains, "domains_total": len(domains_by_name),
+                "domains_truncated": False,
                 "subdomains": (matched if _cache_all
                                else [row.as_response() for row in matched[:limit]]),
                 "subdomains_total": len(subdomains),

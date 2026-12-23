@@ -52,9 +52,12 @@ def test_thirty_named_profiles_and_persisted_execution_limits(monkeypatch):
             config.write_text(json.dumps({name: row['socket'] for name, row in restored.items()}))
             profiles = load_profiles(Path(restored['p0']['socket']), config, manager=manager)
             assert len(profiles) == 30
+            assert workspace_limits({'parallel': 1000000})['parallel'] == 1000000
+            assert workspace_limits({'parallel': 0, 'rate_cap': 0})['rate_cap'] == 0
             with pytest.raises(Rejected):
-                workspace_limits({'parallel': MAX_PARALLEL + 1})
-            assert workspace_limits()['parallel'] == 3
+                workspace_limits({'parallel': -1})
+            assert workspace_limits()['parallel'] == 0
+            assert workspace_limits()['rate_cap'] == 0
     asyncio.run(scenario())
 
 
@@ -158,7 +161,8 @@ def test_tui_shows_all_five_pids_and_stops_only_the_selected_workspace():
 
 def test_metered_jobs_use_shared_bucket_instead_of_reserving_idle_rps():
     async def scenario():
-        controller = Controller(Scope(['lab.invalid']), True, parallel=128, host_parallel=128)
+        controller = Controller(Scope(['lab.invalid']), True, parallel=128, host_parallel=128,
+                                rate_cap=5)
         assert controller._reservation('ffuf', {'rate': 5}) == 0
         assert controller._reservation('subfinder', {'rate': 1}) == 1
         entered = 0

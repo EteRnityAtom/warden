@@ -82,14 +82,14 @@ def load_binding(path: str, *, enforce_review=True) -> Binding:
     if not isinstance(target_input, str) or not NAME.fullmatch(target_input):
         raise Rejected("target_input must be the exact input node or parameter name")
     nodes = data.get("output_nodes")
-    if (not isinstance(nodes, list) or not 1 <= len(nodes) <= 20 or
+    if (not isinstance(nodes, list) or not nodes or
             any(not isinstance(node, str) or not NAME.fullmatch(node) for node in nodes) or
             len(set(nodes)) != len(nodes)):
-        raise Rejected("output_nodes must contain 1 to 20 distinct node names")
-    machines = positive_int(data.get("machines", 1), "machines", 32)
+        raise Rejected("output_nodes must contain at least one distinct node name")
+    machines = positive_int(data.get("machines", 1), "machines")
     fleet = data.get("fleet", "Managed fleet")
-    if not isinstance(fleet, str) or not 1 <= len(fleet) <= 100 or "\n" in fleet:
-        raise Rejected("fleet must be a short name")
+    if not isinstance(fleet, str) or not fleet or "\n" in fleet:
+        raise Rejected("fleet must be a nonempty name without newlines")
     fallback = data.get("local_fallback")
     if fallback is not None:
         if (not isinstance(fallback, dict) or set(fallback) - {"recipe", "options", "max_hosts"}
@@ -100,13 +100,13 @@ def load_binding(path: str, *, enforce_review=True) -> Binding:
                 or any(not isinstance(stage, dict) for stage in options.values())):
             raise Rejected("local fallback stage options are invalid or enable sensitive endpoints")
         fallback = {"recipe": "subdomain-web", "options": options,
-                    "max_hosts": positive_int(fallback.get("max_hosts", 20), "fallback max hosts", 100)}
+                    "max_hosts": positive_int(fallback.get("max_hosts", 20), "fallback max hosts")}
     return Binding(reference, target_input, tuple(nodes), accepts_list, machines, fleet, fallback)
 
 
 def checked_seeds(scope: Scope, seeds: list[str]) -> list[str]:
-    if not isinstance(seeds, list) or not 1 <= len(seeds) <= 100:
-        raise Rejected("Trickest requires 1 to 100 explicit seed hosts")
+    if not isinstance(seeds, list) or not seeds:
+        raise Rejected("Trickest requires at least one explicit seed host")
     result = []
     for seed in seeds:
         host = host_of(seed)

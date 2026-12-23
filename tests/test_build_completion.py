@@ -153,7 +153,7 @@ def test_pipeline_limits_have_no_job_budget_and_drop_the_legacy_field():
     controller = Controller(Scope(['lab.test']), True)
     spec = validate(controller, {'version': 1, 'target': 'lab.test', 'nodes': [
         {'id': 'probe', 'tool': 'httpx'}]})
-    assert spec['max_targets'] == 0 and 'max_jobs' not in spec and spec['timeout'] == 3600
+    assert spec['max_targets'] == 0 and 'max_jobs' not in spec and spec['timeout'] == 0
     explicit = validate(controller, {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                                      'max_jobs': 0, 'timeout': 0,
                                      'nodes': [{'id': 'probe', 'tool': 'httpx'}]})

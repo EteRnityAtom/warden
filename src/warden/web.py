@@ -421,7 +421,7 @@ class Handler(BaseHTTPRequestHandler):
                 "findings": 0, "parameters": [],
                 "technologies": sorted(technologies.get(host, {}).values(),
                                        key=lambda item: (item["name"].casefold(),
-                                                         item["version"].casefold()))[:20],
+                                                         item["version"].casefold())),
                 "asn": [], "waf": [], "priority": 0,
             })
             seen_hosts.add(host)
@@ -710,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
             reply = self._fetch({'cmd': 'resume-plan', 'run': run,
                                  'fresh_budget': _bool(query, 'fresh_budget'),
                                  'retry_failed': _bool(query, 'retry_failed'),
-                                 'timeout': _int(query, 'timeout', None, 1, 86400)})
+                                 'timeout': _int(query, 'timeout', None, 0)})
         elif path == '/api/checkpoint-runs':
             reply = self._fetch({'cmd': 'checkpoint-runs',
                                  'limit': _int(query, 'limit', 100, 1, 1000)})
@@ -909,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
         if action in {"prepare", "run", "smoke"}:
             tool = _text_field(payload, "tool", limit=64)
             command = {"prepare": "prepare-run", "run": "run", "smoke": "smoke"}[action]
-            options = {**options, "timeout": _int_field(payload, "timeout", 3600, 0, 86400)}
+            options = {**options, "timeout": _int_field(payload, "timeout", 0, 0)}
             body = {"cmd": command, "tool": tool,
                     "target": _text_field(payload, "target", limit=4096),
                     "options": options}
@@ -937,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "resume-run":
             body = {"cmd": "resume-run", "run": _text_field(payload, "run", limit=64),
                     "fresh_budget": _bool_field(payload, "fresh_budget"),
-                    "timeout": _int_field(payload, "timeout", None, 0, 86400)}
+                    "timeout": _int_field(payload, "timeout", None, 0)}
             timeout = 120
         elif action == "save":
             body = {"cmd": "save", "path": _text_field(payload, "path", limit=4096),
@@ -971,11 +971,11 @@ class Handler(BaseHTTPRequestHandler):
             timeout = 120
         elif action == "run-recipe":
             name = _choice_field(payload, "name", set(RECIPES), "url-params")
-            tools = _string_list(payload, "tools", 64, count=1000)
+            tools = _string_list(payload, "tools", 64)
             body = {"cmd": "run-recipe", "name": name,
                     "target": _text_field(payload, "target", limit=4096),
-                    "max_hosts": _int_field(payload, "max_hosts", 0, 0, 10**9),
-                    "timeout": _int_field(payload, "timeout", 3600, 0, 86400),
+                    "max_hosts": _int_field(payload, "max_hosts", 0, 0),
+                    "timeout": _int_field(payload, "timeout", 0, 0),
                     "options": options}
             if tools:
                 body["tools"] = tools
@@ -1019,7 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == "monitor-start":
                 body = {"cmd": "monitor-start", "tool": _text_field(payload, "tool", limit=64),
                         "target": _text_field(payload, "target", limit=4096),
-                        "interval": _int_field(payload, "interval", 3600, 1, 86400),
+                        "interval": _int_field(payload, "interval", 3600, 1),
                         "options": options}
             else:
                 body = {"cmd": "monitor-stop",
@@ -1033,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
             if _bool_field(payload, "confirm_attack_repairs", False):
                 spec = {**spec, "confirm_attack_repairs": True}
             body = {"cmd": "pipeline-schedule", "spec": spec,
-                    "interval": _int_field(payload, "interval", 3600, 60, 86400)}
+                    "interval": _int_field(payload, "interval", 3600, 1)}
             if name:
                 body["name"] = name
             timeout = 120
@@ -1049,10 +1049,10 @@ class Handler(BaseHTTPRequestHandler):
                             "custom-tool-reload": "tool-reload"}[action]}
             timeout = 90
         elif action == "set-parallel":
-            body = {"cmd": "parallel", "value": _int_field(payload, "value", 3, 1, 256)}
+            body = {"cmd": "parallel", "value": _int_field(payload, "value", 0, 0)}
             host_parallel = payload.get("host_parallel")
             if host_parallel is not None:
-                body["host_parallel"] = _int_field(payload, "host_parallel", 3, 1, 256)
+                body["host_parallel"] = _int_field(payload, "host_parallel", 0, 0)
             timeout = 90
         elif action == "candidate-verify":
             proof = _text_field(payload, "proof", limit=2000)
@@ -1137,10 +1137,10 @@ class Handler(BaseHTTPRequestHandler):
             body = {"cmd": "run-source", "tool": _text_field(payload, "tool", limit=64),
                     "path": _text_field(payload, "path", limit=4096),
                     "source_root": _text_field(payload, "source_root", limit=4096),
-                    "timeout": _int_field(payload, "timeout", 300, 0, 86400)}
+                    "timeout": _int_field(payload, "timeout", 0, 0)}
             timeout = 120
         elif action == "run-urls":
-            urls = _string_list(payload, "urls", 4096, count=100)
+            urls = _string_list(payload, "urls", 4096)
             if not urls:
                 raise ValueError("urls must be a nonempty list")
             body = {"cmd": "run-urls", "tool": _text_field(payload, "tool", limit=64),
@@ -1158,11 +1158,11 @@ class Handler(BaseHTTPRequestHandler):
 
             body = {'cmd': action, 'target': _text_field(payload, 'target'),
                     'profile': _choice_field(payload, 'profile', set(PROFILES), 'passive-subdomains'),
-                    'timeout': _int_field(payload, 'timeout', 3600, 0, 86400),
+                    'timeout': _int_field(payload, 'timeout', 0, 0),
                     'keep_raw': _bool_field(payload, 'keep_raw'),
                     'skip_keyless': _bool_field(payload, 'skip_keyless', True)}
             if payload.get('rate') is not None:
-                body['rate'] = _int_field(payload, 'rate', 1, 1, 100000)
+                body['rate'] = _int_field(payload, 'rate', 1, 1)
             timeout = 120
         elif action == 'bbot-raw-prune':
             body = {'cmd': action}
@@ -1173,13 +1173,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('provide a workflow URL or workflow and space')
             timeout = 120
         elif action == 'run-trickest':
-            seeds = _string_list(payload, 'seeds', 4096, count=1000)
+            seeds = _string_list(payload, 'seeds', 4096)
             if not seeds:
                 raise ValueError('seeds must be nonempty')
             body = {'cmd': action, 'binding': _text_field(payload, 'binding'), 'seeds': seeds,
                     'cloud_approved': _bool_field(payload, 'cloud_approved'),
                     'client_signoff': _optional_field(payload, 'client_signoff', 4096) or '',
-                    'timeout': _int_field(payload, 'timeout', 7200, 1, 86400)}
+                    'timeout': _int_field(payload, 'timeout', 0, 0)}
             timeout = 120
         elif action == 'run-dag':
             nodes = payload.get('nodes')
@@ -1285,7 +1285,7 @@ class Handler(BaseHTTPRequestHandler):
             from .workflow_archetypes import exploitation_spec
 
             url = _text_field(payload, 'url', limit=4096)
-            tools = _string_list(payload, 'tools', 64, count=20)
+            tools = _string_list(payload, 'tools', 64)
             spec = exploitation_spec(url, tools)
             reply = self._fetch({'cmd': 'run-pipeline', 'spec': spec}, timeout=120)
             if not reply.get('ok'):
@@ -1301,7 +1301,7 @@ class Handler(BaseHTTPRequestHandler):
             # run time; validate the reference now while the operator is present.
             self.dashboard.preset_store.get(preset)
             mode = _choice_field(payload, 'mode', {'oneshot', 'continuous'}, 'oneshot')
-            interval = _int_field(payload, 'interval', 3600, 60, 86400)
+            interval = _int_field(payload, 'interval', 3600, 1)
             result = WorkflowBindingStore().save(name, preset, mode, interval)
         elif action == 'workflow-unbind':
             from .workflow_bindings import WorkflowBindingStore
@@ -1549,7 +1549,7 @@ def _text(query, name):
     return value[0] if value else ""
 
 
-def _int(query, name, default, low, high):
+def _int(query, name, default, low, high=None):
     raw = _text(query, name)
     if not raw:
         return default
@@ -1557,8 +1557,9 @@ def _int(query, name, default, low, high):
         value = int(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be an integer") from exc
-    if not low <= value <= high:
-        raise ValueError(f"{name} must be between {low} and {high}")
+    if value < low or (high is not None and value > high):
+        bounds = f"between {low} and {high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{name} must be an integer {bounds}")
     return value
 
 
@@ -1596,12 +1597,13 @@ def _optional_field(payload: dict, name: str, limit: int) -> str | None:
     return value
 
 
-def _int_field(payload: dict, name: str, default: int, low: int, high: int) -> int:
+def _int_field(payload: dict, name: str, default: int, low: int, high: int | None = None) -> int:
     if payload.get(name) is None:
         return default
     value = payload[name]
-    if type(value) is not int or not low <= value <= high:
-        raise ValueError(f"{name} must be an integer between {low} and {high}")
+    if type(value) is not int or value < low or (high is not None and value > high):
+        bounds = f"between {low} and {high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{name} must be an integer {bounds}")
     return value
 
 
@@ -1619,12 +1621,12 @@ def _choice_field(payload: dict, name: str, choices: set[str], default: str) -> 
     return value
 
 
-def _string_list(payload: dict, name: str, item_limit: int, *, count: int = 64) -> list[str]:
+def _string_list(payload: dict, name: str, item_limit: int) -> list[str]:
     value = payload.get(name)
     if value in (None, []):
         return []
-    if not isinstance(value, list) or len(value) > count:
-        raise ValueError(f"{name} must be a list of up to {count} strings")
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list of strings")
     result = []
     for item in value:
         if not isinstance(item, str) or not item or len(item) > item_limit or any(ord(c) < 32 for c in item):
@@ -1646,8 +1648,8 @@ def _options(payload: dict) -> dict:
     value = payload.get("options", {})
     if value is None:
         value = {}
-    if not isinstance(value, dict) or len(value) > 128:
-        raise ValueError("options must be an object with at most 128 entries")
+    if not isinstance(value, dict):
+        raise ValueError("options must be an object")
     try:
         options = json.loads(json.dumps(value, allow_nan=False))
     except (TypeError, ValueError, RecursionError) as exc:

@@ -48,17 +48,17 @@ def render_agent_skill(archive=None, data_root=None) -> str:
             "- JS reports: " + str(len(summary.get("js_reports") or [])),
         ])
         try:
-            findings = results_view.query_table(archive, "findings", limit=25)
+            findings = results_view.query_table(archive, "findings", limit=None)
             rows = findings.get("rows") or []
             if rows:
                 lines.extend(["", "### Verified finding candidates", ""])
                 for row in rows:
                     value = str(row.get("value", "")).replace("`", "'")
                     lines.append(f"- {row.get('tool', '')} / {row.get('profile', '')}: `{value}`")
-            endpoints = results_view.query_table(archive, "endpoints", limit=15)
+            endpoints = results_view.query_table(archive, "endpoints", limit=None)
             endpoint_rows = endpoints.get("rows") or []
             if endpoint_rows:
-                lines.extend(["", "### Sample endpoints", ""])
+                lines.extend(["", "### Endpoints", ""])
                 for row in endpoint_rows:
                     value = str(row.get("value", "")).replace("`", "'")
                     lines.append(f"- `{value}`")

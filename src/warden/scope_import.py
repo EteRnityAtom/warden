@@ -15,8 +15,6 @@ from urllib.parse import urlsplit
 
 from .config.inputs import read_json
 
-MAX_SCOPE_RULES = 10_000
-
 
 def _reject(message: str):
     from .core import Rejected
@@ -115,13 +113,10 @@ def normalize_hackerone(document) -> tuple[list[str], int]:
         raise _reject("HackerOne scope input must be a JSON object or array")
     if not isinstance(rows, list):
         raise _reject("HackerOne scope data must be an array")
-    if len(rows) > MAX_SCOPE_RULES * 4:
-        raise _reject("HackerOne scope input has too many rows")
     from .core import Rejected, Scope
 
     rules: list[str] = []
     skipped = 0
-    supported = 0
     for row in rows:
         if not isinstance(row, dict):
             skipped += 1
@@ -144,9 +139,6 @@ def normalize_hackerone(document) -> tuple[list[str], int]:
             skipped += 1
             continue
         rules.extend(str(entry) for entry in normalized.rules)
-        supported += 1
-        if supported > MAX_SCOPE_RULES:
-            raise _reject("HackerOne scope input has too many supported rules")
     return list(dict.fromkeys(rules)), skipped
 
 

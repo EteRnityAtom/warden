@@ -15,12 +15,6 @@ from .spec import ToolSpec, http_url, json_line, rate, threads
 
 
 def deep_crawler_argv(target: str, options: dict, rate_cap: int) -> list[str]:
-    max_urls = options.get("max_urls", 40)
-    if type(max_urls) is not int or max_urls <= 0:
-        max_urls = 40
-    max_runtime = options.get("max_runtime", 1)
-    if type(max_runtime) is not int or max_runtime <= 0:
-        max_runtime = 1
     command = [
         sys.executable,
         "-u",
@@ -29,13 +23,13 @@ def deep_crawler_argv(target: str, options: dict, rate_cap: int) -> list[str]:
         "--target",
         http_url(target, "deep-crawler"),
         "--max-urls",
-        str(max_urls),
+        str(options.get("max_urls", 0)),
         "--max-runtime",
-        str(max_runtime),
+        str(options.get("max_runtime", 0)),
         "--param-max-endpoints",
         str(options.get("param_max_endpoints", 0)),
         "--concurrency",
-        str(threads(options, default=5, ceiling=100)),
+        str(threads(options, default=100)),
         "--rate-limit",
         str(rate(options, rate_cap, rate_cap)),
     ]
@@ -80,12 +74,12 @@ SPECS = (
         }),
         option_meta={
             "max_urls": OptionMeta(
-                "int", "Maximum URLs crawled", minimum=0, maximum=10**9,
-                help="0 uses the bounded default of 40 URLs.",
+                "int", "Maximum URLs crawled", minimum=0, maximum=None,
+                help="0 crawls to a fixpoint with no URL cap.",
             ),
             "max_runtime": OptionMeta(
-                "int", "Maximum crawl runtime (minutes)", minimum=0, maximum=10**9,
-                help="0 uses the bounded default of 1 minute.",
+                "int", "Maximum crawl runtime (minutes)", minimum=0, maximum=None,
+                help="0 runs without a crawler runtime cap; use job timeout 0 for no time limit.",
             ),
             "allow_domains": OptionMeta(
                 "str", "Authorized scope domains",
@@ -93,7 +87,7 @@ SPECS = (
             ),
             "request_timeout": OptionMeta(
                 "int", "Native request timeout (seconds; 0 = native 10s default)", minimum=0,
-                maximum=86400,
+                maximum=None,
                 help="Per-request socket timeout inside the crawler. 0 uses the native 10s "
                      "default so a stalled socket cannot block the unbounded crawl; job "
                      "timeout/stall remain separate.",
@@ -108,7 +102,7 @@ SPECS = (
             ),
             "param_max_endpoints": OptionMeta(
                 "int", "Maximum endpoints probed for hidden parameters", minimum=0,
-                maximum=10**9, help="0 probes every endpoint (the default).",
+                maximum=None, help="0 probes every endpoint (the default).",
             ),
             "no_subdomains": OptionMeta("bool", "Restrict crawling to the target host"),
             "render_js": OptionMeta(
@@ -127,9 +121,9 @@ SPECS = (
         proxy_flag="--proxy",
         notes=(
             "local Go crawler: recursive HTML/JavaScript/source-map crawl and passive URL recon; "
-            "bounded by default to 40 URLs and 1 minute with 5 workers; every emitted URL is "
-            "scope-checked by Warden. Hidden-parameter probing runs by default against every "
-            "endpoint; set no_params to skip. arjun/x8 remain separate stages"
+            "unbounded by default (set max_urls, max_runtime or a positive job timeout to cap it) "
+            "and every emitted URL is scope-checked by Warden. Hidden-parameter probing runs by "
+            "default against every endpoint; set no_params to skip. arjun/x8 remain separate stages"
         ),
     ),
 )

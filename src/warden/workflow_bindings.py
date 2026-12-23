@@ -19,7 +19,6 @@ from pathlib import Path
 
 from .errors import Rejected
 
-MAX_BINDINGS = 256
 MAX_BYTES = 64 * 1024
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 PRESET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -33,8 +32,8 @@ def _normalise(profile, preset, mode, interval):
         raise Rejected("preset name must be 1 to 64 letters, digits, underscores or hyphens")
     if not isinstance(mode, str) or mode not in MODES:
         raise Rejected("workflow mode must be oneshot or continuous")
-    if type(interval) is not int or not 60 <= interval <= 86400:
-        raise Rejected("workflow interval must be 60 to 86400 seconds")
+    if type(interval) is not int or interval < 1:
+        raise Rejected("workflow interval must be a positive number of seconds")
     return {"profile": profile, "preset": preset, "mode": mode, "interval": interval}
 
 
@@ -93,8 +92,8 @@ class WorkflowBindingStore:
         if not isinstance(document, dict) or document.get("version") != 1:
             raise Rejected("workflow bindings must use version 1")
         rows = document.get("bindings")
-        if not isinstance(rows, dict) or len(rows) > MAX_BINDINGS:
-            raise Rejected("workflow bindings exceed their capacity")
+        if not isinstance(rows, dict):
+            raise Rejected("workflow bindings must contain a bindings object")
         result = {}
         for profile, record in rows.items():
             if not isinstance(record, dict):
@@ -132,8 +131,6 @@ class WorkflowBindingStore:
         record = _normalise(profile, preset, mode, interval)
         with self._lock():
             rows = self._load()
-            if profile not in rows and len(rows) >= MAX_BINDINGS:
-                raise Rejected(f"workflow binding capacity is {MAX_BINDINGS}")
             rows[profile] = record
             self._write(rows)
         return record
@@ -150,4 +147,4 @@ class WorkflowBindingStore:
         return {"profile": profile, "removed": True}
 
 
-__all__ = ["MAX_BINDINGS", "MAX_BYTES", "MODES", "WorkflowBindingStore"]
+__all__ = ["MAX_BYTES", "MODES", "WorkflowBindingStore"]

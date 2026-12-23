@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .capacity import MAX_WORKSPACES, workspace_limits
+from .capacity import workspace_limits
 from .config.inputs import read_json
 from .core import Rejected
 from .environment import data_root
@@ -232,8 +232,6 @@ class TargetManager(WorkspaceManager):
             if record['name'] in records:
                 raise Rejected('duplicate target record')
             records[record['name']] = record
-            if len(records) > MAX_WORKSPACES:
-                raise Rejected(f'target capacity is {MAX_WORKSPACES}')
         return records
 
     def _read_record(self, directory: Path, metadata: Path):
@@ -312,9 +310,7 @@ class TargetManager(WorkspaceManager):
             raise Rejected('invalid target scan metadata')
         self._private(directory)
         with self._target_lock():
-            records = self.records()
-            if name not in records and len(records) >= MAX_WORKSPACES:
-                raise Rejected(f'target capacity is {MAX_WORKSPACES}')
+            self.records()
             if record.get('kind') != 'target' or record.get('persistent_session') is not True:
                 raise Rejected('target record is missing persistent target fields')
             self._write_metadata(directory, record)
@@ -434,7 +430,11 @@ def clamp_pipeline_rates(spec: dict, limits=None) -> dict:
     HTTP request ceiling.
     """
     normalized = workspace_limits(limits)
-    ceiling = max(1, min(normalized['rate_cap'], normalized['host_rate_cap']))
+    positive_caps = [value for value in (normalized['rate_cap'],
+                                         normalized['host_rate_cap']) if value > 0]
+    if not positive_caps:
+        return spec
+    ceiling = min(positive_caps)
     for node in spec.get('nodes', ()):
         if not isinstance(node, dict) or node.get('tool') in {'naabu', 'masscan'}:
             continue

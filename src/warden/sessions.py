@@ -17,7 +17,6 @@ from pathlib import Path
 COUNTED = (("jobs", "jobs"), ("candidates", "candidates"),
            ("assets", "assets"), ("endpoints", "endpoints"),
            ("runs", "runs"))
-MAX_SESSIONS = 200
 MAX_ROWS = 500
 
 
@@ -119,7 +118,7 @@ def list_sessions(root: Path) -> dict:
         if stat.S_ISREG(info.st_mode):
             files.append((info.st_mtime, path))
     files.sort(key=lambda entry: entry[0], reverse=True)
-    sessions = [describe(path) for _mtime, path in files[:MAX_SESSIONS]]
+    sessions = [describe(path) for _mtime, path in files]
     if sessions and not any(row.get("current") for row in sessions):
         # A standalone daemon writes a timestamped file per launch, so no file
         # is literally named current.sqlite. The newest archive at the root is

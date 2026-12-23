@@ -403,7 +403,8 @@ def test_managed_seclists_copy_is_used_for_defaults_but_explicit_paths_are_liter
     monkeypatch.setenv('WARDEN_HOME', str(root))
     monkeypatch.delenv('XDG_DATA_HOME', raising=False)
     assert resolve_wordlist('@common') == str((seclists / 'Discovery/Web-Content/common.txt').resolve())
-    assert default_input('ffuf', 'wordlist') == resolve_wordlist('@quick-hits')
+    assert default_input('ffuf', 'wordlist') == str(
+        (seclists / 'Discovery/Web-Content/big.txt').resolve())
     assert default_input('x8', 'wordlist') == str(
         (seclists / 'Discovery/Web-Content/burp-parameter-names.txt').resolve())
     assert default_resolvers() == str((seclists / 'Miscellaneous/dns-resolvers.txt').resolve())

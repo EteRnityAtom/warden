@@ -29,7 +29,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit, urlunsplit
 
-DEFAULT_TIMEOUT = 15
+DEFAULT_TIMEOUT = 0
 PAYLOAD_FILE = Path(__file__).with_name("data") / "xss_payloads.json"
 CONTEXTS = ("html", "attr_dq", "attr_sq", "attr_unquoted", "js_dq", "js_sq",
             "js_template", "js_code", "comment", "url_attr")
@@ -199,7 +199,7 @@ def _fetch_same_origin(url: str, args, timeout: float, *, fields: dict[str, str]
     origin = _url_origin(url)
     if origin is None:
         raise ValueError("target URL is not an HTTP(S) URL")
-    with httpx.Client(follow_redirects=False, timeout=timeout,
+    with httpx.Client(follow_redirects=False, timeout=None if timeout <= 0 else timeout,
                       proxy=args.proxy or None, verify=not args.insecure) as client:
         current = url
         pending = fields
@@ -478,11 +478,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", required=True, help="HTTP(S) URL with query parameters")
     parser.add_argument("--params", help="extra names to add and test, comma separated")
     parser.add_argument("--payload-file", help="JSON payload library to use instead")
-    parser.add_argument("--max-params", type=int, default=20,
+    parser.add_argument("--max-params", type=int, default=0,
                         help="maximum parameters tested (0 = no limit)")
-    parser.add_argument("--max-payloads", type=int, default=60,
+    parser.add_argument("--max-payloads", type=int, default=0,
                         help="maximum payload attempts in total (0 = no limit)")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help="page load timeout in seconds (0 = no timeout)")
     parser.add_argument("--proxy", help="HTTP proxy for the browser and the canary fetch")
     parser.add_argument("--insecure", action="store_true", help="skip TLS verification")
     parser.add_argument("--headful", action="store_true", help="show the browser window")
@@ -495,8 +496,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-params must be 0 or more")
     if args.max_payloads < 0:
         parser.error("--max-payloads must be 0 or more")
-    if not 1 <= args.timeout <= 300:
-        parser.error("--timeout must be 1..300 seconds")
+    if args.timeout < 0:
+        parser.error("--timeout must be 0 or more")
     parts = urlsplit(args.url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         parser.error("--url must be an HTTP(S) URL")

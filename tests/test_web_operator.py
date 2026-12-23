@@ -293,11 +293,11 @@ def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path
         dashboard.stop()
 
 
-def test_ffuf_web_schema_defaults_and_prepare_are_locked_to_quick_hits(tmp_path, monkeypatch):
+def test_ffuf_web_schema_defaults_and_prepare_keep_custom_wordlist_and_threads(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
-    from warden.wordlists import resolve_wordlist
+    from warden import inputs
 
-    quick_hits = str(resolve_wordlist('@quick-hits'))
+    default_wordlist = inputs.default_input('ffuf', 'wordlist')
     words = tmp_path / 'words.txt'
     words.write_text('admin\nlogin\n')
     custom_wordlist = str(words.resolve())
@@ -321,7 +321,7 @@ def test_ffuf_web_schema_defaults_and_prepare_are_locked_to_quick_hits(tmp_path,
                 _get, dashboard, '/api/tool-schema?tool=ffuf', token=dashboard.token)
             schema = json.loads(raw)
             assert code == 200
-            assert schema['default_inputs']['wordlist'] == quick_hits
+            assert schema['default_inputs']['wordlist'] == default_wordlist
             assert schema['default_prefix_flags'] == '-json -noninteractive'
             assert schema['pinned_prefix_flags'] == ''
 
@@ -342,14 +342,12 @@ def test_ffuf_web_schema_defaults_and_prepare_are_locked_to_quick_hits(tmp_path,
                 'timeout': 3600})
             assert code == 200, reply
             receipt = reply['result']
-            assert receipt['options']['wordlist'] == quick_hits
-            assert receipt['options']['threads'] == 1
+            assert receipt['options']['wordlist'] == custom_wordlist
+            assert receipt['options']['threads'] == 3
             argv = receipt['argv']
             assert argv[argv.index('-mc') + 1] == '201'
-            assert argv[argv.index('-w') + 1] == quick_hits
-            assert argv[argv.index('-t') + 1] == '1'
-            assert custom_wordlist not in argv
-            assert '-t 3' not in ' '.join(argv)
+            assert argv[argv.index('-w') + 1] == custom_wordlist
+            assert argv[argv.index('-t') + 1] == '3'
 
             code, reply = await action({'action': 'tool-default-remove', 'tool': 'ffuf'})
             assert code == 200
@@ -358,7 +356,7 @@ def test_ffuf_web_schema_defaults_and_prepare_are_locked_to_quick_hits(tmp_path,
             assert code == 200 and json.loads(raw)['options'] == {}
             code, _, raw = await asyncio.to_thread(
                 _get, dashboard, '/api/tool-schema?tool=ffuf', token=dashboard.token)
-            assert code == 200 and json.loads(raw)['default_inputs']['wordlist'] == quick_hits
+            assert code == 200 and json.loads(raw)['default_inputs']['wordlist'] == default_wordlist
         finally:
             if dashboard is not None:
                 dashboard.stop()

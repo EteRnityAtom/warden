@@ -100,14 +100,11 @@ def default_input(tool: str, key: str) -> str | None:
         from .wordlists import seclist_path
 
         if tool in DIRECTORY_BRUTEFORCE_TOOLS:
-            # Every reviewed directory brute-force tool uses Warden's bundled
-            # small quick-hits list. Do not fall back to a large generic list.
-            from .wordlists import resolve_wordlist
-
-            try:
-                return resolve_wordlist(DEFAULT_DIRECTORY_WORDLIST)
-            except Exception:  # noqa: BLE001 - absence is the answer
-                return None
+            # Every reviewed directory brute-force tool uses the same SecLists
+            # default, preferring an optional managed copy over the system tree;
+            # Warden's bundled fallback keeps it runnable when SecLists is absent.
+            path = seclist_path(DEFAULT_DIRECTORY_WORDLIST)
+            return str(path) if path.is_file() else default_wordlist()
         if tool == "x8":
             # x8 needs parameter names, not directory names. SecLists ships a
             # dedicated parameter list; no unlike-format fallback is offered.
@@ -122,7 +119,9 @@ def default_input(tool: str, key: str) -> str | None:
 
         root = nuclei_templates_dir()
         templates = nuclei_default_templates(root)
-        return templates or None
+        if templates:
+            return templates
+        return str(root) if (root / "http").is_dir() else None
     if key in {"resolvers", "trusted_resolvers"} and tool in NAMESERVER_RESOLVER_TOOLS:
         return system_resolvers() or default_resolvers()
     if key in {"resolvers", "trusted_resolvers"} and tool in RESOLVER_TOOLS:

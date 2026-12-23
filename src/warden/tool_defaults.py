@@ -18,7 +18,6 @@ from pathlib import Path
 
 from .errors import Rejected
 
-MAX_TOOLS = 256
 MAX_BYTES = 64 * 1024
 TOOL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
@@ -34,8 +33,8 @@ def _normalise(tool, options, *, strict_pinned=True):
         raise Rejected('tool name is invalid')
     if registry.get(tool) is None:
         raise Rejected('unknown tool')
-    if not isinstance(options, dict) or len(options) > 128:
-        raise Rejected('tool defaults must be an object with at most 128 entries')
+    if not isinstance(options, dict):
+        raise Rejected('tool defaults must be an object')
     try:
         encoded = json.dumps(options, allow_nan=False)
     except (TypeError, ValueError, RecursionError) as error:
@@ -66,13 +65,13 @@ def launch_rate_cap(controller, tool=None, options=None):
     exactly like a non-native one. A saved value above those caps would make
     every launch of that tool fail.
     """
-    from .capacity import MAX_RATE_CAP
-
     try:
         metered = bool(tool) and controller._metered(tool, options or {})
         if controller.native_mode and not metered:
-            return MAX_RATE_CAP
-        return min(int(controller.rate_cap), int(controller.host_rate_cap))
+            return None
+        caps = [int(value) for value in (controller.rate_cap, controller.host_rate_cap)
+                if int(value) > 0]
+        return min(caps) if caps else None
     except (AttributeError, TypeError, ValueError):
         return None
 
@@ -220,8 +219,6 @@ class ToolDefaultStore:
         if not self._private():
             return []
         paths = sorted(self.root.glob('*.json'))
-        if len(paths) > MAX_TOOLS:
-            raise Rejected(f'tool defaults capacity is {MAX_TOOLS}')
         rows = []
         for path in paths:
             row = {'tool': path.stem, 'options': None, 'error': None}
@@ -240,8 +237,6 @@ class ToolDefaultStore:
             exists = path.exists() or path.is_symlink()
             if exists:
                 self.get(tool)
-            elif len(list(self.root.glob('*.json'))) >= MAX_TOOLS:
-                raise Rejected(f'tool defaults capacity is {MAX_TOOLS}')
             descriptor, temporary = tempfile.mkstemp(prefix='.default-', dir=self.root)
             try:
                 with os.fdopen(descriptor, 'wb') as stream:
@@ -264,5 +259,5 @@ class ToolDefaultStore:
         return {'tool': tool, 'removed': True}
 
 
-__all__ = ['MAX_BYTES', 'MAX_TOOLS', 'ToolDefaultStore', 'apply_defaults', 'launch_rate_cap',
+__all__ = ['MAX_BYTES', 'ToolDefaultStore', 'apply_defaults', 'launch_rate_cap',
            'save_wordlist_default']

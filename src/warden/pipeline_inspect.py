@@ -68,9 +68,9 @@ async def preview(controller, specification):
         for key in layer:
             completed.add(key)
             pending.pop(key)
-    # Zero means no workflow time limit; the read-only preview still gets a
-    # bounded 60-second budget instead of expiring immediately.
-    deadline = time.monotonic() + min(spec['timeout'] or 60, 60)
+    # Zero means no workflow time limit; the preview follows the same setting.
+    budget = spec.get('timeout') or 0
+    deadline = time.monotonic() + budget if budget > 0 else None
     skip_warnings = [{'node': node['id'], 'tool': node['tool'], 'reason': reason}
                      for node in spec['nodes']
                      if (reason := rotation_skips.get(node['id']))]
@@ -86,7 +86,8 @@ async def preview(controller, specification):
         else:
             options = launch_options(node['options'])
             try:
-                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                remaining = None if deadline is None else max(0, deadline - time.monotonic())
+                async with asyncio.timeout(remaining):
                     target = sample_target(controller, spec, node)
                     plan = await prepare(controller, node['tool'], target, options)
             except (ValueError, OSError, TypeError, KeyError) as error:

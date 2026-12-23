@@ -76,7 +76,7 @@ def _merge_tracking_ids(candidate: dict, record: dict) -> None:
     for identifier in incoming:
         if isinstance(identifier, str) and identifier not in merged:
             merged.append(identifier)
-    kept["tracking_ids"] = merged[:100]
+    kept["tracking_ids"] = merged
 
 
 def _body_waf(record) -> str:
@@ -397,7 +397,7 @@ class CandidateIngestionMixin:
                    count=candidate["repeat_count"])
 
     def _drop(self, job, reason: str, value: str):
-        from .core import DROP_ADVICE, DROP_NAME_LIMIT, drop_category
+        from .core import DROP_ADVICE, drop_category
 
         self.dropped += 1
         job.dropped += 1
@@ -418,8 +418,7 @@ class CandidateIngestionMixin:
             except Exception:  # noqa: BLE001 - diagnostics must not stop a scan
                 LOGGER.warning("failed to persist dropped record for job %s",
                                job.id, exc_info=True)
-        if reason == "out of scope" and (value in job.out_of_scope_names
-                                         or len(job.out_of_scope_names) < DROP_NAME_LIMIT):
+        if reason == "out of scope":
             job.out_of_scope_names[value] = job.out_of_scope_names.get(value, 0) + 1
         if reason == "candidate buffer full" and not job.reason:
             job.reason = ("candidate buffer full; results were not retained; "
@@ -486,7 +485,7 @@ class CandidateIngestionMixin:
             self._candidate(job, line, wildcard_checked=True)
 
     def _ingest_candidate(self, job, line: str, extracted_override=None, *, wildcard_checked=False):
-        from .core import (ANSI_ESCAPE, DROP_NAME_LIMIT, SERVICE_TOOLS, URL_PREFIXES,
+        from .core import (ANSI_ESCAPE, SERVICE_TOOLS, URL_PREFIXES,
                            URL_SCHEMES, host_of, is_bare_host, network_of)
 
         line = ANSI_ESCAPE.sub("", line)
@@ -516,9 +515,7 @@ class CandidateIngestionMixin:
                 records = (contextual(line, job.target) if contextual else
                            parse_many(line) if parse_many else None)
                 if records is not None:
-                    if len(records) > 1000:
-                        self._drop(job, "service line exceeds 1000 ports", line)
-                    elif not records:
+                    if not records:
                         ignored_line = getattr(getattr(adapter, "spec", None), "ignored_line", None)
                         if ignored_line is None:
                             ignored_line = getattr(adapter, "ignored_line", None)
@@ -725,7 +722,7 @@ class CandidateIngestionMixin:
             self._drop(job, "invalid candidate shape", value)
             return
         extract_reference = getattr(getattr(adapter, 'spec', None), 'references', None)
-        if extract_reference is not None and len(job.scope_references) < DROP_NAME_LIMIT:
+        if extract_reference is not None:
             reference = extract_reference(line)
             if reference:
                 job.scope_references.add(reference)

@@ -86,10 +86,12 @@ def follow_run(socket: Path, result: dict, timeout: int, *, poll: float = 1.0,
     """
     stream = stream or sys.stderr
     run_id = result["result"]["id"]
-    deadline = time.monotonic() + max(60, int(timeout) + 60)
+    deadline = (time.monotonic() + max(60, int(timeout) + 60)
+                if isinstance(timeout, (int, float)) and timeout > 0 else None)
     seen = None
     last_report = 0.0
-    while result["result"].get("state") == "running" and time.monotonic() < deadline:
+    while result["result"].get("state") == "running" and (
+            deadline is None or time.monotonic() < deadline):
         time.sleep(poll)
         try:
             snapshot = asyncio.run(request(socket, {"cmd": "run-get", "run": run_id}))
@@ -124,7 +126,8 @@ def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
     stdout for the findings.
     """
     stream = stream or sys.stderr
-    deadline = time.monotonic() + max(60, int(timeout) + 60)
+    deadline = (time.monotonic() + max(60, int(timeout) + 60)
+                if isinstance(timeout, (int, float)) and timeout > 0 else None)
     seen = None
     while True:
         try:
@@ -149,7 +152,7 @@ def follow_job(socket: Path, job_id: str, timeout: int, *, poll: float = 1.0,
             print(f"warden: job {job_id} {state}; requests={job.get('requests_sent', 0)} "
                   f"elapsed={int(job.get('elapsed_seconds') or 0)}s", file=stream, flush=True)
             seen = stamp
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             print(f"warden: stopped waiting for {job_id} after {timeout}s; "
                   "the job keeps running in the daemon", file=stream, flush=True)
             return job
@@ -232,16 +235,14 @@ def parser():
     d.add_argument('--enforce-scope', action='store_true', help='Apply the supplied scope file as a target/result filter')
     d.add_argument('--meter-http', action='store_true', help='Opt in to shared HTTP request metering')
     d.add_argument("--authorized", action="store_true", help="affirm engagement authorization for the supplied scope")
-    d.add_argument("--parallel", type=int, default=3, help='parallel tool jobs per workspace (1..256; default 3)')
-    d.add_argument("--rate-cap", type=int, default=5)
-    d.add_argument("--host-rate-cap", type=int, default=None)
-    d.add_argument("--host-parallel", type=int, default=3, help='parallel tool jobs per host (1..256; default 3)')
+    d.add_argument("--parallel", type=int, default=0, help='parallel tool jobs per workspace (0 = unlimited; no upper maximum; default 0)')
+    d.add_argument("--rate-cap", type=int, default=0, help='shared HTTP request rate cap (0 = unlimited; no upper maximum; default 0)')
+    d.add_argument("--host-rate-cap", type=int, default=None, help='shared per-host HTTP rate cap (0 = unlimited; default 0)')
+    d.add_argument("--host-parallel", type=int, default=0, help='parallel tool jobs per host (0 = unlimited; no upper maximum; default 0)')
     d.add_argument("--max-candidates", type=int, default=None,
-                   help='candidate log cap (0 = unlimited; default 50000)')
+                   help='candidate log cap (0 = unlimited; default 0)')
     d.add_argument("--max-output-lines", type=int, default=None,
-                   help='total stdout/stderr line cap per native job '
-                        '(0 = unlimited; default follows max-candidates, '
-                        'or 200000 when candidates are unlimited)')
+                   help='total stdout/stderr line cap per native job (0 = unlimited; default 0)')
     d.add_argument("--checklist-index", type=Path, default=checklist_index())
     d.add_argument("--kit-root", type=Path, default=kit_root())
     d.add_argument("--no-auto-setup", action="store_true",
@@ -291,7 +292,7 @@ def parser():
     r.add_argument("--sensitive-approved", action="store_true")
     r.add_argument("--threads", type=int)
     r.add_argument("--rate", type=int)
-    r.add_argument("--timeout", type=int, default=3600)
+    r.add_argument("--timeout", type=int, default=0, help="job timeout in seconds (0 = no limit)")
     r.add_argument("--stall-timeout", type=int,
                    help="No-output limit; omit to let the tool derive it")
     r.add_argument("--attempt-timeout", type=int, default=None,
@@ -319,18 +320,18 @@ def parser():
     xss.add_argument("--insecure", action="store_true")
     xss.add_argument("--proxy")
     xss.add_argument("--rate", type=int)
-    xss.add_argument("--timeout", type=int, default=1800)
+    xss.add_argument("--timeout", type=int, default=0)
     source = sub.add_parser("run-source", help="scan an explicitly authorized local source snapshot")
     source.add_argument("tool", choices=("gitleaks", "trufflehog", "semgrep", "opengrep",
                                          "npm-audit", "yarn-audit"))
     source.add_argument("path")
     source.add_argument("--source-root", required=True)
-    source.add_argument("--timeout", type=int, default=300)
+    source.add_argument("--timeout", type=int, default=0)
     urls = sub.add_parser("run-urls", help="run a bounded, scope-checked URL stdin batch")
     urls.add_argument("tool", choices=("kxss",))
     urls.add_argument("file", type=Path)
     urls.add_argument("--rate", type=int, default=1)
-    urls.add_argument("--timeout", type=int, default=300)
+    urls.add_argument("--timeout", type=int, default=0)
     b = sub.add_parser("attach-bbot")
     b.add_argument("path")
     b.add_argument("target")
@@ -341,7 +342,7 @@ def parser():
     a.add_argument("target")
     b = sub.add_parser("launch-bbot")
     b.add_argument("target")
-    b.add_argument("--timeout", type=int, default=3600)
+    b.add_argument("--timeout", type=int, default=0)
     b.add_argument("--profile", choices=("passive-subdomains", "active-http"),
                    default="passive-subdomains")
     b.add_argument("--rate", type=int)
@@ -468,7 +469,7 @@ def parser():
     ext.add_argument('source', choices=('shodan', 'fofa', 'censys', 'whoxy',
                                         'reverse-whois', 'rdap', 'bgp', 'saas'))
     ext.add_argument('query')
-    ext.add_argument('--limit', type=int, default=50)
+    ext.add_argument('--limit', type=int, default=0, help='maximum rows (0 = no limit)')
     mcp = sub.add_parser('mcp', help='read-only MCP stdio server for an offline result archive')
     mcp.add_argument('--archive', required=True, help='path to a result archive SQLite file')
     skill = sub.add_parser('skill', help='export an AI-agent skill and checklist')
@@ -584,7 +585,7 @@ def parser():
     smoke.add_argument("--upstream-ca")
     smoke.add_argument("--rate", type=int)
     smoke.add_argument("--threads", type=int)
-    smoke.add_argument("--timeout", type=int, default=600)
+    smoke.add_argument("--timeout", type=int, default=0, help="job timeout in seconds (0 = no limit)")
     for option in ('recursion', 'js-crawl'):
         smoke.add_argument('--' + option, action='store_true', default=None)
     for option in ('recursion-depth', 'depth', 'timing'):
@@ -606,7 +607,7 @@ def parser():
     hosted.add_argument("--seed", action="append", required=True)
     hosted.add_argument("--cloud-approved", action="store_true")
     hosted.add_argument("--client-signoff", default='')
-    hosted.add_argument("--timeout", type=int, default=7200)
+    hosted.add_argument("--timeout", type=int, default=0)
     inspect = sub.add_parser("trickest-inspect")
     inspect.add_argument("--workflow")
     inspect.add_argument("--space")
@@ -702,7 +703,7 @@ def parser():
     recipe.add_argument("--rate", type=int,
                         help="request rate for every recipe stage (1..this daemon's rate cap; "
                              "start the daemon with --rate-cap N to allow more)")
-    recipe.add_argument("--timeout", type=int, default=3600)
+    recipe.add_argument("--timeout", type=int, default=0)
     recipe.add_argument('--no-wait', action='store_true',
                         help='print the submit snapshot and return instead of following the run')
     results = sub.add_parser('run-results')
@@ -928,14 +929,14 @@ def main():
     if args.cmd == "import-traffic":
         from .traffic_import import import_traffic_archive, load_traffic, replay_traffic
 
-        if args.limit is not None and not 1 <= args.limit <= 100000:
-            raise SystemExit('import-traffic failed: limit must be from 1 to 100000')
+        if args.limit is not None and args.limit < 1:
+            raise SystemExit('import-traffic failed: limit must be a positive integer')
         try:
             rows = load_traffic(args.file, args.format, args.limit)
             archived = (import_traffic_archive(rows, args.archive)
                         if args.archive else None)
             replay_rows = (replay_traffic(rows, args.allow_domain, rate=args.rate,
-                                          limit=min(args.limit or 20, 50), timeout=args.timeout)
+                                          limit=args.limit or 0, timeout=args.timeout)
                            if args.replay else None)
         except (OSError, ValueError) as exc:
             raise SystemExit(f'import-traffic failed: {exc}') from exc

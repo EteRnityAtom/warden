@@ -227,7 +227,7 @@ def test_url_triage_validation_and_per_node_limits():
     assert checked["nodes"][1]["max_targets"] == 3
 
 
-def test_recon_validation_example_is_a_valid_bounded_workflow():
+def test_recon_validation_example_is_a_valid_unbounded_workflow():
     path = Path(__file__).parents[1] / "examples" / "pipelines" / "recon-validation.yaml"
     controller = Controller(Scope(["lab.example"]), True)
     spec = validate(controller, read_document(path), check_tools=False)
@@ -241,7 +241,8 @@ def test_recon_validation_example_is_a_valid_bounded_workflow():
     assert triage_node["tool"] == "url-triage"
     assert triage_node["output"] == "endpoint"
     assert triage_node["options"] == {"unique": "param", "params_only": True}
-    assert [node.get("max_targets") for node in spec["nodes"][-3:]] == [50, 10, 5]
+    assert spec["max_targets"] == 0 and spec["timeout"] == 0
+    assert all("max_targets" not in node for node in spec["nodes"])
 
 
 def test_empty_passive_stage_falls_back_to_the_seed_for_http_stages():

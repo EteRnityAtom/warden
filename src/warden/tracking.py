@@ -9,11 +9,6 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
-# One ID can appear on many hosts and pages; keep the payload bounded.
-MAX_HOSTS_PER_ID = 100
-MAX_PAGES_PER_ID = 50
-
-
 def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False) -> dict:
     """Group candidate records by the tracking ID they carry.
 
@@ -43,9 +38,7 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
             urls = page_urls.setdefault(identifier, set())
             if value not in urls:
                 urls.add(value)
-                recorded = pages.setdefault(identifier, [])
-                if len(recorded) < MAX_PAGES_PER_ID:
-                    recorded.append({"url": value, "host": host.lower()})
+                pages.setdefault(identifier, []).append({"url": value, "host": host.lower()})
     for recorded in pages.values():
         recorded.sort(key=lambda page: page["url"])
     # Counts describe the returned view, so a filtered list cannot show a host
@@ -54,7 +47,7 @@ def shared_tracking_ids(candidates, limit: int = 200, shared_only: bool = False)
                 if names and (not shared_only or len(names) > 1)}
     # A row opens the pages it came from, so each row carries those pages.
     rows = [{"id": identifier,
-             "hosts": sorted(names)[:MAX_HOSTS_PER_ID],
+             "hosts": sorted(names),
              "host_count": len(names),
              "page_count": len(page_urls[identifier]),
              "pages": pages[identifier]}

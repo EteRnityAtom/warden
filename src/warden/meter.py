@@ -35,10 +35,11 @@ HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 # take to answer, and a shorter ceiling fails pages the meter would have fetched.
 REQUEST_TIMEOUT = 30
 # Per-job upstream pool. A rotated request can wait for a slow public proxy for
-# up to REQUEST_TIMEOUT; with a 16-connection pool the meter admitted requests
-# at the configured rate and then failed every one with PoolTimeout before the
-# gateway could answer. Size the pool for a whole job's parallel threads.
-UPSTREAM_POOL_CONNECTIONS = 512
+# up to REQUEST_TIMEOUT; with a small pool the meter admitted requests at the
+# configured rate and then failed every one with PoolTimeout before the gateway
+# could answer. Unlimited connections lets every job's parallel threads reach
+# the origin without a hidden pool ceiling.
+UPSTREAM_POOL_CONNECTIONS = None
 HOP_HEADERS = {b"connection", b"proxy-connection", b"proxy-authorization", b"keep-alive",
                b"transfer-encoding", b"te", b"trailer", b"upgrade", b"content-length"}
 
@@ -75,14 +76,17 @@ def upstream_context(ca_file: str | None, extra_ca: str | None = None) -> ssl.SS
 
 class Bucket:
     def __init__(self, rate: int):
-        if type(rate) is not int or rate < 1:
-            raise ValueError("request rate must be a positive integer")
+        if type(rate) is not int or rate < 0:
+            raise ValueError("request rate must be a non-negative integer")
         self.rate = rate
         self.tokens = 1.0
         self.updated = time.monotonic()
         self.cooldown_until = 0.0
 
     def refill(self, now: float):
+        if self.rate == 0:
+            self.updated = now
+            return
         self.tokens = min(1.0, self.tokens + (now - self.updated) * self.rate)
         self.updated = now
 
@@ -102,13 +106,15 @@ class SharedGovernor:
                 if ready is not None and not ready():
                     return False
                 if host not in self.hosts:
-                    if len(self.hosts) >= 10000:
-                        raise ValueError("request meter host limit reached")
                     self.hosts[host] = Bucket(self.host_rate)
-                buckets = (self.global_bucket, self.hosts[host], job)
+                all_buckets = (self.global_bucket, self.hosts[host], job)
+                buckets = tuple(bucket for bucket in all_buckets if bucket.rate > 0)
                 now = time.monotonic()
                 for bucket in buckets:
                     bucket.refill(now)
+                if not buckets:
+                    self.admitted += 1
+                    return True
                 delay = max((1.0 - bucket.tokens) / bucket.rate for bucket in buckets)
                 delay = max(delay, *(bucket.cooldown_until - now for bucket in buckets))
                 if delay <= 0:
@@ -153,8 +159,6 @@ class Authority:
         with self.lock:
             if host in self.contexts:
                 return self.contexts[host]
-            if len(self.contexts) >= 1024:
-                raise ValueError("request meter certificate limit reached")
             key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
             try:
                 alternative = x509.IPAddress(ipaddress.ip_address(host))
@@ -251,7 +255,7 @@ class RequestMeter:
                                          follow_redirects=False, timeout=REQUEST_TIMEOUT,
                                          limits=httpx.Limits(
                                              max_connections=UPSTREAM_POOL_CONNECTIONS,
-                                             max_keepalive_connections=32))
+                                             max_keepalive_connections=UPSTREAM_POOL_CONNECTIONS))
 
             if self.fuzzing:
                 # Raw-payload fuzzing has one transport. Pick the TLS-safe route
@@ -399,9 +403,6 @@ class RequestMeter:
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
-        if len(self.tasks) >= 64:
-            writer.close()
-            return
         self.tasks.add(task)
         sent_headers = False
         # Which side the request was working on when it failed. A reset from
@@ -410,7 +411,7 @@ class RequestMeter:
         stage = "client-request"
         error_url = None
         try:
-            async with asyncio.timeout(90):
+            async with asyncio.timeout(None):
                 first, headers = await self.headers(reader)
                 method, target, _version = first
                 origin = None
@@ -542,8 +543,6 @@ class RequestMeter:
                     stage = "upstream-body"
                     async for chunk in response.aiter_raw():
                         size += len(chunk)
-                        if size > 67_108_864:
-                            raise ValueError("meter response exceeds 64 MB")
                         if self.capture is not None:
                             digest.update(chunk)
                             # Keep enough lookahead to redact a protected key that

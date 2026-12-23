@@ -12,8 +12,8 @@ def test_url_list_preflights_every_entry_before_starting_any_job():
         with pytest.raises(Rejected, match="out of scope"):
             await controller.run_urls("kxss", ["http://127.0.0.1/public?q=1", "http://localhost/other?q=1"])
         assert controller.jobs == {} and controller.runs == {}
-        with pytest.raises(Rejected, match="1 to 100"):
-            await controller.run_urls("kxss", ["http://127.0.0.1/"] * 101)
+        with pytest.raises(Rejected, match="at least one"):
+            await controller.run_urls("kxss", [])
     asyncio.run(run())
 
 

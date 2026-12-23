@@ -24,15 +24,16 @@ The six shapes match the operator workflow this project is built around:
   exploitation tools and takes one parameterized URL, normally sent from the
   Web UI after recon discovers query parameters.
 
-Recon archetypes keep broad enumeration coverage with explicit per-stage caps,
-finite job and stall timeouts, bounded crawl depth, bounded deep-crawler work
-and the bundled small FFUF canary wordlist. The presets stay reviewable and an
-operator can raise or lower a stage limit in the builder before launch.
+Recon archetypes keep full enumeration coverage with no stage target caps,
+full port range, unlimited crawl depth, unlimited job time and result budgets,
+and full wordlists. Each stage runs until the tool ends; a saved preset can add
+caps when an engagement needs a time budget.
 
 Directory and ASN discovery use Warden's existing local adapters. FFUF is the
-single directory brute-force stage; every archetype uses the bundled
-``@quick-hits`` canary list with one worker on live HTTP hosts only. Every
-stage option can be edited in the builder before launch.
+single directory brute-force stage; each archetype names its reviewed SecLists
+wordlist, and the readiness/preview path reports a missing wordlist instead of
+silently skipping the stage. Every stage option can be edited in the builder
+before launch.
 """
 
 from __future__ import annotations
@@ -160,97 +161,55 @@ def _exploitation_nodes():
 
 
 # Enumeration tools whose reviewed adapter has a native rate/thread control.
-# The bounded pass sets the configured ceiling explicitly so discovery is
+# The unlimited pass sets the configured ceiling explicitly so discovery is
 # not silently throttled by the controller's small default rate.
 _UNLIMITED_RATE_TOOLS = frozenset({
     "subfinder", "dnsx", "httpx", "ffuf", "katana", "nuclei", "naabu",
     "urlfinder", "arjun", "deep-crawler", "puredns", "dirsearch", "feroxbuster",
 })
 _UNLIMITED_THREADS_TOOLS = frozenset({
-    "asnmap", "dnsx", "httpx", "katana", "nuclei", "naabu", "tlsx",
-    "cero", "subzy", "arjun", "whatweb", "gospider",
-    "subjs", "x8", "dalfox", "crlfuzz", "puredns",
-    "dirsearch", "feroxbuster", "gobuster", "wfuzz",
+    "asnmap", "dnsx", "httpx", "ffuf", "katana", "nuclei", "naabu", "tlsx",
+    "cero", "subzy", "arjun", "deep-crawler", "whatweb", "gospider",
+    "hakrawler", "subjs", "x8", "dalfox", "crlfuzz", "puredns",
+    "dirsearch", "feroxbuster", "gobuster", "wfuzz", "httpx-waf",
 })
-
-# Per-stage input ceilings used when an archetype node did not set one. New
-# presets inherit these bounds so one discovery burst cannot queue thousands
-# of jobs behind a single stage.
-_DEFAULT_STAGE_CAPS = {
-    "asnmap": 1, "subfinder": 50, "amass": 25, "assetfinder": 100,
-    "alterx": 10, "dnsgen": 25, "ctfr": 50, "github-subdomains": 50,
-    "openintel-subs": 50, "dmarc-recon": 50, "dnsx": 1000, "subzy": 100,
-    "httpx": 100, "httpx-waf": 50, "tlsx": 50, "sslscan": 20, "cero": 50,
-    "naabu": 20, "whatweb": 50, "wafw00f": 10, "graphw00f": 10,
-    "cloud_enum": 10, "framework-playbooks": 50, "tracking-relations": 20,
-    "waymore": 100, "gau": 100, "waybackurls": 100, "urlfinder": 100,
-    "katana": 100, "gospider": 20, "hakrawler": 20, "deep-crawler": 1,
-    "js-analyze": 50, "subjs": 30, "linkfinder": 30, "secretfinder": 10,
-    "githack": 20, "git-dumper": 5, "ffuf": 20, "arjun": 50, "x8": 50,
-    "sqlmap": 5, "ghauri": 5, "dalfox": 20, "sstimap": 5, "commix": 5,
-    "crlfuzz": 10, "nuclei": 20, "kxss": 50, "xss-chrome": 10,
-}
-_UNLIMITED_CRAWL_DEPTHS = {"katana": 3, "gospider": 1, "hakrawler": 1}
-
-
-def _bounded(value, default, ceiling=None):
-    if type(value) is not int or value <= 0:
-        return default
-    return min(value, ceiling) if ceiling is not None else value
 
 
 def _unlimited(nodes):
-    """Apply Warden's explicit, bounded stage defaults to a workflow graph.
+    """Remove every stage cap, rate throttle and time limit from a graph.
 
-    Every node keeps its own ``max_targets``; uncapped nodes get the reviewed
-    per-stage ceiling. Missing or non-positive timeouts become 1800 seconds and
-    missing stall timeouts 300 seconds, while explicit positive values stay
-    as written. Crawl depth, deep-crawler URLs/runtime, FFUF's small canary
-    list with one worker, framework paths and other fan-out knobs are bounded.
-    Sensitive paths still carry explicit approval. Local url-triage filters
-    take no job options and stay untouched.
+    No stage target caps, no result limits, no wall-clock or stall timeout on
+    any job, no port or crawl-depth cap, no implicit rate/thread default, and
+    explicit approval for the sensitive paths Warden's scanners may reach.
+    Local url-triage filters take no job options and stay untouched.
     """
     from .capacity import MAX_RATE_CAP
 
     result = []
     for node in nodes:
-        clean = dict(node)
+        clean = {key: value for key, value in node.items() if key != "max_targets"}
         tool = node.get("tool")
         if tool != "url-triage":
             options = dict(clean.get("options") or {})
-            cap = _DEFAULT_STAGE_CAPS.get(tool, 10)
-            if not (type(clean.get("max_targets")) is int and clean["max_targets"] > 0):
-                clean["max_targets"] = cap
-            if tool in {"ffuf", "deep-crawler"}:
-                options["timeout"] = _bounded(options.get("timeout"), 1800, 1800)
-                options["stall_timeout"] = _bounded(options.get("stall_timeout"), 300, 300)
-            else:
-                options["timeout"] = _bounded(options.get("timeout"), 1800)
-                options["stall_timeout"] = _bounded(options.get("stall_timeout"), 300)
+            options["timeout"] = 0
+            options["stall_timeout"] = 0
             options["sensitive_approved"] = True
-            if tool == "ffuf":
-                # FFUF always uses the bundled small list, one worker, and only
-                # live HTTP hosts (the pipeline filters dead hosts before it).
-                options["wordlist"] = "@quick-hits"
-                options["threads"] = 1
+            if tool in {"alterx", "waymore"}:
+                options.pop("result_limit", None)
             if tool == "deep-crawler":
-                options["max_urls"] = _bounded(options.get("max_urls"), 40, 40)
-                options["max_runtime"] = _bounded(options.get("max_runtime"), 1, 1)
+                options["max_urls"] = 0
+                options["max_runtime"] = 0
             if tool == "js-analyze":
-                options["max_files"] = _bounded(options.get("max_files"), 200, 200)
-                options["max_file_bytes"] = _bounded(options.get("max_file_bytes"),
-                                                     2_000_000, 2_000_000)
+                options["max_files"] = 0
+                options["max_file_bytes"] = 0
             if tool == "framework-playbooks":
-                options["max_paths"] = _bounded(options.get("max_paths"), 25, 25)
+                options["max_paths"] = 0
             if tool == "naabu":
-                options["top_ports"] = _bounded(options.get("top_ports"), 1000, 1000)
-            if tool in _UNLIMITED_CRAWL_DEPTHS:
-                depth = _UNLIMITED_CRAWL_DEPTHS[tool]
-                options["depth"] = _bounded(options.get("depth"), depth, depth)
-            if tool == "alterx":
-                options["result_limit"] = _bounded(options.get("result_limit"), 100, 100)
-            if tool == "waymore":
-                options["result_limit"] = _bounded(options.get("result_limit"), 1000)
+                options["top_ports"] = 0
+            if tool in {"katana", "gospider", "hakrawler"}:
+                options["depth"] = 0
+            if tool == "gospider":
+                options["delay_seconds"] = 0
             if tool == "waybackurls":
                 options["include_subdomains"] = True
             if tool == "gau":
@@ -273,6 +232,10 @@ def _unlimited(nodes):
                 options["level"] = 5
             if tool == "dalfox":
                 options["skip_headless"] = False
+            if tool == "xss-chrome":
+                options["max_params"] = 0
+                options["max_payloads"] = 0
+                options["request_timeout"] = 0
             if tool in _UNLIMITED_RATE_TOOLS:
                 options["rate"] = MAX_RATE_CAP
             if tool in _UNLIMITED_THREADS_TOOLS:
@@ -284,18 +247,16 @@ def _unlimited(nodes):
 
 def _deep_recon_nodes():
     nodes = [
-        _node("asn", "asnmap", output="asset", max_targets=1,
+        _node("asn", "asnmap", output="asset",
               on_upstream_failure="skip"),
         _node("subdomains", "subfinder", output="asset"),
         _node("amass", "amass", output="asset"),
         _node("assetfinder", "assetfinder", output="asset"),
-        # Every discovered host, including amass output, feeds DNS. The
-        # stage keeps its reviewed seed cap and per-job permutation limit; the
-        # stage stays optional so a slow or failed amass skips cleanly.
+        # Every discovered host, including amass output, feeds DNS. The stage
+        # stays optional so a slow or failed amass skips cleanly.
         _node("permutations", "alterx",
               _from("subdomains", "assetfinder", kind="asset", transform="host"),
-              output="asset", max_targets=10, on_upstream_failure="skip",
-              options={"result_limit": 100}),
+              output="asset", on_upstream_failure="skip"),
         # A second, independent permutation generator: dnsgen uses a different
         # name grammar, so its guesses complement alterx's.
         _node("permutations2", "dnsgen",
@@ -304,14 +265,13 @@ def _deep_recon_nodes():
         _node("dns", "dnsx",
               _from("subdomains", "amass", "assetfinder", "permutations",
                     "permutations2", kind="asset"),
-              output="asset", max_targets=1000),
+              output="asset"),
         # The port scan runs behind the alive gate, not on every resolved name:
         # on the reviewed run it spent 98 s on 117 names, most of which never
         # answered HTTP. It now sees only the hosts the probe kept.
         _node("ports", "naabu", _from("probe", kind="endpoint", transform="host"),
               output="service",
-              options={"top_ports": 1000, "scan_type": "connect"},
-              max_targets=20),
+              options={"scan_type": "connect"}),
         # Alive gate: only hosts that answer with a 200-500 status leave this
         # stage. Everything below reads it, so an unresolvable or
         # non-responding host costs one probe and never launches another tool.
@@ -319,51 +279,43 @@ def _deep_recon_nodes():
         # emitted 68 rows for the same 20 URLs at 239 s, against 20 rows at
         # 122 s without it, and -ports (the :8080/:8443 endpoints) stays on.
         _node("probe", "httpx", _from("dns", kind="asset"), output="endpoint",
-              max_targets=100,
               options={"gate_probe": True, "body_hash": True,
-                       "match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 900, "stall_timeout": 300}),
+                       "match_codes": ALIVE_STATUS_CODES}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
-              output="asset", max_targets=50),
+              output="asset"),
         _node("tlsscan", "sslscan", _from("probe", kind="endpoint", transform="url"),
               output="service", on_upstream_failure="skip",
-              options={"skip_cipher_suites": True, "timeout": 300,
-                       "stall_timeout": 120}),
+              options={"skip_cipher_suites": True}),
         # Archive providers only index hosts that answered at some point; a
         # permutation set is ~99% NXDOMAIN, so feeding it here dispatched
         # thousands of jobs that could never return a URL. Consume the live
         # probe output instead, exactly like crawl does.
-        # Both archive pipelines are kept and every provider runs in its own
-        # bounded lane: gau keeps fast providers while slow ones time out, and
-        # waymore covers its wider provider set without letting a rate-limit
-        # wait or a dead archive hold the workflow stage open.
+        # Both archive pipelines are kept: waymore covers a wider provider set
+        # while gau keeps its fast providers; a dead archive cannot hold the
+        # other stage open because they run as separate stages.
         _node("passive", "waymore", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100,
-              options={"timeout": 900, "stall_timeout": 600}),
+              output="endpoint"),
         _node("gau", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint",
               options={"providers": "wayback,commoncrawl,otx,urlscan"}),
         _node("waybackurls", "waybackurls", _from("probe", kind="endpoint", transform="host"),
               output="endpoint", on_upstream_failure="continue"),
         _node("urlfinder", "urlfinder", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100, on_upstream_failure="skip"),
+              output="endpoint", on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=100,
-              options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
+              output="endpoint",
+              options={"js_crawl": True, "disable_unique_filter": True}),
         _node("gospider", "gospider", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="continue"),
         _node("hakrawler", "hakrawler", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="continue"),
         # The deep crawl starts from a probed URL, not the bare target.
         # Archive providers cover Wayback and arjun/x8 cover hidden parameters,
-        # so skip duplicate passive lookups and the slow hidden-parameter
-        # sweep. The bounded pass gives it 40 URLs and one minute of runtime.
+        # so skip duplicate passive lookups and the slow hidden-parameter sweep.
         _node("deepjs", "deep-crawler",
               _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=1,
-              options={"max_urls": 40, "max_runtime": 1,
-                       "no_passive": True, "no_params": True,
-                       "timeout": 1800, "stall_timeout": 300}),
+              output="endpoint",
+              options={"no_passive": True, "no_params": True}),
         # Warden JavaScript analysis: download the page's inline, external, lazy
         # and source-map JavaScript, store and beautify it, then map routes,
         # parameters, feature flags, sinks/gadgets, APIs, libraries and secrets.
@@ -376,7 +328,7 @@ def _deep_recon_nodes():
         # 9,256 endpoints it had already crawled.
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="continue"),
+              output="endpoint", on_upstream_failure="continue"),
         # Both script parsers read the .js URLs the crawl and the deep crawl
         # loaded, not only what subjs could fetch. subjs asks each page for its
         # script tags, and a host that answers 403 to those page requests hands
@@ -385,10 +337,10 @@ def _deep_recon_nodes():
         # empty next to 155 script URLs the crawl had already reported.
         _node("jslinks", "linkfinder",
               _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
-              output="endpoint", max_targets=30, on_upstream_failure="continue"),
+              output="endpoint", on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
-              output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
+              output="finding_candidate", on_upstream_failure="continue"),
         _node("jsbundles", "js-analyze",
               _from("scripts", "crawl", "deepjs", "jslinks", "passive", "gau",
                     "waybackurls", "urlfinder", kind="endpoint", transform="javascript"),
@@ -396,48 +348,42 @@ def _deep_recon_nodes():
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", "scripts", "jslinks",
                     kind="endpoint", transform="url"),
-              output="endpoint", max_targets=50),
+              output="endpoint"),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip",
-              options={"timeout": 180, "stall_timeout": 120}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip",
-              options={"timeout": 600, "stall_timeout": 300}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("githack", "githack", _from("probe", kind="endpoint", transform="url"),
               output="finding_candidate", on_upstream_failure="skip"),
         _node("dirs", "ffuf", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "autocalibration": True,
-                       "threads": 1, "timeout": 1800, "stall_timeout": 300}),
+              output="endpoint",
+              options={"wordlist": "/usr/share/seclists/Discovery/Web-Content/big.txt",
+                       "autocalibration": True}),
         _node("endpoints", "url-triage",
               _from("passive", "gau", "waybackurls", "urlfinder", "crawl",
                     "gospider", "hakrawler", "deepjs", "jsmap", "jsbundles", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", kind="endpoint"),
-              output="endpoint", max_targets=200,
+              output="endpoint",
               options={"unique": "endpoint", "archive_fallback": True}),
         # The status pre-probe runs first: archive and crawl endpoints arrive
         # without a status, and arjun aborts on a base URL that answers
         # 4xx/5xx. It keeps the wide preset without -pa; only the alive gate
         # uses gate_probe.
         _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=400,
-              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 1800, "stall_timeout": 600}),
+              output="endpoint",
+              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES}),
         # Two independent parameter engines run over every probed endpoint.
-        # The bounded pass sets their reviewed native rate and thread counts.
         _node("params", "arjun",
               _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=300,
-              options={"rate": 2, "threads": 2}),
+              output="endpoint"),
         _node("params2", "x8",
               _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=300,
-              options={"threads": 10}),
+              output="endpoint"),
         _node("triage", "url-triage",
               _from("passive", "gau", "waybackurls", "urlfinder", "crawl",
                     "gospider", "hakrawler", "deepjs", "jsmap", "jsbundles", "tech",
                     "waf", "graphql", "scripts", "jslinks", "dirs", "params", "params2", kind="endpoint"),
-              output="endpoint", max_targets=500,
+              output="endpoint",
               options={"unique": "param", "params_only": True}),
         # Final active-status check over every collected endpoint (and any new
         # parameter URLs found by arjun/x8). HTTPX batches the URLs on stdin, so
@@ -445,49 +391,44 @@ def _deep_recon_nodes():
         _node("verify", "httpx",
               _from("endpoints", "params", "params2", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
     ]
     return _unlimited(nodes + _handoff_nodes())
 
 
 def _quick_nodes():
     nodes = [
-        _node("gau", "gau", output="endpoint", max_targets=100,
+        _node("gau", "gau", output="endpoint",
               options={"providers": "wayback,commoncrawl,otx,urlscan"}),
-        _node("katana", "katana", output="endpoint", max_targets=100),
+        _node("katana", "katana", output="endpoint"),
         # gau covers Wayback and arjun/x8 cover hidden parameters; skip the
         # crawler's duplicate passive lookups and slow hidden-parameter sweep.
-        _node("deepjs", "deep-crawler", output="endpoint", max_targets=1,
-              options={"max_urls": 40, "max_runtime": 1,
-                       "no_passive": True, "no_params": True,
-                       "timeout": 1800, "stall_timeout": 300}),
+        _node("deepjs", "deep-crawler", output="endpoint",
+              options={"no_passive": True, "no_params": True}),
         _node("jsbundles", "js-analyze",
               _from("gau", "katana", "deepjs", kind="endpoint", transform="javascript"),
               output="endpoint", on_upstream_failure="continue"),
         _node("tech", "whatweb", _from("gau", "katana", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30),
+              output="endpoint"),
         _node("endpoints", "url-triage", _from("gau", "katana", "deepjs", "jsbundles", "tech", kind="endpoint"),
-              output="endpoint", max_targets=100,
+              output="endpoint",
               options={"unique": "endpoint", "archive_fallback": True}),
         # arjun aborts on a base URL that answers 4xx/5xx and crawled URLs
-        # carry no status, so a bounded probe stamps every input first.
+        # carry no status, so a gated probe stamps every input first.
         _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=40,
-              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 1800, "stall_timeout": 600}),
+              output="endpoint",
+              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES}),
         _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20),
+              output="endpoint"),
         _node("params2", "x8", _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20),
+              output="endpoint"),
         _node("verify", "httpx",
               _from("endpoints", "params", "params2", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
         _node("triage", "url-triage",
               _from("gau", "katana", "deepjs", "jsbundles", "tech", "params", "params2", kind="endpoint"),
-              output="endpoint", max_targets=100,
+              output="endpoint",
               options={"unique": "param", "params_only": True}),
     ]
     return _unlimited(nodes + _handoff_nodes())
@@ -499,39 +440,32 @@ def _app_deep_nodes():
         # Same alive gate as the apex workflow: an application that answers
         # outside 200-500 gets no technology, crawl, JavaScript, content or
         # parameter stage at all.
-        _node("probe", "httpx", output="endpoint", max_targets=5,
+        _node("probe", "httpx", output="endpoint",
               options={"gate_probe": True, "body_hash": True,
-                       "match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 900, "stall_timeout": 300}),
+                       "match_codes": ALIVE_STATUS_CODES}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
-              output="asset", max_targets=5, on_upstream_failure="skip"),
+              output="asset", on_upstream_failure="skip"),
         _node("tlsscan", "sslscan", _from("probe", kind="endpoint", transform="url"),
               output="service", on_upstream_failure="skip",
-              options={"skip_cipher_suites": True, "timeout": 300,
-                       "stall_timeout": 120}),
+              options={"skip_cipher_suites": True}),
         _node("tech", "whatweb", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=10, on_upstream_failure="skip"),
+              output="endpoint", on_upstream_failure="skip"),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=5, on_upstream_failure="skip",
-              options={"timeout": 180, "stall_timeout": 120}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=5, on_upstream_failure="skip",
-              options={"timeout": 600, "stall_timeout": 300}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("githack", "githack", _from("probe", kind="endpoint", transform="url"),
               output="finding_candidate", on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=100,
-              options={"depth": 3, "js_crawl": True, "disable_unique_filter": True}),
+              output="endpoint",
+              options={"js_crawl": True, "disable_unique_filter": True}),
         # The deep crawl starts from a probed URL, not the bare target.
         # arjun/x8 cover hidden parameters, so skip the slow hidden-parameter
-        # sweep and keep its recursive JS crawl and JS/URL extraction. The
-        # bounded pass limits it to 40 URLs and one minute.
+        # sweep and keep its recursive JS crawl and JS/URL extraction.
         _node("deepjs", "deep-crawler",
               _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=1,
-              options={"max_urls": 40, "max_runtime": 1,
-                       "no_params": True,
-                       "timeout": 1800, "stall_timeout": 300}),
+              output="endpoint",
+              options={"no_params": True}),
         _node("jsmap", "js-analyze",
               _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="continue"),
@@ -541,7 +475,7 @@ def _app_deep_nodes():
         # 9,256 endpoints it had already crawled.
         _node("scripts", "subjs",
               _from("probe", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30, on_upstream_failure="continue"),
+              output="endpoint", on_upstream_failure="continue"),
         # Both script parsers read the .js URLs the crawl and the deep crawl
         # loaded, not only what subjs could fetch. subjs asks each page for its
         # script tags, and a host that answers 403 to those page requests hands
@@ -550,10 +484,10 @@ def _app_deep_nodes():
         # empty next to 155 script URLs the crawl had already reported.
         _node("jslinks", "linkfinder",
               _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
-              output="endpoint", max_targets=30, on_upstream_failure="continue"),
+              output="endpoint", on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
-              output="finding_candidate", max_targets=10, on_upstream_failure="continue"),
+              output="finding_candidate", on_upstream_failure="continue"),
         _node("jsbundles", "js-analyze",
               _from("scripts", "crawl", "deepjs", "jslinks", kind="endpoint", transform="javascript"),
               output="endpoint", on_upstream_failure="continue"),
@@ -561,33 +495,31 @@ def _app_deep_nodes():
         # crawled asset URL. FFUF is the single directory brute-force tool and
         # uses the bundled @quick-hits canary list on live HTTP origins.
         _node("dirs", "ffuf", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20,
-              options={"wordlist": "@quick-hits", "autocalibration": True,
-                       "threads": 1, "timeout": 1800, "stall_timeout": 300}),
+              output="endpoint",
+              options={"wordlist": "/usr/share/seclists/Discovery/Web-Content/big.txt",
+                       "autocalibration": True}),
         _node("endpoints", "url-triage",
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs",
                     "jsmap", "jsbundles", "scripts", "jslinks", "dirs", kind="endpoint"),
-              output="endpoint", max_targets=200, options={"unique": "endpoint"}),
+              output="endpoint", options={"unique": "endpoint"}),
         # arjun aborts on a base URL that answers 4xx/5xx and crawled URLs
-        # carry no status, so a bounded probe stamps every input first.
+        # carry no status, so a gated probe stamps every input first.
         _node("preparams", "httpx", _from("endpoints", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=40,
-              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 1800, "stall_timeout": 600}),
+              output="endpoint",
+              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES}),
         _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20),
+              output="endpoint"),
         _node("params2", "x8", _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=20),
+              output="endpoint"),
         _node("triage", "url-triage",
               _from("probe", "tech", "waf", "graphql", "crawl", "deepjs", "jsmap",
                     "jsbundles", "scripts", "jslinks", "dirs", "params", "params2", kind="endpoint"),
-              output="endpoint", max_targets=200,
+              output="endpoint",
               options={"unique": "param", "params_only": True}),
         _node("verify", "httpx",
               _from("endpoints", "params", "params2", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
     ]
     return _unlimited(nodes + _handoff_nodes())
 
@@ -598,7 +530,7 @@ def _research_recon_nodes():
     The extra stages close the blind spots the public recon methodologies keep
     repeating: a second independent passive source (CT logs), takeover
     screening as soon as names resolve, certificate SAN pivots from live
-    hosts, analytics/pixel correlation, two bounded 419-path canary passes and
+    hosts, analytics/pixel correlation, two 419-path canary passes and
     a second parameter engine. Every active per-host stage
     consumes the live HTTP probe and every optional stage skips cleanly when
     its tool is not ready. Exploitation tools are not part of this recon graph.
@@ -610,8 +542,7 @@ def _research_recon_nodes():
         _node("assetfinder", "assetfinder", output="asset", on_upstream_failure="skip"),
         # CT logs are independent from passive API sources: a certificate
         # logged there can name a host no passive provider indexes.
-        _node("ct", "ctfr", output="asset", on_upstream_failure="skip",
-              options={"timeout": 300, "stall_timeout": 180}),
+        _node("ct", "ctfr", output="asset", on_upstream_failure="skip"),
         # CT is deliberately not an upstream here: a partial CT provider must
         # not skip permutations when subfinder and assetfinder already returned
         # names. CT still feeds DNS directly.
@@ -631,14 +562,13 @@ def _research_recon_nodes():
               _from("subdomains", "amass", "assetfinder", "ct", "permutations",
                     "permutations2", "github", "openintel", "dmarc",
                     kind="asset", include_target=True),
-              output="asset", options={"threads": 100}),
+              output="asset"),
         # Takeover screening is cheap once names resolve and belongs before
         # the expensive crawl/content/parameter work. It needs the shared HTTP
         # meter, so the readiness preflight marks it skipped on daemons that
         # do not provide one instead of failing the run.
         _node("takeover", "subzy", _from("dns", kind="asset"),
-              output="finding_candidate", on_upstream_failure="skip",
-              options={"threads": 100, "timeout": 600, "stall_timeout": 300}),
+              output="finding_candidate", on_upstream_failure="skip"),
         # Alive gate: only hosts answering with a 200-500 status feed every
         # later active stage. include_target keeps an exact-host engagement
         # runnable when passive sources return nothing.
@@ -650,52 +580,41 @@ def _research_recon_nodes():
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
               output="endpoint",
               options={"gate_probe": True, "body_hash": True,
-                       "match_codes": ALIVE_STATUS_CODES, "threads": 100,
-                       "timeout": 900, "stall_timeout": 300}),
+                       "match_codes": ALIVE_STATUS_CODES}),
         _node("tls", "tlsx", _from("probe", kind="endpoint", transform="url"),
-              output="asset", on_upstream_failure="skip", options={"threads": 100}),
+              output="asset", on_upstream_failure="skip"),
         _node("tlsscan", "sslscan", _from("probe", kind="endpoint", transform="url"),
               output="service", on_upstream_failure="skip",
-              options={"skip_cipher_suites": True, "timeout": 300,
-                       "stall_timeout": 120}),
+              options={"skip_cipher_suites": True}),
         # SAN hostnames from a live certificate are another independent source
         # of names. They are recorded as assets for correlation and scope-checked
         # by the controller; only the live hosts feed later HTTP stages.
         _node("san", "cero", _from("probe", kind="endpoint", transform="host"),
-              output="asset", on_upstream_failure="skip",
-              options={"threads": 100, "timeout": 120, "stall_timeout": 60}),
+              output="asset", on_upstream_failure="skip"),
         _node("ports", "naabu", _from("probe", kind="endpoint", transform="host"),
               output="service",
-              options={"top_ports": 1000, "scan_type": "connect",
-                       "rate": 100000, "threads": 100}),
+              options={"scan_type": "connect"}),
         _node("tech", "whatweb", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="skip", options={"threads": 100}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("waf", "wafw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="skip",
-              options={"timeout": 180, "stall_timeout": 120}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("waf-probe", "httpx-waf", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="skip",
-              options={"threads": 100, "timeout": 900, "stall_timeout": 300}),
+              output="endpoint", on_upstream_failure="skip"),
         # cloud_enum is blocked in non-native mode; native operators can opt in
         # and unready environments skip it without failing the run.
-        _node("cloud", "cloud_enum", output="endpoint", on_upstream_failure="skip",
-              options={"timeout": 900, "stall_timeout": 300}),
+        _node("cloud", "cloud_enum", output="endpoint", on_upstream_failure="skip"),
         _node("graphql", "graphw00f", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="skip",
-              options={"timeout": 600, "stall_timeout": 300}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("playbooks", "framework-playbooks",
               _from("probe", "tech", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="skip",
-              options={"max_paths": 25}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("tracking", "tracking-relations",
               _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="skip",
-              options={"timeout": 120, "stall_timeout": 60}),
+              output="endpoint", on_upstream_failure="skip"),
         # Multiple archive providers because each has different retention and
         # every one can rate-limit or omit a host. Inputs are live probe hosts.
         _node("passive", "waymore", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", on_upstream_failure="skip",
-              options={"timeout": 900, "stall_timeout": 600}),
+              output="endpoint", on_upstream_failure="skip"),
         _node("gau", "gau", _from("probe", kind="endpoint", transform="host"),
               output="endpoint",
               options={"providers": "wayback,commoncrawl,otx,urlscan"}),
@@ -706,14 +625,11 @@ def _research_recon_nodes():
               output="endpoint", on_upstream_failure="skip"),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"depth": 3, "js_crawl": True, "disable_unique_filter": True,
-                       "threads": 100}),
+              options={"js_crawl": True, "disable_unique_filter": True}),
         _node("gospider", "gospider", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="continue",
-              options={"threads": 100}),
+              output="endpoint", on_upstream_failure="continue"),
         _node("hakrawler", "hakrawler", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="continue",
-              options={"threads": 100}),
+              output="endpoint", on_upstream_failure="continue"),
         # Archive providers cover Wayback and arjun/x8 cover hidden parameters.
         # Keep the crawler's recursive JS crawl and JS/URL parameter
         # extraction; skip its slow 3-worker hidden-parameter sweep and passive
@@ -721,9 +637,7 @@ def _research_recon_nodes():
         _node("deepjs", "deep-crawler",
               _from("probe", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"max_urls": 40, "max_runtime": 1,
-                       "no_params": True, "no_passive": True,
-                       "timeout": 1800, "stall_timeout": 300}),
+              options={"no_params": True, "no_passive": True}),
         _node("jsmap", "js-analyze",
               _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="continue"),
@@ -735,8 +649,7 @@ def _research_recon_nodes():
               output="endpoint", on_upstream_failure="continue"),
         _node("secrets", "secretfinder",
               _from("scripts", "crawl", "deepjs", kind="endpoint", transform="javascript"),
-              output="finding_candidate", on_upstream_failure="continue",
-              options={"timeout": 300, "stall_timeout": 180}),
+              output="finding_candidate", on_upstream_failure="continue"),
         _node("jsbundles", "js-analyze",
               _from("scripts", "crawl", "deepjs", "jslinks", "passive", "gau",
                     "waybackurls", "urlfinder", kind="endpoint", transform="javascript"),
@@ -745,16 +658,15 @@ def _research_recon_nodes():
         # admin/API/config/source-control paths before the autocalibrated pass.
         _node("quickdirs", "ffuf", _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="skip",
-              options={"wordlist": "@quick-hits", "threads": 1,
-                       "timeout": 1800, "stall_timeout": 300}),
+              options={"wordlist": "@quick-hits"}),
         _node("git", "git-dumper", _from("probe", kind="endpoint", transform="url"),
               output="finding_candidate", on_upstream_failure="skip"),
         _node("githack", "githack", _from("probe", kind="endpoint", transform="url"),
               output="finding_candidate", on_upstream_failure="skip"),
         _node("dirs", "ffuf", _from("probe", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"wordlist": "@quick-hits", "autocalibration": True,
-                       "threads": 1, "timeout": 1800, "stall_timeout": 300}),
+              options={"wordlist": "/usr/share/seclists/Discovery/Web-Content/combined_directories.txt",
+                       "autocalibration": True}),
         # Archive endpoints are verified and parameter-scanned as soon as the
         # archive providers finish. Waiting for the crawl, fingerprint and
         # content stages queued behind them left the console showing only the
@@ -770,15 +682,13 @@ def _research_recon_nodes():
               _from("endpoints", "endpoints2", "endpoints3",
                     kind="endpoint", transform="url"),
               output="endpoint",
-              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES,
-                       "threads": 100, "timeout": 1800, "stall_timeout": 600}),
+              options={"rank_params": True, "match_codes": ALIVE_STATUS_CODES}),
         _node("params", "arjun", _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", options={"threads": 100}),
+              output="endpoint"),
         # Two parameter engines: x8's different inference model catches
         # parameters arjun's single stability probe misses.
         _node("params2", "x8", _from("preparams", kind="endpoint", transform="url"),
-              output="endpoint", on_upstream_failure="continue",
-              options={"threads": 100, "timeout": 1800, "stall_timeout": 600}),
+              output="endpoint", on_upstream_failure="continue"),
         _node("triage", "url-triage",
               _from("passive", "gau", "waybackurls", "urlfinder", "crawl",
                     "gospider", "hakrawler", "deepjs", "jsmap", "jsbundles", "tech",
@@ -801,28 +711,24 @@ def _research_recon_nodes():
         _node("verify_archive", "httpx",
               _from("endpoints", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES, "threads": 100,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
         _node("verify", "httpx",
               _from("endpoints", "params", "params2", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES, "threads": 100,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
         _node("verify2", "httpx", _from("endpoints2", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES, "threads": 100,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
         _node("verify3", "httpx", _from("endpoints3", kind="endpoint", transform="url"),
               output="endpoint",
-              options={"match_codes": ALIVE_STATUS_CODES, "threads": 100,
-                       "timeout": 1800, "stall_timeout": 600}),
+              options={"match_codes": ALIVE_STATUS_CODES}),
     ]
     return _unlimited(nodes + _handoff_nodes())
 
 
 def _continuous_nodes():
     nodes = [
-        _node("asn", "asnmap", output="asset", max_targets=1,
+        _node("asn", "asnmap", output="asset",
               on_upstream_failure="skip"),
         _node("subdomains", "subfinder", output="asset"),
         _node("dns", "dnsx", _from("subdomains", kind="asset"), output="asset"),
@@ -832,14 +738,13 @@ def _continuous_nodes():
         # not spend its crawl and archive stages on a name that answered
         # nothing.
         _node("probe", "httpx", _from("dns", kind="asset", include_target=True),
-              output="endpoint", max_targets=100,
+              output="endpoint",
               options={"gate_probe": True, "body_hash": True,
-                       "match_codes": ALIVE_STATUS_CODES,
-                       "timeout": 900, "stall_timeout": 300}),
+                       "match_codes": ALIVE_STATUS_CODES}),
         _node("passive", "gau", _from("probe", kind="endpoint", transform="host"),
-              output="endpoint", max_targets=100, options={"providers": "wayback,commoncrawl,otx,urlscan"}),
+              output="endpoint", options={"providers": "wayback,commoncrawl,otx,urlscan"}),
         _node("crawl", "katana", _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=100),
+              output="endpoint"),
         # The deep crawl starts from the probe's live endpoint, not the raw
         # target: started on the seed it crawled a host that answered nothing.
         # gau covers Wayback; this workflow has no arjun/x8 stage, so keep the
@@ -847,10 +752,8 @@ def _continuous_nodes():
         # lookups so they do not hold the deep crawl.
         _node("deepjs", "deep-crawler",
               _from("probe", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=1,
-              options={"max_urls": 40, "max_runtime": 1,
-                       "no_passive": True,
-                       "timeout": 1800, "stall_timeout": 300}),
+              output="endpoint",
+              options={"no_passive": True}),
         _node("jsmap", "js-analyze",
               _from("probe", kind="endpoint", transform="url"),
               output="endpoint", on_upstream_failure="continue"),
@@ -859,10 +762,10 @@ def _continuous_nodes():
               output="endpoint", on_upstream_failure="continue"),
         _node("tech", "whatweb",
               _from("passive", "crawl", "deepjs", kind="endpoint", transform="url"),
-              output="endpoint", max_targets=30),
+              output="endpoint"),
         _node("triage", "url-triage",
               _from("passive", "crawl", "deepjs", "jsmap", "jsbundles", "tech", kind="endpoint"),
-              output="endpoint", max_targets=100,
+              output="endpoint",
               options={"unique": "param", "params_only": True}),
         _bucket_node("bucket-idor", "idor", "triage"),
     ]
@@ -916,19 +819,19 @@ _ARCHETYPES = (
              "parameterized URL."),
             ("Archive, crawl, JavaScript, technology, WAF and GraphQL stages are separate so an "
              "operator can remove any source that is not authorized or not installed before preview."),
-            "FFUF uses the bundled @quick-hits canary wordlist with one worker on live HTTP hosts only.",
+            "FFUF runs the bundled @quick-hits canary list first, then the reviewed SecLists wordlist with no thread limit.",
             ("Only endpoints that answer with a 200-500 status are used after the HTTP probe: "
              "the port scan, archives, crawl, JavaScript, content and parameter stages never "
              "launch against a host that answered nothing."),
-            ("Stages keep explicit per-stage caps, finite timeouts (default 1800 s, stall 300 s), "
-             "bounded crawl depth and the small FFUF list. Scope and rate caps remain daemon-enforced; "
-             "edit a preset if an engagement needs a different budget."),
+            ("Coverage and job time stay unlimited: no stage target caps cut discovered hosts, URLs "
+             "or results, and no stage has a wall-clock or stall timeout. Content discovery runs "
+             "the bundled @quick-hits canary list before the SecLists wordlist. Scope and rate caps "
+             "remain daemon-enforced."),
             ("SSRF, open-redirect, IDOR and generic review queues are manual; no exploitation "
              "tool is part of this recon workflow."),
             "Every finding remains a candidate until manual verification.",
         ),
-        # Per-stage caps live on every launchable node; the pipeline itself has
-        # no run-wide job budget.
+        # No per-stage target caps or time limits and no run-wide job budget.
         "pipeline": {"version": 1, "name": "haddix-deep-recon", "max_targets": 0,
                      "timeout": 0, "nodes": _deep_recon_nodes()},
     },
@@ -1052,7 +955,7 @@ _ARCHETYPES = (
             "Enumeration-only full-surface methodology from public recon playbooks: ASN, "
             "passive and CT discovery, DNS, takeover screening, an HTTP alive gate, "
             "TLS/SAN, ports, technology, WAF/GraphQL, tracking-ID correlation, "
-            "multi-provider archives, crawl, deep JavaScript and secrets, two bounded FFUF "
+            "multi-provider archives, crawl, deep JavaScript and secrets, two FFUF "
             "canary passes, Arjun plus x8 parameters, triage and parameter-bucket review queues."
         ),
         "phases": (
@@ -1090,10 +993,10 @@ _ARCHETYPES = (
              "seed is probed even when passive sources return nothing."),
             ("CT logs, takeover screening, SAN scraping, tracking IDs and the second parameter "
              "engine are optional stages: an unready tool is skipped with its readiness reason."),
-            ("Every launching stage has an explicit input cap and finite timeouts (default "
-             "1800 s, stall 300 s); crawls and deep-crawler are bounded, and FFUF runs only the bundled "
-             "@quick-hits canary list with one worker on live HTTP hosts. Scope and rate caps "
-             "remain daemon-enforced."),
+            ("Coverage and job time stay unlimited: no stage target caps cut discovered hosts, URLs "
+             "or results, and no stage has a wall-clock or stall timeout. Content discovery runs "
+             "the bundled @quick-hits canary list before the SecLists combined_directories.txt "
+             "list. Scope and rate caps remain daemon-enforced."),
             ("This archetype is enumeration-only and contains no sqlmap, ghauri, dalfox, sstimap, "
              "commix, crlfuzz, kxss or nuclei stage. Use Exploitation Only or the endpoint Send "
              "to exploitation action after recon discovers parameterized URLs."),
@@ -1126,12 +1029,12 @@ _ARCHETYPES = (
         "notes": (
             ("Use this workflow only after recon finds a parameterized URL and the engagement "
              "authorizes exploitation. The Web UI endpoint detail action sends that URL here."),
-            ("Every stage takes the parameterized URL directly with a finite timeout and explicit "
-             "stage cap. Unready tools are skipped with their readiness reason."),
-            ("Stages use Warden's reviewed native levels and thread counts with bounded per-stage "
-             "caps; xss-chrome keeps its finite default parameter and payload budgets. "
-             "Per-request transport timeouts and the platform thread/rate caps still apply; "
-             "save a preset if the engagement needs different limits."),
+            ("Every stage takes the parameterized URL directly with no wall-clock or stall timeout "
+             "and no stage target cap. Unready tools are skipped with their readiness reason."),
+            ("Stages use Warden's maximum native levels and thread counts, with no limit on tested "
+             "parameters, payloads or playbook paths (xss-chrome max_params=0 and max_payloads=0). "
+             "Per-request transport timeouts and tool-native maxima still apply; save a preset if "
+             "the engagement needs tighter limits."),
             "Every finding remains a candidate until manual verification.",
         ),
         "pipeline": {"version": 1, "name": "exploitation-only", "max_targets": 0,

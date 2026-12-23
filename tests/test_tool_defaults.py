@@ -80,8 +80,14 @@ def test_saved_rate_is_dropped_above_a_metered_daemon_cap(monkeypatch, tmp_path)
 
     wordlist = _saved_ffuf(monkeypatch, tmp_path)
     native = Controller(Scope(['lab.test']), True, native_mode=True)
-    assert launch_rate_cap(native, 'ffuf', {}) == 100_000
+    assert launch_rate_cap(native, 'ffuf', {}) is None
     assert apply_defaults('ffuf', {}, native)['rate'] == 100
+
+    # Unlimited metered caps impose no ceiling on a saved rate either.
+    unlimited = Controller(Scope(['lab.test']), True, native_mode=True, meter_http=True,
+                          rate_cap=0, host_rate_cap=0)
+    assert launch_rate_cap(unlimited, 'ffuf', {}) is None
+    assert apply_defaults('ffuf', {}, unlimited)['rate'] == 100
 
     # Native mode with --meter-http schedules on the configured caps, so the
     # saved 100 rps could never be admitted; it must not fail every launch.

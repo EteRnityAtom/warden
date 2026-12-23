@@ -172,7 +172,7 @@ def extract(html: str, page_url: str = "") -> list[dict]:
     text = unescape(MARKUP.sub(" ", TAG.sub(" ", raw)))
     text = " ".join(text.split())[:MAX_TEXT_CHARS]
     hrefs = [href for href in HREF.findall(raw) if not href.lower().startswith(("javascript:", "#"))]
-    haystack = text + "\n" + "\n".join(hrefs[:5_000])
+    haystack = text + "\n" + "\n".join(hrefs)
     found: list[dict] = []
     seen: set[tuple[str, str]] = set()
 
@@ -210,7 +210,7 @@ def extract(html: str, page_url: str = "") -> list[dict]:
             value = match.group(0).rstrip(".,;:)]}\"'")
             if unique(kind, value):
                 _add(found, kind, value, haystack, match.start(), match.end())
-    return found[:300]
+    return found
 
 
 def page_key(value: str) -> str | None:
@@ -237,16 +237,16 @@ class OsintCrawler:
 
     def __init__(self, scope, *, event=None, fetch=None, admit=None, workers: int = 2,
                  max_pages: int = DEFAULT_MAX_PAGES, per_host_pages: int = DEFAULT_PER_HOST,
-                 request_timeout: float = 10.0, max_hosts: int = DEFAULT_MAX_HOSTS,
+                 request_timeout: float = 0, max_hosts: int = DEFAULT_MAX_HOSTS,
                  max_seconds: int = DEFAULT_MAX_SECONDS):
         self.scope = scope
         self.event = event or (lambda kind, **data: None)
         self.fetch = fetch
         self.admit = admit
-        self.workers = max(1, min(6, int(workers)))
+        self.workers = max(1, int(workers))
         self.max_pages = max(0, int(max_pages))
         self.per_host_pages = max(0, int(per_host_pages))
-        self.request_timeout = max(2.0, min(60.0, float(request_timeout)))
+        self.request_timeout = max(0.0, float(request_timeout))
         self.max_hosts = max(0, int(max_hosts))
         self.max_seconds = max(0, int(max_seconds))
         self.hosts_seen: set[str] = set()
@@ -394,14 +394,13 @@ class OsintCrawler:
                                         float(row.get("last_seen") or now))
             existing["count"] += max(0, int(row.get("count") or 0))
             for source in row.get("sources") or []:
-                if (len(existing["sources"]) < 5 and isinstance(source, dict)
-                        and source.get("url")
+                if (isinstance(source, dict) and source.get("url")
                         and not any(item.get("url") == source["url"]
                                     for item in existing["sources"])):
                     existing["sources"].append(
                         {"url": str(source["url"]), "context": str(source.get("context") or "")})
             for host in row.get("hosts") or []:
-                if len(existing["hosts"]) < 5 and host not in existing["hosts"]:
+                if host not in existing["hosts"]:
                     existing["hosts"].append(host)
         for item in hosts or ():
             if not isinstance(item, dict):
@@ -438,7 +437,8 @@ class OsintCrawler:
         if self.fetch is None and self.client is None:
             import httpx
 
-            self.client = httpx.AsyncClient(timeout=httpx.Timeout(self.request_timeout),
+            timeout = None if self.request_timeout <= 0 else httpx.Timeout(self.request_timeout)
+            self.client = httpx.AsyncClient(timeout=timeout,
                                             verify=True, trust_env=False,
                                             follow_redirects=False,
                                             headers={"User-Agent": USER_AGENT})
@@ -657,7 +657,7 @@ class OsintCrawler:
         for row in self.records.values():
             totals[row["kind"]] = totals.get(row["kind"], 0) + 1
             names = row.get("hosts") or ([row["host"]] if row.get("host") else [])
-            for host in names[:5]:
+            for host in names:
                 entry = top.get(host)
                 if entry is None:
                     entry = top[host] = {"host": host, "count": 0, "kinds": set()}
@@ -666,7 +666,7 @@ class OsintCrawler:
         # Aggregate over every record, not the sampled page, so the host table
         # is exact even when ``records`` is truncated.
         top_hosts = [{"host": host, "count": entry["count"], "kinds": sorted(entry["kinds"])}
-                     for host, entry in sorted(top.items(), key=lambda item: (-item[1]["count"], item[0]))[:25]]
+                     for host, entry in sorted(top.items(), key=lambda item: (-item[1]["count"], item[0]))]
         return {
             "state": self.state,
             "running": self.state == "running",
@@ -679,7 +679,7 @@ class OsintCrawler:
             "hosts": len(self.host_pages),
             "host_rows": [
                 {"host": host, "status": code, "pages": self.host_pages.get(host, 0)}
-                for host, code in sorted(self.host_status.items())[:500]
+                for host, code in sorted(self.host_status.items())
             ],
             "records_total": len(self.records),
             "totals": totals,

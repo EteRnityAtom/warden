@@ -772,8 +772,7 @@ def analyze_javascript(text: str, source_url: str, scope=None) -> dict:
         if not resolved:
             return
         if not scope(resolved):
-            if len(skipped) < 500:
-                skipped.append({"url": resolved, "reason": "outside scope"})
+            skipped.append({"url": resolved, "reason": "outside scope"})
             return
         entry = endpoints.setdefault(resolved, {"url": resolved, "line": line,
                                                 "contexts": set(), "methods": set()})
@@ -1174,8 +1173,8 @@ def lazy_candidates(text: str, base_url: str) -> list[str]:
         for path in dict.fromkeys(public_paths):
             if len(path) > 160 or "//" in path:
                 continue
-            for entries in hash_maps[:10]:
-                for identifier, digest in entries[:200]:
+            for entries in hash_maps:
+                for identifier, digest in entries:
                     if "static/chunks" in path or "_next" in path:
                         candidate = f"{path}{identifier}.{digest}.js"
                     elif "static/js" in path or path.rstrip("/").endswith("js"):
@@ -1400,8 +1399,7 @@ class Scanner:
         if not resolved:
             return
         if not self.allowed(resolved):
-            if len(self.skipped_out_of_scope) < 500:
-                self.skipped_out_of_scope.append({"url": resolved, "kind": kind, "reason": "outside scope"})
+            self.skipped_out_of_scope.append({"url": resolved, "kind": kind, "reason": "outside scope"})
             return
         if self.browser and resolved in self.browser_seen:
             return
@@ -1499,8 +1497,7 @@ class Scanner:
                 secret = {**secret, "original_source": original_source}
             self.secrets[key] = secret
         for skipped in analysis.get("skipped", []):
-            if len(self.skipped_out_of_scope) < 500:
-                self.skipped_out_of_scope.append(skipped)
+            self.skipped_out_of_scope.append(skipped)
 
     def _analyze_text(self, text: str, source_url: str, original_source: str = "") -> None:
         analysis = analyze_javascript(text, source_url, self.allowed)
@@ -1676,10 +1673,9 @@ class Scanner:
                             scheme = ""
                         if scheme in {"http", "https"}:
                             if not self.allowed(request_url):
-                                if len(self.skipped_out_of_scope) < 500:
-                                    self.skipped_out_of_scope.append({
-                                        "url": request_url, "kind": "browser_request",
-                                        "reason": "outside scope"})
+                                self.skipped_out_of_scope.append({
+                                    "url": request_url, "kind": "browser_request",
+                                    "reason": "outside scope"})
                                 route.abort("blockedbyclient")
                                 return
                             if self.max_files and request_state["count"] >= self.max_files:
@@ -1735,7 +1731,7 @@ class Scanner:
                             pass
                     if self.browser_wait:
                         try:
-                            page.wait_for_timeout(min(60, self.browser_wait) * 1000)
+                            page.wait_for_timeout(self.browser_wait * 1000)
                         except Exception:
                             pass
                     try:
@@ -2006,8 +2002,8 @@ class Scanner:
                       "artifacts": str(self._artifacts or Path("."))},
             "assets": sorted(self.assets, key=lambda item: (item.get("url", ""), item.get("kind", ""),
                                                              item.get("original_source", ""))),
-            "errors": self.errors[:1000],
-            "skipped_out_of_scope": self.skipped_out_of_scope[:500],
+            "errors": self.errors,
+            "skipped_out_of_scope": self.skipped_out_of_scope,
             "frameworks": sorted(self.frameworks.values(), key=lambda item: item["name"]),
             "libraries": sorted(self.libraries.values(),
                                 key=lambda item: (item["name"].casefold(), item["version"],
@@ -2218,8 +2214,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-browser-scroll", action="store_true")
     args = parser.parse_args(argv)
     if (args.max_files < 0 or args.max_file_bytes < 0
-            or not 1 <= args.request_timeout <= 3600
-            or not 0 <= args.browser_wait <= 60):
+            or args.request_timeout < 1
+            or args.browser_wait < 0):
         print("js-analyze: invalid numeric option", file=sys.stderr)
         return 2
     try:

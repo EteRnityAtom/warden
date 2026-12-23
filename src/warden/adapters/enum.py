@@ -388,8 +388,8 @@ def arjun_line(line: str, target: str):
         if match is None:
             return None
         names = [match[1]]
-    if not names or len(names) > 1000 or any(not re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", name)
-                                           for name in names):
+    if not names or any(not re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", name)
+                        for name in names):
         return None
     parts = urlsplit(target)
     query = parse_qsl(parts.query, keep_blank_values=True)

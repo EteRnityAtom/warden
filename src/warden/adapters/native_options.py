@@ -27,7 +27,7 @@ class NativeOption:
                 if self.style == 'dns_records' else ())
 
 
-def integer(flag, label, maximum=300, minimum=1, style='value'):
+def integer(flag, label, maximum=None, minimum=1, style='value'):
     return NativeOption(flag, OptionMeta('int', label, minimum=minimum, maximum=maximum,
                                        help=f'Native {flag}; independent of the Warden job timeout.'), style=style)
 
@@ -49,7 +49,7 @@ def timeout(flag='--timeout'):
 
 
 def retry(flag='--retries'):
-    return integer(flag, 'Native retries', maximum=5, minimum=0)
+    return integer(flag, 'Native retries', maximum=None, minimum=0)
 
 
 def threads(flag):
@@ -69,15 +69,15 @@ NATIVE_OPTIONS = {
     'waybackurls': {'include_subdomains': NativeOption('-no-subs', OptionMeta('bool', 'Include passive archive subdomains'), style='inverse_switch')},
     'subfinder': {'sources': csv('-s', 'Include sources'), 'exclude_sources': csv('-es', 'Exclude sources'),
                   'recursive_sources': boolean('-recursive', 'Use recursive-capable sources'),
-                  'native_timeout': timeout('-timeout'), 'max_time': integer('-max-time', 'Enumeration duration (minutes)', 120),
-                  'max_results': integer('-mr', 'Maximum results per source', 100000)},
+                  'native_timeout': timeout('-timeout'), 'max_time': integer('-max-time', 'Enumeration duration (minutes)', None),
+                  'max_results': integer('-mr', 'Maximum results per source', None)},
     'httpx': {'native_timeout': timeout('-timeout'), 'retries': retry('-retries'),
               'match_codes': csv('-mc', 'Match HTTP status codes', 'status'),
               'filter_codes': csv('-fc', 'Exclude HTTP status codes', 'status'),
               'title': boolean('-title', 'Collect page title'), 'tech_detect': boolean('-td', 'Detect web technology'),
               'status_code': boolean('-sc', 'Include HTTP status'), 'content_length': boolean('-cl', 'Include content length'),
               'web_server': boolean('-server', 'Include web server'), 'response_time': boolean('-rt', 'Include response timing'),
-              'maximum_response_size': integer('-rstr', 'Maximum response bytes to read', 25000000),
+              'maximum_response_size': integer('-rstr', 'Maximum response bytes to read', None),
               # These three are command-level presets rather than one native
               # switch. They are expanded in core's reviewed HTTPX builder.
               'haddix_preset': NativeOption('', OptionMeta('bool', 'Haddix wide-probe preset',
@@ -98,7 +98,7 @@ NATIVE_OPTIONS = {
              'ignore_wordlist_comments': boolean('-ic', 'Ignore wordlist comments'),
              'dirsearch_wordlist': boolean('-D', 'Dirsearch wordlist compatibility mode'),
              'stop_on_all_errors': boolean('-sa', 'Stop on all error cases'),
-             'native_max_job_time': integer('-maxtime-job', 'Native duration per job (seconds)', 86400),
+             'native_max_job_time': integer('-maxtime-job', 'Native duration per job (seconds)', None),
              'match_codes': csv('-mc', 'Match HTTP status codes', 'status_all'),
              'filter_codes': csv('-fc', 'Exclude HTTP status codes', 'status'),
              'filter_size': csv('-fs', 'Exclude response sizes', 'counts'),
@@ -109,7 +109,7 @@ NATIVE_OPTIONS = {
              'match_lines': csv('-ml', 'Match response line counts', 'counts'),
              'native_timeout': timeout('-timeout'), 'autocalibration': boolean('-ac', 'Calibrate response filters'),
              'matcher_mode': choice('-mmode', 'Combine matchers', ('and', 'or')),
-             'native_max_time': integer('-maxtime', 'Native process duration (seconds)', 86400),
+             'native_max_time': integer('-maxtime', 'Native process duration (seconds)', None),
              'stop_on_errors': boolean('-se', 'Stop on spurious errors'),
              'stop_on_forbidden': boolean('-sf', 'Stop when over 95% of responses are forbidden')},
     'nuclei': {'native_timeout': timeout('-timeout'), 'retries': retry('-retries'),
@@ -117,15 +117,15 @@ NATIVE_OPTIONS = {
                'tags': csv('-tags', 'Include template tags'),
                'exclude_tags': csv('-etags', 'Exclude template tags'),
                'exclude_severity': csv('-es', 'Exclude severities', 'severity'),
-               'max_host_errors': integer('-mhe', 'Maximum host errors', 1000)},
+               'max_host_errors': integer('-mhe', 'Maximum host errors', None)},
     'katana': {'native_timeout': timeout('-timeout'), 'retries': retry('-retry'),
-               'crawl_duration': integer('-ct', 'Crawl duration (seconds)', 86400, style='seconds'),
+               'crawl_duration': integer('-ct', 'Crawl duration (seconds)', None, style='seconds'),
                'ignore_query_variants': boolean('-iqp', 'Deduplicate query-value variants'),
                'disable_unique_filter': boolean('-duf', 'Retain URLs whose response content duplicates another page'),
                'match_extensions': csv('-em', 'Match output extensions', 'extensions'),
                'exclude_extensions': csv('-ef', 'Exclude output extensions', 'extensions'),
                'crawl_strategy': choice('-s', 'Crawl order', ('depth-first', 'breadth-first')),
-               'maximum_response_size': integer('-mrs', 'Maximum response bytes to read', 25000000)},
+               'maximum_response_size': integer('-mrs', 'Maximum response bytes to read', None)},
     'gau': {'native_timeout': timeout('--timeout'), 'retries': retry(),
             'providers': csv('--providers', 'Archive providers', 'gau_providers'),
             'match_codes': csv('--mc', 'Match HTTP status codes', 'status'),
@@ -135,32 +135,32 @@ NATIVE_OPTIONS = {
             'include_subdomains': boolean('--subs', 'Include passive archive subdomains'),
             'from_date': NativeOption('--from', OptionMeta('str', 'Archive start month (YYYYMM)'), 'month'),
             'to_date': NativeOption('--to', OptionMeta('str', 'Archive end month (YYYYMM)'), 'month')},
-    'dnsx': {'retries': integer('-retry', 'DNS attempts (at least one)', 5),
+    'dnsx': {'retries': integer('-retry', 'DNS attempts (at least one)', None),
               'native_timeout': integer('-timeout', 'DNS query timeout (seconds)', style='seconds'),
               'resolvers': NativeOption('-r', OPTION_META['resolvers']),
               'record_types': csv('', 'DNS record types', 'dns_records', 'dns_records')},
     'naabu': {'retries': retry('-retries'),
-              'packet_rate': integer('-rate', 'Native port scan packets/second', 100000),
+              'packet_rate': integer('-rate', 'Native port scan packets/second', None),
               'tcp_scan': choice('-s', 'Native TCP scan type', ('c', 's')),
               'service_detection': NativeOption('-nmap-cli', OptionMeta('bool', 'Detect services using bounded Nmap probes on open ports'), style='naabu_service'),
               'service_versions': NativeOption('-nmap-cli', OptionMeta('bool', 'Probe service versions (requires service detection)'), style='naabu_service'),
               'version_intensity': NativeOption('-nmap-cli', OptionMeta('int', 'Service probe intensity (requires service detection)', minimum=0, maximum=9), style='naabu_service'),
-              'native_timeout_ms': integer('-timeout', 'Native connection timeout (milliseconds)', 300000, style='milliseconds'),
+              'native_timeout_ms': integer('-timeout', 'Native connection timeout (milliseconds)', None, style='milliseconds'),
               'exclude_ports': ports('-exclude-ports'), 'verify_ports': boolean('-verify', 'Verify discovered TCP ports')},
     'whatweb': {'native_timeout': timeout('--open-timeout'), 'read_timeout': timeout('--read-timeout'),
                 'plugins': csv('--plugins', 'Installed fingerprint plugins')},
     'amass': {'sources': csv('-include', 'Include passive sources'),
               'exclude_sources': csv('-exclude', 'Exclude passive sources'),
-              'max_time': integer('-timeout', 'Enumeration duration (minutes)', 120)},
-    'puredns': {'wildcard_tests': integer('--wildcard-tests', 'Wildcard detection tests', 20),
-                'wildcard_batch': integer('--wildcard-batch', 'Wildcard batch size', 100000)},
-    'shuffledns': {'retries': retry('-retries'), 'wildcard_threads': integer('-wt', 'Concurrent wildcard checks', 100),
+              'max_time': integer('-timeout', 'Enumeration duration (minutes)', None)},
+    'puredns': {'wildcard_tests': integer('--wildcard-tests', 'Wildcard detection tests', None),
+                'wildcard_batch': integer('--wildcard-batch', 'Wildcard batch size', None)},
+    'shuffledns': {'retries': retry('-retries'), 'wildcard_threads': integer('-wt', 'Concurrent wildcard checks', None),
                    'strict_wildcard': boolean('-sw', 'Check wildcards on every result'),
-                   'batch_size': integer('-batch-size', 'Input chunk size', 1000000)},
+                   'batch_size': integer('-batch-size', 'Input chunk size', None)},
     'dnsgen': {'wordlist': NativeOption('-w', OPTION_META['wordlist']),
-               'minimum_word_length': integer('-l', 'Minimum extracted word length', 100),
+               'minimum_word_length': integer('-l', 'Minimum extracted word length', None),
                'fast': boolean('-f', 'Fast permutation generation')},
-    'alterx': {'result_limit': integer('-limit', 'Maximum generated permutations', 100000, minimum=0),
+    'alterx': {'result_limit': integer('-limit', 'Maximum generated permutations', None, minimum=0),
                'enrich': boolean('-en', 'Enrich words from the input seed')},
     'asnmap': {'threads': threads('-t')},
     'tlsx': {'threads': threads('-c'), 'native_timeout': timeout('-timeout'), 'retries': retry('-retry'),
@@ -169,34 +169,34 @@ NATIVE_OPTIONS = {
               'verify_cert': boolean('-vc', 'Verify server certificate'),
               'tls_versions': boolean('-ve', 'Enumerate supported TLS versions'),
               'cipher_enum': boolean('-ce', 'Enumerate supported TLS ciphers'),
-              'cipher_concurrency': integer('-cec', 'Concurrent cipher checks per target', 20),
-              'delay_ms': integer('-delay', 'Delay per worker connection (milliseconds)', 60000, minimum=0, style='milliseconds'),
+              'cipher_concurrency': integer('-cec', 'Concurrent cipher checks per target', None),
+              'delay_ms': integer('-delay', 'Delay per worker connection (milliseconds)', None, minimum=0, style='milliseconds'),
               'include_certificate': boolean('-cert', 'Include PEM certificate in JSON'),
               'include_chain': boolean('-tc', 'Include TLS chain in JSON')},
     'urlfinder': {'sources': csv('-s', 'Include archive sources'), 'exclude_sources': csv('-es', 'Exclude archive sources'),
-                  'native_timeout': timeout('-timeout'), 'max_time': integer('-max-time', 'Enumeration duration (minutes)', 120)},
+                  'native_timeout': timeout('-timeout'), 'max_time': integer('-max-time', 'Enumeration duration (minutes)', None)},
     'waymore': {'native_timeout': timeout('-t'), 'retries': retry('-r'),
-                'result_limit': integer('-l', 'Maximum archive results', 100000),
+                'result_limit': integer('-l', 'Maximum archive results', None, minimum=0),
                 'no_subdomains': boolean('-n', 'Only query the apex archive host'),
                 'match_codes': csv('-mc', 'Match HTTP status codes', 'status'),
                 'filter_codes': csv('-fc', 'Exclude HTTP status codes', 'status')},
     'gospider': {'depth': depth('-d'), 'native_timeout': timeout('-m'),
-                 'delay_seconds': integer('-k', 'Delay between requests (seconds)', 60, minimum=0),
+                 'delay_seconds': integer('-k', 'Delay between requests (seconds)', None, minimum=0),
                  'sitemap': boolean('--sitemap', 'Crawl the scoped sitemap')},
     'hakrawler': {'depth': depth('-d'), 'threads': threads('-t'), 'native_timeout': timeout('-timeout'),
-                  'page_size_kb': integer('-size', 'Page size limit (KB)', 25000),
+                  'page_size_kb': integer('-size', 'Page size limit (KB)', None),
                   'unique_urls': boolean('-u', 'Only emit unique URLs')},
     'nmap': {'service_detection': boolean('-sV', 'Detect service/product versions (native TCP/TLS probes)'),
               'version_intensity': integer('--version-intensity', 'Service probe intensity (requires service detection)', 9, minimum=0),
-              'top_ports': integer('--top-ports', 'Number of most common TCP ports (instead of explicit ports)', 1000),
-              'max_parallelism': integer('--max-parallelism', 'Maximum outstanding port-discovery probes', 100),
-              'max_retries': integer('--max-retries', 'Maximum probe retransmissions', 5, minimum=0),
-              'packet_rate': integer('--max-rate', 'Maximum packet rate (packets/sec)', 100000),
-              'native_host_timeout': integer('--host-timeout', 'Native host timeout (seconds)', 86400, style='seconds'),
-              'scan_delay_ms': integer('--scan-delay', 'Delay between probes (milliseconds)', 60000, minimum=0, style='milliseconds'),
+              'top_ports': integer('--top-ports', 'Number of most common TCP ports (instead of explicit ports)', None),
+              'max_parallelism': integer('--max-parallelism', 'Maximum outstanding port-discovery probes', None),
+              'max_retries': integer('--max-retries', 'Maximum probe retransmissions', None, minimum=0),
+              'packet_rate': integer('--max-rate', 'Maximum packet rate (packets/sec)', None),
+              'native_host_timeout': integer('--host-timeout', 'Native host timeout (seconds)', None, style='seconds'),
+              'scan_delay_ms': integer('--scan-delay', 'Delay between probes (milliseconds)', None, minimum=0, style='milliseconds'),
               'exclude_ports': ports('--exclude-ports')},
-    'rustscan': {'native_timeout_ms': integer('--timeout', 'Port timeout (milliseconds)', 300000),
-                 'retries': integer('--tries', 'Native attempts', 5),
+    'rustscan': {'native_timeout_ms': integer('--timeout', 'Port timeout (milliseconds)', None),
+                 'retries': integer('--tries', 'Native attempts', None),
                  'exclude_ports': ports('--exclude-ports'),
                  'scan_order': choice('--scan-order', 'Port scan order', ('serial', 'random'))},
     'feroxbuster': {'depth': depth('--depth'), 'native_timeout': timeout('--timeout'),
@@ -211,8 +211,8 @@ NATIVE_OPTIONS = {
                   'extensions': csv('-e', 'File extensions', 'extensions'),
                   'match_codes': csv('--include-status', 'Match HTTP status codes', 'status'),
                   'filter_codes': csv('--exclude-status', 'Exclude HTTP status codes', 'status'),
-                  'minimum_response_size': integer('--min-response-size', 'Minimum response bytes', 25000000, minimum=0),
-                  'maximum_response_size': integer('--max-response-size', 'Maximum response bytes', 25000000)},
+                  'minimum_response_size': integer('--min-response-size', 'Minimum response bytes', None, minimum=0),
+                  'maximum_response_size': integer('--max-response-size', 'Maximum response bytes', None)},
     'gobuster': {'native_timeout': integer('--timeout', 'Native request timeout (seconds)', style='seconds'),
                  'extensions': csv('--extensions', 'File extensions', 'extensions'),
                  'match_codes': csv('--status-codes', 'Match HTTP status codes', 'status'),
@@ -228,11 +228,11 @@ NATIVE_OPTIONS = {
                'filter_lines': csv('--hl', 'Exclude response line counts', 'counts'),
                'filter_size': csv('--hh', 'Exclude response character counts', 'counts')},
     'arjun': {'stable_mode': boolean('--stable', 'Stable probing (random 3–9 second delay, one worker)'),
-               'native_timeout': timeout('-T'), 'chunk_size': integer('-c', 'Parameters per request', 1000),
-               'delay_seconds': integer('-d', 'Delay between requests (seconds)', 60, minimum=0),
+               'native_timeout': timeout('-T'), 'chunk_size': integer('-c', 'Parameters per request', None),
+               'delay_seconds': integer('-d', 'Delay between requests (seconds)', None, minimum=0),
                'parameter_casing': choice('--casing', 'Parameter casing', ('like_this', 'likeThis', 'likethis'))},
     'x8': {'native_timeout': timeout('--timeout'),
-            'delay_ms': integer('-d', 'Delay between requests (milliseconds)', 60000, minimum=0),
+            'delay_ms': integer('-d', 'Delay between requests (milliseconds)', None, minimum=0),
             'depth': depth('--recursion-depth'),
             'reflected_only': boolean('--reflected-only', 'Only report reflected parameters'),
             'strict': boolean('--strict', 'Require distinct response changes')},
@@ -242,7 +242,7 @@ NATIVE_OPTIONS = {
     # Apply timeout to both the mediated fetch and native local-document client.
     'subjs': {'threads': threads('-c'), 'native_timeout': timeout('-t')},
     'dalfox': {'threads': threads('--worker'), 'native_timeout': timeout('--timeout'),
-                'delay_ms': integer('--delay', 'Delay between requests (milliseconds)', 60000, minimum=0),
+                'delay_ms': integer('--delay', 'Delay between requests (milliseconds)', None, minimum=0),
                 'parameters': csv('-p', 'Parameters to test', 'parameters'),
                 'ignore_parameters': csv('--ignore-param', 'Parameters to ignore', 'parameters'),
                 'skip_mining': boolean('--skip-mining-all', 'Skip parameter mining'),
@@ -263,22 +263,22 @@ NATIVE_OPTIONS = {
                     style='switch')},
     'sqlmap': {'threads': integer('--threads', 'Concurrent HTTP requests', 10),
                 'native_timeout': timeout('--timeout'), 'retries': retry(),
-                'delay_seconds': integer('--delay', 'Delay between requests (seconds)', 60, minimum=0),
+                'delay_seconds': integer('--delay', 'Delay between requests (seconds)', None, minimum=0),
                 'parameters': csv('-p', 'Parameters to test', 'parameters'),
                 'level': integer('--level', 'Test level (1–5: more payloads/boundaries)', 5),
                 'risk': integer('--risk', 'Risk of tests (1–3: heavier payloads)', 3),
                 'random_agent': boolean('--random-agent', 'Randomize the HTTP User-Agent'),
                 'dbms': choice('--dbms', 'DBMS hint', ('mysql', 'mariadb', 'postgresql', 'mssql', 'oracle', 'sqlite')),
                 'technique': NativeOption('--technique', OptionMeta('str', 'SQL injection techniques (B/E/U/S/T/Q)'), 'sql_techniques')},
-    'ghauri': {'threads': integer('--threads', 'Concurrent HTTP requests', 10),
+    'ghauri': {'threads': integer('--threads', 'Concurrent HTTP requests', None),
                 'native_timeout': timeout('--timeout'), 'retries': retry(),
-                'delay_seconds': integer('--delay', 'Delay between requests (seconds)', 60, minimum=0),
+                'delay_seconds': integer('--delay', 'Delay between requests (seconds)', None, minimum=0),
                 'parameters': csv('-p', 'Parameters to test', 'parameters'),
                 'level': integer('--level', 'Test level (1–3)', 3),
                 'random_agent': boolean('--random-agent', 'Randomize the HTTP User-Agent'),
                 'dbms': choice('--dbms', 'DBMS hint', ('mysql', 'mariadb', 'postgresql', 'mssql', 'oracle', 'sqlite'))},
     'commix': {'native_timeout': timeout('--timeout'), 'retries': retry(),
-                'delay_seconds': integer('--delay', 'Delay between requests (seconds)', 60, minimum=0),
+                'delay_seconds': integer('--delay', 'Delay between requests (seconds)', None, minimum=0),
                 'parameters': csv('-p', 'Parameters to test', 'parameters'),
                 'level': integer('--level', 'Test level (1–3)', 3),
                 'random_agent': boolean('--random-agent', 'Randomize the HTTP User-Agent')},
@@ -297,22 +297,22 @@ NATIVE_OPTIONS = {
                'starttls': choice('--starttls', 'STARTTLS protocol', ('smtp', 'xmpp', 'xmpp_server', 'pop3', 'imap', 'ftp', 'ldap', 'rdp', 'postgres'))},
     'sslscan': {'native_timeout': integer('--timeout', 'Native socket timeout (seconds)', style='equals'),
                  'connect_timeout': integer('--connect-timeout', 'Native connect timeout (seconds)', style='equals'),
-                 'delay_ms': integer('--sleep', 'Delay between TLS connections (milliseconds)', 60000, minimum=0, style='equals'),
+                 'delay_ms': integer('--sleep', 'Delay between TLS connections (milliseconds)', None, minimum=0, style='equals'),
                  'tls_version': NativeOption('--{value}', OptionMeta('choice', 'TLS cipher version to test', choices=('tls10', 'tls11', 'tls12', 'tls13', 'tlsall')), style='choice_switch'),
                  'show_certificate': boolean('--show-certificate', 'Collect certificate details'),
                  'show_chain': boolean('--show-certificates', 'Collect certificate chain'),
                  'handshake_times': boolean('--show-times', 'Include TLS handshake timing'),
                  'skip_cipher_suites': boolean('--no-ciphersuites', 'Skip cipher suite enumeration')},
-    'interactsh-client': {'poll_interval': integer('-pi', 'Interaction polling interval (seconds)', 3600)},
-    'nomore403': {'native_timeout_ms': integer('--timeout', 'Native timeout (milliseconds)', 300000),
+    'interactsh-client': {'poll_interval': integer('-pi', 'Interaction polling interval (seconds)', None)},
+    'nomore403': {'native_timeout_ms': integer('--timeout', 'Native timeout (milliseconds)', None),
                  'techniques': csv('--technique', 'Read-oriented bypass techniques', 'bypass_techniques')},
     'subzy': {'threads': threads('--concurrency'), 'native_timeout': timeout('--timeout')},
     'cero': {'threads': threads('-c'), 'ports': ports('-p'), 'native_timeout': timeout('-t')},
     'masscan': {'interface': NativeOption('-e', OptionMeta('str', 'Network interface'), 'interface'),
-                'receive_wait': integer('--wait', 'Receive wait after sending (seconds)', 300, minimum=0)},
+                'receive_wait': integer('--wait', 'Receive wait after sending (seconds)', None, minimum=0)},
     'kiterunner': {'threads': threads('--max-connection-per-host'),
                     'native_timeout': integer('--timeout', 'Native request timeout (seconds)', style='seconds'),
-                    'delay_ms': integer('--delay', 'Delay per host (milliseconds)', 60000, minimum=0, style='milliseconds')},
+                    'delay_ms': integer('--delay', 'Delay per host (milliseconds)', None, minimum=0, style='milliseconds')},
     'smuggler': {'native_timeout': timeout('-t'), 'stop_after_hit': boolean('-x', 'Stop after the first candidate')},
     'cloud_enum': {'threads': threads('-t'), 'quick_scan': boolean('-qs', 'Disable mutations and second-level scans'),
                     'disable_aws': boolean('--disable-aws', 'Disable AWS checks'),
@@ -349,8 +349,8 @@ def validate(tool: str, options: dict):
         if rule.grammar == 'ports':
             validated_ports(value)
         elif rule.grammar == 'time_compare':
-            if not re.fullmatch(r'[<>]\d{1,7}', value) or int(value[1:]) > 3000000:
-                raise Rejected(f'{rule.flag} expects >N or <N milliseconds (maximum 3000000)')
+            if not re.fullmatch(r'[<>]\d+', value):
+                raise Rejected(f'{rule.flag} expects >N or <N milliseconds')
         elif rule.grammar == 'sql_techniques':
             if not re.fullmatch(r'[BEUSTQ]{1,6}', value) or len(set(value)) != len(value):
                 raise Rejected('SQL technique must use distinct letters from B, E, U, S, T, Q')
@@ -364,7 +364,7 @@ def validate(tool: str, options: dict):
                 raise Rejected('Request delay must be ordered and between 0 and 60 seconds')
         elif rule.grammar:
             items = value.split(',')
-            if not 1 <= len(items) <= 100 or any(not item or len(item) > 128 for item in items):
+            if not items or any(not item or len(item) > 128 for item in items):
                 raise Rejected(f'Invalid {key} list')
             if rule.grammar in {'status', 'status_all', 'counts'}:
                 if rule.grammar == 'status_all' and value == 'all':
@@ -379,9 +379,6 @@ def validate(tool: str, options: dict):
                         raise Rejected(f'Invalid {key} range')
                 if rule.style == 'repeat' and rule.grammar == 'counts' and any('-' in item for item in items):
                     raise Rejected('This tool requires individual counts, not ranges')
-                if rule.style == 'repeat' and rule.grammar == 'status' and sum(
-                        int(item.split('-')[-1]) - int(item.split('-')[0]) + 1 for item in items) > 100:
-                    raise Rejected('Select at most 100 HTTP status codes for this tool')
             elif rule.grammar == 'month':
                 if not re.fullmatch(r'\d{4}(?:0[1-9]|1[0-2])', value):
                     raise Rejected('Archive month must be YYYYMM')
@@ -406,7 +403,8 @@ def validate(tool: str, options: dict):
     order = ['ssl30', 'tls10', 'tls11', 'tls12', 'tls13']
     if tool == 'tlsx' and 'min_tls_version' in options and 'max_tls_version' in options and order.index(options['min_tls_version']) > order.index(options['max_tls_version']):
         raise Rejected('Minimum TLS version must not exceed the maximum')
-    if tool == 'dirsearch' and options.get('minimum_response_size', 0) > options.get('maximum_response_size', 25000000):
+    if (tool == 'dirsearch' and 'maximum_response_size' in options
+            and options.get('minimum_response_size', 0) > options['maximum_response_size']):
         raise Rejected('Minimum response size exceeds the maximum')
 
 
@@ -437,10 +435,6 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if key not in options:
             continue
         value = options[key]
-        if tool in {'gospider', 'hakrawler'} and key == 'depth' and value <= 0:
-            # These crawlers advertise 0 as unlimited; map it to the bounded
-            # depth 1 instead of letting a job recurse without a limit.
-            value = 1
         if tool == 'dalfox' and key == 'skip_headless':
             # The dalfox argv builder owns this switch: v2 gets --skip-headless
             # by default (headless chromedp panics when no browser exists), v3
@@ -477,17 +471,11 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
             # grammar accepts ranges. Spell the range out for this tool.
             codes = [str(code) for item in str(value).split(',')
                      for code in range(int(item.split('-')[0]), int(item.split('-')[-1]) + 1)]
-            if len(codes) > 500:
-                from warden.core import Rejected
-                raise Rejected('Select at most 500 HTTP status codes for httpx')
             value = ','.join(codes)
         if rule.style == 'repeat':
             values = value.split(',')
             if rule.grammar == 'status':
                 values = [str(code) for item in values for code in range(int(item.split('-')[0]), int(item.split('-')[-1]) + 1)]
-                if len(values) > 100:
-                    from warden.core import Rejected
-                    raise Rejected('Select at most 100 HTTP status codes for this tool')
             elif rule.grammar == 'counts' and any('-' in item for item in values):
                 from warden.core import Rejected
                 raise Rejected('This tool requires individual counts, not ranges')
@@ -536,7 +524,4 @@ def apply(tool: str, command: list[str], options: dict) -> list[str]:
         if prefix and command[:len(prefix)] == prefix:
             insertion = len(prefix)
     command[insertion:insertion] = extra
-    if len(command) > 1000:
-        from warden.core import Rejected
-        raise Rejected('Too many native option arguments')
     return command

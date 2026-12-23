@@ -30,7 +30,7 @@ def test_thread_count_followed_by_comma_and_status_range(text, tmp_path):
     assert values['threads'] == 11
     assert values['match_codes'] == '200-299,301'
     command = get('ffuf').build_cmd('http://127.0.0.1', values, 5)
-    assert command[command.index('-t') + 1] == '1'
+    assert command[command.index('-t') + 1] == '11'
     assert command[command.index('-mc') + 1] == '200-299,301'
 
 
@@ -79,13 +79,14 @@ def test_whatweb_form_native_concurrency_and_shared_rate_agree_with_controller()
         parse_form('whatweb', tool_schema('whatweb', rate_cap=5), {'rate': '6'})
 
 
-def test_masscan_wait_is_bounded_native_and_replaces_the_default():
+def test_masscan_wait_is_native_and_replaces_the_default():
     default = get('masscan').build_cmd('127.0.0.1', {}, 5)
     assert default[default.index('--wait') + 1] == '10'
     command = get('masscan').build_cmd('127.0.0.1', {'native_args': '--rate 5, --wait 2,'}, 5)
     assert command.count('--wait') == 1
     assert command[command.index('--wait') + 1] == '2'
-    for value in ('forever', '-1', '301'):
+    assert expand('masscan', {'native_args': ['--wait', '301']})
+    for value in ('forever', '-1'):
         with pytest.raises(Rejected):
             expand('masscan', {'native_args': ['--wait', value]})
 
@@ -186,25 +187,22 @@ def test_regexes_and_quoted_paths_are_not_comma_normalized(tmp_path):
 
 
 @pytest.mark.parametrize('text', ['-mc200,,201 -fs0', '-mc -fs0', '-fs0,-input-cmd arbitrary',
-                                '-fr "unterminated', '--not-a-real-flag 0'])
+                                '-fr "unterminated', '-t1,-w /missing', '--not-a-real-flag 0'])
 def test_malformed_values_and_unmanaged_flags_still_fail(text):
     with pytest.raises(Rejected):
         values = expand('ffuf', {'native_args': text})
         get('ffuf').build_cmd('http://127.0.0.1', values, 5)
 
 
-def test_ffuf_ignores_native_wordlist_and_thread_overrides():
-    values = expand('ffuf', {'native_args': '-t1,-w /missing'})
-    command = get('ffuf').build_cmd('http://127.0.0.1', values, 5)
-    assert command[command.index('-t') + 1] == '1'
-    assert command[command.index('-w') + 1].endswith('quick-hits.txt')
-
-
 @pytest.mark.parametrize('options', [{'request_delay': '2-1'}, {'request_delay': '61'},
-                                    {'request_delay': '-1'}, {'match_time': '10'}, {'filter_time': '>3000001'}])
+                                    {'request_delay': '-1'}, {'match_time': '10'}])
 def test_new_ffuf_numeric_controls_are_bounded(options):
     with pytest.raises(Rejected):
         validate('ffuf', options)
+
+
+def test_ffuf_time_filter_has_no_upper_cap():
+    validate('ffuf', {'filter_time': '>3000001'})
 
 
 def test_editor_keeps_native_draft_and_allows_editing_existing_native_values(tmp_path):

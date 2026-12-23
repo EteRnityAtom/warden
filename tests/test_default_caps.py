@@ -1,4 +1,4 @@
-"""Default capacity limits: bounded by default, explicit 0 stays the opt-out."""
+"""Default capacity limits: discovery and job output are unlimited by default."""
 
 import asyncio
 
@@ -13,13 +13,13 @@ def _close(controller):
     asyncio.run(controller.close())
 
 
-def test_controller_defaults_bound_candidates_and_job_output():
+def test_controller_defaults_have_no_candidate_or_job_output_cap():
     controller = Controller(Scope(["example.com"]), True)
     try:
-        assert DEFAULT_MAX_CANDIDATES == 50_000
-        assert controller.max_candidates == DEFAULT_MAX_CANDIDATES
-        assert controller.max_output_lines == DEFAULT_MAX_CANDIDATES
-        assert controller.max_job_outputs == DEFAULT_MAX_CANDIDATES
+        assert DEFAULT_MAX_CANDIDATES == 0
+        assert controller.max_candidates is None
+        assert controller.max_output_lines is None
+        assert controller.max_job_outputs is None
     finally:
         _close(controller)
 
@@ -29,8 +29,7 @@ def test_explicit_zero_keeps_the_documented_unlimited_opt_out():
     try:
         assert unlimited.max_candidates is None
         assert unlimited.max_job_outputs is None
-        # With no candidate cap, a job's output still has a workspace default.
-        assert unlimited.max_output_lines == DEFAULT_MAX_OUTPUT_LINES
+        assert unlimited.max_output_lines is None
     finally:
         _close(unlimited)
     raw = Controller(Scope(["example.com"]), True, max_output_lines=0)
@@ -40,9 +39,10 @@ def test_explicit_zero_keeps_the_documented_unlimited_opt_out():
         _close(raw)
 
 
-def test_workspace_limits_carry_the_candidate_default_and_allow_zero():
-    assert workspace_limits()["max_candidates"] == DEFAULT_MAX_CANDIDATES
-    assert workspace_limits()["max_output_lines"] == DEFAULT_MAX_CANDIDATES
+def test_workspace_limits_default_to_unlimited_and_allow_zero():
+    assert workspace_limits() == UNLIMITED_WORKSPACE_LIMITS
+    assert workspace_limits()["max_candidates"] == DEFAULT_MAX_CANDIDATES == 0
+    assert workspace_limits()["max_output_lines"] == DEFAULT_MAX_OUTPUT_LINES == 0
     assert workspace_limits({"max_candidates": 0})["max_candidates"] == 0
     limits = workspace_limits({"max_candidates": 0, "max_output_lines": 0})
     assert limits["max_candidates"] == limits["max_output_lines"] == 0

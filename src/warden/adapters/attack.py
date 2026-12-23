@@ -394,13 +394,13 @@ def dalfox_ok_codes() -> frozenset[int]:
     return frozenset({0, 1}) if dalfox_major_version() >= 3 else frozenset({0})
 
 
-def _bounded(options: dict, key: str, default: int, ceiling: int) -> int:
+def _bounded(options: dict, key: str, default: int, ceiling: int | None) -> int:
     from warden.core import positive_int
 
     return positive_int(options.get(key, default), key, ceiling)
 
 
-def _limit(options: dict, key: str, default: int, ceiling: int) -> int:
+def _limit(options: dict, key: str, default: int, ceiling: int | None) -> int:
     """Non-negative option where 0 means no limit."""
     from warden.core import limit_int
 
@@ -423,15 +423,15 @@ def xss_chrome_argv(target: str, options: dict, rate_cap: int) -> list[str]:
         # is a valid target; the scanner needs a query parameter or a form.
         http_url(target, "xss-chrome"),
         "--max-params",
-        str(_limit(options, "max_params", 20, 10**9)),
+        str(_limit(options, "max_params", 0, None)),
         "--max-payloads",
-        str(_limit(options, "max_payloads", 60, 10**9)),
+        str(_limit(options, "max_payloads", 0, None)),
         "--timeout",
-        str(_bounded(options, "request_timeout", 15, 300)),
+        str(_limit(options, "request_timeout", 0, None)),
     ]
     extra = options.get("params")
     if isinstance(extra, str) and extra.strip():
-        command += ["--params", extra.strip()[:500]]
+        command += ["--params", extra.strip()]
     for key, flag in (("stop_after_first", "--stop-after-first"),
                       ("skip_forms", "--skip-forms"),
                       ("insecure", "--insecure")):
@@ -633,16 +633,17 @@ SPECS = (
                           "that is not present is added to the query string."),
                  "max_params": OptionMeta(
                      "int", "Maximum parameters tested (0 = no limit)", minimum=0,
-                     maximum=10**9,
+                     maximum=None,
                      help="Each parameter costs one canary request, then one browser page per payload. "
                           "0 tests every query and POST form parameter."),
                  "max_payloads": OptionMeta(
                      "int", "Maximum payload attempts in total (0 = no limit)", minimum=0,
-                     maximum=10**9,
+                     maximum=None,
                      help="0 tries every payload and encoding for each reflected parameter. "
                           "A confirmed parameter stops its own payload loop."),
                  "request_timeout": OptionMeta(
-                     "int", "Page load timeout (seconds)", maximum=300),
+                     "int", "Page load timeout (seconds; 0 = no timeout)", minimum=0, maximum=None,
+                     help="0 loads each page and canary request without a timeout."),
                  "stop_after_first": OptionMeta(
                      "bool", "Stop after the first confirmed parameter"),
                  "skip_forms": OptionMeta(

@@ -9,8 +9,7 @@ older saved defaults and presets keep working.
 
 Directory brute-force tools require a wordlist path in the web form. FFUF is
 the single directory brute-force tool used by the curated workflows, and its
-default is Warden's bundled small ``@quick-hits`` wordlist. Large lists are
-never selected automatically.
+default is the SecLists ``big.txt`` wordlist when that file exists.
 """
 
 from __future__ import annotations
@@ -24,7 +23,7 @@ DIRECTORY_BRUTEFORCE_TOOLS = frozenset({
     "gobuster",
     "wfuzz",
 })
-DEFAULT_DIRECTORY_WORDLIST = "@quick-hits"
+DEFAULT_DIRECTORY_WORDLIST = "/usr/share/seclists/Discovery/Web-Content/big.txt"
 
 # Flags Warden's parser, stdin contract or safety model depends on. A custom
 # prefix may change values for them, but omitting one must not remove it from

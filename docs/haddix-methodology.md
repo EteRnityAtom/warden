@@ -145,10 +145,9 @@ seeds, so archive queries are not spent on NXDOMAIN hosts. The separate
 `waybackurls` stage was retired: its v0.1.0 build checks neither the HTTP
 status nor the JSON decode, so archive.org's 429 returns an empty result with
 exit 0, and `gau` already queries Wayback.
-The permutation stage expands at most 10 seeds and DNS validates at most 1000
-names: the full seed set expanded into ~74k permutations on a 127-host target,
-which filled the candidate buffer before the probe stage and queued hours of
-DNS work. `naabu` runs a connect scan by default (SYN finds nothing under WSL
+The permutation and DNS stages have no hidden input caps, so a large seed set
+can expand into many permutations. Use a preset cap when an engagement needs a
+smaller budget; Warden does not add one at run time. `naabu` runs a connect scan by default (SYN finds nothing under WSL
 mirrored networking); pass `scan_type: syn` where raw sockets are reachable.
 `asnmap` is optional in the archetype, so an unreachable ASNmap API does not
 fail the run.
@@ -158,8 +157,8 @@ of the loop to one authorized application without running apex discovery.
 **Deep Recon 2026 (Research-Backed)** (`deep-recon-2026`) is the extended
 full-surface archetype. On top of the Haddix chain it adds CT-log discovery
 (`ctfr`), takeover screening (`subzy`), certificate SAN scraping (`cero`),
-tracking-ID correlation (`tracking-relations`), two bounded `@quick-hits` FFUF
-canary passes and a second parameter engine (`x8`).
+tracking-ID correlation (`tracking-relations`), canary and full FFUF directory
+passes and a second parameter engine (`x8`).
 It is enumeration-only: exploitation tools live in the separate **Exploitation
 Only** workflow or the endpoint **Send to exploitation** action. Optional stages
 skip with a readiness reason when their tool is not ready. See
@@ -200,20 +199,19 @@ Workflows -> Haddix Deep Recon -> Load
 ```
 
 For the wider research-backed chain, load **Deep Recon 2026 (Research-Backed)**.
-It keeps broad enumeration coverage inside explicit per-stage caps, finite
-wall-clock and stall timeouts, bounded crawl depth, bounded deep-crawler work
-(40 URLs and one minute) and the bundled `@quick-hits` FFUF canary list with one
-worker on live HTTP hosts. Scope and daemon rate caps still apply; edit the
-preset if an engagement needs a different budget. Review the preview; a tool
-that is not ready is reported or skipped with its reason.
+It keeps full enumeration coverage with no stage target caps, job timeouts,
+crawl limits, deep-crawler URL/runtime limits or result limits; the reviewed
+FFUF stages run the `@quick-hits` canary list before the full directory list.
+Scope and any rate caps the operator sets still apply; edit the preset if an
+engagement needs a tighter budget. Review the preview; a tool that is not ready
+is reported or skipped with its reason.
 
 For one application, load **Haddix Application Deep Dive** instead. Use its
 authorized application URL and auth profile; remove any stage whose tool or
 data source is not approved for the engagement. Review the JavaScript/secret
 results and the manual queues. For an approved parameterized URL, use the
 endpoint **Send to exploitation** action or the separate **Exploitation Only**
-workflow to run selected exploitation tools with finite per-stage timeouts and
-explicit stage caps.
+workflow to run selected exploitation tools with no stage caps or job timeouts.
 
 For continuous monitoring, use a separate profile, select **Continuous Asset
 Monitor**, enable **Schedule continuous**, and keep auto-exploitation off. The

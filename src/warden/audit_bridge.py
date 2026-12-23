@@ -17,7 +17,6 @@ import sys
 from pathlib import Path
 
 MAX_OUTPUT = 8_000_000
-MAX_RECORDS = 5000
 TOKEN_ENV = {
     "NPM_TOKEN", "NODE_AUTH_TOKEN", "YARN_NPM_AUTH_TOKEN", "YARN_NPM_AUTH_IDENT",
     "YARN_NPM_REGISTRY_SERVER_TOKEN", "NPM_CONFIG__AUTH", "NPM_CONFIG_EMAIL",
@@ -56,8 +55,6 @@ def _emit(records: list[tuple], lockfile: str) -> int:
                "Severity": _clean(payload or "unknown", 32) or "unknown"}
         print(json.dumps(row, separators=(",", ":"), ensure_ascii=False))
         count += 1
-        if count >= MAX_RECORDS:
-            break
     return count
 
 
@@ -139,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         command = ["yarn", "audit", "--json"]
     try:
         completed = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=240,
+                                   capture_output=True, text=True,
                                    check=False, env=_child_env())
     except FileNotFoundError:
         print(f"audit-bridge: {command[0]} is not installed", file=sys.stderr)

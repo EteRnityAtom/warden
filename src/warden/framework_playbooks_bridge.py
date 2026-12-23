@@ -48,11 +48,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-subdomains", action="store_true")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--request-timeout", type=int, default=15)
-    parser.add_argument("--max-paths", type=int, default=25)
+    parser.add_argument("--max-paths", type=int, default=0)
     parser.add_argument("--framework", action="append", default=[],
                         choices=playbook_names())
     args = parser.parse_args(argv)
-    if not 1 <= args.request_timeout <= 120 or not 0 <= args.max_paths <= 100:
+    if args.request_timeout < 1 or args.max_paths < 0:
         print("framework-playbooks: invalid numeric option", file=sys.stderr)
         return 2
     try:
@@ -113,10 +113,9 @@ def main(argv: list[str] | None = None) -> int:
             if not clean_url or not probe_url:
                 continue
             if not scanner.allowed(clean_url) or not scanner.allowed(probe_url):
-                if len(scanner.skipped_out_of_scope) < 500:
-                    scanner.skipped_out_of_scope.append({
-                        "url": probe_url, "kind": "framework_playbook",
-                        "reason": "outside scope"})
+                scanner.skipped_out_of_scope.append({
+                    "url": probe_url, "kind": "framework_playbook",
+                    "reason": "outside scope"})
                 continue
             if probe_url in seen_probes:
                 continue
@@ -219,8 +218,8 @@ def main(argv: list[str] | None = None) -> int:
         "reviews": reviews,
         "build_id": build_id,
         "probes": probes,
-        "errors": (errors + scanner.errors)[:500],
-        "skipped_out_of_scope": scanner.skipped_out_of_scope[:500],
+        "errors": errors + scanner.errors,
+        "skipped_out_of_scope": scanner.skipped_out_of_scope,
         "counts": {"playbooks": len(selected), "probes": len(probes),
                    "matched": sum(1 for probe in probes if probe.get("matched"))},
     }

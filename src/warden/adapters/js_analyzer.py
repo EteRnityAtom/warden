@@ -70,15 +70,15 @@ SPECS = (
         }),
         option_meta={
             "max_files": OptionMeta(
-                "int", "Maximum resources to fetch", minimum=0, maximum=1_000_000,
+                "int", "Maximum resources to fetch", minimum=0, maximum=None,
                 help="0 fetches every discovered in-scope page, script, source map and lazy chunk.",
             ),
             "max_file_bytes": OptionMeta(
-                "int", "Maximum bytes per resource", minimum=0, maximum=1_000_000_000,
+                "int", "Maximum bytes per resource", minimum=0, maximum=None,
                 help="0 reads each resource without a size cap.",
             ),
             "request_timeout": OptionMeta(
-                "int", "Per-request timeout (seconds)", minimum=1, maximum=3600,
+                "int", "Per-request timeout (seconds)", minimum=1, maximum=None,
                 help="Socket timeout for each fetched page, script or source map.",
             ),
             "allow_domains": OptionMeta(
@@ -106,7 +106,7 @@ SPECS = (
                 help="Optional browser mode for lazy-loaded or logged-in pages. Browser requests are scope-filtered and still pass through Warden's meter; plain HTTP fetch remains the default.",
             ),
             "browser_wait": OptionMeta(
-                "int", "Browser wait after page load (seconds)", minimum=0, maximum=60,
+                "int", "Browser wait after page load (seconds)", minimum=0, maximum=None,
                 help="Extra time for lazy chunks or client-side redirects after load and scroll.",
             ),
             "no_browser_scroll": OptionMeta(

@@ -211,7 +211,8 @@ def test_plan_rejects_an_out_of_range_budget(tmp_path):
         with pytest.raises(CheckpointError, match="resume timeout"):
             _estimate_plan(store, scope, timeout=-1)
         with pytest.raises(CheckpointError, match="resume timeout"):
-            _estimate_plan(store, scope, timeout=86401)
+            _estimate_plan(store, scope, timeout=True)
+        assert _estimate_plan(store, scope, timeout=86401)["budget_seconds"] == 86401
     finally:
         store.close()
 

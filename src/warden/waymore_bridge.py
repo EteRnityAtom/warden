@@ -1,22 +1,132 @@
-"""Run each waymore provider in its own bounded lane and merge URL output.
+"""Run each waymore provider in its own lane and merge URL output.
 
 waymore runs every selected provider together and waits for the slowest one
-before it writes any URLs.  A provider stuck on a rate-limit wait or a long
-pagination loop therefore holds the whole job open, and a workflow with no
-job timeout can hang forever.  This bridge keeps every provider but gives
-each one its own process group and a hard completion timeout.
+before it writes any URLs.  This bridge keeps every provider Warden supports
+while giving each provider its own process and optional timeout.  Old waymore
+builds (3.x) do not accept ``--providers`` or ``--stream``; the bridge detects
+the installed CLI from its help text and uses exclusion flags (``-xwm``,
+``-xcc``, ...) for those builds instead of rejecting them with a usage error.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+
+ALL_WAYMORE_PROVIDERS = (
+    "wayback", "commoncrawl", "otx", "urlscan", "virustotal", "intelx",
+    "ghostarchive",
+)
+_PROVIDER_EXCLUDE_FLAGS = {
+    "wayback": "-xwm",
+    "commoncrawl": "-xcc",
+    "otx": "-xav",
+    "urlscan": "-xus",
+    "virustotal": "-xvt",
+    "intelx": "-xix",
+    "ghostarchive": "-xga",
+}
+_CAPABILITY_CACHE: dict[tuple, dict] = {}
+_CAPABILITY_LOCK = threading.Lock()
+
+
+def _modern_capabilities() -> dict:
+    return {
+        "stream": True,
+        "providers": True,
+        "rate_retry": True,
+        "urlscan_retry": True,
+        "excludes": dict(_PROVIDER_EXCLUDE_FLAGS),
+        "supported": set(ALL_WAYMORE_PROVIDERS),
+    }
+
+
+def _help_text(binary: str) -> str:
+    executable = shutil.which(binary) or binary
+    cached_key = None
+    try:
+        info = os.stat(executable)
+        cached_key = ("found", os.path.abspath(executable), info.st_mtime_ns, info.st_size)
+        with _CAPABILITY_LOCK:
+            cached = _CAPABILITY_CACHE.get(cached_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        pass
+    try:
+        done = subprocess.run(
+            [executable, "--help"], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        text = (done.stdout or "") + "\n" + (done.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    if cached_key is not None and text:
+        with _CAPABILITY_LOCK:
+            _CAPABILITY_CACHE[cached_key] = text
+    return text
+
+
+def waymore_capabilities(binary: str = "waymore") -> dict:
+    """Detect the installed waymore CLI from its own help text."""
+    text = _help_text(binary)
+    lowered = text.lower()
+    if not text or ("usage:" not in lowered and "options:" not in lowered):
+        return _modern_capabilities()
+    has_providers = "--providers" in text
+    excludes = {name: flag for name, flag in _PROVIDER_EXCLUDE_FLAGS.items()
+                if flag in text}
+    if not has_providers and not excludes and "--stream" not in text:
+        return _modern_capabilities()
+    supported: set[str] = set()
+    if has_providers:
+        match = re.search(r"--providers\s*\{([^}]+)\}", text, re.DOTALL)
+        if match:
+            supported = {item.strip() for item in match.group(1).split(",")
+                         if item.strip()}
+        if not supported:
+            supported = set(ALL_WAYMORE_PROVIDERS)
+    else:
+        for provider, flag in _PROVIDER_EXCLUDE_FLAGS.items():
+            if flag in excludes.values():
+                supported.add(provider)
+    return {
+        "stream": "--stream" in text,
+        "providers": has_providers,
+        "rate_retry": "-wrlr" in text or "--wayback-rate-limit-retry" in text,
+        "urlscan_retry": "-urlr" in text or "--urlscan-rate-limit-retry" in text,
+        "excludes": excludes,
+        "supported": supported,
+    }
+
+
+def provider_arguments(provider: str, capabilities: dict) -> list[str] | None:
+    """Return the CLI arguments selecting one provider, or None if unsupported."""
+    if capabilities.get("providers"):
+        if provider in capabilities.get("supported", set()):
+            return ["--providers", provider]
+        return None
+    supported = capabilities.get("supported", set())
+    if provider not in supported:
+        return None
+    excludes = capabilities.get("excludes", {})
+    arguments: list[str] = []
+    for other in ALL_WAYMORE_PROVIDERS:
+        if other == provider or other not in supported:
+            continue
+        flag = excludes.get(other)
+        if flag:
+            arguments.append(flag)
+    return arguments
 
 
 def _positive(value: str) -> int:
@@ -53,6 +163,31 @@ def _base_arguments(raw: str) -> list[str]:
     return values
 
 
+def _adapt_base(base: list[str], capabilities: dict) -> list[str]:
+    """Remove flags this waymore build does not understand from the base."""
+    result: list[str] = []
+    skip_next = False
+    for token in base:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in {"--providers"}:
+            skip_next = True
+            continue
+        if token.startswith("--providers="):
+            continue
+        if token == "--stream" and not capabilities.get("stream"):
+            continue
+        if token in {"-wrlr", "--wayback-rate-limit-retry"} and not capabilities.get("rate_retry"):
+            skip_next = True
+            continue
+        if token in {"-urlr", "--urlscan-rate-limit-retry"} and not capabilities.get("urlscan_retry"):
+            skip_next = True
+            continue
+        result.append(token)
+    return result
+
+
 def _kill_group(process: subprocess.Popen) -> None:
     if os.name == "posix":
         try:
@@ -73,8 +208,23 @@ def _kill_group(process: subprocess.Popen) -> None:
 
 def _run_provider(provider: str, target: str, base: list[str], timeout: int,
                   output_lock: threading.Lock,
-                  note_lock: threading.Lock) -> tuple[bool, bool]:
-    command = [*base, "--providers", provider]
+                  note_lock: threading.Lock,
+                  capabilities: dict) -> tuple[bool, bool]:
+    provider_args = provider_arguments(provider, capabilities)
+    if provider_args is None:
+        with note_lock:
+            print(f"waymore provider {provider}: not supported by this build; skipped",
+                  file=sys.stderr, flush=True)
+        return False, False
+    temporary = None
+    output_path = None
+    command = [*base, *provider_args]
+    if not capabilities.get("stream") and not any(
+            token in {"-oU", "--output-urls"} or token.startswith("--output-urls=")
+            for token in base):
+        temporary = tempfile.mkdtemp(prefix="warden-waymore-")
+        output_path = os.path.join(temporary, "urls.txt")
+        command.extend(["-oU", output_path])
     started_at = time.monotonic()
     popen_kwargs = {"start_new_session": True} if os.name == "posix" else {}
     try:
@@ -98,6 +248,8 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
         with note_lock:
             print(f"waymore provider {provider}: failed to start ({detail})",
                   file=sys.stderr, flush=True)
+        if temporary:
+            shutil.rmtree(temporary, ignore_errors=True)
         return False, False
 
     stderr_lines: list[str] = []
@@ -146,6 +298,20 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
         _kill_group(process)
     stdout_thread.join(timeout=5)
     stderr_thread.join(timeout=5)
+    # Older builds may only persist URLs through -oU instead of streaming.
+    if useful_lines == 0 and output_path and os.path.isfile(output_path):
+        try:
+            with open(output_path, encoding="utf-8", errors="replace") as stream:
+                file_lines = [line.rstrip("\n") for line in stream]
+        except OSError:
+            file_lines = []
+        with output_lock:
+            for line in file_lines:
+                if _useful_output(line):
+                    useful_lines += 1
+                    sys.stdout.write(line + "\n")
+            if useful_lines:
+                sys.stdout.flush()
     elapsed = time.monotonic() - started_at
     succeeded = ((not timed_out and process.returncode == 0)
                  or (timed_out and useful_lines > 0))
@@ -161,15 +327,17 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
         else:
             note = f"waymore provider {provider}: exit {process.returncode} in {elapsed:.1f}s"
         print(note, file=sys.stderr, flush=True)
+    if temporary:
+        shutil.rmtree(temporary, ignore_errors=True)
     return True, succeeded
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="bounded per-provider waymore fanout")
+    parser = argparse.ArgumentParser(description="per-provider waymore fanout")
     parser.add_argument("--target", required=True)
     parser.add_argument("--providers", required=True)
     parser.add_argument("--concurrency", type=_positive, default=7)
-    parser.add_argument("--provider-timeout", type=_non_negative, default=30,
+    parser.add_argument("--provider-timeout", type=_non_negative, default=0,
                         help="seconds per provider; 0 = no time limit")
     parser.add_argument("--command-json", required=True)
     args = parser.parse_args(argv)
@@ -181,10 +349,12 @@ def main(argv: list[str] | None = None) -> int:
         print("waymore bridge: no providers selected", file=sys.stderr)
         return 2
     base = _base_arguments(args.command_json)
-    if "--providers" in base:
+    if "--providers" in base or any(item.startswith("--providers=") for item in base):
         print("waymore bridge: base command must not include --providers",
               file=sys.stderr)
         return 2
+    capabilities = waymore_capabilities(base[0])
+    base = _adapt_base(base, capabilities)
 
     output_lock = threading.Lock()
     note_lock = threading.Lock()
@@ -194,7 +364,8 @@ def main(argv: list[str] | None = None) -> int:
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="waymore-provider") as pool:
         futures = [
             pool.submit(_run_provider, provider, args.target, base,
-                        args.provider_timeout, output_lock, note_lock)
+                        args.provider_timeout, output_lock, note_lock,
+                        capabilities)
             for provider in providers
         ]
         for future in futures:

@@ -21,7 +21,6 @@ from .config.inputs import read_text
 from .core import Rejected
 
 MAX_BYTES = 20_000_000
-MAX_FINDINGS = 5_000
 FAILED = {"FAIL", "FAILED", "FAILURE"}
 URL_PREFIXES = ("http://", "https://")
 
@@ -59,8 +58,6 @@ def load_resource_scope(path: str | None) -> ResourceScope:
                     or not arn[5].strip("/:") or any(char.isspace() for char in rule)):
                 raise Rejected("resource wildcard must identify an ARN resource prefix")
         rules.append(rule)
-        if len(rules) > 1000:
-            raise Rejected("resource scope exceeds 1000 rules")
     if not rules:
         raise Rejected("resource scope is empty")
     return ResourceScope(tuple(dict.fromkeys(rules)))
@@ -139,8 +136,6 @@ def _prowler(payload) -> list[dict]:
         if not values:
             raise Rejected("failed Prowler finding lacks a resource identifier")
         for value in values:
-            if len(rows) >= MAX_FINDINGS:
-                raise Rejected("report exceeds 5000 findings; export a smaller report")
             rows.append(_row("prowler", check, str(value), severity, record))
     return rows
 
@@ -165,8 +160,6 @@ def _scoutsuite(payload) -> list[dict]:
             items = finding.get("items") if isinstance(finding.get("items"), list) else []
             if items:
                 for item in items:
-                    if len(rows) >= MAX_FINDINGS:
-                        raise Rejected("report exceeds 5000 findings; export a smaller report")
                     value = (item[:4096] if isinstance(item, str)
                              else json.dumps(item, sort_keys=True)[:4096])
                     if not value:
@@ -174,8 +167,6 @@ def _scoutsuite(payload) -> list[dict]:
                     rows.append(_row("scoutsuite", label, value, severity,
                                      {"check": finding, "resource": item, "service": service}))
             else:
-                if len(rows) >= MAX_FINDINGS:
-                    raise Rejected("report exceeds 5000 findings; export a smaller report")
                 rows.append(_row("scoutsuite", label, label, severity,
                                  {"check": finding, "service": service}))
     return rows
@@ -185,8 +176,6 @@ def _pacu(payload) -> list[dict]:
     if (not isinstance(payload, dict) or payload.get('schema') != 'warden.cloud-findings/v1'
             or payload.get('tool') != 'pacu' or not isinstance(payload.get('findings'), list)):
         raise Rejected('Pacu needs a reviewed warden.cloud-findings/v1 export, not a raw session database')
-    if len(payload['findings']) > MAX_FINDINGS:
-        raise Rejected('report exceeds 5000 findings; export a smaller report')
     private = {'password', 'secret', 'secretaccesskey', 'aws_secret_access_key',
                'sessiontoken', 'aws_session_token', 'token', 'access_token',
                'authorization', 'cookie', 'private_key'}
@@ -239,4 +228,4 @@ def ingest_file(path: str, fmt: str = "auto") -> dict:
             "count": len(rows), "findings": rows, "source_sha256": digest}
 
 
-__all__ = ["MAX_FINDINGS", "detect", "ingest_file", "normalize"]
+__all__ = ["MAX_BYTES", "detect", "ingest_file", "normalize"]

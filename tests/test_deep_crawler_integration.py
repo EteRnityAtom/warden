@@ -21,9 +21,9 @@ def test_deep_crawler_is_a_bounded_http_adapter():
     command = adapter.build_cmd("https://lab.test", {}, 5)
     assert "warden.deep_crawler_bridge" in command
     assert command[command.index("--rate-limit") + 1] == "5"
-    assert command[command.index("--concurrency") + 1] == "5"
-    assert "--max-urls" in command and command[command.index("--max-urls") + 1] == "40"
-    assert "--max-runtime" in command and command[command.index("--max-runtime") + 1] == "1"
+    assert command[command.index("--concurrency") + 1] == "100"
+    assert "--max-urls" in command and command[command.index("--max-urls") + 1] == "0"
+    assert "--max-runtime" in command and command[command.index("--max-runtime") + 1] == "0"
     assert "--param-max-endpoints" in command
     assert command[command.index("--param-max-endpoints") + 1] == "0"
     # Native per-request timeout (10s) applies when request_timeout is 0; a
@@ -91,11 +91,12 @@ def test_cli_omits_stall_timeout_so_the_controller_can_derive_it():
     assert explicit.stall_timeout == 900
 
 
-def test_deep_crawler_silent_bridge_gets_a_stall_budget_past_its_crawl_window():
+def test_deep_crawler_stall_timeout_is_unlimited_by_default():
     controller = Controller(Scope(["lab.test"]), True, native_mode=True)
     options, _command = controller._prepare("deep-crawler", "https://lab.test/", {})
-    # The bounded default crawl window still gets a finite stall budget.
-    assert options["stall_timeout"] >= 600
+    # 0 max_runtime and no operator stall timeout means no stall limit; the
+    # bridge still heartbeats every 10 s.
+    assert options["stall_timeout"] == 0
     options, _command = controller._prepare("deep-crawler", "https://lab.test/", {"max_runtime": 4})
     assert options["stall_timeout"] >= 4 * 60 + 600
     # An explicit operator value still wins.

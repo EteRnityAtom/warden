@@ -20,7 +20,7 @@ def framework_playbooks_argv(target: str, options: dict, rate_cap: int) -> list[
         "--target", http_url(target, "framework-playbooks"),
         "--output-dir", _output_dir(),
         "--request-timeout", str(options.get("request_timeout", 15)),
-        "--max-paths", str(options.get("max_paths", 25)),
+        "--max-paths", str(options.get("max_paths", 0)),
     ]
     for domain in str(options.get("allow_domains") or "").split(","):
         domain = domain.strip()
@@ -55,10 +55,10 @@ SPECS = (
                          "graphql", "go-pprof", "jwt", "ssti", "deserialization"),
                 help="Leave unset for automatic selection from detected technologies and page signatures."),
             "max_paths": OptionMeta(
-                "int", "Maximum discovery paths probed (0 = no limit)", minimum=0, maximum=100,
+                "int", "Maximum discovery paths probed (0 = no limit)", minimum=0, maximum=None,
                 help="Bounds GET-only framework path probes per target; 0 probes every planned path."),
             "request_timeout": OptionMeta(
-                "int", "Per-request timeout (seconds)", minimum=1, maximum=120),
+                "int", "Per-request timeout (seconds)", minimum=1, maximum=None),
         },
         http=True,
         proxy_env=True,

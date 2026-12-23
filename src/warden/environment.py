@@ -186,24 +186,20 @@ def nuclei_templates_dir() -> Path:
     return data_root() / "templates" / "nuclei"
 
 
-# The pinned checkout holds the full template tree. The complete HTTP tree
-# (~14.5k templates) cannot finish inside a bounded job, so the default is the
-# reviewed curated subset. Operators can still pass --templates, --severity or
-# --tags explicitly.
+# The pinned checkout holds the full template tree. The default selection is
+# the complete HTTP template directory, not a curated subset: no vulnerability,
+# exposure, technology, CVE or takeover family is silently omitted. Operators
+# can still narrow a run with explicit --templates, --severity or --tags.
 NUCLEI_DEFAULT_TEMPLATE_DIRS = (
-    "http/takeovers",
-    "http/exposures",
-    "http/default-logins",
-    "http/iot",
-    "http/miscellaneous",
+    "http",
 )
 
 
 def nuclei_default_templates(root: Path | None = None) -> str:
     """Comma-separated curated selection inside a provisioned checkout.
 
-    Empty when none of the curated directories exist, so the caller reports the
-    actionable setup error instead of falling back to the whole HTTP tree.
+    Empty when none of the curated directories exist, so the caller can fall
+    back to the whole checkout or report the actionable setup error.
     """
     base = nuclei_templates_dir() if root is None else Path(root)
     return ",".join(str(base / name) for name in NUCLEI_DEFAULT_TEMPLATE_DIRS

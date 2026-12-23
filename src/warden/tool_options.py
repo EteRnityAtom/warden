@@ -53,14 +53,12 @@ def tool_schema(tool: str, rate_cap: int | None = None) -> dict[str, OptionMeta]
             schema['rate'] = replace(schema['rate'], label='Rate (DNS queries/sec)')
         elif tool == 'naabu':
             schema['rate'] = replace(schema['rate'], label='Native packet rate within scheduler cap (packets/sec)', help='Use packet_rate for a separately bounded native port-scan rate.')
-        if tool in {'gau', 'assetfinder', 'waybackurls'}:
-            schema['rate'] = replace(schema['rate'], maximum=1)
-        elif tool != 'masscan' and rate_cap is not None:
-            schema['rate'] = replace(schema['rate'], maximum=min(schema['rate'].maximum, rate_cap))
+        if tool != 'masscan' and rate_cap is not None and rate_cap > 0:
+            current = schema['rate'].maximum
+            schema['rate'] = replace(schema['rate'],
+                                      maximum=rate_cap if current is None else min(current, rate_cap))
     if tool == 'shuffledns' and 'trusted_resolvers' in schema:
         schema['trusted_resolvers'] = replace(schema['trusted_resolvers'], help='This native build appends :53; use IPv4 or bracketed IPv6 addresses without port numbers.')
-    if tool in {'gau', 'assetfinder', 'waybackurls'} and 'threads' in schema:
-        schema['threads'] = replace(schema['threads'], maximum=1)
     for retired in ('sensitive_approved', 'unsafe_verb_approved', 'templates_approved',
                     'allow_domains'):
         schema.pop(retired, None)

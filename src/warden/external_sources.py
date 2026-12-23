@@ -87,12 +87,12 @@ def _rows(source: str, values, limit: int) -> list[dict]:
             continue
         seen.add(value)
         rows.append({"type": "EXTERNAL", "source": source, "value": value})
-        if len(rows) >= limit:
+        if limit and len(rows) >= limit:
             break
     return rows
 
 
-def shodan_subdomains(domain: str, api_key: str | None = None, limit: int = 100) -> list[dict]:
+def shodan_subdomains(domain: str, api_key: str | None = None, limit: int = 0) -> list[dict]:
     domain = _domain(domain)
     key = api_key or os.environ.get("SHODAN_API_KEY", "")
     if not key:
@@ -111,14 +111,14 @@ def shodan_subdomains(domain: str, api_key: str | None = None, limit: int = 100)
 
 
 def fofa_search(query: str, email: str | None = None, key: str | None = None,
-                limit: int = 100) -> list[dict]:
+                limit: int = 0) -> list[dict]:
     email = email or os.environ.get("FOFA_EMAIL", "")
     key = key or os.environ.get("FOFA_KEY", "")
     if not email or not key:
         raise SourceError("FOFA_EMAIL and FOFA_KEY are required")
     encoded = base64.b64encode(str(query).encode()).decode()
     params = urlencode({"email": email, "key": key, "qbase64": encoded,
-                        "size": max(1, min(limit, 1000)), "fields": "host,ip,port"})
+                        "size": min(limit, 1000) if limit else 1000, "fields": "host,ip,port"})
     data = _json(f"{_base('fofa')}/api/v1/search/all?{params}")
     values = []
     for item in data.get("results") or []:
@@ -132,13 +132,13 @@ def fofa_search(query: str, email: str | None = None, key: str | None = None,
 
 
 def censys_search(query: str, api_id: str | None = None, api_secret: str | None = None,
-                  limit: int = 100) -> list[dict]:
+                  limit: int = 0) -> list[dict]:
     api_id = api_id or os.environ.get("CENSYS_API_ID", "")
     api_secret = api_secret or os.environ.get("CENSYS_API_SECRET", "")
     if not api_id or not api_secret:
         raise SourceError("CENSYS_API_ID and CENSYS_API_SECRET are required")
     token = base64.b64encode(f"{api_id}:{api_secret}".encode()).decode()
-    params = urlencode({"q": query, "per_page": max(1, min(limit, 100))})
+    params = urlencode({"q": query, "per_page": min(limit, 100) if limit else 100})
     data = _json(f"{_base('censys')}/api/v2/hosts/search?{params}",
                  headers={"Authorization": f"Basic {token}", "Accept": "application/json"})
     values = []
@@ -156,7 +156,7 @@ def censys_search(query: str, api_id: str | None = None, api_secret: str | None 
     return _rows("censys", values, limit)
 
 
-def whoxy_reverse(query: str, api_key: str | None = None, limit: int = 100) -> list[dict]:
+def whoxy_reverse(query: str, api_key: str | None = None, limit: int = 0) -> list[dict]:
     key = api_key or os.environ.get("WHOXY_API_KEY", "")
     if not key:
         raise SourceError("WHOXY_API_KEY is not set")
@@ -171,7 +171,7 @@ def whoxy_reverse(query: str, api_key: str | None = None, limit: int = 100) -> l
     return _rows("whoxy", values, limit)
 
 
-def rdap_lookup(domain: str, limit: int = 100) -> list[dict]:
+def rdap_lookup(domain: str, limit: int = 0) -> list[dict]:
     domain = _domain(domain)
     data = _json(f"{_base('rdap')}/domain/{quote(domain)}")
     values = []
@@ -183,7 +183,7 @@ def rdap_lookup(domain: str, limit: int = 100) -> list[dict]:
     return _rows("rdap", values, limit)
 
 
-def bgp_lookup(query: str, limit: int = 100) -> list[dict]:
+def bgp_lookup(query: str, limit: int = 0) -> list[dict]:
     query = str(query or "").strip()
     if not query:
         raise SourceError("BGP query is required")
@@ -274,7 +274,7 @@ def _dns_saas_rows(domain: str) -> tuple[list[dict], list[str]]:
     return rows, failures
 
 
-def saas_tenant(domain: str, limit: int = 25) -> list[dict]:
+def saas_tenant(domain: str, limit: int = 0) -> list[dict]:
     domain = _domain(domain)
     rows: list[dict] = []
     failures: list[str] = []
@@ -300,7 +300,7 @@ def saas_tenant(domain: str, limit: int = 25) -> list[dict]:
     failures.extend(dns_failures)
     if not rows and failures:
         raise SourceError("saas-tenant lookup failed: " + "; ".join(failures)[:300])
-    return rows[:limit]
+    return rows[:limit] if limit else rows
 
 
 CONNECTORS = {
@@ -315,12 +315,12 @@ CONNECTORS = {
 }
 
 
-def query_source(source: str, query: str, limit: int = 100) -> list[dict]:
+def query_source(source: str, query: str, limit: int = 0) -> list[dict]:
     key = str(source or "").strip().lower()
     if key not in CONNECTORS:
         raise SourceError("unknown external source: " + key)
-    if not isinstance(limit, int) or not 1 <= limit <= 1000:
-        raise SourceError("limit must be from 1 to 1000")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise SourceError("limit must be 0 or more")
     return CONNECTORS[key](query, limit=limit)
 
 

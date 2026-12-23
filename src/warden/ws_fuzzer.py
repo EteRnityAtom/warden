@@ -219,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait-seconds", type=float, default=1.0)
     parser.add_argument("--timeout", type=int, default=10)
     args = parser.parse_args(argv)
-    if not 1 <= args.max_messages <= 50 or not 0 <= args.wait_seconds <= 10 or not 1 <= args.timeout <= 120:
+    if args.max_messages < 1 or args.wait_seconds < 0 or args.timeout < 1:
         print("ws-fuzz: invalid numeric option", file=sys.stderr)
         return 2
     raw_target = str(args.target or "").strip()

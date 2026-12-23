@@ -833,8 +833,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         ctrl = Controller(Scope(["example.com"]), True, parallel=3, host_parallel=3)
         changed = await ctrl.set_parallel(2, 1)
         self.assertEqual(changed, {"parallel": 2, "host_parallel": 1})
+        changed = await ctrl.set_parallel(0, 0)
+        self.assertEqual(changed, {"parallel": 0, "host_parallel": 0})
+        changed = await ctrl.set_parallel(1000000, 1000000)
+        self.assertEqual(changed, {"parallel": 1000000, "host_parallel": 1000000})
         with self.assertRaises(Rejected):
-            await ctrl.set_parallel(0)
+            await ctrl.set_parallel(-1)
 
     async def test_resource_failure_does_not_repeat_nuclei_template(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1151,14 +1155,14 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         _options, command = ctrl._prepare("alterx", "example.com", {"result_limit": 0})
         self.assertEqual(command[command.index("-limit") + 1], "0")
 
-    def test_zero_depth_maps_to_a_bounded_crawl_and_full_port_scan_is_kept(self):
+    def test_zero_depth_and_full_port_scan_are_unlimited(self):
         ctrl = Controller(Scope(["example.com"]), True)
         _options, command = ctrl._prepare("katana", "https://example.com/", {"depth": 0})
-        self.assertEqual(command[command.index("-d") + 1], "3")
+        self.assertEqual(command[command.index("-d") + 1], "2147483647")
         _options, command = ctrl._prepare("gospider", "https://example.com/", {"depth": 0})
-        self.assertEqual(command[command.index("-d") + 1], "1")
+        self.assertEqual(command[command.index("-d") + 1], "0")
         _options, command = ctrl._prepare("hakrawler", "https://example.com/", {"depth": 0})
-        self.assertEqual(command[command.index("-d") + 1], "1")
+        self.assertEqual(command[command.index("-d") + 1], "0")
         _options, command = ctrl._prepare("naabu", "example.com", {"top_ports": 0})
         self.assertEqual(command[command.index("-top-ports") + 1], "full")
         _options, command = ctrl._prepare("naabu", "example.com", {"ports": "1-65535"})

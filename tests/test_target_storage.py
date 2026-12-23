@@ -62,7 +62,7 @@ def test_target_normalization_scope_and_folder_keys():
         if node['tool'] == 'naabu':
             assert options.get('rate') == 100000
         elif type(options.get('rate')) is int:
-            assert 1 <= options['rate'] <= 5
+            assert 1 <= options['rate'] <= 100000
 
     quick = target_pipeline('apple.com', 'quick-urls-inject', rotate_ip=True)
     assert quick['name'] == 'quick-urls-inject' and quick['rotate_ip'] is True

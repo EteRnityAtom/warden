@@ -125,7 +125,7 @@ def describe(job):
     return {**result, 'http_requests': (job.meter.requests if job.meter is not None else job.requests_sent) if measured else None,
             'limits': limits,
             'service_probe_limits': service_limits,
-            'process_limits': {key: job.options.get(key, default) for key, default in (('timeout', 3600), ('stall_timeout', 600))}
+            'process_limits': {key: job.options.get(key, default) for key, default in (('timeout', 0), ('stall_timeout', 0))}
             if job.tool != 'interactsh-client' else {'until_stopped': True}}
 
 

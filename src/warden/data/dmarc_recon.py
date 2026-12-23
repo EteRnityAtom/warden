@@ -36,7 +36,6 @@ import sys
 
 RUA_PATTERN = re.compile(r"ru[af]\s*=\s*mailto:([^;,\s\"]+)", re.IGNORECASE)
 ADDRESS_SPLIT = re.compile(r"[,;\s]+")
-MAX_SIBLINGS = 2000
 # Detection order: Warden's own builder first, then the toolkit's snapshot.
 TABLE_CANDIDATES = ("domains", "dmarc_records")
 
@@ -132,14 +131,11 @@ def reverse_lookup(db_path: str, table: str | None = None, addresses: list[str] 
             arguments = (address, address) if has_ruf else (address,)
             # No SQL LIMIT: instr() is only a prefilter, so a cap here could fill
             # with rows the boundary check then rejects and hide real matches.
-            # Iteration stops at MAX_SIBLINGS matched domains instead.
             cursor.execute(
                 f"SELECT {fields} FROM {chosen} WHERE {clauses}",  # noqa: S608 - validated name
                 arguments)
             for row in cursor:
                 domain = row[0]
-                if len(siblings) >= MAX_SIBLINGS:
-                    break
                 stored = [value for value in row[1:] if isinstance(value, str)]
                 # instr() only narrows the scan; the boundary check is here so
                 # "a@x.com" cannot match "dmarca@x.com".
@@ -147,10 +143,6 @@ def reverse_lookup(db_path: str, table: str | None = None, addresses: list[str] 
                     continue
                 if isinstance(domain, str) and domain and domain not in siblings:
                     siblings.append(domain)
-                if len(siblings) >= MAX_SIBLINGS:
-                    break
-            if len(siblings) >= MAX_SIBLINGS:
-                break
     except sqlite3.Error as exc:
         print(f"dmarc-recon: query failed (unexpected schema?): {exc}", file=sys.stderr)
     finally:

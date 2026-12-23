@@ -62,7 +62,7 @@ def test_directory_wordlists_parameter_wordlist_and_nuclei_templates_have_defaul
             assert inputs.default_input(tool, 'wordlist') == str(words), tool
     with patch('warden.prefix_flags.DEFAULT_DIRECTORY_WORDLIST', str(tmp_path / 'missing')):
         for tool in sorted(DIRECTORY_BRUTEFORCE_TOOLS):
-            assert inputs.default_input(tool, 'wordlist') is None, tool
+            assert inputs.default_input(tool, 'wordlist') == '/fallback/common.txt', tool
 
     params = tmp_path / 'params.txt'
     params.write_text('q\n', encoding='utf-8')
@@ -80,7 +80,7 @@ def test_directory_wordlists_parameter_wordlist_and_nuclei_templates_have_defaul
         assert inputs.supply_defaults('nuclei', {})['templates'] == str(curated)
     with patch('warden.environment.nuclei_templates_dir', return_value=root), \
          patch('warden.environment.nuclei_default_templates', return_value=''):
-        assert inputs.default_input('nuclei', 'templates') is None
+        assert inputs.default_input('nuclei', 'templates') == str(root)
 
 
 def test_dmarc_recon_requires_its_db_path(tmp_path):
@@ -104,7 +104,7 @@ def test_forms_validate_dependencies_files_and_types(tmp_path):
     assert '-recursion' in argv and '-recursion-strategy' in argv
     for invalid in ({'rate': '0'}, {'rate': True}, {'rate': '6'}, {'threads': 'abc'},
                     {'recursion_depth': '2'}, {'wordlist': '/missing/file'}, {'bad': 'flag'},
-                    {'recursion': True, 'recursion_depth': '6'}):
+                    {'recursion': True, 'recursion_depth': '0'}):
         with pytest.raises(Rejected):
             parse_form('ffuf', schema, {'wordlist': str(words), **invalid})
     assert parse_form('ffuf', schema, {'wordlist': str(words), 'verb': 'POST'})['verb'] == 'POST'

@@ -361,7 +361,7 @@ bash warden.sh tui --restore-profiles
 - Deleting asks for confirmation, rejects a stale confirmation, archives the
   files under `.deleted`, and for an external connection removes only the
   shortcut — that daemon keeps running.
-- The registry holds at most 64 workspace records; `/api/workspaces` reports
+- The registry has no fixed record limit; `/api/workspaces` reports
   the ones that exist, and `/api/status` reports the limits in force.
 - Managed workspaces share executables and the plugin folder; state, setup
   metadata and keyring namespaces stay separate.
@@ -370,39 +370,36 @@ Limits are per workspace, set at creation and applied on later starts:
 
 | Setting | Bound | Default |
 | --- | --- | --- |
-| Parallel jobs per workspace | 256 | 3 |
-| Parallel jobs per target host | 256 | 3 |
-| HTTP rate cap per workspace | 100,000 | 5 req/s |
-| HTTP rate cap per target host | 100,000 | 5 req/s |
-| Candidate log cap per workspace | 10,000,000 or `0` = no limit | 50,000 rows |
-| Per-job output lines per workspace | 10,000,000 or `0` = no limit | 50,000 lines |
+| Parallel jobs per workspace | `0` = no limit; no upper maximum | 0 |
+| Parallel jobs per target host | `0` = no limit; no upper maximum | 0 |
+| HTTP rate cap per workspace | `0` = no limit; no upper maximum | 0 |
+| HTTP rate cap per target host | `0` = no limit; no upper maximum | 0 |
+| Candidate log cap per workspace | `0` = no limit; no upper maximum | 0 |
+| Per-job output lines per workspace | `0` = no limit; no upper maximum | 0 |
 | Jobs retained per session | unbounded | unbounded |
-| Retained runs / monitors / schedules | 1,000 / 100 / 100 | same |
+| Retained runs / monitors / schedules | unbounded | unbounded |
 
 Managed workspaces store and pass all six execution limits at startup
 (`--parallel`, `--host-parallel`, `--rate-cap`, `--host-rate-cap`,
 `--max-candidates`, `--max-output-lines`). The TUI new-workspace dialog and
 the Web UI new-workspace dialog expose all six fields. For an unlimited managed
-workspace enter `256`, `256`, `100000`, `100000`, `0` and `0` in that order
-(parallel jobs, parallel per host, HTTP rate cap, host HTTP rate cap, candidate
-log cap, per-job output lines). Profiles store the limits, and a later start
-applies them again.
+workspace enter `0` in all six fields. Profiles store the limits, and a later
+start applies them again.
 
-For an unlimited standalone daemon, use every opt-out explicitly:
+An unlimited standalone daemon is the default; you can also pass the values explicitly:
 
 ```bash
 bash warden.sh daemon --scope ~/engagements/acme/scope.txt --authorized \
-  --parallel 256 --host-parallel 256 \
-  --rate-cap 100000 --host-rate-cap 100000 \
+  --parallel 0 --host-parallel 0 \
+  --rate-cap 0 --host-rate-cap 0 \
   --max-candidates 0 --max-output-lines 0 --no-auto-setup
 ```
 
-`--max-candidates 0` keeps every candidate and `--max-output-lines 0` removes
-the per-job output cap. `256` parallel jobs and `100,000` req/s are Warden's
-platform ceilings. Scope enforcement, authorization and the request meter still
-apply. For a running session, `parallel 256 256` in the command bar changes
-only the parallel limits; rate, candidate and output-line settings come from
-daemon/workspace startup.
+Each `0` removes that limit. Any positive integer is accepted for parallel and
+rate settings; there is no hard maximum. Scope enforcement, authorization and
+the request meter still apply. For a running session, `parallel 0 0` in the
+command bar removes both parallel limits; rate, candidate and output-line
+settings come from daemon/workspace startup.
 
 Auth-header profiles (`profile-add`) are a different thing from workspaces.
 
@@ -522,10 +519,10 @@ All reviewed prefix flags are editable in the single field; there are no hidden
 read-only switches. **Clear default** restores the built-in prefix flags.
 Directory brute-force tools (`ffuf`, `feroxbuster`, `dirsearch`, `gobuster`,
 `wfuzz`) require a wordlist path; the web form pre-fills and saves it for that
-tool until it is changed. FFUF is locked at launch to the bundled `@quick-hits`
-canary list with one worker; recon archetypes also feed it live HTTP origins
-only. Saved custom FFUF wordlists or `-w`/`-t` flags are stored for editing but
-do not widen the launched scan.
+tool until it is changed. FFUF uses the saved or supplied wordlist (default
+SecLists `big.txt` when present, else the bundled fallback) and threads; the
+reviewed recon workflows run their `@quick-hits` canary stage before the full
+directory stage. FFUF takes the same scope and rate controls as other tools.
 Defaults only pre-fill: preview and submit revalidate everything. A saved `rate`
 above the daemon's cap is dropped for that launch rather than failing the run.
 
@@ -990,8 +987,8 @@ Presets store configuration only — never results or credentials. A preset may
 omit `target` as a template; it cannot run until a target is supplied. Overwrite
 requires `--replace`. Known typed file options are made absolute relative to the
 imported file; `@named` aliases and raw native argument strings stay literal.
-Library bounds: 256 presets, 100 nodes, 1 MB per file; names 1–64 chars; writes
-are locked and atomic.
+Library bounds: 1 MB per file; names 1–64 chars; writes are locked and atomic.
+There is no preset count or node count limit.
 
 Stages inherit saved tool defaults, and their own `options` win:
 
@@ -1082,21 +1079,17 @@ The Deep Recon 2026 archetype is the research-backed full-surface extension. Its
 stage map, rationale and sources are in
 [recon-2026-methodology.md](recon-2026-methodology.md).
 
-Recon archetypes keep broad enumeration coverage inside explicit per-stage caps
-for launching stages and finite wall-clock and stall timeouts (default 1800 s
-and 300 s). Crawl depth
-is bounded to 3 for Katana and 1 for Gospider/Hakrawler; deep-crawler is capped
-at 40 URLs and one minute; Naabu scans the top 1,000 ports; and FFUF uses only
-the bundled 419-path `@quick-hits` canary list with one worker on live HTTP
-hosts. No recon archetype contains an exploitation tool. Use **Exploitation
+Recon archetypes keep full enumeration coverage (no stage target caps, full port
+range, unlimited crawl depth, full directory wordlists) with no wall-clock or
+stall timeout on any stage, generous native rate/thread defaults and no result
+limits. No recon archetype contains an exploitation tool. Use **Exploitation
 Only**, or the endpoint **Send to exploitation** action, for an authorized
 parameterized URL. Exploitation stages use Warden's reviewed native levels and
-thread counts with explicit per-stage caps and finite timeouts; xss-chrome keeps
-its finite default parameter and payload budgets (20 parameters, 60 payloads),
-framework-playbooks is bounded to 25 paths, and results remain candidates until
-`candidate-verify`. WhatWeb defaults to aggression 3 in direct runs and the
-archetypes: its 0.6.4 level 4 (heavy) can spin indefinitely on a responsive
-target; an explicit aggression 4 is still accepted on a manually edited node.
+thread counts, with no cap on tested paths, parameters or payloads and no
+wall-clock or stall timeout. Results remain candidates until `candidate-verify`.
+WhatWeb defaults to aggression 3 in direct runs and the archetypes: its 0.6.4
+level 4 (heavy) can spin indefinitely on a responsive target; an explicit
+aggression 4 is still accepted on a manually edited node.
 IDOR, SSRF, open redirect, generic, traversal and NoSQL buckets are
 manual-review queues with no automatic validator.
 
@@ -1174,24 +1167,23 @@ positive output cap stops the producer and marks the job `output_capped`.
 
 | Bound | Default | Opt-out |
 | --- | --- | --- |
-| Candidate log (`--max-candidates`) | 50,000 rows | `0` keeps everything |
-| Per-job output lines (`--max-output-lines`) | follows candidate cap; 200,000 | `0` = job timeout only |
+| Candidate log (`--max-candidates`) | `0` (unlimited) | positive value = cap |
+| Per-job output lines (`--max-output-lines`) | `0` (unlimited) | positive value = cap |
 | Stage `max_targets` | unset = every upstream row | positive per-node cap |
 | HTTP evidence store | 256 records / 16 MB, 16 KiB body excerpts | — |
 | Evidence pins | `min(64, max_records/4)` | least-recently-selected released |
 | Custom tool reports | 8 MB each, 128 reports, 32 MB | export before eviction |
 
 There is no run-wide job budget: every stage input launches unless the preset
-or builder sets that stage's own `max_targets`. The archetypes ship with
-explicit per-stage caps and finite timeouts: alterx is capped at 100
-permutations, waymore at 1,000 results, deep-crawler at 40 URLs and one minute,
-js-analyze at 200 files and 2 MB per file, and framework-playbooks at 25 paths.
-xss-chrome keeps its finite default parameter and payload budgets (20
-parameters, 60 payloads). FFUF stays locked to `@quick-hits` with one worker.
-Remaining adapter ceilings are tool-native maxima (levels, risk, native thread
-counts), Warden platform caps (threads 100, HTTP rate 100,000, workspace
-parallel 256) and per-request transport timeouts. An operator can add tighter
-caps in a builder or preset.
+or builder sets that stage's own `max_targets`. The archetypes ship without
+per-stage caps, alterx or waymore result limits, deep-crawler URL/runtime caps,
+js-analyze file/byte caps, or framework-playbook path caps; an operator can add
+caps in a builder or preset. FFUF wordlist and thread choices are honored.
+Remaining ceilings are tool-native limits (protocol fields, levels, risk,
+tool-native thread ranges) and per-request transport timeouts. Warden adds no
+platform ceiling on threads, HTTP rate, workspace parallel, job timeout or
+workflow `max_targets`; `0` disables the corresponding Warden limit where
+documented.
 
 SQLmap, Ghauri and Commix get private tmpfs home/data/cache/working directories so
 their default session files are cleaned instead of escaping the save flow.
@@ -1201,7 +1193,7 @@ their default session files are cleaned instead of escaping the save flow.
 ## 12. Watches, monitors, diffs and notifications
 
 - `W` on a focused, configured tool creates a **watch** after confirming the
-  interval (1–86400 s, default 86400). The first successful run is the baseline;
+  interval (any positive number of seconds, default 86400). The first successful run is the baseline;
   later runs emit differences; incomplete snapshots are labelled partial.
 - Monitors and scheduled pipelines diff two dimensions: the value set
   (`+added`/`-removed`) and reviewed same-URL metadata (`~changed`: body hash,
@@ -1361,7 +1353,7 @@ bash warden.sh screenshots diff before.png after.png --output diff.png
 ```
 
 - **Traffic import** (`import-traffic`) parses Burp, Caido or HAR captures
-  offline into endpoint JSONL. `--limit` bounds unique rows, `--output` writes
+  offline into endpoint JSONL. `--limit` bounds unique rows (0 = no limit), `--output` writes
   JSONL, and `--archive` appends endpoints to an archive SQLite file. `--replay`
   sends GET endpoints through the scope-gated HTTP client; list each allowed
   domain with `--allow-domain`, and set `--rate` (default 1) and `--timeout`
@@ -1379,9 +1371,9 @@ bash warden.sh screenshots diff before.png after.png --output diff.png
   and `warden_js_report`; resources: `warden://archive/summary` and
   `warden://archive/js-reports`.
 - **Agent skill** (`skill export --output FILE [--archive FILE] [--force]`)
-  writes a Markdown checklist with operating rules, archive summary when given,
-  the framework playbooks and a reporting template. It refuses to replace an
-  existing file unless `--force` is passed.
+  writes a Markdown checklist with operating rules, archive summary, findings
+  and endpoints when given, the framework playbooks and a reporting template. It
+  refuses to replace an existing file unless `--force` is passed.
 - **Passive external lookup** (`external SOURCE QUERY [--limit N]`) queries
   `shodan`, `fofa`, `censys`, `whoxy`, `reverse-whois`, `rdap`, `bgp` or `saas`.
   It never contacts the target. Provider keys come from the environment and a
@@ -1449,8 +1441,8 @@ A context change returns a new `session_token` that automation must adopt.
 The **surface map** is derived from candidates only: host rows with assets,
 services, endpoints, findings, parameters and technologies; domain and strict
 subdomain rollups (live-only — a child appears when a probe or crawl recorded a
-2xx–5xx status); up to 500 endpoint rows and 1000 technology rows with explicit
-truncation flags. It performs no DNS or traffic, and its priority score is a
+2xx–5xx status); all endpoint and technology rows are returned, and the
+truncation flags stay false. It performs no DNS or traffic, and its priority score is a
 triage hint, not an ROI model.
 
 The console has 31 panels: Mission control, Activity, Scope & readiness,
@@ -1663,8 +1655,8 @@ results report --archive FILE | results prune --keep N [--dry-run] [--workspace 
 
 run TOOL TARGET [--preview] [-- options]      run-recipe url-params TARGET --tools ...
 run-recipe NAME TARGET [--rate N] [--no-wait]   # follows the run and prints its final view
-# --rate is bounded by the daemon's declared --rate-cap; restart it with a higher
-# --rate-cap N to allow more
+# --rate is bounded by the daemon's declared --rate-cap; 0 means no limit and
+# any positive --rate-cap N is accepted without an upper maximum
 run-pipeline FILE | run-progress RUN | run-stop RUN
 run-urls TOOL FILE | run-source TOOL PATH --source-root DIR | attach TOOL PATH TARGET
 smoke TOOL TARGET --expected KIND | readiness TOOL | adapters | plugins

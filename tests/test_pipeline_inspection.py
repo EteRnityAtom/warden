@@ -88,7 +88,7 @@ def test_preview_applies_strict_rotation_and_rewires_skipped_stages():
     asyncio.run(scenario())
 
 
-def test_preview_with_zero_workflow_timeout_uses_the_preview_budget():
+def test_preview_with_zero_workflow_timeout_has_no_timeout():
     async def scenario():
         controller = Controller(Scope([], enforce=False), True, native_mode=True)
         try:
@@ -98,9 +98,18 @@ def test_preview_with_zero_workflow_timeout_uses_the_preview_budget():
 
             base = {'version': 1, 'target': 'example.com', 'timeout': 0, 'nodes': [
                 {'id': 'one', 'tool': 'urlfinder', 'input': 'target'}]}
-            with patch('warden.planning.prepare', side_effect=slow_ok):
+            seen = []
+            original = asyncio.timeout
+
+            def spy(delay):
+                seen.append(delay)
+                return original(delay)
+
+            with patch('warden.planning.prepare', side_effect=slow_ok), \
+                    patch('warden.pipeline_inspect.asyncio.timeout', side_effect=spy):
                 unexpired = await preview(controller, base)
             assert unexpired['valid'] is True, unexpired
+            assert seen == [None]
         finally:
             await controller.close()
             schema_id.cache_clear()

@@ -53,7 +53,7 @@ class PipelineOrchestrationMixin:
 
     async def run_recipe(self, name: str, target: str, options: dict | None = None,
                          max_hosts: int = 0, selected_tools: list[str] | None = None,
-                         timeout: int = 3600) -> dict:
+                         timeout: int = 0) -> dict:
         from .core import host_of, is_bare_host, limit_int
 
         if name == 'url-params':
@@ -75,7 +75,7 @@ class PipelineOrchestrationMixin:
                            f"{', '.join(recipe.stages)} stages")
         if any(not isinstance(stage, dict) for stage in options.values()):
             raise Rejected("each recipe stage must have an options object")
-        limit_int(max_hosts, "max hosts", 10**9)
+        limit_int(max_hosts, "max hosts")
         host = host_of(target)
         if not is_bare_host(target, host):
             raise Rejected("recipe requires a bare hostname")
@@ -276,8 +276,8 @@ class PipelineOrchestrationMixin:
     async def run_dag(self, nodes: list[dict], *, kind: str = "dag") -> dict:
         if not self.authorized:
             raise Rejected("authorization gate is closed")
-        if not isinstance(nodes, list) or not 1 <= len(nodes) <= 100:
-            raise Rejected("DAG needs 1 to 100 nodes")
+        if not isinstance(nodes, list) or not nodes:
+            raise Rejected("DAG needs at least one node")
         nodes = copy.deepcopy(nodes)
         names = set()
         for node in nodes:

@@ -382,8 +382,8 @@ def test_surface_hides_dead_hosts_and_prune_removes_them_from_the_store(tmp_path
     assert controller.surface_view()['subdomains_hidden'] == 0
 
 
-def test_surface_caps_domain_rows_at_the_response_window():
-    """A huge campaign must not return every domain row in one API response."""
+def test_surface_returns_all_domain_rows():
+    """Domain rows are not cut to an API response window."""
     controller = Controller(Scope(['example'], enforce=False), True)
     controller.candidates = [
         {'job': 'j', 'tool': 'httpx', 'kind': 'endpoint',
@@ -392,9 +392,9 @@ def test_surface_caps_domain_rows_at_the_response_window():
         for index in range(501)
     ]
     result = controller.surface_view(limit=10)
-    assert len(result['domains']) == 500
+    assert len(result['domains']) == 501
     assert result['domains_total'] == 501
-    assert result['domains_truncated'] is True
+    assert result['domains_truncated'] is False
 
 
 def test_surface_snapshot_search_matches_a_technology_name():

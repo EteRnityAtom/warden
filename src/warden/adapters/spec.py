@@ -73,7 +73,7 @@ def packet_rate(values: dict, default: int = 100_000) -> int:
     """masscan's --rate is packets per second, not requests; it has its own band."""
     from warden.core import positive_int
 
-    return positive_int(values.get("rate", default), "packet rate", 100_000)
+    return positive_int(values.get("rate", default), "packet rate")
 
 
 def plain_line(line: str) -> ParsedLine | None:
@@ -154,17 +154,21 @@ def rate(values: dict, cap: int, default: int = 1) -> int:
     from warden.core import Rejected
 
     value = values.get("rate", default)
-    if type(value) is not int or not 1 <= value <= cap:
-        raise Rejected(f"rate must be an integer from 1 to {cap}")
+    if type(value) is not int or value < 1 or (cap not in (None, 0) and value > cap):
+        bounds = "a positive integer" if cap in (None, 0) else f"an integer from 1 to {cap}"
+        raise Rejected(f"rate must be {bounds}")
     return value
 
 
-def threads(values: dict, default: int = 5, ceiling: int = 100) -> int:
+def threads(values: dict, default: int = 5, ceiling: int | None = None) -> int:
     from warden.core import Rejected
 
+    if ceiling is not None and ceiling <= 0:
+        ceiling = None
     value = values.get("threads", default)
-    if type(value) is not int or not 1 <= value <= ceiling:
-        raise Rejected(f"threads must be an integer from 1 to {ceiling}")
+    if type(value) is not int or value < 1 or (ceiling is not None and value > ceiling):
+        bounds = f"an integer from 1 to {ceiling}" if ceiling is not None else "a positive integer"
+        raise Rejected(f"threads must be {bounds}")
     return value
 
 
@@ -351,10 +355,10 @@ class SpecAdapter(Adapter):
             raise Rejected(f"{self.name} has no native rate control; rate must be 1")
         command = self.spec.argv(target, options, rate_cap)
         # Check a plugin's base argv before manipulating it.
-        if (not isinstance(command, list) or not 1 <= len(command) <= 1000 or
-                any(not isinstance(value, str) or "\x00" in value or len(value) > 65536
-                    for value in command) or not command[0]):
-            raise Rejected("adapter argv must produce a bounded list of text arguments")
+        if (not isinstance(command, list) or not command
+                or any(not isinstance(value, str) or "\x00" in value or len(value) > 65536
+                       for value in command) or not command[0]):
+            raise Rejected("adapter argv must produce a non-empty list of text arguments")
         if self.spec.proxy_flag and options.get("proxy"):
             command.extend([self.spec.proxy_flag, options["proxy"]])
         final = apply(self.name, command, options)

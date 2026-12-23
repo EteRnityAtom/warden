@@ -92,4 +92,4 @@ def test_technology_text_is_bounded_and_rejects_arbitrary_prose():
         {"name": "Next.js", "version": "14.2.3", "source": ""},
     ]
     assert tech.normalise_many(["foo bar baz"]) == []
-    assert len(tech.normalise_many([f"Product{i}:1.0" for i in range(100)])) == tech.MAX_TECHNOLOGIES
+    assert len(tech.normalise_many([f"Product{i}:1.0" for i in range(100)])) == 100

@@ -29,8 +29,6 @@ class ScriptLinks(HTMLParser):
                 url = urljoin(self.base, value)
                 if urlsplit(url).scheme in {"http", "https"} and len(url) <= 4096:
                     self.links.append(url)
-                    if len(self.links) > 10000:
-                        raise ValueError("document exceeds 10000 script references")
 
 
 class LocalDocument:
@@ -127,8 +125,6 @@ async def _scripts_document(meter, proxy: str, target: str, timeout: int) -> byt
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body.extend(chunk)
-                    if len(body) > 1_048_576:
-                        raise ValueError('SubJS document exceeds 1 MB')
                 url = str(response.url)
                 break
         else:
@@ -166,7 +162,7 @@ async def subjs_documents(meter, proxy: str, targets, timeout: int = REQUEST_TIM
     HTTP client, is an empty result: no page was parseable and nothing about the
     batch is broken. Failing it instead marked the stage and the whole run
     partial on a host that refuses every page. A document this module rejected
-    itself -- a non-HTTP Location, a body over 1 MB -- still fails the batch.
+    itself -- a non-HTTP Location, for example -- still fails the batch.
     A page whose redirects never end is a refusal too: it serves nothing.
     """
     documents, skipped, rejected = [], [], []
@@ -176,9 +172,9 @@ async def subjs_documents(meter, proxy: str, targets, timeout: int = REQUEST_TIM
         except (ValueError, httpx.HTTPError) as exc:
             why = str(exc) or type(exc).__name__
             skipped.append((str(target), why))
-            # The module rejecting a document itself (a non-HTTP Location, a
-            # body over 1 MB) is a fetch problem. A failed fetch at the HTTP
-            # client is not: nothing was parseable, and nothing is broken.
+            # The module rejecting a document itself (a non-HTTP Location) is
+            # a fetch problem. A failed fetch at the HTTP client is not:
+            # nothing was parseable, and nothing is broken.
             if isinstance(exc, ValueError) and not _refused(why):
                 rejected.append(why)
     if not documents:

@@ -79,3 +79,79 @@ def test_waymore_bridge_rejects_a_provider_flag_in_the_base_command(tmp_path):
     )
     assert result.returncode == 2
     assert "must not include --providers" in result.stderr
+
+
+def test_waymore_bridge_adapts_to_a_legacy_cli(tmp_path):
+    fake = tmp_path / "legacy_waymore.py"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if '--help' in args:\n"
+        "    print('usage: waymore [-h]\\n  -xwm\\n  -xcc\\n  -xav\\n  -xus\\n  -xvt\\n  -wrlr\\n  -urlr\\n  -oU FILE')\n"
+        "    sys.exit(0)\n"
+        "if '--providers' in args or '--stream' in args:\n"
+        "    print('unrecognized arguments: ' + ' '.join(args), file=sys.stderr)\n"
+        "    sys.exit(2)\n"
+        "target = sys.stdin.readline().strip()\n"
+        "provider = next((name for flag, name in (('-xwm', 'wayback'), ('-xcc', 'commoncrawl'),\n"
+        "                 ('-xav', 'otx'), ('-xus', 'urlscan'), ('-xvt', 'virustotal'))\n"
+        "                 if flag not in args), 'unknown')\n"
+        "out = args[args.index('-oU') + 1]\n"
+        "with open(out, 'w', encoding='utf-8') as stream:\n"
+        "    stream.write(f'https://{target}/legacy-{provider}\\n')\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-m", "warden.waymore_bridge",
+         "--target", "lab.test", "--providers", "wayback,commoncrawl,intelx",
+         "--concurrency", "3", "--provider-timeout", "0",
+         "--command-json", json.dumps([str(fake), "-i", "lab.test", "-mode", "U"])],
+        capture_output=True, text=True, env=_project_env(), timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "https://lab.test/legacy-wayback" in result.stdout
+    assert "https://lab.test/legacy-commoncrawl" in result.stdout
+    assert "intelx: not supported by this build; skipped" in result.stderr
+
+
+def test_waymore_adapter_omits_modern_flags_for_a_legacy_build(monkeypatch, tmp_path):
+    from warden.adapters.recon import waymore_command
+    from warden.waymore_bridge import _CAPABILITY_CACHE
+
+    legacy = tmp_path / "waymore"
+    legacy.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--help\" ]; then\n"
+        "  echo 'usage: waymore'\n"
+        "  echo '  -xwm -xcc -xav -xus -xvt -wrlr -urlr -oU'\n"
+        "  exit 0\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    legacy.chmod(0o755)
+    _CAPABILITY_CACHE.clear()
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    command = waymore_command("lab.test", {}, 100)
+    assert "--stream" not in command and "--providers" not in command
+    assert command[command.index("-wrlr") + 1] == "0"
+    assert command[command.index("-urlr") + 1] == "0"
+
+    modern = tmp_path / "modern"
+    modern.mkdir()
+    binary = modern / "waymore"
+    binary.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--help\" ]; then\n"
+        "  echo 'usage: waymore'\n"
+        "  echo '  --stream --providers {wayback,commoncrawl,otx,urlscan,virustotal,intelx,ghostarchive}'\n"
+        "  exit 0\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    _CAPABILITY_CACHE.clear()
+    monkeypatch.setenv("PATH", str(modern) + os.pathsep + os.environ["PATH"])
+    command = waymore_command("lab.test", {}, 100)
+    assert "--stream" in command and "--providers" in command

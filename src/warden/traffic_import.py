@@ -14,7 +14,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 MAX_BYTES = 50_000_000
-MAX_RECORDS = 100_000
 HTTP_URL = re.compile(r"^https?://", re.IGNORECASE)
 
 
@@ -178,7 +177,7 @@ def load_traffic(path, fmt: str = "auto", limit: int | None = None) -> list[dict
     except (ValueError, ET.ParseError, TypeError) as exc:
         raise ValueError(f"could not parse {kind} traffic: {type(exc).__name__}") from exc
     unique, seen = [], set()
-    for row in records[:MAX_RECORDS]:
+    for row in records:
         key = (row["method"], row["url"], row.get("status_code"))
         if key in seen:
             continue
@@ -258,7 +257,7 @@ def import_traffic_archive(rows: list[dict], archive_path, *, target: str = "imp
 
 
 def replay_traffic(records: list[dict], allowed_domains, *, exact_only: bool = True,
-                   rate: int = 1, limit: int = 20, timeout: int = 5) -> list[dict]:
+                   rate: int = 1, limit: int = 0, timeout: int = 5) -> list[dict]:
     """Replay GET records through the scope-gated HTTP client; no bodies stored."""
     import time
 
@@ -268,11 +267,11 @@ def replay_traffic(records: list[dict], allowed_domains, *, exact_only: bool = T
                if str(domain).strip()]
     if not domains:
         raise ValueError("replay requires at least one --allow-domain")
-    if not isinstance(rate, int) or not 1 <= rate <= 100:
-        raise ValueError("replay rate must be from 1 to 100")
-    if not 1 <= limit <= 50 or not 1 <= timeout <= 120:
-        raise ValueError("replay limit must be 1 to 50 and timeout 1 to 120")
-    selected = records[:limit]
+    if not isinstance(rate, int) or rate < 1:
+        raise ValueError("replay rate must be at least 1")
+    if limit < 0 or timeout < 1:
+        raise ValueError("replay limit must be 0 or more and timeout at least 1")
+    selected = records[:limit] if limit else list(records)
     if not selected:
         return []
     scanner = Scanner(target=selected[0]["url"], allow_domains=domains, exact_only=exact_only,

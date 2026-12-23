@@ -554,42 +554,42 @@ function clearWorkspaceState() {
     else item.value = '';
   }
   setValue('a-options', '{}');
-  setValue('a-timeout', '3600');
+  setValue('a-timeout', '0');
   setValue('a-interval', '3600');
   setValue('guided-max', '0');
-  setValue('guided-timeout', '3600');
-  setValue('new-parallel', '3');
-  setValue('new-host-parallel', '3');
-  setValue('new-rate-cap', '5');
-  setValue('new-host-rate-cap', '5');
-  setValue('new-max-candidates', '50000');
-  setValue('new-max-output-lines', '50000');
-  setValue('scope-parallel', '3');
-  setValue('scope-host-parallel', '3');
+  setValue('guided-timeout', '0');
+  setValue('new-parallel', '0');
+  setValue('new-host-parallel', '0');
+  setValue('new-rate-cap', '0');
+  setValue('new-host-rate-cap', '0');
+  setValue('new-max-candidates', '0');
+  setValue('new-max-output-lines', '0');
+  setValue('scope-parallel', '0');
+  setValue('scope-host-parallel', '0');
   setValue('schedule-interval', '86400');
   setValue('bbot-rate', '1');
   setValue('d-format-in', 'auto');
   setValue('w-max', '0');
-  setValue('w-timeout', '3600');
+  setValue('w-timeout', '0');
   setValue('wf-max-targets', '0');
   setValue('wf-timeout', '0');
   setValue('wf-interval', '86400');
-  setValue('target-parallel', '3');
-  setValue('target-host-parallel', '3');
-  setValue('target-rate-cap', '5');
-  setValue('target-host-rate-cap', '5');
-  setValue('target-max-candidates', '50000');
-  setValue('target-max-output-lines', '50000');
+  setValue('target-parallel', '0');
+  setValue('target-host-parallel', '0');
+  setValue('target-rate-cap', '0');
+  setValue('target-host-rate-cap', '0');
+  setValue('target-max-candidates', '0');
+  setValue('target-max-output-lines', '0');
   if ($('new-setup')) $('new-setup').checked = true;
   if ($('new-switch')) $('new-switch').checked = true;
   setText('d-format-in', 'auto');
   setText('bbot-rate', '1');
-  setText('new-parallel', '3');
-  setText('new-host-parallel', '3');
-  setText('new-rate-cap', '5');
-  setText('new-host-rate-cap', '5');
-  setText('new-max-candidates', '50000');
-  setText('new-max-output-lines', '50000');
+  setText('new-parallel', '0');
+  setText('new-host-parallel', '0');
+  setText('new-rate-cap', '0');
+  setText('new-host-rate-cap', '0');
+  setText('new-max-candidates', '0');
+  setText('new-max-output-lines', '0');
   if ($('new-setup')) $('new-setup').checked = true;
   if ($('new-switch')) $('new-switch').checked = true;
   clear('t-custom');
@@ -4440,7 +4440,7 @@ function workflowTemplate(kind) {
       workflowStage('subdomains', 'subfinder', [], 'asset'),
       workflowStage('probe', 'httpx', ['subdomains'], 'endpoint', { kind: 'asset' }),
       workflowStage('crawl', 'katana', ['probe'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
-      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1000, max_runtime: 5, no_params: true } }),
+      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 0, max_runtime: 0, no_params: true } }),
       workflowStage('tech', 'whatweb', ['crawl', 'deepjs'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
       workflowStage('triage', 'url-triage', ['crawl', 'deepjs', 'tech'], 'endpoint', { params_only: false, options: { unique: 'url' } })
     ];
@@ -4449,7 +4449,7 @@ function workflowTemplate(kind) {
       workflowStage('subdomains', 'subfinder', [], 'asset'),
       workflowStage('passive-urls', 'gau', ['subdomains'], 'endpoint', { kind: 'asset', transform: 'host' }),
       workflowStage('crawl', 'katana', ['subdomains'], 'endpoint', { kind: 'asset', transform: 'url' }),
-      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1500, max_runtime: 5, no_params: true } }),
+      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 0, max_runtime: 0, no_params: true } }),
       workflowStage('tech', 'whatweb', ['passive-urls', 'crawl', 'deepjs'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
       workflowStage('triage-endpoints', 'url-triage', ['passive-urls', 'crawl', 'deepjs', 'tech'], 'endpoint', { options: { unique: 'endpoint' } }),
       workflowStage('params', 'arjun', ['triage-endpoints'], 'endpoint', { kind: 'endpoint' }),

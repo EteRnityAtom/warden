@@ -13,7 +13,7 @@ from .core import Rejected, Scope, host_of
 
 INDEX_LINE = re.compile(r"^([A-Z]-\d+)\s*\|\s*([A-Z-]+)\s*\|\s*lines\s+(\d+)-(\d+|EOF)\s*\|\s*(.+)$")
 STATUSES = {"attempted", "candidate", "tested-clean", "not-applicable", "blocked", "verified"}
-DEFAULT_RECORD_LIMIT = 10_000
+DEFAULT_RECORD_LIMIT = 0
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class Coverage:
     def __init__(self, scope: Scope, index_path: Path,
                  limit: int = DEFAULT_RECORD_LIMIT):
         self.scope = scope
-        self.limit = max(1, int(limit))
+        self.limit = max(0, int(limit))
         self.categories: list[Category] = []
         self.records: dict[tuple[str, int], dict] = {}
         self.automatic: set[tuple[str, int]] = set()
@@ -77,14 +77,14 @@ class Coverage:
         return record
 
     def _remember(self, key: tuple[str, int], record: dict) -> None:
-        if key not in self.records and len(self.records) >= self.limit:
+        if self.limit and key not in self.records and len(self.records) >= self.limit:
             oldest = next(iter(self.records))
             self.records.pop(oldest, None)
             self.automatic.discard(oldest)
         self.records[key] = record
 
     def _remember_target(self, target: str) -> None:
-        if (target not in self.resource_targets
+        if (self.limit and target not in self.resource_targets
                 and len(self.resource_targets) >= self.limit):
             self.resource_targets.pop()
         self.resource_targets.add(target)

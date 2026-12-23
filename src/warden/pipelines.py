@@ -128,8 +128,8 @@ def stage_batch_size(tool: str, options: dict) -> int | None:
         return None
     if value is None:
         return BATCH_STDIN_TOOLS[tool]
-    if type(value) is not int or not 1 <= value <= 1000:
-        raise Rejected("batch_size must be an integer from 1 to 1000")
+    if type(value) is not int or value < 1:
+        raise Rejected("batch_size must be a positive integer")
     return value
 
 
@@ -198,7 +198,7 @@ def bounded_job_options(options: dict, deadline_at: float | None) -> dict:
         return capped
     remaining = max(0.0, deadline_at - time.monotonic())
     budget = max(1, math.ceil(remaining - 1.0))
-    configured = capped.get("timeout", 3600)
+    configured = capped.get("timeout", 0)
     if isinstance(configured, int) and not isinstance(configured, bool):
         capped["timeout"] = budget if configured == 0 else min(configured, budget)
     return capped
@@ -359,16 +359,16 @@ def validate(controller, specification: dict, *, check_tools=True,
     if not isinstance(target, str) or not controller.scope.allows(target):
         raise Rejected("pipeline target is invalid or out of scope")
     nodes = spec.get("nodes")
-    if not isinstance(nodes, list) or not 1 <= len(nodes) <= 100:
-        raise Rejected("pipeline needs 1 to 100 nodes")
+    if not isinstance(nodes, list) or not nodes:
+        raise Rejected("pipeline needs at least one node")
     if "max_jobs" in spec:
         # The run-wide job budget was removed. Accept the retired field so old
         # presets still load, validate it as an integer, then drop it so it can
         # never limit a run.
-        limit_int(spec.get("max_jobs"), "max_jobs", 10**9)
+        limit_int(spec.get("max_jobs"), "max_jobs")
         spec.pop("max_jobs")
-    for field, default in (("max_targets", 0), ("timeout", 3600)):
-        spec[field] = limit_int(spec.get(field, default), field, 10**9)
+    for field, default in (("max_targets", 0), ("timeout", 0)):
+        spec[field] = limit_int(spec.get(field, default), field)
     if type(spec.get("params_only", False)) is not bool:
         raise Rejected("params_only must be a boolean")
     spec.setdefault("params_only", False)
@@ -421,7 +421,7 @@ def validate(controller, specification: dict, *, check_tools=True,
             # and are stripped in launch_options() before any adapter sees them.
             stage_batch_size(node["tool"], node["options"])
         if 'max_targets' in node:
-            node['max_targets'] = limit_int(node['max_targets'], 'node max_targets', 10**9)
+            node['max_targets'] = limit_int(node['max_targets'], 'node max_targets')
         if node.get("output") not in (None, "asset", "endpoint", "service", "finding_candidate"):
             raise Rejected("invalid pipeline output kind")
         source = node.get("input", "target")
@@ -573,36 +573,6 @@ def repair_archive_inputs(spec: dict) -> tuple[dict, list[dict], list[dict]]:
     return spec, rewired, warnings
 
 
-# Expansion and validation stages whose cost is one job per produced name, or a
-# multiplication of every seed. A preset saved without a cap runs them
-# unbounded, which on a real target spends the candidate buffer and the run
-# budget before coverage stages get a turn.
-# Attack validators get a lowered cap only after the operator sees it in the
-# repair banner; the marker travels with every repair so the UI can require it.
-ATTACK_REPAIR_TOOLS = frozenset({"sqlmap", "ghauri", "dalfox", "sstimap", "commix",
-                                  "crlfuzz", "nuclei", "kxss", "xss-chrome"})
-STAGE_BUDGETS = {"alterx": 10, "dnsgen": 25, "gotator": 25,
-                 "dnsx": 1000, "puredns": 500, "shuffledns": 500,
-                 # A crawl of a large site produces thousands of endpoints. The
-                 # stages that consume them would each launch one job per URL
-                 # and spend the whole run budget before validation ran at all
-                 # (10512 JavaScript inputs launched 57 jobs of the 1000 and
-                 # left sqlmap/dalfox/commix with nothing on a real run).
-                 "subjs": 300, "linkfinder": 100, "secretfinder": 50,
-                 "whatweb": 100, "arjun": 50, "x8": 50,
-                 "katana": 50, "gospider": 20, "hakrawler": 20,
-                 "deep-crawler": 5, "ffuf": 20, "js-analyze": 50,
-                 "framework-playbooks": 50,
-                 # Validation is one job per matched parameter URL; bound it so
-                 # an old preset without a stage cap cannot spend the budget in
-                 # one bucket either.
-                 "sqlmap": 5, "ghauri": 5, "dalfox": 20, "sstimap": 5,
-                 "commix": 5, "crlfuzz": 10, "nuclei": 20, "kxss": 50,
-                 "xss-chrome": 10}
-# A seed cap alone does not bound a permutation stage: every seed expands into
-# its own result set, and alterx used to emit ~14k names from 25 seeds before
-# DNS ran. These are the tools' own generation limits, applied per job.
-GENERATION_LIMITS = {"alterx": ("result_limit", 100)}
 # Stages that invent names instead of reporting them. A bounded stage must
 # spend its cap on discovered hosts before it spends it on these guesses.
 GENERATED_STAGE_TOOLS = frozenset({"alterx", "dnsgen", "gotator"})
@@ -615,83 +585,15 @@ ORIGIN_STAGE_TOOLS = frozenset({"whatweb", "wafw00f", "graphw00f", "tlsx",
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
-    """Restore the reviewed bounds that old stored presets may have lost.
+    """Leave stage inputs alone; only the operator's preset caps apply.
 
-    Explicit positive node caps are kept. Missing stage caps receive
-    ``STAGE_BUDGETS`` unless the pipeline itself has a positive max_targets,
-    and generation limits, FFUF's small list/one worker and deep-crawler's
-    40-URL/one-minute bounds are repaired on every run. Attack-stage cap
-    repairs carry ``requires_confirmation`` for the preview/run consent gate.
+    Warden used to add hidden max_targets, result limits, FFUF wordlist/thread
+    locks and deep-crawler URL/runtime caps at run time, which silently cut
+    discovered inputs and made the stored preset describe a different graph
+    from the one that ran. There is no run-wide job budget: every stage input
+    is launched unless the preset or builder sets its own max_targets.
     """
-    repairs: list[dict] = []
-    if not isinstance(spec, dict) or not isinstance(spec.get("nodes"), list):
-        return spec, repairs
-    pipeline_cap = spec.get("max_targets")
-    pipeline_capped = type(pipeline_cap) is int and pipeline_cap > 0
-    for node in spec["nodes"]:
-        if not isinstance(node, dict):
-            continue
-        tool = node.get("tool")
-        identity = node.get("id")
-        options = node.get("options")
-        if options is None:
-            options = {}
-            node["options"] = options
-        if not isinstance(options, dict):
-            continue
-        if tool == "ffuf":
-            previous = {"wordlist": options.get("wordlist"), "threads": options.get("threads")}
-            changed = False
-            if options.get("wordlist") != "@quick-hits":
-                options["wordlist"] = "@quick-hits"
-                changed = True
-            if options.get("threads") != 1:
-                options["threads"] = 1
-                changed = True
-            if changed:
-                repairs.append({"node": identity, "tool": tool, "option": "wordlist/threads",
-                                "value": "@quick-hits/1", "previous": previous,
-                                "requires_confirmation": False,
-                                "reason": "ffuf is locked to the bundled small wordlist and one worker"})
-        if tool == "deep-crawler":
-            previous = {"max_urls": options.get("max_urls"),
-                        "max_runtime": options.get("max_runtime")}
-            changed = False
-            max_urls = options.get("max_urls")
-            if not (type(max_urls) is int and 0 < max_urls <= 40):
-                options["max_urls"] = 40
-                changed = True
-            max_runtime = options.get("max_runtime")
-            if not (type(max_runtime) is int and 0 < max_runtime <= 1):
-                options["max_runtime"] = 1
-                changed = True
-            if changed:
-                repairs.append({"node": identity, "tool": tool,
-                                "option": "max_urls/max_runtime", "value": "40/1",
-                                "max_urls": 40, "max_runtime": 1, "previous": previous,
-                                "requires_confirmation": False,
-                                "reason": "deep-crawler is bounded to 40 URLs and one minute"})
-        for limited_tool, (option, limit) in GENERATION_LIMITS.items():
-            if tool != limited_tool:
-                continue
-            current = options.get(option)
-            if not (type(current) is int and 0 < current <= limit):
-                options[option] = limit
-                repairs.append({"node": identity, "tool": tool, "option": option,
-                                "value": limit, "previous": current,
-                                "requires_confirmation": False,
-                                "reason": f"{tool} generation limit capped at {limit}"})
-        budget = STAGE_BUDGETS.get(tool)
-        if budget and not pipeline_capped:
-            current = node.get("max_targets")
-            if not (type(current) is int and current > 0):
-                node["max_targets"] = budget
-                repairs.append({"node": identity, "tool": tool,
-                                "max_targets": budget,
-                                "previous": current if current is not None else 0,
-                                "requires_confirmation": tool in ATTACK_REPAIR_TOOLS,
-                                "reason": f"{tool} stage input capped at {budget}"})
-    return spec, repairs
+    return spec, []
 
 
 def require_repair_confirmation(spec: dict, repairs: list[dict]) -> None:
@@ -713,7 +615,7 @@ def require_repair_confirmation(spec: dict, repairs: list[dict]) -> None:
             + detail + ". Review pipeline-preview, then set confirm_attack_repairs: true")
 
 
-def url_params(target: str, tools: list[str], options=None, max_targets=0, timeout=3600) -> dict:
+def url_params(target: str, tools: list[str], options=None, max_targets=0, timeout=0) -> dict:
     from .adapters.native_args import expand
     from .core import Rejected
 
@@ -779,7 +681,7 @@ def url_params(target: str, tools: list[str], options=None, max_targets=0, timeo
         value = {"id": tool, "tool": tool, "input": source,
                  "options": options.get(tool, {}), "output": "endpoint"}
         if max_targets:
-            value["max_targets"] = min(50, max_targets)
+            value["max_targets"] = max_targets
         nodes.append(value)
         tech_ids.append(tool)
     for tool in selected:
@@ -811,7 +713,7 @@ def url_params(target: str, tools: list[str], options=None, max_targets=0, timeo
                  "options": options.get(tool, {}), "output": "finding_candidate",
                  "on_upstream_failure": "skip"}
         if max_targets:
-            value["max_targets"] = min(10, max_targets)
+            value["max_targets"] = max_targets
         nodes.append(value)
     return {"version": 1, "name": "url-params", "target": target, "nodes": nodes,
             "params_only": True, "max_targets": max_targets, "timeout": timeout}
@@ -902,10 +804,10 @@ async def start(controller, specification, *, resume=None, resume_of=None):
     from .pipeline_inspect import sample_target
 
     preserved = resume or {}
-    timeout = (specification.get('timeout', 3600)
-               if isinstance(specification, dict) else 3600)
+    timeout = (specification.get('timeout', 0)
+               if isinstance(specification, dict) else 0)
     if type(timeout) is not int or timeout < 0:
-        timeout = 3600
+        timeout = 0
     # A zero timeout means run until the work finishes; per-job timeouts still
     # bound a single hung tool.
     deadline = None if timeout == 0 else time.monotonic() + timeout
@@ -1193,16 +1095,6 @@ async def execute(controller, run, spec, *, resume=None):
             if added:
                 controller.event("pipeline_archive_fallback", run=run["id"],
                                  node=identity, stored=added, inputs=len(transformed))
-        if tool == "ffuf" and transformed:
-            live_hosts = live_http_hosts(controller, run)
-            kept = {value for value in transformed
-                    if _host_key(value) in live_hosts}
-            dropped = len(transformed) - len(kept)
-            if dropped:
-                controller.event("pipeline_input_dropped", run=run["id"], node=identity,
-                                 reason="ffuf only runs on live HTTP hosts",
-                                 dropped=dropped, total=len(transformed))
-            transformed = kept
         if tool in ORIGIN_STAGE_TOOLS and transformed:
             from .triage import normalize as normalize_url
 

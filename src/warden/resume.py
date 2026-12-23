@@ -23,7 +23,6 @@ from .store.checkpoints import (
 
 AUTO_RESUME = False
 PLAN_VERSION = 2
-MAX_RESUME_BUDGET = 86400
 # One stage can hold six figures of inputs and jobs.  The plan carries a
 # bounded sample of rows per node plus exact counts, so a 130k-input run stays
 # a small JSON document instead of a hundred-megabyte one.
@@ -101,13 +100,13 @@ def drop_legacy_limits(spec):
 
 def _resume_budget(spec, timeout: int | None) -> int:
     if timeout is not None:
-        if type(timeout) is not int or not 0 <= timeout <= MAX_RESUME_BUDGET:
+        if type(timeout) is not int or timeout < 0:
             raise CheckpointError(
-                f"resume timeout must be from 0 to {MAX_RESUME_BUDGET} seconds (0 = no deadline)")
+                "resume timeout must be a non-negative integer (0 = no deadline)")
         return timeout
-    value = spec.get("timeout", 3600) if isinstance(spec, dict) else 3600
-    if type(value) is not int or not 0 <= value <= MAX_RESUME_BUDGET:
-        return 3600
+    value = spec.get("timeout", 0) if isinstance(spec, dict) else 0
+    if type(value) is not int or value < 0:
+        return 0
     return value
 
 

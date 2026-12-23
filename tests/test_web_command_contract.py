@@ -164,8 +164,11 @@ def test_resume_plan_read_route_is_read_only_and_forwards_the_run():
     assert handler._api('/api/resume-plan',
                         {'run': ['fixture-run'], 'max_jobs': ['0']}) == {}
     assert 'max_jobs' not in handler.dashboard.calls[-1]
+    assert handler._api('/api/resume-plan',
+                        {'run': ['fixture-run'], 'timeout': ['86401']}) == {}
+    assert handler.dashboard.calls[-1]['timeout'] == 86401
     with pytest.raises(ValueError, match='timeout'):
-        handler._api('/api/resume-plan', {'run': ['fixture-run'], 'timeout': ['0']})
+        handler._api('/api/resume-plan', {'run': ['fixture-run'], 'timeout': ['-1']})
     with pytest.raises(ValueError, match='run is required'):
         handler._api('/api/resume-plan', {})
 

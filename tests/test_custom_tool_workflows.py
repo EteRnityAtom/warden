@@ -5,7 +5,6 @@ import base64
 import json
 import os
 import shutil
-from pathlib import Path
 import sqlite3
 import sys
 from unittest.mock import patch
@@ -21,7 +20,6 @@ from warden.custom_tools import CustomAdapter, validate
 from warden.daemon import request, serve
 from warden.tui import WardenApp
 from warden.tui_dialogs import OptionsDialog
-from warden.wordlists import resolve_wordlist
 
 
 def test_builtin_stdout_tool_captures_full_report(tmp_path):
@@ -211,16 +209,11 @@ def test_native_ffuf_admin_and_post_without_approval_or_forced_meter(tmp_path):
 
     async def scenario():
         received = []
-        counter = 0
 
         async def handler(reader, writer):
-            nonlocal counter
             head = await reader.readuntil(b'\r\n\r\n')
             received.append(head.split(b'\r\n', 1)[0].decode())
-            counter += 1
-            body = b'ok\n' * counter
-            writer.write(f'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n'
-                         f'Connection: close\r\n\r\n'.encode() + body)
+            writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
             await writer.drain()
             writer.close()
             await writer.wait_closed()
@@ -239,17 +232,15 @@ def test_native_ffuf_admin_and_post_without_approval_or_forced_meter(tmp_path):
             job = controller.jobs[result['id']]
             await job.task
             assert job.state == 'succeeded', job.view()
-            expected = len(Path(resolve_wordlist('@quick-hits')).read_text().splitlines())
-            assert len(received) == expected
-            assert all(line.startswith('POST /admin/') for line in received)
+            assert len(received) == 3 and all(line.startswith('POST /admin/') for line in received)
             assert job.view()['traffic']['http_requests_measured'] is False
-            assert job.requests_held == 0 and len(controller.candidates) == expected
-            # The shared meter does not carry this run. FFUF keeps its own
-            # pacing switch and is locked to one worker and the quick-hits list.
+            assert job.requests_held == 0 and len(controller.candidates) == 3
+            # The shared meter does not carry this run, so the tool's own pacing
+            # switch must stay: dropping it made native scans unthrottled (see
+            # _keeps_native_rate). -t is still the operator's native value.
             assert not job.meter
             assert job.command[job.command.index('-rate') + 1] == str(job.rate)
-            assert job.command[job.command.index('-t') + 1] == '1'
-            assert job.command[job.command.index('-w') + 1].endswith('quick-hits.txt')
+            assert job.command[job.command.index('-t') + 1] == '2'
         finally:
             await controller.close()
             server.close()

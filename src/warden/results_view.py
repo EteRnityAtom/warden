@@ -333,7 +333,8 @@ def _run_row(row: sqlite3.Row | dict) -> dict:
 
 def _query_rows(connection: sqlite3.Connection, table: str, q: str = "", kind: str | None = None,
                 tool: str | None = None, state: str | None = None,
-                offset: int = 0, limit: int = 100, max_limit: int = MAX_ROWS) -> dict:
+                offset: int = 0, limit: int | None = 100,
+                max_limit: int | None = MAX_ROWS) -> dict:
     spec = TABLE_SPECS.get(table)
     if spec is None:
         raise ValueError("unknown offline table")
@@ -341,7 +342,10 @@ def _query_rows(connection: sqlite3.Connection, table: str, q: str = "", kind: s
     if not _table_exists(connection, source):
         return {"table": table, "rows": [], "total": 0, "offset": 0, "limit": limit}
     offset = max(0, int(offset))
-    limit = max(1, min(int(limit), max_limit))
+    if limit is not None:
+        limit = max(1, int(limit))
+        if max_limit is not None:
+            limit = min(limit, max_limit)
     columns = set(_columns(connection, source))
     clauses: list[str] = []
     params: list = []
@@ -368,7 +372,7 @@ def _query_rows(connection: sqlite3.Connection, table: str, q: str = "", kind: s
         f"SELECT COUNT(*) FROM {source}{where}", params).fetchone()[0])
     rows = connection.execute(
         f"SELECT * FROM {source}{where} ORDER BY {spec['order']} LIMIT ? OFFSET ?",
-        (*params, limit, offset)).fetchall()
+        (*params, -1 if limit is None else limit, offset)).fetchall()
     if table == "candidates":
         result_rows = [_candidate_row(row) for row in rows]
     elif table == "runs":
@@ -383,10 +387,11 @@ def _query_rows(connection: sqlite3.Connection, table: str, q: str = "", kind: s
 
 def query_table(archive, table: str, q: str = "", kind: str | None = None,
                 tool: str | None = None, state: str | None = None,
-                offset: int = 0, limit: int = 100) -> dict:
+                offset: int = 0, limit: int | None = 100,
+                max_limit: int | None = MAX_ROWS) -> dict:
     with closing(open_archive_ro(archive)) as connection:
         return _query_rows(connection, table, q=q, kind=kind, tool=tool, state=state,
-                           offset=offset, limit=limit)
+                           offset=offset, limit=limit, max_limit=max_limit)
 
 
 def _archive_meta(connection: sqlite3.Connection, archive: Path) -> dict:

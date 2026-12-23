@@ -1,19 +1,22 @@
-"""Explicit workspace/job capacity; defaults remain suitable for a small machine."""
+"""Explicit workspace/job capacity; zero means no limit for every knob."""
 
-MAX_WORKSPACES = 64
-MAX_PARALLEL = 256
-MAX_RATE_CAP = 100_000
-# Discovery and per-job output are bounded by default so a wide engagement
-# cannot grow the candidate log or a job's output without limit. An explicit 0
-# is the documented opt-out for a workspace that must keep every row.
-DEFAULT_MAX_CANDIDATES = 50_000
-DEFAULT_MAX_OUTPUT_LINES = 200_000
-DEFAULT_LIMITS = {'parallel': 3, 'host_parallel': 3, 'rate_cap': 5,
-                  'host_rate_cap': 5, 'max_candidates': DEFAULT_MAX_CANDIDATES,
-                  'max_output_lines': DEFAULT_MAX_CANDIDATES}
-# The documented startup values for a workspace with every opt-out enabled.
-UNLIMITED_WORKSPACE_LIMITS = {'parallel': MAX_PARALLEL, 'host_parallel': MAX_PARALLEL,
-                              'rate_cap': MAX_RATE_CAP, 'host_rate_cap': MAX_RATE_CAP,
+# Kept as names for backward imports. They are not hard validation ceilings:
+# parallel/rate values above these numbers are accepted, and 0 is unlimited.
+MAX_PARALLEL = 0
+DEFAULT_NATIVE_RATE = 100_000
+MAX_RATE_CAP = DEFAULT_NATIVE_RATE
+# Discovery and per-job output are unlimited by default: 0 keeps every
+# candidate and every output line. A positive operator value sets a cap.
+DEFAULT_MAX_CANDIDATES = 0
+DEFAULT_MAX_OUTPUT_LINES = 0
+DEFAULT_LIMITS = {'parallel': 0, 'host_parallel': 0, 'rate_cap': 0,
+                  'host_rate_cap': 0, 'max_candidates': DEFAULT_MAX_CANDIDATES,
+                  'max_output_lines': DEFAULT_MAX_OUTPUT_LINES}
+# The documented startup values for a workspace with every opt-out enabled:
+# 0 disables the parallel, host-parallel, rate, host-rate, candidate and
+# per-job output limits.
+UNLIMITED_WORKSPACE_LIMITS = {'parallel': 0, 'host_parallel': 0,
+                              'rate_cap': 0, 'host_rate_cap': 0,
                               'max_candidates': 0, 'max_output_lines': 0}
 
 # Candidate kinds share a full buffer. A kind can borrow idle capacity while
@@ -58,7 +61,7 @@ def candidate_kind_limits(max_candidates):
 
 
 def workspace_limits(values=None):
-    from .core import Rejected, limit_int, positive_int
+    from .core import Rejected, limit_int
 
     if values is None:
         values = {}
@@ -68,10 +71,5 @@ def workspace_limits(values=None):
     if 'rate_cap' in values and 'host_rate_cap' not in values:
         result['host_rate_cap'] = values['rate_cap']
     for key, value in result.items():
-        if key in {'max_candidates', 'max_output_lines'}:
-            limit_int(value, key, 10_000_000)
-        elif key.endswith('parallel'):
-            positive_int(value, key, MAX_PARALLEL)
-        else:
-            positive_int(value, key, MAX_RATE_CAP)
+        limit_int(value, key)
     return result

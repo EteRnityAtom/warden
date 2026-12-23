@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from .config.inputs import read_document
 from .errors import Rejected
 
-MAX_PRESETS = 256
 MAX_BYTES = 1_000_000
 
 
@@ -138,8 +137,6 @@ class PresetStore:
         if not self._private():
             return []
         paths = sorted(self.root.glob('*.json'))
-        if len(paths) > MAX_PRESETS:
-            raise Rejected(f'preset capacity is {MAX_PRESETS}')
         rows = []
         for path in paths:
             try:
@@ -179,8 +176,6 @@ class PresetStore:
                 if not replace:
                     raise Rejected('preset already exists; explicitly replace it')
                 self._read(name)  # Reject links, special files and foreign permissions.
-            elif len(list(self.root.glob('*.json'))) >= MAX_PRESETS:
-                raise Rejected(f'preset capacity is {MAX_PRESETS}')
             descriptor, temporary = tempfile.mkstemp(prefix='.preset-', dir=self.root)
             try:
                 with os.fdopen(descriptor, 'wb') as stream:

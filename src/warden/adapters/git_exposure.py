@@ -39,7 +39,7 @@ OPTION_META = {
         "bool", "Restrict requests to exact hosts only",
         help="Set automatically by Warden when scope does not authorize subdomains."),
     "request_timeout": OptionMeta(
-        "int", "Per-request timeout (seconds)", minimum=1, maximum=120),
+        "int", "Per-request timeout (seconds)", minimum=1, maximum=None),
 }
 OPTIONS = frozenset(OPTION_META)
 

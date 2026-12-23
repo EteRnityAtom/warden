@@ -33,9 +33,12 @@ def test_binding_rejects_invalid_profiles_presets_modes_and_intervals(tmp_path):
             store.save('acme', preset)
     with pytest.raises(Rejected, match='mode'):
         store.save('acme', 'workflow', 'always')
-    for interval in (0, 59, 86401, True):
+    for interval in (0, -5, True):
         with pytest.raises(Rejected, match='interval'):
             store.save('acme', 'workflow', 'oneshot', interval)
+    assert store.save('acme', 'workflow', 'oneshot', 59)['interval'] == 59
+    assert store.save('acme', 'workflow', 'oneshot', 86401)['interval'] == 86401
+    store.remove('acme')
     with pytest.raises(Rejected, match='unknown'):
         store.remove('acme')
 

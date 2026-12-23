@@ -188,8 +188,8 @@ class WatchDialog(ModalScreen[int | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id='watch-dialog'):
             yield Static(f'Watch {self.tool} on {self.target}', markup=False)
-            yield Static('Interval in seconds (1–86400). Jobs repeat until stopped.', markup=False)
-            yield Input('86400', id='watch-interval', max_length=5)
+            yield Static('Interval in seconds (at least 1). Jobs repeat until stopped.', markup=False)
+            yield Input('86400', id='watch-interval')
             yield Static('', id='watch-error', markup=False)
             with Horizontal(classes='dialog-buttons'):
                 yield Button('Start watch', id='watch-save', variant='primary')
@@ -203,8 +203,8 @@ class WatchDialog(ModalScreen[int | None]):
 
     def _save(self):
         value = self.query_one('#watch-interval', Input).value
-        if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 86400:
-            self.query_one('#watch-error', Static).update('Interval must be 1 to 86400 seconds')
+        if not value.isascii() or not value.isdigit() or int(value) < 1:
+            self.query_one('#watch-error', Static).update('Interval must be at least 1 second')
             return
         self.dismiss(int(value))
 

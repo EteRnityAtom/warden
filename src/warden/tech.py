@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import re
 
-MAX_TECHNOLOGIES = 40
 MAX_NAME = 100
 MAX_VERSION = 80
 _VERSIONED = re.compile(
@@ -109,8 +108,6 @@ def normalise_many(values, source: str = "", trusted: bool = False) -> list[dict
             continue
         seen.add(key)
         result.append(item)
-        if len(result) >= MAX_TECHNOLOGIES:
-            break
     return result
 
 

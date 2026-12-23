@@ -21,7 +21,7 @@ from pathlib import Path
 
 import psutil
 
-from .capacity import MAX_WORKSPACES, workspace_limits
+from .capacity import workspace_limits
 from .config.inputs import read_json, read_text
 from .core import Rejected, Scope
 from .daemon import request
@@ -128,7 +128,7 @@ class WorkspaceManager:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise Rejected('workspace registry must be an owned private regular file')
         records = read_json(path)
-        if not isinstance(records, dict) or len(records) > MAX_WORKSPACES:
+        if not isinstance(records, dict):
             raise Rejected('invalid workspace registry')
         migrated = False
         for name, record in list(records.items()):
@@ -156,8 +156,6 @@ class WorkspaceManager:
                 raise Rejected('workspace registry lock must be private and owned')
             fcntl.flock(lock, fcntl.LOCK_EX)
             records = self._read_records(persist_migrated=False)
-            if record['name'] not in records and len(records) >= MAX_WORKSPACES:
-                raise Rejected(f'workspace capacity is {MAX_WORKSPACES}')
             records[record['name']] = record
             self._write_registry(records)
 
@@ -198,8 +196,8 @@ class WorkspaceManager:
 
     @staticmethod
     def _timeout(value):
-        if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 600:
-            raise Rejected('workspace startup timeout must be between 0 and 600 seconds')
+        if type(value) not in (int, float) or not math.isfinite(value) or not value > 0:
+            raise Rejected('workspace startup timeout must be a positive number of seconds')
         return value
 
     async def create(self, name, scope_lines: list[str], authorized: bool, auto_setup: bool = True,
@@ -207,10 +205,10 @@ class WorkspaceManager:
                      meter_http: bool = False):
         if type(meter_http) is not bool:
             raise Rejected('meter_http must be true or false')
-        if (not isinstance(scope_lines, list) or len(scope_lines) > 1000 or
+        if (not isinstance(scope_lines, list) or
                 any(not isinstance(line, str) for line in scope_lines) or
-                len('\n'.join(scope_lines).encode()) > 32768 or type(auto_setup) is not bool):
-            raise Rejected('workspace scope must be at most 1000 lines / 32 KiB')
+                len('\n'.join(scope_lines).encode()) > 1_000_000 or type(auto_setup) is not bool):
+            raise Rejected('workspace scope must be text up to 1 MB')
         Scope(scope_lines, enforce=enforce_scope)
         self._timeout(startup_timeout)
         limits = workspace_limits(limits)
@@ -220,8 +218,6 @@ class WorkspaceManager:
         if len(os.fsencode(socket)) > 107:
             raise Rejected('workspace socket path is too long; choose a shorter Warden data root')
         self._private(self.root)
-        if len(self.records()) >= MAX_WORKSPACES:
-            raise Rejected(f'workspace capacity is {MAX_WORKSPACES}')
         try:
             directory.mkdir(mode=0o700)
         except FileExistsError as exc:
@@ -261,7 +257,7 @@ class WorkspaceManager:
             record = self.records()[name]
             if self._owned(record) is not None:
                 raise Rejected('workspace daemon is already running or starting')
-            scope = read_text(record['scope'], 32768)
+            scope = read_text(record['scope'])
             Scope(scope.splitlines(), enforce=record.get('enforce_scope', False))
             record['scope_sha256'] = hashlib.sha256(scope.encode()).hexdigest()
             self._private(Path(record['data']))

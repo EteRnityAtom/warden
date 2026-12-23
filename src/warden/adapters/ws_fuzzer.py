@@ -40,7 +40,7 @@ def ws_fuzz_argv(target: str, options: dict, rate_cap: int) -> list[str]:
     if messages:
         if options.get("messages_approved"):
             command.append("--messages-approved")
-        for message in messages[:50]:
+        for message in messages:
             if message:
                 command.extend(["--message", message])
     return command
@@ -60,11 +60,11 @@ OPTION_META = {
         "bool", "I approve these custom WebSocket messages",
         help="Required before any custom message is sent."),
     "max_messages": OptionMeta(
-        "int", "Maximum messages sent", minimum=1, maximum=50),
+        "int", "Maximum messages sent", minimum=1, maximum=None),
     "wait_seconds": OptionMeta(
-        "int", "Response wait per message (seconds)", minimum=0, maximum=10),
+        "int", "Response wait per message (seconds)", minimum=0, maximum=None),
     "request_timeout": OptionMeta(
-        "int", "Connect and handshake timeout (seconds)", minimum=1, maximum=120),
+        "int", "Connect and handshake timeout (seconds)", minimum=1, maximum=None),
 }
 
 SPECS = (

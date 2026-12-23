@@ -32,7 +32,7 @@ def parser_preview(definition, sample):
             if current:
                 progress = {'current': current.current, 'total': current.total}
             controller._candidate(job, line)
-    return {'candidates': controller.candidates[:20], 'total': len(controller.candidates),
+    return {'candidates': controller.candidates, 'total': len(controller.candidates),
             'dropped': controller.dropped, 'progress': progress,
             'format': output['format'], 'execution_performed': False}
 

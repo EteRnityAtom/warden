@@ -257,7 +257,7 @@ def remove_stale_socket(path: Path) -> bool:
 
 
 async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int, rate: int,
-                host_parallel: int = 3, max_candidates: int | None = None,
+                host_parallel: int = 0, max_candidates: int | None = None,
                 checklist_index: Path | None = None,
                 kit_root: Path | None = None,
                 host_rate_cap: int | None = None,
@@ -590,7 +590,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             elif cmd == "attach":
                 result = await controller.attach(request["tool"], request["path"], request["target"])
             elif cmd == "launch-bbot":
-                result = await controller.launch_bbot(request["target"], request.get("timeout", 3600),
+                result = await controller.launch_bbot(request["target"], request.get("timeout", 0),
                                                       request.get("profile", "passive-subdomains"),
                                                       request.get("rate"),
                                                       request.get("keep_raw", False),
@@ -601,7 +601,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.launch_trickest(
                     request["binding"], request["seeds"],
                     request.get("cloud_approved", False), request.get("client_signoff", ""),
-                    request.get("timeout", 7200))
+                    request.get("timeout", 0))
             elif cmd == "trickest-inspect":
                 result = await controller.inspect_trickest(request.get("workflow"),
                                                            request.get("space"),
@@ -807,7 +807,6 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.export_async(request["path"], request["format"], request.get("kind"),
                                                        request.get("params_only", False), request.get("job"), request.get("run"))
             elif cmd == "status":
-                from .capacity import MAX_PARALLEL, MAX_WORKSPACES
                 from .planning import protocol
 
                 result = {"authorized": controller.authorized, "jobs": len(controller.jobs),
@@ -819,7 +818,9 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           # for, so several profiles can be told apart by one call.
                           'socket_path': str(socket),
                           'data_root': str(data_root()),
-                          'capacity': {'workspaces': MAX_WORKSPACES, 'parallel_per_workspace': MAX_PARALLEL},
+                          'capacity': {'workspaces': 0, 'parallel_per_workspace': controller.parallel,
+                                       'host_parallel': controller.host_parallel, 'rate_cap': controller.rate_cap,
+                                       'host_rate_cap': controller.host_rate_cap},
                           'protocol': protocol(),
                           'commands': sorted(COMMANDS),
                           'capabilities': {'custom_tools': True, 'tool_write': True, 'candidate_filters': True, 'prepare_run': True, 'event_pages': True,
@@ -1019,7 +1020,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.run_recipe(request["name"], request["target"],
                                                      request.get("options", {}),
                                                      request.get("max_hosts", 0), request.get('tools'),
-                                                     request.get('timeout', 3600))
+                                                     request.get('timeout', 0))
             elif cmd == "runs":
                 result = [controller._run_view(run, detail=False)
                           for run in list(controller.runs.values())[-200:]]

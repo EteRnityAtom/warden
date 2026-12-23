@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request-timeout", type=int, default=15)
     parser.add_argument("--mode", choices=tuple(CHECKS), default="dumper")
     args = parser.parse_args(argv)
-    if not 1 <= args.request_timeout <= 120:
+    if args.request_timeout < 1:
         print("git-exposure: invalid request-timeout", file=sys.stderr)
         return 2
     try:
@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_url = _resolve_http(target, "/" + relative)
         clean_url = probe_url.split("?", 1)[0]
         if not probe_url or not clean_url or not scanner.allowed(clean_url):
-            if probe_url and len(scanner.skipped_out_of_scope) < 500:
+            if probe_url:
                 scanner.skipped_out_of_scope.append({
                     "url": probe_url, "kind": "git_exposure", "reason": "outside scope"})
             continue
@@ -118,8 +118,8 @@ def main(argv: list[str] | None = None) -> int:
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "target": target,
             "scope": {"allow_domains": scanner.allow_domains, "exact_only": scanner.exact_only},
-            "probes": probes, "errors": (errors + scanner.errors)[:500],
-            "skipped_out_of_scope": scanner.skipped_out_of_scope[:500],
+            "probes": probes, "errors": errors + scanner.errors,
+            "skipped_out_of_scope": scanner.skipped_out_of_scope,
             "matched": sum(1 for probe in probes
                            if any(row.get("url", "").endswith("/" + probe["path"])
                                   for row in records if row.get("type") == "ENDPOINT")),

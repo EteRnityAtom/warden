@@ -218,22 +218,22 @@ def test_a_refusal_and_a_failed_fetch_in_one_batch_are_both_an_empty_result(monk
 
 
 def test_a_document_warden_rejected_still_fails_the_batch(monkeypatch):
-    """A body over the ceiling is a fetch problem, not an unreadable origin.
+    """A rejected Location is a fetch problem, not an unreadable origin.
 
-    Widening the tolerated set must not swallow the limits this module enforces
-    or a redirect loop of its own.
+    Widening the tolerated set must not swallow the rejections this module
+    enforces or a redirect loop of its own.
     """
     async def fetch(meter, proxy, target, timeout):
         if target.endswith('/refused'):
             raise ValueError('SubJS document fetch returned HTTP 403')
-        raise ValueError('SubJS document exceeds 1 MB')
+        raise ValueError('SubJS redirect is not a plain HTTP(S) URL')
 
     monkeypatch.setattr(local_fetch, '_scripts_document', fetch)
 
-    with pytest.raises(ValueError, match='1 MB'):
+    with pytest.raises(ValueError, match='not a plain HTTP'):
         asyncio.run(local_fetch.subjs_documents(
             None, 'http://127.0.0.1:1',
-            ['https://lab.test/refused', 'https://lab.test/huge']))
+            ['https://lab.test/refused', 'https://lab.test/redirect']))
 
 
 def test_read_only_fetch_rate_limit_is_skipped_not_failed(tmp_path):

@@ -25,8 +25,8 @@ def validate_fingerprints(content: str) -> list[dict]:
         rows = json.loads(content)
     except (ValueError, RecursionError) as exc:
         raise Rejected('Subzy fingerprints must be valid JSON') from exc
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 1000:
-        raise Rejected('Subzy requires 1 to 1000 fingerprint records')
+    if not isinstance(rows, list) or not rows:
+        raise Rejected('Subzy requires at least one fingerprint record')
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get('service'), str)
                 or not 1 <= len(row['service']) <= 256

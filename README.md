@@ -27,9 +27,10 @@ save it and open it in a local player. The still above is one frame of it.
 
 - **Parallel tool orchestration.** 66 target adapters plus 6 source scanners
   (Gitleaks, TruffleHog, Semgrep, Opengrep, npm audit and Yarn audit) and your
-  own YAML/JSON tool definitions or Python plugins, from three jobs up to 256
-  per workspace, each with a visible job ID and PID, and stoppable on its own.
-- **Pipelines and presets.** Declarative JSON/YAML DAGs with per-stage caps,
+  own YAML/JSON tool definitions or Python plugins, with a configurable parallel
+  limit (`0` = unlimited, no upper maximum) per workspace, each with a visible
+  job ID and PID, and stoppable on its own.
+- **Pipelines and presets.** Declarative JSON/YAML DAGs with optional per-stage caps,
   preview and lint before anything launches, named presets shared by every
   surface, recurring schedules and durable checkpoints you can plan a resume from.
 - **Workflow library and guided runs.** Six reviewed archetypes: five
