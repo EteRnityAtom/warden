@@ -10,8 +10,8 @@ import pytest
 
 from warden.core import (Controller, GAU_PROVIDER_TIMEOUT, Job, Rejected, Scope,
                          WAYMORE_PROVIDER_TIMEOUT, scan_wordlist)
-from warden.pipelines import (bounded_job_options, execute, stage_width, target_priority,
-                              url_params, validate)
+from warden.pipelines import (bounded_gather, bounded_job_options, execute, stage_width,
+                              target_priority, url_params, validate)
 from warden.planning import prepare
 
 
@@ -52,9 +52,15 @@ def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrid
 
 
 def test_waymore_default_uses_bounded_per_provider_lanes_for_unlimited_stages():
+    from warden import waymore_bridge
+
     controller = Controller(Scope(["lab.test"]), True, native_mode=True)
-    _options, command = controller._prepare("waymore", "lab.test",
-                                            {"timeout": 0, "stall_timeout": 0})
+    # The host build may be an older Waymore without --stream; this contract
+    # covers the reviewed modern CLI, while the legacy path has its own tests.
+    with patch.object(waymore_bridge, "waymore_capabilities",
+                      waymore_bridge._modern_capabilities):
+        _options, command = controller._prepare("waymore", "lab.test",
+                                                {"timeout": 0, "stall_timeout": 0})
     assert command[0] == sys.executable
     assert "warden.waymore_bridge" in command
     providers = ("wayback", "commoncrawl", "otx", "urlscan",
@@ -414,7 +420,30 @@ def test_stage_width_follows_the_configured_parallel_limit():
     assert stage_width(Config(3)) == 3
     # No fixed ceiling: a workspace with 64 slots gets 64 stage launches.
     assert stage_width(Config(64)) == 64
-    assert stage_width(Config(0)) == 1
+    # 0 means unlimited, so the stage must not become one sequential worker.
+    assert stage_width(Config(0)) == 0
+
+
+def test_unlimited_stage_width_runs_every_launch_concurrently():
+    async def scenario():
+        started = []
+        release = asyncio.Event()
+
+        async def factory(value):
+            started.append(value)
+            await release.wait()
+            return value
+
+        task = asyncio.create_task(bounded_gather(factory, [1, 2, 3, 4], 0))
+        for _ in range(100):
+            if len(started) == 4:
+                break
+            await asyncio.sleep(0.01)
+        assert sorted(started) == [1, 2, 3, 4]
+        release.set()
+        assert sorted(await task) == [1, 2, 3, 4]
+
+    asyncio.run(scenario())
 
 
 def test_pipeline_rejects_cycles_unknown_tools_and_implicit_selection():

@@ -163,6 +163,7 @@ def test_observed_progress_and_explicit_upstream_failure_behavior(tmp_path, beha
                 report = progress(controller, run['id'])
                 assert report['jobs_total'] == expected_jobs and report['state'] == 'partial'
                 assert run['reason'], 'partial runs must carry the failing stage reason'
+                assert report['reason'] == run['reason'], 'run-progress must include the run reason'
                 assert report['stages_completed'] == report['stages_total'] == 2
                 assert report['job_states']['failed'] == 1
                 assert report['stages'][1]['state'] == ('skipped' if behavior == 'skip' else 'succeeded')
@@ -406,6 +407,91 @@ def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_pat
         # One attempt: a completed negative is not retried at a doubled window.
         assert job.state == 'succeeded' and job.attempts == 1
     asyncio.run(scenario())
+
+
+def test_empty_stages_record_their_reason_and_emit_one_event(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'seed-fixture', silent=True),
+                 adapter(tmp_path, 'child-fixture')]
+        captured = {}
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                original = controller._checkpoint_node_finished_async
+
+                async def capture(run_id, node_id, state, outputs=(), **kwargs):
+                    captured[node_id] = kwargs.get('reason', '')
+                    return await original(run_id, node_id, state, outputs, **kwargs)
+
+                controller._checkpoint_node_finished_async = capture
+                schema_id.cache_clear()
+                result = await controller.run_pipeline(spec())
+                run = controller.runs[result['id']]
+                await run['task']
+                report = progress(controller, run['id'])
+                empty_events = [event for event in controller.events
+                                if event.get('kind') == 'pipeline_stage_empty']
+                return report, run, empty_events, captured
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+
+    report, run, events, captured = asyncio.run(scenario())
+    rows = {row['id']: row for row in report['stages']}
+    assert rows['discover']['state'] == 'empty'
+    assert 'exited without usable output' in rows['discover']['reason']
+    assert rows['inspect']['state'] == 'empty'
+    assert 'no inputs from upstream stage(s): discover=empty' == rows['inspect']['reason']
+    assert captured['discover'] == rows['discover']['reason']
+    assert captured['inspect'] == rows['inspect']['reason']
+    assert {event['node'] for event in events} == {'discover', 'inspect'}
+    assert all(event['reason'] for event in events)
+    assert report['reason'] == run.get('reason', '')
+
+
+def test_empty_alive_gate_does_not_fall_back_to_the_raw_seed(tmp_path):
+    async def scenario():
+        tools = [adapter(tmp_path, 'httpx', silent=True),
+                 adapter(tmp_path, 'katana'), adapter(tmp_path, 'tlsx'),
+                 adapter(tmp_path, 'child-fixture')]
+        with patch.dict(registry.ADAPTERS, {item.name: item for item in tools}):
+            controller = Controller(Scope([], enforce=False), True, native_mode=True)
+            try:
+                schema_id.cache_clear()
+                result = await controller.run_pipeline({
+                    'version': 1, 'target': 'http://127.0.0.1:9999', 'timeout': 20,
+                    'nodes': [
+                        {'id': 'probe', 'tool': 'httpx', 'input': 'target'},
+                        {'id': 'crawl', 'tool': 'katana',
+                         'input': {'from': ['probe'], 'kind': 'endpoint', 'transform': 'url'}},
+                        {'id': 'tls', 'tool': 'tlsx',
+                         'input': {'from': ['probe'], 'kind': 'endpoint', 'transform': 'url'}},
+                        {'id': 'middle', 'tool': 'child-fixture',
+                         'input': {'from': ['probe'], 'kind': 'endpoint', 'transform': 'url'}},
+                        {'id': 'verify', 'tool': 'httpx',
+                         'input': {'from': ['middle'], 'kind': 'endpoint', 'transform': 'url'}},
+                    ]})
+                run = controller.runs[result['id']]
+                await run['task']
+                fallback_events = [event for event in controller.events
+                                   if event.get('kind') == 'pipeline_seed_fallback']
+                jobs_tools = [job.tool for job in controller.jobs.values()]
+                return run, fallback_events, jobs_tools
+            finally:
+                await controller.close()
+                schema_id.cache_clear()
+
+    run, events, jobs_tools = asyncio.run(scenario())
+    assert run['nodes']['probe']['state'] == 'empty'
+    assert run['nodes']['crawl']['state'] == 'empty'
+    assert run['nodes']['tls']['state'] == 'empty'
+    assert run['nodes']['middle']['state'] == 'empty'
+    assert run['nodes']['verify']['state'] == 'empty'
+    assert run['nodes']['crawl']['input_count'] == 0
+    assert run['nodes']['tls']['input_count'] == 0
+    assert run['nodes']['verify']['input_count'] == 0
+    assert events == []
+    assert jobs_tools == ['httpx']
 
 
 def test_yaml_workflow_parser_and_tui_cli_contract(tmp_path):

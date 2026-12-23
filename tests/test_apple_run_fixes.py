@@ -99,12 +99,12 @@ def test_legacy_job_budget_does_not_leave_a_wide_stage_unstarted(tmp_path):
     asyncio.run(scenario())
 
 
-def test_pipeline_finalizer_stops_osint_without_disabling_auto_feed(tmp_path):
+def test_pipeline_finalizer_drains_osint_without_disabling_auto_feed(tmp_path):
     async def scenario():
         controller = Controller(Scope(["example.com"]), True, native_mode=True)
         calls = []
 
-        async def fake_stop(*, keep_auto=False):
+        def fake_drain(*, keep_auto=False):
             calls.append(keep_auto)
             controller.osint.state = "stopped"
             return {"auto": controller.osint.auto}
@@ -112,7 +112,7 @@ def test_pipeline_finalizer_stops_osint_without_disabling_auto_feed(tmp_path):
         try:
             with patch.dict(registry.ADAPTERS, {"seed-fixture": _seed(tmp_path)}), \
                     patch.object(controller.osint, "feed_job", return_value=0), \
-                    patch.object(controller.osint, "stop", fake_stop):
+                    patch.object(controller.osint, "drain", fake_drain):
                 controller.osint.state = "running"
                 schema_id.cache_clear()
                 run = await controller.run_pipeline({

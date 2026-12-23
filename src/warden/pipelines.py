@@ -31,6 +31,11 @@ PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstim
 # (for example subfinder on an exact-host scope) returns nothing. Otherwise a
 # single-host engagement silently starts probe, crawl and tech with zero inputs.
 SEED_FALLBACK_TOOLS = frozenset({"httpx", "katana", "tlsx", "whatweb"})
+# An empty answer from one of these probes is the alive gate: later stages
+# must stay empty instead of being refilled with the raw seed. Fallback is only
+# for passive upstream sources that legitimately return nothing on a host seed.
+SEED_FALLBACK_GATE_TOOLS = frozenset({"httpx", "httpx-waf", "katana", "tlsx",
+                                      "whatweb", "wafw00f"})
 # Validation stages are what the graph is for, so a discovery stage may not run
 # through the whole remaining budget: a share is kept until they have had their
 # turn.
@@ -144,12 +149,15 @@ def stage_width(controller) -> int:
 
     This follows the workspace's configured parallel limit, so raising
     ``--parallel`` also widens the stage pool instead of hitting a fixed ceiling.
+    Zero keeps its configured meaning (unlimited) instead of becoming one.
     """
     try:
-        parallel = int(getattr(controller, "parallel", 1) or 1)
+        parallel = int(getattr(controller, "parallel", 1))
     except (TypeError, ValueError):
         parallel = 1
-    return max(1, parallel)
+    if parallel <= 0:
+        return 0
+    return parallel
 
 
 async def bounded_gather(factory, values, width: int, *, return_exceptions: bool = False):
@@ -177,11 +185,19 @@ async def bounded_gather(factory, values, width: int, *, return_exceptions: bool
                     raise
                 results.append(exc)
 
-    try:
+    width = int(width)
+    if width <= 0:
+        values = list(values)
         count = len(values)
-    except TypeError:
-        count = max(1, int(width))
-    workers = max(1, min(max(1, int(width)), count))
+        workers = max(1, count)
+    else:
+        try:
+            count = len(values)
+        except TypeError:
+            count = width
+        workers = max(1, min(width, count))
+    if not count:
+        return results
     await asyncio.gather(*(worker() for _ in range(workers)))
     return results
 
@@ -976,6 +992,7 @@ async def execute(controller, run, spec, *, resume=None):
     active = set()
     stage_failures = []
     stage_tools = {node["id"]: node["tool"] for node in spec["nodes"]}
+    node_inputs = {node["id"]: node.get("input") for node in spec["nodes"]}
     preserved = resume or {}
     unready = run.get('unready') or {}
 
@@ -1113,8 +1130,24 @@ async def execute(controller, run, spec, *, resume=None):
                 controller.event("pipeline_inputs_collapsed", run=run["id"], node=identity,
                                  tool=tool, inputs=len(transformed), kept=len(collapsed))
             transformed = collapsed
+        # Fallback is blocked when any ancestor stage is an alive gate, not
+        # only a direct parent: a later probe behind triage or another helper
+        # must not restart the scan on the raw seed after the gate answered
+        # nothing.
+        upstream_ids = set()
+        stack = list(source.get("from") or ()) if isinstance(source, dict) else []
+        while stack:
+            ref = stack.pop()
+            if ref in upstream_ids:
+                continue
+            upstream_ids.add(ref)
+            parent = node_inputs.get(ref)
+            if isinstance(parent, dict):
+                stack.extend(parent.get("from") or ())
+        upstream_tools = {stage_tools.get(ref, "") for ref in upstream_ids}
+        gate_upstream = bool(upstream_tools & SEED_FALLBACK_GATE_TOOLS)
         if (not transformed and isinstance(source, dict) and source.get("from")
-                and not source.get("params_only")
+                and not source.get("params_only") and not gate_upstream
                 and tool in SEED_FALLBACK_TOOLS):
             seed = adapt_input(tool, spec["target"])
             if controller.scope.allows(seed):
@@ -1174,6 +1207,18 @@ async def execute(controller, run, spec, *, resume=None):
             ordered = ordered[:limit]
         view["kept_count"] = len(ordered)
         input_ids = await controller._checkpoint_inputs_async(run['id'], identity, ordered)
+        if not ordered:
+            if triage_summary is not None:
+                view['reason'] = 'no URLs matched the triage filters'
+            elif transformed:
+                view['reason'] = 'all stage inputs were dropped by the stage filters'
+            elif isinstance(source, dict) and source.get('from'):
+                upstream = ', '.join(
+                    f"{ref}={run['nodes'].get(ref, {}).get('state', 'unknown')}"
+                    for ref in source['from'])
+                view['reason'] = f'no inputs from upstream stage(s): {upstream}'
+            else:
+                view['reason'] = 'no inputs were available for this stage'
         view.update(state="running" if ordered else "empty",
                     input_count=triage_summary['input'] if triage_summary else len(ordered),
                     # A running stage has produced nothing yet; the final
@@ -1199,9 +1244,12 @@ async def execute(controller, run, spec, *, resume=None):
             outputs[identity] = {("endpoint", value) for value in ordered}
             view.update(state='succeeded' if ordered else 'empty',
                         ended=time.time(), output_count=len(ordered))
+            if not ordered:
+                controller.event('pipeline_stage_empty', run=run['id'], node=identity,
+                                 tool=tool, reason=view.get('reason', ''))
             await controller._checkpoint_node_finished_async(
                 run['id'], identity, view['state'], outputs[identity],
-                producer_job='url-triage')
+                producer_job='url-triage', reason=view.get('reason', ''))
             controller.event('pipeline_triage', run=run['id'], node=identity,
                              input=triage_summary['input'], output=len(ordered),
                              collapsed=triage_summary['collapsed'],
@@ -1367,15 +1415,16 @@ async def execute(controller, run, spec, *, resume=None):
                 # must not fail the run: other archive and crawl stages still
                 # run, and waymore's own exit code was clean.
                 view["reason"] = "archive providers unavailable: " + "; ".join(archive_errors)
-                controller.event("pipeline_stage_empty", run=run["id"], node=identity,
-                                 tool=node["tool"], reason=view["reason"])
             elif view["jobs"]:
                 # A clean exit with no usable rows is not coverage. Name the
                 # stage so an empty result (an archive API timeout, a probe
                 # that returned nothing) is visible instead of silent.
-                controller.event("pipeline_stage_empty", run=run["id"], node=identity,
-                                 tool=node["tool"],
-                                 reason="every input job exited without usable output")
+                view["reason"] = "every input job exited without usable output"
+        if view["state"] == "empty":
+            if not view.get("reason"):
+                view["reason"] = "no inputs were available for this stage"
+            controller.event("pipeline_stage_empty", run=run["id"], node=identity,
+                             tool=node["tool"], reason=view["reason"])
         # A bound Warden set itself is not a stage error: a findings-only scanner
         # that printed nothing found nothing, and a job that printed until its
         # budget ran out keeps what it printed. Both are still named in the
@@ -1486,7 +1535,13 @@ async def execute(controller, run, spec, *, resume=None):
             crawler_queued = bool(getattr(osint, "queue", None))
             if not other_active and (crawler_active or crawler_queued):
                 try:
-                    await osint.stop(keep_auto=True)
+                    # Finish the queued hosts instead of cancelling the sweep
+                    # with live hosts still waiting in the queue.
+                    drain = getattr(osint, "drain", None)
+                    if callable(drain):
+                        drain(keep_auto=True)
+                    else:
+                        await osint.stop(keep_auto=True)
                 except Exception:  # noqa: BLE001 - shutdown must finish the run
                     LOGGER.warning("pipeline finalizer could not stop OSINT crawler",
                                    exc_info=True)

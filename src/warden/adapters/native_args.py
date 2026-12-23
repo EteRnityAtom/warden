@@ -42,10 +42,10 @@ BASE = {
 }
 PINNED = {
     'nmap': {'-Pn', '-n'}, 'rustscan': {'--greppable', '-g', '--no-config', '-n'},
-    'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-json', '-j', '-duc', '-td'},
+    'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-v', '-json', '-j', '-duc', '-td'},
     'ffuf': {'-json', '-s', '-noninteractive'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc', '-stats'},
     'deep-crawler': {'--no-params'}, 'kiterunner': {'-q'},
-    'httpx-waf': {'-silent', '-json', '-j', '-duc', '-td', '-title'},
+    'httpx-waf': {'-silent', '-v', '-json', '-j', '-duc', '-td', '-title'},
     'katana': {'-jsonl', '-omit-raw', '-omit-body', '-dr', '-duc'},
     'dnsx': {'-silent', '-duc', '-j', '-json'}, 'naabu': {'-j', '-json', '-silent', '-duc', '-no-stdin'},
     'gau': {'--json'}, 'whatweb': {'--no-errors'}, 'amass': {'-norecursive', '-silent'},

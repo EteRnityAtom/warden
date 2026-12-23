@@ -2,7 +2,7 @@ import asyncio
 import time
 
 from warden.core import Scope
-from warden.osint import BRIDGE_FEED_TOOLS, OsintCrawler, extract
+from warden.osint import BRIDGE_FEED_TOOLS, OsintCrawler, extract, page_key
 
 
 def test_extract_finds_contacts_addresses_socials_documents_and_buckets():
@@ -293,3 +293,78 @@ def test_feed_job_skips_bridge_jobs_so_bridge_meters_stay_isolated():
 
     assert crawler.feed_job(ReconJob()) == 2
     assert "https://lab.invalid/" in crawler.queue
+
+
+def test_repeated_path_loops_are_not_queued_or_followed():
+    assert page_key("https://lab.invalid/team") is not None
+    assert page_key("https://lab.invalid/work/work/job/login.php") is None
+    assert page_key("https://lab.invalid/a/b/a/b/c") is None
+    crawler = OsintCrawler(Scope(["lab.invalid", "*.lab.invalid"]), fetch=lambda _url: None)
+    assert not crawler.add_target("https://mail.lab.invalid/work/work/job/login.php")
+    assert crawler.add_target("https://mail.lab.invalid/work/job/login.php")
+    assert len(crawler.queue) == 1
+
+
+def test_max_pages_stops_workers_instead_of_sleeping_forever():
+    async def fetch(_url):
+        return 200, "text/html", "<p>ok</p>"
+
+    async def scenario():
+        events = []
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, workers=1,
+                               max_pages=1,
+                               event=lambda kind, **data: events.append((kind, data)))
+        for path in ("/", "/two", "/three"):
+            assert crawler.add_target("https://lab.invalid" + path)
+        crawler.start()
+        for _ in range(200):
+            if crawler.state == "stopped":
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        return crawler.view(), events
+
+    view, events = asyncio.run(scenario())
+    assert view["state"] == "stopped" and view["pages"] == 1
+    assert view["auto"] is False and view["queued"] == 2
+    assert any(kind == "osint_limit" and data.get("reason") == "page limit reached"
+               for kind, data in events)
+
+
+def test_drain_finishes_queued_pages_before_stopping_and_keeps_auto():
+    pages = {
+        "/": '<a href="/two">two</a>',
+        "/two": '<a href="/three">three</a>',
+        "/three": "done",
+    }
+    fetched = []
+
+    async def fetch(url):
+        fetched.append(url)
+        from urllib.parse import urlsplit
+
+        return 200, "text/html", pages.get(urlsplit(url).path, "ok")
+
+    async def scenario():
+        events = []
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, workers=1,
+                               event=lambda kind, **data: events.append((kind, data)))
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        crawler.drain(keep_auto=True)
+        for _ in range(500):
+            if crawler.state == "stopped":
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        return crawler.view(), fetched, events
+
+    view, fetched, events = asyncio.run(scenario())
+    assert view["state"] == "stopped" and view["auto"] is True
+    assert view["pages"] == 3 and view["queued"] == 0
+    assert any(url.endswith("/") or url.endswith("/two") or url.endswith("/three")
+               for url in fetched)
+    assert any(url.endswith("/two") for url in fetched)
+    assert any(url.endswith("/three") for url in fetched)
+    assert any(kind == "osint_stopped" and data.get("reason") == "queue drained"
+               for kind, data in events)

@@ -363,7 +363,16 @@ SENSITIVE_TOKENS = ("otp|verify|verification|confirm|activate|reset|unlock|resen
 # inside a captured URL is a control character, so it must never reach validation.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 REQUEST_FAILURE_MARKERS = {
-    "whatweb": re.compile(r"error opening|execution expired", re.IGNORECASE),
+    # httpx exits 0 and prints nothing with -silent when every request fails.
+    # The verbose debug line names the real transport error; only a transient
+    # failure counts, so an ordinary refused/dead port stays a clean negative.
+    "httpx": re.compile(
+        r"\[DBG\]\s+Failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
+        r"connection reset|reset by peer|temporary failure|network is unreachable|"
+        r"no route to host|unexpected eof|connection closed)",
+        re.IGNORECASE),
+    "katana": re.compile(r"request failure", re.IGNORECASE),
+    "whatweb": re.compile(r"error opening|execution expired|request failure", re.IGNORECASE),
     "wafw00f": re.compile(r"site appears (?:to be )?down", re.IGNORECASE),
     "ffuf": re.compile(r"(?:^|\s)::\s*error\b", re.IGNORECASE),
     "graphw00f": re.compile(
@@ -379,20 +388,21 @@ def request_failure_line(tool: str, line: str) -> bool:
     marker = REQUEST_FAILURE_MARKERS.get(tool)
     if marker is not None and marker.search(text):
         return True
-    if tool == "ffuf" and text.lstrip().startswith("{"):
+    if tool in {"ffuf", "httpx", "katana"} and text.lstrip().startswith("{"):
         try:
             record = json.loads(text)
         except (TypeError, ValueError):
             return False
         if isinstance(record, dict):
-            if record.get("error"):
+            if record.get("error") or record.get("failed") is True:
                 return True
-            status = record.get("status", record.get("status_code"))
-            try:
-                if status is not None and int(status) <= 0:
-                    return True
-            except (TypeError, ValueError):
-                pass
+            if tool == "ffuf":
+                status = record.get("status", record.get("status_code"))
+                try:
+                    if status is not None and int(status) <= 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
     return False
 URL_SCHEMES = frozenset(DEFAULT_PORTS)
 LOGGER = logging.getLogger(__name__)
@@ -971,7 +981,10 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
             # Same predicate pipeline validation uses, so a submission and its
             # built command cannot disagree about the preset pair.
             raise Rejected(conflict)
-        command = ["httpx", "-u", target, "-silent", "-duc", "-rl", str(rate),
+        # -v, not -silent: httpx exits 0 with no output when every request
+        # fails, so only its verbose failure line lets Warden detect and retry
+        # a transient network or target block. JSON stdout is unchanged.
+        command = ["httpx", "-u", target, "-v", "-duc", "-rl", str(rate),
                    "-t", str(threads), "-td", "-json"]
         if wide or gate:
             # Haddix's default wide probe: response identity, host metadata,
@@ -1888,7 +1901,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raise Rejected("URL fragments are not valid scan targets")
         elif not is_bare_host(target, host):
             raise Rejected("target must be a bare host or HTTP(S) URL")
-        if not self.native_mode and remediate.circuit_open(self.failures, tool, host):
+        if remediate.circuit_open(self.failures, tool, host):
             raise Rejected(f"{tool} circuit is open for {host}; inspect why and use fix after remediation")
         options = dict(options)
         if tool in {"deep-crawler", "js-analyze", "framework-playbooks", "git-dumper",
@@ -2088,6 +2101,13 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
                 command = compose(tool, command, native_extra, command_target or target,
                                   keep_rate=self._keeps_native_rate(tool, options, supplied_native_rate))
+        if tool in {"httpx", "httpx-waf"}:
+            # Keep Warden's verbose failure diagnostics even when a saved or
+            # custom prefix still carries -silent; the two flags are fatal
+            # together. A silent probe hides every transient network failure.
+            command = [token for token in command if token not in {"-silent", "--silent"}]
+            if "-v" not in command and "--verbose" not in command:
+                command.append("-v")
         if self._metered(tool, options) and tool == "httpx" and "-pa" in command:
             # httpx -pa resolves every address and dials each one itself, which
             # bypasses the loopback proxy entirely: the probe then emits nothing
@@ -3132,7 +3152,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     # Keep the line that proves an upstream failure. sqlmap
                     # prints "[CRITICAL] page not found (404)" on stdout, and
                     # the exit check can only classify what the tail holds.
-                    if signature(value.lower(), job.tool) or tolerated_crash([value], job.tool):
+                    if (request_failure_line(job.tool, value)
+                            or signature(value.lower(), job.tool)
+                            or tolerated_crash([value], job.tool)):
                         job.stderr.append(value[:20000])
                 if is_error:
                     if job.tool == "secretfinder":

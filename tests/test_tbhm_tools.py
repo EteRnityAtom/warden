@@ -135,8 +135,9 @@ class HttpxWaf(unittest.TestCase):
         self.assertEqual(argv, ["httpx-waf", *plain[1:], "-title"])
         self.assertEqual(argv[:3], ["httpx-waf", "-u", "https://example.com/"])
         # -title is what makes the patched build fingerprint a 403 page.
-        for switch in ("-json", "-title", "-td", "-silent", "-duc"):
+        for switch in ("-json", "-title", "-td", "-v", "-duc"):
             self.assertIn(switch, argv)
+        self.assertNotIn("-silent", argv)
         self.assertEqual(argv[argv.index("-rl") + 1], "3")
         self.assertEqual(argv[argv.index("-t") + 1], "7")
 

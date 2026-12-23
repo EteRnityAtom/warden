@@ -18,9 +18,11 @@ WAF_WORDS = ("cloudflare", "akamai", "incapsula", "imperva", "sucuri",
              "waf block", "web application firewall")
 AUTH_WORDS = ("unauthorized", "api key", "invalid token", "auth failure",
               "authentication failed", "not logged in")
-NETWORK_WORDS = ("timed out", "connection refused", "network unreachable",
+NETWORK_WORDS = ("timed out", "deadline exceeded", "i/o timeout",
+                 "connection refused", "network unreachable", "network is unreachable",
                  "nxdomain", "no such host", "temporary failure in name resolution",
-                 "connection reset by peer")
+                 "connection reset", "connection closed", "unexpected eof",
+                 "no route to host", "execution expired", "request failure")
 RESOURCE_WORDS = ("out of memory", "cannot allocate memory",
                   "resource temporarily unavailable", "too many open files")
 BAD_INPUT_WORDS = ("invalid input", "invalid target", "invalid wordlist",
@@ -39,6 +41,15 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     "nuclei": ((re.compile(r"could not load templates", re.IGNORECASE), "bad_input"),),
     "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
     "whatweb": ((re.compile(r"error opening|execution expired|request failure", re.IGNORECASE), "network"),),
+    "httpx": ((re.compile(
+        r"request failure|\[dbg\]\s+failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
+        r"connection reset|reset by peer|temporary failure|network is unreachable|"
+        r"no route to host|unexpected eof|connection closed)", re.IGNORECASE), "network"),),
+    "httpx-waf": ((re.compile(
+        r"request failure|\[dbg\]\s+failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
+        r"connection reset|reset by peer|temporary failure|network is unreachable|"
+        r"no route to host|unexpected eof|connection closed)", re.IGNORECASE), "network"),),
+    "katana": ((re.compile(r"request failure|\"error\"\s*:", re.IGNORECASE), "network"),),
     "wafw00f": ((re.compile(r"site appears (?:to be )?down|request failure", re.IGNORECASE), "network"),),
     "ffuf": ((re.compile(r"::\s*error|request failure", re.IGNORECASE), "network"),),
     "graphw00f": ((re.compile(r"connection refused|no such host|timed out|temporary failure|"
@@ -162,6 +173,16 @@ def has(tail: str, words) -> bool:
     return any(word in tail for word in words)
 
 
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _clean_line(raw, limit: int = 240) -> str:
+    text = ANSI.sub("", str(raw))
+    text = " ".join(text.split())
+    text = re.sub(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\s+", "", text)
+    return text[:limit]
+
+
 def first_message(stderr, limit: int = 160) -> str:
     """The tool's own first line, without the log prefix Go tools prepend.
 
@@ -170,11 +191,32 @@ def first_message(stderr, limit: int = 160) -> str:
     operator with no idea whether the target, the argv or the tool is at fault.
     """
     for raw in stderr or ():
-        text = " ".join(str(raw).split())
+        text = _clean_line(raw, limit)
+        if text:
+            return text
+    return ""
+
+
+def signature_line(stderr, tool: str | None, limit: int = 240) -> str:
+    """The captured line that matched the tool's own failure signature."""
+    for raw in stderr or ():
+        text = _clean_line(raw, 4000)
         if not text:
             continue
-        text = re.sub(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\s+", "", text)
-        if text:
+        lowered = text.lower()
+        for pattern, _cause in SIGNATURES.get(tool or "", ()):
+            if pattern.search(lowered):
+                return text[:limit]
+    return ""
+
+
+def network_line(stderr, limit: int = 240) -> str:
+    """The captured line that names the transport error, not a banner notice."""
+    for raw in stderr or ():
+        text = _clean_line(raw, 4000)
+        if not text:
+            continue
+        if has(text.lower(), NETWORK_WORDS):
             return text[:limit]
     return ""
 
@@ -183,7 +225,8 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     """Human-readable diagnosis recorded on the job and printed by ``why``."""
     tail = tail_of(stderr)
     codes = statuses(tail)
-    if tool == "ctfr" and signature(tail, tool) == "network":
+    known = signature(tail, tool)
+    if tool == "ctfr" and known == "network":
         return "Certificate Transparency provider did not return usable data"
     if "stalled" in tail:
         return "stalled with no output"
@@ -194,6 +237,12 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     note = crash_note(tail, tool)
     if note:
         return note
+    if known == "network":
+        detail = signature_line(stderr, tool) or network_line(stderr)
+        return f"network failure: {detail}" if detail else "network failure"
+    if known == "bad_input":
+        detail = signature_line(stderr, tool)
+        return f"invalid input: {detail}" if detail else "invalid input"
     if 429 in codes or "rate limit" in tail:
         return "rate limited; reduce rate and retry"
     if 403 in codes or has(tail, WAF_WORDS):
@@ -201,7 +250,8 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     if 401 in codes or has(tail, AUTH_WORDS):
         return "authentication or API key failure"
     if has(tail, NETWORK_WORDS):
-        return "network failure"
+        detail = network_line(stderr)
+        return f"network failure: {detail}" if detail else "network failure"
     message = first_message(stderr)
     if message:
         return f"tool exited with code {returncode}: {message}"

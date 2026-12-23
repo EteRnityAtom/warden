@@ -754,3 +754,21 @@ def test_exploitation_only_workflow_has_only_exploitation_tools_and_no_tool_limi
         exploitation_spec("https://lab.invalid/item?id=1", [])
     with pytest.raises(ValueError, match="unknown exploitation tool"):
         exploitation_spec("https://lab.invalid/item?id=1", ["ffuf"])
+
+
+def test_static_deep_recon_example_matches_the_builtin_workflow():
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "pipelines" / "haddix-deep-recon.json"
+    example = json.loads(path.read_text(encoding="utf-8"))
+    archetype = next(item for item in list_archetypes() if item["id"] == "haddix-deep-recon")
+    assert example["target"] == "nasa.gov"
+    assert [node["id"] for node in example["nodes"]] == [
+        node["id"] for node in archetype["pipeline"]["nodes"]]
+    controller = Controller(Scope(["nasa.gov", "*.nasa.gov"]), True, native_mode=True)
+    try:
+        checked = validate(controller, example, check_tools=False)
+    finally:
+        asyncio.run(controller.close())
+    assert "deepjs" in {node["id"] for node in checked["nodes"]}

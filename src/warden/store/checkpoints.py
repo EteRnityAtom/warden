@@ -572,7 +572,7 @@ class CheckpointStore:
             cursor = db.execute(
                 "UPDATE resume_jobs SET state='running',pid=?,pid_start_ticks=?,pgid=?,"
                 "started_at=COALESCE(started_at,?) WHERE job_id=? "
-                "AND state IN ('queued','interrupted','resuming')",
+                "AND state IN ('queued','interrupted','resuming','running')",
                 (pid, pid_start_ticks, pgid, now, job_id))
             if cursor.rowcount != 1:
                 raise CheckpointError("job cannot transition to running")

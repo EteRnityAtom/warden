@@ -1,11 +1,12 @@
 """Self-heal contracts: taxonomy, remediation policy, supervision."""
 
+import asyncio
 import time
 import unittest
 
 import psutil
 
-from warden.core import Controller, Job, Scope
+from warden.core import Controller, Job, Rejected, Scope
 from warden.health import remediate
 from warden.health.supervisor import Supervisor, health_report
 from warden.health.taxonomy import REMEDIATIONS, classify, diagnose
@@ -66,6 +67,20 @@ class RemediationTests(unittest.TestCase):
         self.assertEqual(remediate.halve_rate(1), 1)
         self.assertEqual(remediate.thread_flag("nuclei"), "-c")
         self.assertIsNone(remediate.thread_flag("subfinder"))
+
+
+class NativeCircuitTests(unittest.TestCase):
+    def test_circuit_state_blocks_new_jobs_in_native_mode_too(self):
+        async def scenario():
+            controller = Controller(Scope(["example.com"]), True, native_mode=True)
+            try:
+                controller.failures[("whatweb", "example.com", "network")] = 3
+                with self.assertRaisesRegex(Rejected, "circuit is open"):
+                    await controller.submit("whatweb", "https://example.com/", {})
+            finally:
+                await controller.close()
+
+        asyncio.run(scenario())
 
 
 class SupervisorTests(unittest.TestCase):

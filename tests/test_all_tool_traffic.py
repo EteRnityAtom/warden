@@ -200,8 +200,12 @@ def test_waymore_streams_urls_with_a_usable_archive_timeout():
     # URLs while pages parse, so a lane timeout keeps partial results. The CDX
     # API can take 10-30 s and return transient 503s, so the request timeout
     # stays at 30 s with one retry.
-    adapter = get("waymore")
-    command = adapter.build_cmd("lab.invalid", {}, 5)
+    from warden import waymore_bridge
+
+    with patch.object(waymore_bridge, "waymore_capabilities",
+                      waymore_bridge._modern_capabilities):
+        adapter = get("waymore")
+        command = adapter.build_cmd("lab.invalid", {}, 5)
     assert adapter.spec.stdin is True
     assert "--stream" in command and "-v" in command
     assert "-oU" not in command and "-ow" not in command

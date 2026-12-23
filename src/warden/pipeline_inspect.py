@@ -235,7 +235,8 @@ def progress(controller, identity):
                        'max_seconds': getattr(osint, 'max_seconds', None),
                        'max_pages': osint.max_pages},
         }
-    return {'id': identity, 'state': run['state'], 'name': run.get('recipe', run.get('kind', 'DAG')),
+    return {'id': identity, 'state': run['state'], 'reason': run.get('reason', ''),
+            'name': run.get('recipe', run.get('kind', 'DAG')),
             'stages': rows, 'stage_states': dict(Counter(row['state'] for row in rows)),
             'stages_completed': terminal, 'stages_total': len(rows),
             'stage_completion_percent': round(terminal * 100 / len(rows), 1) if rows else None,

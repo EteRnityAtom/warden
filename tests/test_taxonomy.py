@@ -178,5 +178,36 @@ class CrashNoteTests(unittest.TestCase):
             "tool exited with code 2: panic: runtime error"))
 
 
+class FieldRunTaxonomyTests(unittest.TestCase):
+    def test_whatweb_notice_does_not_hide_the_error_line(self):
+        stderr = [
+            "💡 Notice: With 100 threads, consider --no-cookies if scan performance is slow",
+            "ERROR Opening: https://vflyorions.in/ - execution expired",
+        ]
+        self.assertEqual(classify(0, stderr, "whatweb"), "network")
+        reason = diagnose(0, stderr, "whatweb")
+        self.assertIn("network failure", reason)
+        self.assertIn("ERROR Opening: https://vflyorions.in/", reason)
+        self.assertIn("execution expired", reason)
+        self.assertNotIn("Notice", reason)
+
+    def test_httpx_verbose_transient_failure_is_network_not_a_clean_negative(self):
+        line = ("[DBG] Failed 'https://vflyorions.in/': context deadline exceeded "
+                "(Client.Timeout exceeded while awaiting headers)")
+        self.assertEqual(classify(0, [line], "httpx"), "network")
+        reason = diagnose(0, [line], "httpx")
+        self.assertIn("network failure", reason)
+        self.assertIn("context deadline exceeded", reason)
+        self.assertEqual(classify(0, [line], "httpx-waf"), "network")
+
+    def test_katana_error_record_is_network_and_keeps_the_error_text(self):
+        line = ('{"request":{"method":"GET","endpoint":"https://vflyorions.in/"},'
+                '"error":"context deadline exceeded"}')
+        self.assertEqual(classify(1, [line], "katana"), "network")
+        reason = diagnose(1, [line], "katana")
+        self.assertIn("network failure", reason)
+        self.assertIn("context deadline exceeded", reason)
+
+
 if __name__ == "__main__":
     unittest.main()

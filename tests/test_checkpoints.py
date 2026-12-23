@@ -303,3 +303,26 @@ def test_delete_run_removes_child_rows_and_leaves_other_runs(tmp_path):
         assert store.delete_run("delete-me") is False
     finally:
         store.close()
+
+
+def test_retry_can_mark_a_running_job_running_again(tmp_path):
+    clock = [1000.0]
+    store = _store(tmp_path, clock)
+    try:
+        _run(store)
+        inputs = store.materialize_inputs("run-1", "recon", ["example.com"])
+        job = store.start_job(
+            run_id="run-1", node_id="recon", tool="subfinder",
+            target="example.com", input_id=inputs["example.com"])
+        clock[0] = 1001.0
+        first = store.mark_job_running(job["job_id"], pid=100, pgid=100)
+        assert first["state"] == "running"
+        # A retry resets the in-memory job to queued while the durable row stays
+        # running; the second mark must update the process identity, not fail.
+        clock[0] = 1002.0
+        again = store.mark_job_running(job["job_id"], pid=200, pgid=200)
+        assert again["state"] == "running"
+        assert again["pid"] == 200 and again["pgid"] == 200
+        assert again["started_at"] == first["started_at"]
+    finally:
+        store.close()

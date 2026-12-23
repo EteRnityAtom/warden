@@ -213,13 +213,38 @@ def extract(html: str, page_url: str = "") -> list[dict]:
     return found
 
 
+def _looping_path(path: str) -> bool:
+    """True when a path contains an adjacent repeated segment block.
+
+    A misconfigured mail or web host can emit links that append the same path
+    forever, such as /work/work/job/login.php. Those pages are distinct URLs
+    with identical content, so the crawl queue never empties and wastes the
+    whole page budget on one loop.
+    """
+    segments = [segment for segment in str(path or "").split("/") if segment]
+    count = len(segments)
+    if count < 3:
+        return False
+    for start in range(count):
+        for period in range(1, min(16, (count - start) // 2) + 1):
+            block = segments[start:start + period]
+            if block == segments[start + period:start + 2 * period]:
+                return True
+    return False
+
+
 def page_key(value: str) -> str | None:
     """Normalize a page URL without fragment and with a sorted query."""
     from .triage import normalize
 
     if not isinstance(value, str) or len(value) > 8192:
         return None
-    return normalize(value.strip())
+    normalized = normalize(value.strip())
+    if not normalized:
+        return None
+    if _looping_path(urlsplit(normalized).path):
+        return None
+    return normalized
 
 
 def same_site(page: str, link: str) -> bool:
@@ -264,6 +289,8 @@ class OsintCrawler:
         self.dropped = 0
         self.tasks: list[asyncio.Task] = []
         self.client = None
+        self._drain = False
+        self._inflight = 0
         self.stats = {"pages": 0, "errors": 0, "bytes": 0, "queued_total": 0,
                       "last_url": "", "last_error": "", "last_page_at": None,
                       "started_at": None}
@@ -338,6 +365,7 @@ class OsintCrawler:
                   and any(not task.done() for task in self.tasks))
         if not active:
             self.stats["started_at"] = time.time()
+            self._drain = False
         self.auto = True
         self.state = "running"
         if not self.tasks or all(task.done() for task in self.tasks):
@@ -352,6 +380,27 @@ class OsintCrawler:
             self.event("osint_started")
         return self.view()
 
+    def drain(self, *, keep_auto: bool = False) -> dict:
+        """Finish queued pages, then stop the workers without dropping hosts.
+
+        A run finalizer must not cancel a crawl with live hosts still queued:
+        the automatic sweep is the only OSINT pass for a one-shot workflow.
+        Workers keep crawling until the queue is empty and no fetch is active,
+        then close the client and emit osint_stopped.
+        """
+        if not keep_auto:
+            self.auto = False
+        if (self.state != "running" or not self.tasks
+                or all(task.done() for task in self.tasks)):
+            if self.queue:
+                self.start()
+            if not keep_auto:
+                self.auto = False
+        self._drain = True
+        self.wake.set()
+        self.event("osint_draining", queued=len(self.queue), pages=self.stats["pages"])
+        return self.view()
+
     async def stop(self, *, keep_auto: bool = False) -> dict:
         if not keep_auto:
             self.auto = False
@@ -360,6 +409,7 @@ class OsintCrawler:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks = []
+        self._drain = False
         if self.client is not None:
             client, self.client = self.client, None
             try:
@@ -458,6 +508,18 @@ class OsintCrawler:
                                max_seconds=self.max_seconds)
                     return
                 if not self.queue:
+                    if self._drain and self._inflight == 0:
+                        self.state = "stopped"
+                        self.wake.set()
+                        if self.client is not None:
+                            client, self.client = self.client, None
+                            try:
+                                await client.aclose()
+                            except Exception:  # noqa: BLE001 - shutdown must continue
+                                LOGGER.warning("failed to close OSINT HTTP client", exc_info=True)
+                        self.event("osint_stopped", pages=self.stats["pages"],
+                                   records=len(self.records), reason="queue drained")
+                        return
                     try:
                         # asyncio.timeout, not wait_for: on CPython 3.11 a worker
                         # cancelled while wait_for() is waiting leaves its inner
@@ -471,8 +533,12 @@ class OsintCrawler:
                     self.wake.clear()
                     continue
                 if self.max_pages and self.stats["pages"] >= self.max_pages:
-                    await asyncio.sleep(1)
-                    continue
+                    self.state = "stopped"
+                    self.auto = False
+                    self.wake.set()
+                    self.event("osint_limit", reason="page limit reached",
+                               max_pages=self.max_pages)
+                    return
                 url = self.queue.popleft()
                 self.queued.discard(url)
                 if url in self.seen:
@@ -498,8 +564,12 @@ class OsintCrawler:
                         continue
                 self.seen.add(url)
                 self.host_pages[host] = self.host_pages.get(host, 0) + 1
-                await self._crawl(url)
-                await asyncio.sleep(0.15)
+                self._inflight += 1
+                try:
+                    await self._crawl(url)
+                    await asyncio.sleep(0.15)
+                finally:
+                    self._inflight -= 1
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not stop the crawler

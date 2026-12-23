@@ -90,6 +90,11 @@ class MvpAdapter(Adapter):
             return ParsedLine(stripped) if stripped.startswith(("http://", "https://")) else None
         if not isinstance(record, dict):
             return None
+        # Crawlers and probes emit an error record in the same JSON shape as a
+        # result (katana puts the request endpoint next to an `error` field).
+        # That is a failed request, not a discovered endpoint.
+        if record.get("error") or record.get("failed") is True:
+            return None
         if self.name == "httpx" and unresolved_error(record):
             return None
         from warden.core import Controller
