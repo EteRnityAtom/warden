@@ -368,8 +368,11 @@ class PipelineOrchestrationMixin:
             except asyncio.CancelledError:
                 if record["job"]:
                     await self.kill(record["job"])
-                record["state"], record["reason"] = "killed", "run stopped"
-                finish_checkpoint(name, "killed", record["reason"])
+                    record["state"], record["reason"] = "killed", "run stopped"
+                    finish_checkpoint(name, "killed", record["reason"])
+                else:
+                    record["state"], record["reason"] = "blocked", "run stopped; stage did not start"
+                    finish_checkpoint(name, "blocked", record["reason"])
                 raise
             except Rejected as exc:
                 record["state"], record["reason"] = "blocked", str(exc)
@@ -390,8 +393,8 @@ class PipelineOrchestrationMixin:
             await asyncio.gather(*tasks.values(), return_exceptions=True)
             for name, record in run["nodes"].items():
                 if record["state"] == "queued":
-                    record["state"], record["reason"] = "killed", "run stopped"
-                    finish_checkpoint(name, "killed", record["reason"])
+                    record["state"], record["reason"] = "blocked", "run stopped; stage did not start"
+                    finish_checkpoint(name, "blocked", record["reason"])
             run["state"] = "killed"
             raise
         finally:

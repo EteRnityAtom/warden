@@ -15,13 +15,19 @@ still runs its own adapters and can still run partial recipes.
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import http.client
 import os
+import platform
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from . import bootstrap as engine
@@ -46,7 +52,8 @@ GO_MODULES: dict[str, str] = {
     # subcommand. The pinned 4.1.0 build truly applies passive mode and exposes
     # `amass db -names`, which Warden's passive launcher reads.
     "amass": "github.com/owasp-amass/amass/v4/cmd/amass@v4.1.0",
-    "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.5",
+    "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.5.0",
+    "github-subdomains": "github.com/gwen001/github-subdomains@v1.2.2",
     "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@v0.0.3",
     "shuffledns": "github.com/projectdiscovery/shuffledns/cmd/shuffledns@v1.2.1",
     "cdncheck": "github.com/projectdiscovery/cdncheck/cmd/cdncheck@v1.4.0",
@@ -75,7 +82,34 @@ PIPX_PACKAGES: dict[str, str] = {
     # PyPI's ghauri project is gone (404); upstream's tagged release is the
     # reviewed source. Pin the tag so setup cannot pull a different commit.
     "ghauri": "git+https://github.com/r0oth3x49/ghauri.git@1.4.3",
-    "waymore": "waymore",
+    "semgrep": "semgrep==1.190.0",
+    # 8.9 is the reviewed release that accepts --providers/--stream; an older
+    # system binary must be replaced by this pinned package.
+    "waymore": "waymore==8.9",
+}
+
+# Official release binaries. tlsx v1.4.5 needed Go 1.27.5 (tls.MLKEM1024) and
+# could not be built by the reviewed Go toolchain; v1.5.0 ships a Linux binary.
+# Hashes are from the upstream release checksums file.
+TLSX_RELEASE_TAG = "v1.5.0"
+TLSX_RELEASE_URL = "https://github.com/projectdiscovery/tlsx/releases/download/v1.5.0"
+TLSX_ASSETS = {
+    "x86_64": ("tlsx_1.5.0_linux_amd64.zip", "9458e2066d311f9d96973a6a103922fe2529ee98f1061eff464917f6f22809d4"),
+    "amd64": ("tlsx_1.5.0_linux_amd64.zip", "9458e2066d311f9d96973a6a103922fe2529ee98f1061eff464917f6f22809d4"),
+    "aarch64": ("tlsx_1.5.0_linux_arm64.zip", "04238d8df8f4e3ec4bd11608d2bcb9528287c0e8723bd57f5687818b9d71b9af"),
+    "arm64": ("tlsx_1.5.0_linux_arm64.zip", "04238d8df8f4e3ec4bd11608d2bcb9528287c0e8723bd57f5687818b9d71b9af"),
+    "i386": ("tlsx_1.5.0_linux_386.zip", "1059c3a48ae7b86452db97d96c158f63ba9e1fcc1af6d18be0aa8978b93f36a7"),
+    "i686": ("tlsx_1.5.0_linux_386.zip", "1059c3a48ae7b86452db97d96c158f63ba9e1fcc1af6d18be0aa8978b93f36a7"),
+    "armv7l": ("tlsx_1.5.0_linux_arm.zip", "e471f02aef2aa51057cb0b06e23b9c7bba538790da9d54b3018f3eadd167c811"),
+    "armv6l": ("tlsx_1.5.0_linux_arm.zip", "e471f02aef2aa51057cb0b06e23b9c7bba538790da9d54b3018f3eadd167c811"),
+}
+OPENGREP_RELEASE_TAG = "v2.2.0"
+OPENGREP_RELEASE_URL = "https://github.com/opengrep/opengrep/releases/download/v2.2.0"
+OPENGREP_ASSETS = {
+    "x86_64": ("opengrep_linux_x86", "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"),
+    "amd64": ("opengrep_linux_x86", "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"),
+    "aarch64": ("opengrep_linux_aarch64", "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca"),
+    "arm64": ("opengrep_linux_aarch64", "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca"),
 }
 
 # Nuclei ships no templates and refuses to run without an explicitly reviewed
@@ -106,10 +140,6 @@ MANUAL_SOURCES: dict[str, str] = {
                 "metered and scope-gated",
     "httpx-waf": "build the TBHM httpx-waf fork into your Warden bin folder: "
                  "cd httpx-waf && go build -o \"${WARDEN_HOME:-$HOME/warden}/bin/httpx-waf\" ./cmd/httpx",
-    "semgrep": "install the Semgrep CLI (pipx install semgrep or the official binary) "
-               "and optionally set WARDEN_SEMGREP_CONFIG to a reviewed local rules file",
-    "opengrep": "install the Opengrep CLI and put it on PATH; optionally set "
-                "WARDEN_SEMGREP_CONFIG to a reviewed local rules file",
     "npm-audit": "install Node.js/npm on PATH; run-source scans package-lock.json snapshots",
     "yarn-audit": "install Yarn on PATH; run-source scans yarn.lock snapshots",
 }
@@ -201,6 +231,12 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "go", "binary": binary, "source": GO_MODULES["amass"]}
     if name == "graphw00f":
         return {"method": "graphw00f", "binary": binary, "source": GRAPHW00F_SOURCE}
+    if name == "tlsx":
+        return {"method": "tlsx-release", "binary": binary,
+                "source": f"https://github.com/projectdiscovery/tlsx/releases/tag/{TLSX_RELEASE_TAG}"}
+    if name == "opengrep":
+        return {"method": "opengrep-release", "binary": binary,
+                "source": f"https://github.com/opengrep/opengrep/releases/tag/{OPENGREP_RELEASE_TAG}"}
     if name == 'masscan':
         from .config.masscan import SOURCE_COMMIT, SOURCE_URL
 
@@ -225,6 +261,11 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
     if repair and name in PIPX_PACKAGES:
         return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
+    # These two have no trustworthy distribution package: waymore 3.x rejects
+    # the reviewed provider flags and an old semgrep build lacks the current
+    # CLI. Always use the pinned upstream package from pipx.
+    if name in {"waymore", "semgrep"}:
+        return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
     manager = package_manager.detect()
     if manager is not None:
         for package in package_manager.tool_candidates(manager.name, name):
@@ -248,11 +289,33 @@ def _probe(name: str, binary: str) -> dict:
     path = _binary_path(binary)
     if not path:
         return {"state": "missing", "path": None}
+    if name == "waymore":
+        from .waymore_bridge import waymore_version_ready
+
+        good = waymore_version_ready(path)
+        return {"state": "ready" if good else "incompatible", "path": path,
+                "detail": "" if good else "waymore 8.9 is required; older system builds reject the reviewed provider flags"}
     reviewed = next((spec for spec in engine.EXTENDED_REQUIRED
                      if spec.name == name and not spec.built_name), None)
     if reviewed is not None:
         return engine._probe(reviewed)
     try:
+        if name in {"npm-audit", "yarn-audit"}:
+            # `npm --help` exits 1 on a healthy npm install; probe the audit
+            # subcommand the bridge actually runs.
+            result = subprocess.run([path, "audit", "--help"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
+            text = (result.stdout + result.stderr).lower()
+            good = result.returncode == 0 and "audit" in text
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    "detail": "" if good else f"{binary} audit is not available"}
+        if name == "tlsx":
+            result = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
+            text = result.stdout + result.stderr
+            good = result.returncode == 0 and "1.5.0" in text
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    "detail": "" if good else "tlsx 1.5.0 release binary is required; older builds need a newer Go toolchain"}
         if name == "amass":
             result = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, timeout=10, check=False)
@@ -393,6 +456,119 @@ def _go_install(name: str, module: str) -> None:
     env["GOTOOLCHAIN"] = "auto"
     env["CGO_ENABLED"] = "1"
     engine._command(["go", "install", module], env=env, timeout=1800)
+
+
+def _download_verified(url: str, destination: Path, expected_sha256: str) -> None:
+    """Download a release asset with retries and refuse an unexpected hash."""
+    from .core import Rejected
+
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            digest = hashlib.sha256()
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "warden-setup/1", "Accept": "*/*"})
+            with urllib.request.urlopen(request, timeout=90) as response, \
+                    destination.open("wb") as stream:
+                while True:
+                    chunk = response.read(1 << 16)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    stream.write(chunk)
+            actual = digest.hexdigest()
+            if actual != expected_sha256:
+                destination.unlink(missing_ok=True)
+                raise Rejected(f"release asset checksum mismatch for {url}: got {actual}")
+            return
+        except Rejected:
+            raise
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            destination.unlink(missing_ok=True)
+            if exc.code not in {408, 425, 429, 500, 502, 503, 504}:
+                raise Rejected(f"release asset download failed for {url}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+            last_error = exc
+            destination.unlink(missing_ok=True)
+        if attempt < 3:
+            time.sleep(min(2 ** (attempt - 1), 4))
+    raise Rejected(f"release asset download failed for {url}: {last_error}")
+
+
+def _install_tlsx() -> None:
+    """Install the reviewed official tlsx 1.5.0 Linux release binary."""
+    from .core import Rejected
+
+    arch = platform.machine().strip().lower()
+    asset = TLSX_ASSETS.get(arch)
+    if asset is None:
+        raise Rejected(f"tlsx release has no prebuilt Linux binary for architecture {arch!r}")
+    name, checksum = asset
+    url = f"{TLSX_RELEASE_URL}/{name}"
+    with tempfile.TemporaryDirectory(prefix="warden-tlsx-", dir=engine._private_root()) as temporary:
+        archive = Path(temporary) / name
+        _download_verified(url, archive, checksum)
+        try:
+            with zipfile.ZipFile(archive) as bundle:
+                members = [member for member in bundle.infolist()
+                           if not member.is_dir() and Path(member.filename).name == "tlsx"]
+                if len(members) != 1:
+                    raise Rejected("tlsx release archive does not contain one tlsx binary")
+                payload = bundle.read(members[0])
+        except zipfile.BadZipFile as exc:
+            raise Rejected("tlsx release download is not a valid zip archive") from exc
+        binary = Path(temporary) / "tlsx"
+        binary.write_bytes(payload)
+        binary.chmod(0o700)
+        probe = subprocess.run([str(binary), "-version"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=15, check=False)
+        if probe.returncode != 0 or "1.5.0" not in probe.stdout + probe.stderr:
+            raise Rejected("downloaded tlsx release binary did not report version 1.5.0")
+        target = managed_bin() / "tlsx"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
+
+
+def _install_opengrep() -> None:
+    """Install the reviewed official opengrep Linux release binary."""
+    from .core import Rejected
+
+    arch = platform.machine().strip().lower()
+    asset = OPENGREP_ASSETS.get(arch)
+    if asset is None:
+        raise Rejected(f"opengrep release has no prebuilt Linux binary for architecture {arch!r}")
+    name, checksum = asset
+    url = f"{OPENGREP_RELEASE_URL}/{name}"
+    with tempfile.TemporaryDirectory(prefix="warden-opengrep-", dir=engine._private_root()) as temporary:
+        binary = Path(temporary) / "opengrep"
+        _download_verified(url, binary, checksum)
+        binary.chmod(0o700)
+        probe = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=15, check=False)
+        if probe.returncode != 0:
+            raise Rejected("downloaded opengrep release binary did not launch cleanly")
+        target = managed_bin() / "opengrep"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
+
+
+def _ensure_yarn_launcher() -> None:
+    """Provide the `yarn` name when a distribution installed only `yarnpkg`."""
+    if _binary_path("yarn") is not None:
+        return
+    yarnpkg = shutil.which("yarnpkg") or (str(Path("/usr/bin/yarnpkg"))
+                                           if Path("/usr/bin/yarnpkg").is_file() else None)
+    if yarnpkg is None:
+        return
+    launcher = managed_bin() / "yarn"
+    try:
+        if launcher.is_symlink() or launcher.exists():
+            return
+        launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        launcher.symlink_to(yarnpkg)
+    except OSError:
+        return
 
 
 def _install_amass(module_source: str) -> None:
@@ -1055,6 +1231,8 @@ def inspect_tools(names: list[str] | None = None) -> dict:
             "ready": sorted(name for name, row in rows.items() if row["ready"]),
             "unready": sorted(name for name, row in rows.items() if not row["ready"]),
             "missing": sorted(name for name, row in rows.items() if not row["present"]),
+            "optional": sorted(name for name in rows if name in OPTIONAL_TOOLS),
+            "by_design": sorted(name for name in rows if name in BY_DESIGN),
             # Nuclei cannot run without these, so a setup check that hid them
             # reported a tool as launch-ready that always failed its first job.
             "nuclei_templates": {"path": str(templates),
@@ -1195,19 +1373,24 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
 
         if pending and not enabled:
             for name, plan in pending.items():
-                report["tools"][name] = {"state": "skipped", "method": plan["method"],
+                state = ("by_design" if name in BY_DESIGN
+                         else "optional" if name in OPTIONAL_TOOLS else "skipped")
+                report["tools"][name] = {"state": state, "method": plan["method"],
                                          "binary": plan["binary"],
-                                         "detail": plan.get("detail") or reason}
+                                         "detail": BY_DESIGN.get(name) or plan.get("detail") or reason,
+                                         "by_design": name in BY_DESIGN}
             report["degraded"] = bool(pending)
             for name, plan in pending.items():
-                if plan["method"] in {"manual", "unknown"} and name not in OPTIONAL_TOOLS:
+                if (plan["method"] in {"manual", "unknown"} and name not in OPTIONAL_TOOLS
+                        and name not in BY_DESIGN):
                     report["unavailable"].append(name)
             if _binary_path("massdns") is None:
                 for name in {"puredns", "shuffledns"} & report["tools"].keys():
                     report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
             report['missing'] = sorted(name for name, row in report['tools'].items() if row['state'] not in {'ready', 'installed'})
             report['optional_missing'] = sorted(name for name in report['missing'] if name in OPTIONAL_TOOLS)
-            report['degraded'] = bool([name for name in report['missing'] if name not in OPTIONAL_TOOLS])
+            report['degraded'] = bool([name for name in report['missing']
+                                       if name not in OPTIONAL_TOOLS and name not in BY_DESIGN])
             return report
 
         if pending:
@@ -1227,6 +1410,9 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                 progress(f"Installing system packages: {', '.join(sorted(set(package_packages)))}")
             try:
                 _package_batch(package_packages)
+                if any(plan["method"] == "package" for name, plan in pending.items()
+                       if name in {"npm-audit", "yarn-audit"}):
+                    _ensure_yarn_launcher()
             except Exception as exc:  # noqa: BLE001 - degraded, never fatal
                 report["notes"].append(f"package install failed: {exc}")
 
@@ -1236,6 +1422,10 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             try:
                 if plan["method"] == "go":
                     _go_install(name, plan["source"])
+                elif plan["method"] == "tlsx-release":
+                    _install_tlsx()
+                elif plan["method"] == "opengrep-release":
+                    _install_opengrep()
                 elif plan["method"] == "kxss-metered":
                     _install_metered_kxss()
                 elif plan["method"] == "subzy-metered":
@@ -1269,15 +1459,22 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                         _prefer_working_apt_launcher(plan["binary"])
                 else:
                     optional = name in OPTIONAL_TOOLS
-                    report["tools"][name] = {"state": "unavailable" if not optional else "optional",
+                    deliberate = name in BY_DESIGN
+                    state = "by_design" if deliberate else ("optional" if optional else "unavailable")
+                    detail = (BY_DESIGN.get(name) if deliberate
+                              else plan.get("detail", "no installation source"))
+                    report["tools"][name] = {"state": state,
                                              "method": plan["method"],
                                              "binary": plan["binary"],
-                                             "detail": plan.get("detail", "no installation source"),
-                                             "by_design": name in BY_DESIGN}
-                    if not optional:
-                        report["unavailable"].append(name)
+                                             "detail": detail,
+                                             "by_design": deliberate}
+                    if deliberate:
+                        report.setdefault("by_design", []).append(name)
+                        report["notes"].append(f"{name} is disabled by design: {detail}")
+                    elif optional:
+                        report["notes"].append(f"{name} is optional: {detail}")
                     else:
-                        report["notes"].append(f"{name} is optional: {plan.get('detail', 'not installed')}")
+                        report["unavailable"].append(name)
                     continue
                 found = _binary_path(plan["binary"])
                 after = _probe(name, plan["binary"]) if found else {"state": "missing"}
@@ -1341,7 +1538,7 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
     report["incompatible"] = sorted(name for name, row in report["tools"].items()
                                     if row["state"] == "incompatible")
     report["degraded"] = bool([name for name in report["missing"]
-                               if name not in OPTIONAL_TOOLS])
+                               if name not in OPTIONAL_TOOLS and name not in BY_DESIGN])
     return report
 
 
@@ -1356,9 +1553,13 @@ def summary(report: dict) -> str:
     if report.get("failed"):
         parts.append(f"failed: {', '.join(report['failed'])}")
     unavailable = [name for name in report.get("unavailable", [])
-                   if name not in OPTIONAL_TOOLS]
+                   if name not in OPTIONAL_TOOLS and name not in BY_DESIGN]
     if unavailable:
         parts.append(f"no source: {', '.join(unavailable)}")
+    deliberate = [name for name, row in report["tools"].items()
+                  if row.get("state") == "by_design"]
+    if deliberate:
+        parts.append(f"disabled by design: {', '.join(deliberate)}")
     if report.get("optional_missing"):
         parts.append(f"optional missing: {', '.join(report['optional_missing'])}")
     if report.get("notes"):

@@ -729,7 +729,19 @@ class CandidateIngestionMixin:
         try:
             local_custom = (hasattr(adapter, 'definition') and adapter.definition['output']['kind'] == 'finding_candidate'
                             and not value.startswith(URL_PREFIXES))
-            if not local_custom and not self.scope.allows(value):
+            allowed = self.scope.allows(value)
+            if not allowed and job.tool == "asnmap" and network_of(value) is not None:
+                # A CIDR belongs to the in-scope domain target that asnmap
+                # mapped. Scope.allows intentionally refuses to authorise a
+                # network through a domain rule; retain the range as an
+                # observation when the job target itself is in scope. Downstream
+                # stage input selection filters ranges out before probing.
+                try:
+                    target_allowed = self.scope.allows(job.target) or self.scope.allows(host_of(job.target))
+                except (Rejected, ValueError):
+                    target_allowed = False
+                allowed = target_allowed
+            if not local_custom and not allowed:
                 self._drop(job, "out of scope", value)
                 return
         except Rejected:

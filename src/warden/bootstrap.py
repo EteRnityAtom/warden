@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -179,23 +180,64 @@ def _private_root() -> Path:
     return root
 
 
+TRANSIENT_SETUP_MARKERS = re.compile(
+    r"connection reset|connection refused|timed out|timeout|temporary failure|"
+    r"network is unreachable|no route to host|tls handshake timeout|unexpected eof|"
+    r"early eof|server closed idle connection|i/o timeout|\beof\b|could not resolve host|"
+    r"failed to connect|try again|temporarily unavailable|remote end hung up unexpectedly|"
+    r"rpc failed|fetch-pack|http 5\d\d|status code 5\d\d|too many requests|status code 429|"
+    r"unexpected http status|proxy connect|name resolution",
+    re.IGNORECASE,
+)
+
+
 def _command(command: list[str], *, env: dict[str, str] | None = None,
              timeout: int = 1800, cwd: Path | None = None) -> None:
-    """Run a fixed argument vector and keep only a bounded error tail."""
+    """Run a fixed argument vector, retrying transient network failures.
+
+    A fresh install used to stop the whole setup when one Go module download,
+    git clone or pipx fetch hit a reset connection. Transient transport errors
+    are retried with a short exponential pause; permanent errors still fail on
+    the first attempt.
+    """
     directory = _private_root()
     env = toolchain_env(env)
-    with tempfile.TemporaryFile(mode="w+b", dir=directory) as log:
-        try:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL,
-                                    stdout=log, stderr=subprocess.STDOUT,
-                                    env=env, timeout=timeout, check=False, cwd=cwd)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise Rejected(f"setup command failed: {command[0]}: {exc}") from exc
-        if result.returncode:
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        with tempfile.TemporaryFile(mode="w+b", dir=directory) as log:
+            try:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT,
+                                        env=env, timeout=timeout, check=False, cwd=cwd)
+            except subprocess.TimeoutExpired as exc:
+                if attempt < attempts:
+                    time.sleep(min(2 ** (attempt - 1), 4))
+                    continue
+                raise Rejected(f"setup command failed: {command[0]} timed out after {timeout} s") from exc
+            except OSError as exc:
+                if attempt < attempts and isinstance(exc, (TimeoutError, ConnectionError)):
+                    time.sleep(min(2 ** (attempt - 1), 4))
+                    continue
+                raise Rejected(f"setup command failed: {command[0]}: {exc}") from exc
+            if not result.returncode:
+                return
             log.seek(0, os.SEEK_END)
-            log.seek(max(0, log.tell() - 2000))
+            log.seek(max(0, log.tell() - 4000))
             tail = log.read().decode("utf-8", "replace").strip()
-            raise Rejected(f"setup command failed: {command[0]} exited {result.returncode}: {tail}")
+        if not tail:
+            # A mocked subprocess in tests may return captured output instead of
+            # writing to the log file; include it for classification too.
+            for field in (getattr(result, "stdout", None), getattr(result, "stderr", None)):
+                if isinstance(field, bytes):
+                    field = field.decode("utf-8", "replace")
+                if isinstance(field, str) and field.strip():
+                    tail = field.strip()[-4000:]
+                    break
+        transient = bool(TRANSIENT_SETUP_MARKERS.search(tail)) or result.returncode in {124, 137}
+        if transient and attempt < attempts:
+            time.sleep(min(2 ** (attempt - 1), 4))
+            continue
+        raise Rejected(f"setup command failed: {command[0]} exited {result.returncode}: {tail}")
 
 
 def _privileged(command: list[str]) -> list[str]:
@@ -368,6 +410,13 @@ def _probe(spec: InstallSpec) -> dict:
     binary = shutil.which(spec.built_name or spec.name)
     if not binary:
         return {"state": "missing", "path": None}
+    if spec.name == "waymore":
+        from .waymore_bridge import waymore_version_ready
+
+        if not waymore_version_ready(binary):
+            return {"state": "incompatible", "path": binary,
+                    "detail": "waymore 8.9 is required; older system builds reject the reviewed provider flags"}
+        return {"state": "ready", "path": binary}
     if spec.name in HELP_FLAGS:
         checked = check_tool(spec.name, HELP_FLAGS[spec.name])
         good = checked.get("flags") == "ok" and checked.get("launch") != "broken"

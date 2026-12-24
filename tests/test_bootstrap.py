@@ -132,6 +132,65 @@ class BootstrapTests(unittest.TestCase):
                                                                "launch": "broken"})):
             self.assertEqual(_probe(spec)["state"], "incompatible")
 
+    def test_command_retries_a_transient_network_reset(self):
+        from warden.bootstrap import _command
+
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append(command)
+                if len(calls) < 3:
+                    kwargs["stdout"].write(b"fatal: unable to access: Connection reset by peer\n")
+                    kwargs["stdout"].flush()
+                    return CompletedProcess(command, 1)
+                return CompletedProcess(command, 0)
+
+            with (patch("warden.bootstrap._private_root", return_value=Path(directory)),
+                  patch("warden.bootstrap.subprocess.run", side_effect=fake_run),
+                  patch("warden.bootstrap.time.sleep")):
+                _command(["go", "install", "example.com/mod@v1"])
+        self.assertEqual(len(calls), 3)
+
+    def test_command_does_not_retry_a_permanent_input_error(self):
+        from warden.bootstrap import _command
+
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append(command)
+                kwargs["stdout"].write(b"invalid module path: bad syntax\n")
+                kwargs["stdout"].flush()
+                return CompletedProcess(command, 1)
+
+            with (patch("warden.bootstrap._private_root", return_value=Path(directory)),
+                  patch("warden.bootstrap.subprocess.run", side_effect=fake_run),
+                  patch("warden.bootstrap.time.sleep")):
+                with self.assertRaises(Rejected):
+                    _command(["go", "install", "bad"])
+        self.assertEqual(len(calls), 1)
+
+    def test_waymore_probe_rejects_old_system_build_and_accepts_8_9(self):
+        from warden.waymore_bridge import _VERSION_CACHE
+
+        spec = next(item for item in EXTENDED_REQUIRED if item.name == "waymore")
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "waymore"
+            binary.write_text("#!/bin/sh\necho 'Current waymore version 3.7'\n", encoding="utf-8")
+            binary.chmod(0o755)
+            _VERSION_CACHE.clear()
+            with (patch("warden.bootstrap.shutil.which", return_value=str(binary)),
+                  patch("warden.bootstrap.check_tool", return_value={"flags": "ok", "launch": "ok"})):
+                self.assertEqual(_probe(spec)["state"], "incompatible")
+            binary.write_text("#!/bin/sh\necho 'Current waymore version 8.9 released'\n", encoding="utf-8")
+            binary.chmod(0o755)
+            _VERSION_CACHE.clear()
+            with (patch("warden.bootstrap.shutil.which", return_value=str(binary)),
+                  patch("warden.bootstrap.check_tool", return_value={"flags": "ok", "launch": "ok"})):
+                self.assertEqual(_probe(spec)["state"], "ready")
+            _VERSION_CACHE.clear()
+
     def test_bbot_probe_rejects_new_cli_contract(self):
         spec = next(item for item in MVP_REQUIRED if item.name == "bbot")
         with (patch("warden.bootstrap.shutil.which", return_value="/usr/bin/bbot"),

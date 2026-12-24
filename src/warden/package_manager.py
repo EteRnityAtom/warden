@@ -116,6 +116,8 @@ LOGICAL_PACKAGES: dict[str, dict[str, tuple[str, ...]]] = {
 TOOL_PACKAGES: dict[str, dict[str, tuple[str, ...]]] = {
     "httpx": {"apt": ("httpx-toolkit", "httpx"), "default": ("httpx", "httpx-toolkit")},
     "testssl": {"apt": ("testssl.sh", "testssl"), "default": ("testssl.sh", "testssl")},
+    "npm-audit": {"default": ("npm", "nodejs")},
+    "yarn-audit": {"default": ("yarn", "yarnpkg")},
 }
 
 

@@ -15,6 +15,7 @@ from warden.core import (
     Rejected,
     Scope,
     command_for,
+    request_failure_line,
     scan_wordlist,
 )
 from warden.daemon import request, serve
@@ -1472,6 +1473,91 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Rejected, "attempt timeout"):
             await ctrl.submit("whatweb", "http://127.0.0.1/",
                               {"timeout": 10, "attempt_timeout": 60})
+
+
+class FieldRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def test_request_failure_markers_cover_tls_waf_graph_and_dns(self):
+        from warden.core import request_failure_line
+
+        self.assertTrue(request_failure_line("sslscan", "ERROR: Could not connect: Connection timed out"))
+        self.assertTrue(request_failure_line("sslscan", "Unable to resolve host: no such host"))
+        self.assertTrue(request_failure_line("wafw00f", "Site appears to be down"))
+        self.assertTrue(request_failure_line("wafw00f", "HTTPS connection timed out"))
+        self.assertTrue(request_failure_line(
+            "graphw00f", "HTTPSConnectionPool(host='example.com', port=443): Max retries exceeded"))
+        self.assertTrue(request_failure_line("dnsx", '{"host":"a.example.com","status_code":"REFUSED"}'))
+        self.assertTrue(request_failure_line("dnsx", "[WRN] Failed to resolve guess.example.com"))
+        self.assertFalse(request_failure_line(
+            "dnsx", '{"host":"www.example.com","a":["192.0.2.1"],"status_code":"NOERROR"}'))
+        self.assertFalse(request_failure_line("sslscan", "Accepted  TLSv1.3  256 bits  TLS_AES_256_GCM_SHA384"))
+
+    def test_scan_commands_add_bounded_ffuf_naabu_and_dns_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            words = Path(directory) / "words.txt"
+            words.write_text("admin\n", encoding="utf-8")
+            ffuf = command_for("ffuf", "https://example.com/", {"wordlist": str(words)}, 5)
+            self.assertEqual(ffuf[ffuf.index("-timeout") + 1], "5")
+            self.assertEqual(ffuf[ffuf.index("-maxtime-job") + 1], "300")
+            overridden = command_for("ffuf", "https://example.com/",
+                                     {"wordlist": str(words), "native_timeout": 12}, 5)
+            self.assertEqual(overridden.count("-timeout"), 1)
+            self.assertEqual(overridden[overridden.index("-timeout") + 1], "12")
+        naabu = command_for("naabu", "example.com", {}, 5)
+        self.assertEqual(naabu[naabu.index("-retries") + 1], "0")
+        self.assertEqual(naabu[naabu.index("-timeout") + 1], "1000")
+        dnsx = command_for("dnsx", "example.com", {}, 5)
+        self.assertEqual(dnsx[dnsx.index("-retry") + 1], "1")
+
+    async def test_sslscan_exit_zero_with_transport_error_is_a_failed_network_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sslscan"
+            binary.write_text("#!/bin/sh\necho 'ERROR: Could not connect: Connection timed out' >&2\nexit 0\n")
+            binary.chmod(0o755)
+            controller = Controller(Scope(["example.com"]), True)
+            try:
+                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
+                        patch("warden.routing.route_for", return_value="environment"):
+                    submitted = await controller.submit("sslscan", "https://example.com", {})
+                    job = controller.jobs[submitted["id"]]
+                    await job.task
+                self.assertIn(job.state, {"failed", "quarantined"})
+                self.assertEqual(job.cause, "network")
+                self.assertEqual(job.returncode, 1)
+                self.assertGreater(job.request_failures, 0)
+            finally:
+                await controller.close()
+
+    async def test_ffuf_stops_early_after_repeated_request_errors_without_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "ffuf"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "i=0\n"
+                "while [ $i -lt 100 ]; do\n"
+                "  echo ':: Error: dial tcp: i/o timeout' >&2\n"
+                "  i=$((i+1))\n"
+                "  sleep 0.01\n"
+                "done\n"
+                "sleep 30\n")
+            binary.chmod(0o755)
+            words = root / "words.txt"
+            words.write_text("admin\nlogin\n", encoding="utf-8")
+            controller = Controller(Scope(["example.com"]), True)
+            try:
+                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
+                        patch("warden.routing.route_for", return_value="environment"):
+                    submitted = await controller.submit("ffuf", "https://example.com/",
+                                                        {"wordlist": str(words)})
+                    job = controller.jobs[submitted["id"]]
+                    await asyncio.wait_for(job.task, timeout=10)
+                self.assertEqual(job.state, "failed")
+                self.assertTrue(job.failure_stopped)
+                self.assertEqual(job.attempts, 1)
+                self.assertGreaterEqual(job.request_failures, 25)
+                self.assertTrue(any("stopped early" in line for line in job.stderr))
+            finally:
+                await controller.close()
 
 
 if __name__ == "__main__":

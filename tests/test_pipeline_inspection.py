@@ -274,7 +274,10 @@ def test_cancel_updates_waiting_and_running_stage_states_and_reaps_children(tmp_
                 await controller.stop_run(result['id'])
                 report = progress(controller, result['id'])
                 assert report['state'] == 'killed' and report['stages_completed'] == 2
-                assert all(row['state'] == 'killed' for row in report['stages'])
+                states = {row['id']: row['state'] for row in report['stages']}
+                assert states == {'discover': 'killed', 'inspect': 'blocked'}
+                blocked = next(row for row in report['stages'] if row['id'] == 'inspect')
+                assert blocked['reason'].endswith('stage did not start')
                 assert all(not job.view()['pid'] for job in controller.jobs.values())
             finally:
                 await controller.close()
@@ -407,6 +410,26 @@ def test_a_stalled_findings_only_scanner_is_a_negative_not_a_partial_run(tmp_pat
         # One attempt: a completed negative is not retried at a doubled window.
         assert job.state == 'succeeded' and job.attempts == 1
     asyncio.run(scenario())
+
+
+def test_empty_stage_reasons_name_clean_negative_tools_and_unlimited_dns_width():
+    from warden.pipelines import UNBOUNDED_STAGE_SAFE_WIDTH, empty_stage_reason, stage_width
+
+    assert "no archived URLs" in empty_stage_reason("waybackurls", 22)
+    assert "no archived URLs" in empty_stage_reason("urlfinder", 22)
+    assert ".git" in empty_stage_reason("githack", 27)
+    assert "no open ports" in empty_stage_reason("naabu", 1)
+    assert "ASN or CIDR" in empty_stage_reason("asnmap", 1)
+    assert "GraphQL" in empty_stage_reason("graphw00f", 1)
+    assert "exited without usable output" in empty_stage_reason("unknown-tool", 2)
+
+    class Config:
+        parallel = 0
+
+    assert stage_width(Config(), "dnsx") == UNBOUNDED_STAGE_SAFE_WIDTH["dnsx"]
+    assert stage_width(Config(), "dnsx") < 10
+    assert stage_width(Config()) == 0
+    assert stage_width(Config(), "subfinder") == 0
 
 
 def test_empty_stages_record_their_reason_and_emit_one_event(tmp_path):

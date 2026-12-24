@@ -116,6 +116,31 @@ def test_waymore_bridge_adapts_to_a_legacy_cli(tmp_path):
     assert "intelx: not supported by this build; skipped" in result.stderr
 
 
+def test_waymore_version_uses_package_metadata_when_version_output_is_empty(tmp_path):
+    from unittest.mock import patch
+
+    from warden.waymore_bridge import _VERSION_CACHE, waymore_version_ready
+
+    binary = tmp_path / "waymore"
+    binary.write_text(f"#!{sys.executable} -E\n", encoding="utf-8")
+    binary.chmod(0o755)
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if "importlib.metadata" in " ".join(command):
+            return subprocess.CompletedProcess(command, 0, "8.9\n", "")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    _VERSION_CACHE.clear()
+    try:
+        with patch.object(subprocess, "run", side_effect=fake_run):
+            assert waymore_version_ready(str(binary)) is True
+    finally:
+        _VERSION_CACHE.clear()
+    assert any("importlib.metadata" in " ".join(command) for command in calls)
+
+
 def test_waymore_adapter_omits_modern_flags_for_a_legacy_build(monkeypatch, tmp_path):
     from warden.adapters.recon import waymore_command
     from warden.waymore_bridge import _CAPABILITY_CACHE

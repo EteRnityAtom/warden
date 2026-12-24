@@ -48,12 +48,14 @@ class ResolveTests(unittest.TestCase):
             self.assertTrue(install._package_available("whatweb", cache))
         check.assert_called_once_with(manager, "whatweb")
 
-    def test_upstream_module_is_used_when_no_package_exists(self):
+    def test_tlsx_uses_the_pinned_v1_5_release_binary(self):
         with (patch("warden.install.shutil.which", return_value=None),
               patch("warden.install._package_available", return_value=False)):
             plan = resolve("tlsx", "tlsx")
-        self.assertEqual(plan["method"], "go")
+        self.assertEqual(plan["method"], "tlsx-release")
         self.assertIn("projectdiscovery/tlsx", plan["source"])
+        self.assertIn("v1.5.0", plan["source"])
+        self.assertIn("1.5.0", install.TLSX_ASSETS["x86_64"][0])
 
     def test_no_source_is_never_invented(self):
         with (patch("warden.install.shutil.which", return_value=None),
@@ -216,6 +218,19 @@ class EnsureToolsTests(unittest.TestCase):
             report = ensure_tools()
         self.assertEqual(report["unavailable"], ["SecretFinder"])
         self.assertTrue(report["degraded"])
+
+    def test_smuggler_is_reported_by_design_not_as_a_failed_install(self):
+        plans = {"smuggler": {"method": "manual", "binary": "smuggler", "detail": "manual"}}
+        with (patch("warden.install.engine.require_linux", return_value={"supported": True}),
+              patch("warden.install.configure_path"),
+              patch("warden.install.shipped_tools", return_value=_tools("smuggler")),
+              patch("warden.install.resolve", side_effect=lambda name, binary, cache=None: plans[name]),
+              patch("warden.install._prerequisites", return_value=(True, "")),
+              patch.dict(os.environ, {"WARDEN_AUTO_INSTALL": "1"}, clear=False)):
+            report = ensure_tools(["smuggler"])
+        self.assertEqual(report["tools"]["smuggler"]["state"], "by_design")
+        self.assertEqual(report["unavailable"], [])
+        self.assertFalse(report["degraded"])
 
     def test_prerequisite_failure_is_degraded_not_fatal(self):
         plans = {"a": {"method": "go", "binary": "a", "source": "example.com/a"}}

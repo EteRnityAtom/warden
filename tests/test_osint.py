@@ -1,5 +1,6 @@
 import asyncio
 import time
+from urllib.parse import urlsplit
 
 from warden.core import Scope
 from warden.osint import BRIDGE_FEED_TOOLS, OsintCrawler, extract, page_key
@@ -368,3 +369,59 @@ def test_drain_finishes_queued_pages_before_stopping_and_keeps_auto():
     assert any(url.endswith("/three") for url in fetched)
     assert any(kind == "osint_stopped" and data.get("reason") == "queue drained"
                for kind, data in events)
+
+
+def test_crawler_becomes_idle_after_queue_drains_and_restarts_cleanly():
+    async def fetch(url):
+        path = urlsplit(url).path
+        body = '<a href="/next">next</a><p>ops@lab.invalid</p>' if path == "/" else "done"
+        return 200, "text/html", body
+
+    async def scenario():
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=fetch, workers=2)
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        for _ in range(300):
+            if crawler.state == "idle":
+                break
+            await asyncio.sleep(0.01)
+        first = crawler.view()
+        assert first["state"] == "idle" and first["queued"] == 0
+        assert first["running"] is False
+        assert crawler.add_target("https://lab.invalid/after")
+        crawler.start()
+        for _ in range(300):
+            if crawler.state == "idle" and crawler.stats["pages"] >= 2:
+                break
+            await asyncio.sleep(0.01)
+        second = crawler.view()
+        await crawler.stop()
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first["pages"] >= 2
+    assert second["state"] == "idle" and second["pages"] >= 2
+
+
+def test_crawler_has_finite_timeout_even_when_zero_is_passed():
+    async def slow_fetch(_url):
+        await asyncio.sleep(10)
+        return 200, "text/html", "never"
+
+    async def scenario():
+        crawler = OsintCrawler(Scope(["lab.invalid"]), fetch=slow_fetch,
+                               workers=1, request_timeout=0)
+        assert crawler.request_timeout == 15.0
+        crawler.request_timeout = 0.05
+        assert crawler.add_target("https://lab.invalid/")
+        crawler.start()
+        for _ in range(300):
+            if crawler.state == "idle":
+                break
+            await asyncio.sleep(0.01)
+        view = await crawler.stop()
+        return view
+
+    view = asyncio.run(scenario())
+    assert view["state"] == "stopped"
+    assert view["errors"] >= 1 and view["pages"] == 0

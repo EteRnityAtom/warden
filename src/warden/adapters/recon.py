@@ -59,6 +59,18 @@ def waymore_command(target: str, options: dict, rate_cap: int) -> list[str]:
     return command
 
 
+def waymore_preflight() -> str | None:
+    """Refuse an old system waymore before the bridge builds an invalid argv."""
+    if shutil.which("waymore") is None:
+        return None
+    from warden.waymore_bridge import waymore_version_ready
+
+    if not waymore_version_ready():
+        return ("waymore 8.9 is required; the installed waymore is older and rejects "
+                "the reviewed provider flags. Run setup to install the pinned build")
+    return None
+
+
 def waymore_line(line: str) -> ParsedLine | None:
     """Keep the URL lines waymore writes to its -oU stream.
 
@@ -426,6 +438,7 @@ SPECS = (
              waymore_line,
              options=frozenset(),
              stdin=True,
+             preflight=waymore_preflight,
              notes="passive archive query; compatible with both new (--stream/"
                    "--providers) and old (exclusion flags, -oU) waymore builds; "
                    "each provider runs in its own lane, provider errors go to "

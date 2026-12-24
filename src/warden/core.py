@@ -373,12 +373,34 @@ REQUEST_FAILURE_MARKERS = {
         re.IGNORECASE),
     "katana": re.compile(r"request failure", re.IGNORECASE),
     "whatweb": re.compile(r"error opening|execution expired|request failure", re.IGNORECASE),
-    "wafw00f": re.compile(r"site appears (?:to be )?down", re.IGNORECASE),
-    "ffuf": re.compile(r"(?:^|\s)::\s*error\b", re.IGNORECASE),
+    "wafw00f": re.compile(
+        r"site appears (?:to be )?down|(?:https? )?connection timed out|"
+        r"connection refused|connection reset|max retries exceeded|failed to connect|"
+        r"timed out|timeout|no such host|name or service not known|failed to resolve|"
+        r"temporary failure|network is unreachable|ssl error|certificate verify failed|"
+        r"request failure", re.IGNORECASE),
+    # sslscan exits 0 when a TLS handshake failed at the transport layer. Only
+    # the error line tells the difference between a negative certificate check
+    # and a target that was never reached.
+    "sslscan": re.compile(
+        r"connection timed out|connect timed out|timed out|timeout|"
+        r"connection refused|no route to host|network is unreachable|"
+        r"name or service not known|no such host|failed to resolve|could not resolve|"
+        r"temporary failure in name resolution|unable to connect|failed to connect|"
+        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE),
+    "ffuf": re.compile(r"(?:^|\s)::\s*error\b|request failure", re.IGNORECASE),
     "graphw00f": re.compile(
-        r"connection refused|no such host|timed out|temporary failure|"
-        r"network is unreachable|dial tcp|failed to connect|request failure",
-        re.IGNORECASE),
+        r"connection refused|connection reset|no such host|timed out|timeout|"
+        r"temporary failure|network is unreachable|dial tcp|failed to connect|"
+        r"request failure|name or service not known|failed to resolve|"
+        r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
+        r"remotedisconnected|unexpected eof", re.IGNORECASE),
+    # dnsx exits 0 after warning that a resolver refused or failed a query. A
+    # batch with only those lines did not complete a clean negative scan.
+    "dnsx": re.compile(
+        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
+        r"timed out|no route to host|network is unreachable|temporary failure|"
+        r"no servers could be reached|failed to resolve", re.IGNORECASE),
 }
 
 
@@ -403,6 +425,15 @@ def request_failure_line(tool: str, line: str) -> bool:
                         return True
                 except (TypeError, ValueError):
                     pass
+    if tool == "dnsx":
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            record = None
+        if isinstance(record, dict):
+            status = str(record.get("status_code", record.get("status", ""))).upper()
+            if status in {"REFUSED", "SERVFAIL", "FORMERR", "NOTIMP"}:
+                return True
     return False
 URL_SCHEMES = frozenset(DEFAULT_PORTS)
 LOGGER = logging.getLogger(__name__)
@@ -947,7 +978,8 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         try:
             ipaddress.ip_address(host)
         except ValueError:
-            return ["dnsx", "-silent", "-duc", "-rl", str(rate), "-t", str(threads), "-j"]
+            return ["dnsx", "-silent", "-duc", "-rl", str(rate), "-t", str(threads),
+                "-retry", "1", "-j"]
         raise Rejected("dnsx requires a DNS domain")
     if tool == "naabu":
         if not is_bare_host(target, host):
@@ -966,8 +998,13 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # it reports no ports for hosts that answer on 80/443. The full word is
         # spelled out because the shorthand is not accepted by every build.
         scan = OPTION_META['scan_type'].validate(opts.get("scan_type", "connect"))
+        # A full-port connect scan with default retries and 1 s timeouts can
+        # hang for hours against a filtering target. Zero retries and a 1 s
+        # probe bound keep the job finite; native_timeout_ms/retries override
+        # these defaults when explicitly supplied.
         return ["naabu", "-host", host, *port_flags, "-rate", str(rate),
-                "-c", str(threads), "-s", scan, "-duc", "-j", "-silent", "-no-stdin"]
+                "-c", str(threads), "-s", scan, "-retries", "0", "-timeout", "1000",
+                "-duc", "-j", "-silent", "-no-stdin"]
     if tool == "httpx":
         # Technology detection is part of the default probe so every subdomain
         # carries a stack without requiring a second tool invocation. Operators
@@ -1053,8 +1090,12 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
         # No -s: silent mode suppresses the ":: Progress: [n/m]" line on stderr,
         # which is the only progress this tool publishes. -noninteractive keeps
         # the console from waiting on a terminal we do not provide.
+        # A per-request timeout and a per-wordlist job budget keep a dead or
+        # filtering endpoint from stalling for 18 minutes on big.txt. Explicit
+        # native_timeout/native_max_job_time options replace these defaults.
         command = ["ffuf", "-u", url, "-w", wordlist, "-X", verb, "-rate", str(rate),
-                   "-t", str(threads), "-json", "-noninteractive"]
+                   "-t", str(threads), "-timeout", "5", "-maxtime-job", "300",
+                   "-json", "-noninteractive"]
         if body is not None:
             command.extend(['-d', body])
         for header in headers:
@@ -1159,6 +1200,7 @@ class Job:
     last_output: float | None = None
     returncode: int | None = None
     clean_negative: bool = False
+    failure_stopped: bool = False
     # Set when a stall or an exhausted budget is a completed negative for a
     # findings-only scanner (see BOUNDED_NEGATIVES), so a stage reports the
     # outcome from the job instead of re-reading its stderr.
@@ -2640,6 +2682,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     self.event("circuit_open", job=job.id, tool=job.tool, host=host, cause=cause)
                     break
                 retryable = remediate.retryable(job.tool, job.options, cause)
+                if job.failure_stopped:
+                    retryable = False
                 if cause == "rate_limit" and not self._rate_controlled(job.tool):
                     retryable = False
                     job.remediation = "Configure a metered route or native rate control before retrying"
@@ -2778,6 +2822,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raise FileNotFoundError('reviewed nonblocking-capture Masscan build; run setup')
         job.stderr.clear()
         job.clean_negative = False
+        job.failure_stopped = False
         job.rate_limit_hits = 0
         job.request_failures = 0
         job.progress_current = job.progress_total = 0
@@ -3112,8 +3157,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     if not native_child_errors and job.tool == 'naabu' and job.options.get('service_detection') and any(
                             marker in value.lower() for marker in ('could not run nmap scan', 'could not create nmap scanner')):
                         native_child_errors.append('Naabu service-detection child scan failed')
-                    if request_failure_line(job.tool, value):
-                        job.request_failures += 1
+                    self._note_request_failure(job, value)
                     if job.tool == "secretfinder":
                         missing = re.search(r"ModuleNotFoundError: No module named '[\\w.-]+'", value)
                         job.stderr.append(missing[0] if missing else "SecretFinder diagnostic withheld to protect credentials")
@@ -3130,11 +3174,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     credential = header.partition(':')[2].strip()
                     if credential:
                         value = value.replace(credential, '[redacted]')
-                if request_failure_line(job.tool, value):
-                    job.request_failures += 1
-                if (job.tool == 'graphw00f' and not is_error
-                        and re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', value).strip() == '[x] Could not find GraphQL anywhere.'):
-                    job.clean_negative = True
+                self._note_request_failure(job, value)
                 if not native_child_errors and job.tool == 'naabu' and job.options.get('service_detection') and any(
                         marker in value.lower() for marker in ('could not run nmap scan', 'could not create nmap scanner')):
                     native_child_errors.append('Naabu service-detection child scan failed')
@@ -3217,8 +3257,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 # first: a provider error writes its own text to stderr, which
                 # the exit check above still treats as a failure.
                 job.clean_negative = True
-            if job.request_failures and job.candidates == 0:
-                if job.returncode == 0 or job.clean_negative:
+            network_sensitive = job.tool in {"sslscan", "wafw00f", "graphw00f"}
+            if job.request_failures and (job.candidates == 0 or network_sensitive or job.failure_stopped):
+                if job.returncode == 0 or job.clean_negative or job.failure_stopped:
                     job.returncode = 1
                 if not any(request_failure_line(job.tool, line) for line in job.stderr):
                     job.stderr.append(
@@ -3626,6 +3667,21 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 pass
             job.reaped_process = process
             await asyncio.wait_for(process.wait(), 5)
+
+    def _note_request_failure(self, job: Job, value: str):
+        if not request_failure_line(job.tool, value):
+            return
+        job.request_failures += 1
+        if (job.tool == "ffuf" and job.candidates == 0
+                and job.request_failures >= 25 and not job.failure_stopped
+                and job.process is not None and job.process.returncode is None):
+            job.failure_stopped = True
+            job.stderr.append(
+                f"ffuf request failure: stopped early after {job.request_failures} "
+                "failed request(s) with no results")
+            self.event("request_failure_stop", job=job.id,
+                       tool=job.tool, failures=job.request_failures)
+            self._stop_process(job)
 
     @staticmethod
     def _stop_process(job: Job):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import patch
 
 from warden import install
@@ -115,6 +116,92 @@ def test_probe_rejects_the_placeholder_graphw00f(tmp_path):
 def test_manual_sources_explain_the_step_and_mark_design_refusals():
     assert "smuggler" in install.MANUAL_SOURCES
     assert install.BY_DESIGN["smuggler"]
+
+
+def test_setup_sources_cover_the_unready_tools_from_the_field_report():
+    with patch.object(install, "_package_available",
+                      side_effect=lambda package, cache: package in {"npm", "yarnpkg"}):
+        github = install._source_plan("github-subdomains", "github-subdomains", {})
+        semgrep = install._source_plan("semgrep", "semgrep", {})
+        waymore = install._source_plan("waymore", "waymore", {})
+        opengrep = install._source_plan("opengrep", "opengrep", {})
+        npm = install._source_plan("npm-audit", "npm", {})
+        yarn = install._source_plan("yarn-audit", "yarn", {})
+    assert github["method"] == "go"
+    assert github["source"] == "github.com/gwen001/github-subdomains@v1.2.2"
+    assert semgrep["method"] == "pipx" and semgrep["source"] == "semgrep==1.190.0"
+    assert waymore["method"] == "pipx" and waymore["source"] == "waymore==8.9"
+    assert opengrep["method"] == "opengrep-release" and "v2.2.0" in opengrep["source"]
+    assert npm["method"] == "package" and npm["source"] == "npm"
+    assert yarn["method"] == "package" and yarn["source"] == "yarnpkg"
+
+
+def test_tlsx_probe_requires_release_1_5_0(tmp_path):
+    binary = tmp_path / "tlsx"
+    binary.write_text("#!/bin/sh\necho 'tlsx version 1.4.5'\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("tlsx", "tlsx")["state"] == "incompatible"
+    binary.write_text("#!/bin/sh\necho 'Current Version: v1.5.0'\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("tlsx", "tlsx")["state"] == "ready"
+
+
+def test_waymore_probe_rejects_old_system_waymore(tmp_path):
+    binary = tmp_path / "waymore"
+    binary.write_text("#!/bin/sh\necho 'Current waymore version 3.7'\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("waymore", "waymore")["state"] == "incompatible"
+
+
+def test_yarn_launcher_links_yarnpkg_when_yarn_is_missing(tmp_path):
+    yarnpkg = tmp_path / "yarnpkg"
+    yarnpkg.write_text("#!/bin/sh\nexit 0\n")
+    yarnpkg.chmod(0o755)
+    target = tmp_path / "bin"
+    with patch.object(install, "_binary_path", return_value=None), \
+         patch.object(install.shutil, "which",
+                      side_effect=lambda name: str(yarnpkg) if name == "yarnpkg" else None), \
+         patch.object(install, "managed_bin", return_value=target):
+        install._ensure_yarn_launcher()
+    assert (target / "yarn").resolve() == yarnpkg.resolve()
+
+
+def test_probe_accepts_npm_audit_when_plain_help_exits_nonzero(tmp_path):
+    binary = tmp_path / "npm"
+    binary.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"audit\" ] && [ \"$2\" = \"--help\" ]; then echo 'npm audit'; exit 0; fi\n"
+        "exit 1\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("npm-audit", "npm")["state"] == "ready"
+
+
+def test_readiness_rejects_old_waymore_and_tlsx_versions(tmp_path):
+    from warden.core import Controller, Scope
+
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+    try:
+        waymore = tmp_path / "waymore"
+        waymore.write_text("#!/bin/sh\necho 'Current waymore version 3.7'\n")
+        waymore.chmod(0o755)
+        with patch("warden.planning.shutil.which", return_value=str(waymore)):
+            row = readiness(controller, "waymore")
+        assert row["ready"] is False
+        assert any("waymore 8.9" in reason for reason in row["reasons"])
+
+        tlsx = tmp_path / "tlsx"
+        tlsx.write_text("#!/bin/sh\necho 'tlsx version 1.4.5'\n")
+        tlsx.chmod(0o755)
+        with patch("warden.planning.shutil.which", return_value=str(tlsx)):
+            row = readiness(controller, "tlsx")
+        assert row["ready"] is False
+        assert any("tlsx 1.5.0" in reason for reason in row["reasons"])
+    finally:
+        asyncio.run(controller.close())
 
 
 def test_deep_crawler_comes_from_its_published_pinned_repository():

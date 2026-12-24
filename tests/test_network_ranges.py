@@ -76,14 +76,14 @@ class AsnmapRows(unittest.IsolatedAsyncioTestCase):
             finally:
                 await controller.close()
 
-    async def test_an_unauthorised_range_is_out_of_scope_not_malformed(self):
+    async def test_asnmap_range_for_an_in_scope_domain_is_kept_as_an_observation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary = root / "asnmap"
             binary.write_text("#!/bin/sh\nprintf '104.16.0.0/14\\n'\n")
             binary.chmod(0o700)
-            # A domain scope says nothing about a network, so the row is dropped
-            # for scope, which is the truthful reason.
+            # Scope.allows still refuses a network for a domain rule; asnmap's
+            # CIDR belongs to the in-scope domain target and must be retained.
             controller = Controller(Scope(["example.com"]), True)
             controller.secrets.set("PDCP_API_KEY", "test-key-not-real")
             try:
@@ -92,9 +92,10 @@ class AsnmapRows(unittest.IsolatedAsyncioTestCase):
                     submitted = await controller.submit("asnmap", "example.com", {})
                     job = controller.jobs[submitted["id"]]
                     await job.task
-                self.assertEqual(job.candidates, 0)
-                self.assertEqual(job.dropped, 1)
-                self.assertEqual(list(job.drop_reasons), ["out of scope"])
+                self.assertEqual(job.candidates, 1)
+                self.assertEqual(job.dropped, 0)
+                self.assertTrue(any(row["value"] == "104.16.0.0/14" for row in controller.candidates))
+                self.assertFalse(controller.scope.allows("104.16.0.0/14"))
             finally:
                 await controller.close()
 

@@ -50,6 +50,83 @@ def _modern_capabilities() -> dict:
     }
 
 
+def _legacy_capabilities(excludes: dict | None = None, text: str = "") -> dict:
+    """Capabilities for a detected pre-stream/pre-providers CLI."""
+    excludes = dict(excludes or {})
+    return {
+        "stream": False,
+        "providers": False,
+        "rate_retry": "-wrlr" in text or "--wayback-rate-limit-retry" in text,
+        "urlscan_retry": "-urlr" in text or "--urlscan-rate-limit-retry" in text,
+        "excludes": excludes,
+        "supported": set(excludes),
+    }
+
+
+_VERSION_CACHE: dict[tuple, bool] = {}
+_VERSION_LOCK = threading.Lock()
+
+
+def _package_version(executable: str) -> str:
+    """Read waymore's installed distribution version through its script interpreter."""
+    try:
+        with open(executable, "rb") as stream:
+            first = stream.readline(512)
+        if not first.startswith(b"#!"):
+            return ""
+        parts = first[2:].decode("utf-8", "replace").strip().split()
+        if not parts:
+            return ""
+        command = parts[:2] if os.path.basename(parts[0]) == "env" and len(parts) > 1 else parts[:1]
+        done = subprocess.run(
+            [*command, "-c", "import importlib.metadata as m; print(m.version('waymore'))"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, check=False,
+        )
+        return (done.stdout + done.stderr).strip() if done.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def waymore_version_ready(binary: str = "waymore") -> bool:
+    """True only for the reviewed waymore 8.9 CLI.
+
+    Older 3.x builds do not accept --providers/--stream and must not be marked
+    ready or launched with the reviewed argv. The check is cached on the
+    executable's path, size and mtime so preflight probes do not repeat it.
+    """
+    executable = shutil.which(binary) or binary
+    key = None
+    try:
+        info = os.stat(executable)
+        key = (os.path.abspath(executable), info.st_mtime_ns, info.st_size)
+        with _VERSION_LOCK:
+            cached = _VERSION_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        return False
+
+    def matches(text: str) -> bool:
+        return bool(re.search(r"(?<![\d.])8\.9(?![\d.])", text))
+
+    # waymore 8.9's --version helper can exit 0 with no output when its online
+    # update check fails. Its package metadata is reliable and offline.
+    good = matches(_package_version(executable))
+    if not good:
+        try:
+            done = subprocess.run(
+                [executable, "--version"], stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=8, check=False,
+            )
+            good = bool(done.returncode == 0 and matches((done.stdout or "") + "\n" + (done.stderr or "")))
+        except (OSError, subprocess.SubprocessError):
+            good = False
+    if key is not None:
+        with _VERSION_LOCK:
+            _VERSION_CACHE[key] = good
+    return good
+
+
 def _help_text(binary: str) -> str:
     executable = shutil.which(binary) or binary
     cached_key = None
@@ -81,12 +158,19 @@ def waymore_capabilities(binary: str = "waymore") -> dict:
     text = _help_text(binary)
     lowered = text.lower()
     if not text or ("usage:" not in lowered and "options:" not in lowered):
-        return _modern_capabilities()
+        # No usable help text is an unknown build: stay conservative and do not
+        # advertise --providers/--stream that an older CLI would reject.
+        return _legacy_capabilities()
     has_providers = "--providers" in text
     excludes = {name: flag for name, flag in _PROVIDER_EXCLUDE_FLAGS.items()
                 if flag in text}
-    if not has_providers and not excludes and "--stream" not in text:
-        return _modern_capabilities()
+    if not has_providers and "--stream" not in text:
+        # The command may be an interpreter wrapper (python script.py) whose
+        # own help has no waymore flags; keep the modern argv for it. Otherwise
+        # use the conservative legacy form so no unsupported --providers is emitted.
+        if not excludes and "waymore" not in lowered:
+            return _modern_capabilities()
+        return _legacy_capabilities(excludes, text)
     supported: set[str] = set()
     if has_providers:
         match = re.search(r"--providers\s*\{([^}]+)\}", text, re.DOTALL)

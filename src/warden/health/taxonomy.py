@@ -50,11 +50,29 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
         r"connection reset|reset by peer|temporary failure|network is unreachable|"
         r"no route to host|unexpected eof|connection closed)", re.IGNORECASE), "network"),),
     "katana": ((re.compile(r"request failure|\"error\"\s*:", re.IGNORECASE), "network"),),
-    "wafw00f": ((re.compile(r"site appears (?:to be )?down|request failure", re.IGNORECASE), "network"),),
+    "wafw00f": ((re.compile(
+        r"site appears (?:to be )?down|(?:https? )?connection timed out|"
+        r"connection refused|connection reset|max retries exceeded|failed to connect|"
+        r"timed out|timeout|no such host|name or service not known|failed to resolve|"
+        r"temporary failure|network is unreachable|ssl error|certificate verify failed|"
+        r"request failure", re.IGNORECASE), "network"),),
+    "sslscan": ((re.compile(
+        r"connection timed out|connect timed out|timed out|timeout|"
+        r"connection refused|no route to host|network is unreachable|"
+        r"name or service not known|no such host|failed to resolve|could not resolve|"
+        r"temporary failure in name resolution|unable to connect|failed to connect|"
+        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE), "network"),),
     "ffuf": ((re.compile(r"::\s*error|request failure", re.IGNORECASE), "network"),),
-    "graphw00f": ((re.compile(r"connection refused|no such host|timed out|temporary failure|"
-                            r"dial tcp|network is unreachable|failed to connect|request failure",
-                            re.IGNORECASE), "network"),),
+    "graphw00f": ((re.compile(
+        r"connection refused|connection reset|no such host|timed out|timeout|"
+        r"temporary failure|network is unreachable|dial tcp|failed to connect|"
+        r"request failure|name or service not known|failed to resolve|"
+        r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
+        r"remotedisconnected|unexpected eof", re.IGNORECASE), "network"),),
+    "dnsx": ((re.compile(
+        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
+        r"timed out|no route to host|network is unreachable|temporary failure|"
+        r"no servers could be reached|failed to resolve", re.IGNORECASE), "network"),),
 }
 
 # A crash whose circumstances are known: the cause stays "crash" so the job is

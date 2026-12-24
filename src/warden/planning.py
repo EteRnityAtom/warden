@@ -96,6 +96,43 @@ def _raw_socket_available() -> bool:
     return False
 
 
+_PINNED_VERSION_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def _compat_version_reason(tool: str, executable: str | None) -> str:
+    """Refuse reviewed-CLI version drift in the readiness card too."""
+    if not executable or tool not in {"waymore", "tlsx"}:
+        return ""
+    path = Path(executable)
+    try:
+        info = path.stat()
+        if not path.is_file():
+            return ""
+    except OSError:
+        # Tests and stale PATH entries can use placeholder paths; the missing
+        # executable reason is reported separately when no real file exists.
+        return ""
+    if tool == "waymore":
+        from .waymore_bridge import waymore_version_ready
+
+        if waymore_version_ready(str(path)):
+            return ""
+        return "waymore 8.9 is required; older system builds reject the reviewed provider flags"
+    key = (os.path.realpath(str(path)), info.st_mtime_ns, info.st_size)
+    cached = _PINNED_VERSION_CACHE.get(key)
+    if cached is None:
+        try:
+            done = subprocess.run([str(path), "-version"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=8, check=False)
+            cached = done.returncode == 0 and "1.5.0" in (done.stdout + done.stderr)
+        except (OSError, subprocess.SubprocessError):
+            cached = False
+        _PINNED_VERSION_CACHE[key] = cached
+    if cached:
+        return ""
+    return "tlsx 1.5.0 release binary is required; older builds need a newer Go toolchain"
+
+
 def _binary_signature_check(tool: str, executable: str | None) -> str:
     required = BINARY_SIGNATURES.get(tool)
     if not required or not executable:
@@ -141,6 +178,7 @@ def readiness(controller, tool: str, options: dict | None = None):
     elif canonical == "yarn-audit":
         binary = "yarn"
     executable = tool_path(binary)
+    version_error = _compat_version_reason(canonical, executable)
     effective = {**(adapter.defaults() if hasattr(adapter, 'defaults') else {}), **options}
     metered = controller._metered(tool, effective)
     blocked = getattr(spec, "blocked_reason", "")
@@ -202,6 +240,8 @@ def readiness(controller, tool: str, options: dict | None = None):
         reasons.append(f"{binary} is not installed on the daemon PATH; run setup")
     if signature_error:
         reasons.append(signature_error)
+    if version_error:
+        reasons.append(version_error)
     if canonical == "masscan" and not _raw_socket_available():
         reasons.append("masscan needs raw socket privileges; run the daemon as root or grant CAP_NET_RAW")
     if canonical == "xss-chrome":

@@ -121,6 +121,39 @@ BATCH_STDIN_TOOLS = {"dnsx": 1000, "httpx": 100, "subjs": 10, "naabu": 25}
 STAGE_ONLY_OPTIONS = frozenset({"batch_size", "rank_params"})
 
 
+EMPTY_STAGE_REASONS = {
+    "waybackurls": "waybackurls returned no archived URLs (clean exit, no output)",
+    "urlfinder": "urlfinder found no archived URLs for the target (clean exit, no output)",
+    "githack": "githack found no exposed .git repository on the target",
+    "naabu": "naabu found no open ports on the target",
+    "asnmap": "asnmap returned no ASN or CIDR ranges for the target",
+    "tlsx": "tlsx found no TLS certificates or certificate transparency entries",
+    "sslscan": "sslscan found no TLS service with certificate data",
+    "wafw00f": "wafw00f detected no WAF fingerprint on the target",
+    "graphw00f": "graphw00f detected no GraphQL endpoint on the target",
+    "dnsx": "dnsx resolved no queried DNS names",
+    "alterx": "alterx generated no hostname permutations",
+    "dnsgen": "dnsgen generated no DNS name variants",
+    "subfinder": "subfinder found no subdomains for the target",
+    "amass": "amass found no subdomains for the target",
+    "assetfinder": "assetfinder found no subdomains for the target",
+    "gau": "gau returned no archived URLs",
+    "katana": "katana crawled the target but found no usable URLs",
+    "httpx": "httpx probed the inputs but found no live HTTP service",
+    "nuclei": "nuclei ran without matching any template on the target",
+    "ffuf": "ffuf completed without matching any path on the target",
+    "waymore": "waymore returned no archived URLs",
+}
+
+
+def empty_stage_reason(tool: str, jobs: int) -> str:
+    """Explain a clean empty stage in tool terms instead of a generic phrase."""
+    detail = EMPTY_STAGE_REASONS.get(tool)
+    if detail:
+        return detail if jobs <= 1 else f"{detail} ({jobs} jobs)"
+    return "every input job exited without usable output"
+
+
 def stage_batch_size(tool: str, options: dict) -> int | None:
     """Chunk size for a batched stdin stage, or None to launch per input."""
     from .core import Rejected
@@ -144,19 +177,39 @@ def launch_options(options: dict) -> dict:
             if key not in STAGE_ONLY_OPTIONS}
 
 
-def stage_width(controller) -> int:
+# Stages whose per-job fan-out is high enough that launching every batch at
+# once saturates a small target or its resolver. An unlimited workspace still
+# removes the stage/result caps, but these stages keep a bounded concurrent-job
+# pool so one target is not hit by hundreds of simultaneous process scans.
+UNBOUNDED_STAGE_SAFE_WIDTH = {
+    "dnsx": 2,
+    "ffuf": 4,
+    "nuclei": 4,
+    "naabu": 2,
+    "httpx": 6,
+    "katana": 4,
+    "sslscan": 4,
+    "wafw00f": 4,
+    "graphw00f": 4,
+    "tlsx": 6,
+    "testssl": 2,
+}
+
+
+def stage_width(controller, tool: str | None = None) -> int:
     """Concurrent launches allowed for one stage.
 
     This follows the workspace's configured parallel limit, so raising
     ``--parallel`` also widens the stage pool instead of hitting a fixed ceiling.
-    Zero keeps its configured meaning (unlimited) instead of becoming one.
+    Zero keeps its configured meaning (unlimited) for ordinary stages. For
+    tools with large per-job fan-out, zero uses a bounded protocol-safety pool.
     """
     try:
         parallel = int(getattr(controller, "parallel", 1))
     except (TypeError, ValueError):
         parallel = 1
     if parallel <= 0:
-        return 0
+        return UNBOUNDED_STAGE_SAFE_WIDTH.get(tool or "", 0)
     return parallel
 
 
@@ -1319,7 +1372,7 @@ async def execute(controller, run, spec, *, resume=None):
         try:
             async with (asyncio.timeout(max(0, boundary - time.monotonic()))
                         if boundary is not None else nullcontext()):
-                results = await bounded_gather(launch, units, stage_width(controller),
+                results = await bounded_gather(launch, units, stage_width(controller, tool),
                                                return_exceptions=True)
         except TimeoutError:
             timed_out = True
@@ -1419,7 +1472,7 @@ async def execute(controller, run, spec, *, resume=None):
                 # A clean exit with no usable rows is not coverage. Name the
                 # stage so an empty result (an archive API timeout, a probe
                 # that returned nothing) is visible instead of silent.
-                view["reason"] = "every input job exited without usable output"
+                view["reason"] = empty_stage_reason(tool, len(view["jobs"]))
         if view["state"] == "empty":
             if not view.get("reason"):
                 view["reason"] = "no inputs were available for this stage"
@@ -1508,13 +1561,14 @@ async def execute(controller, run, spec, *, resume=None):
         await asyncio.gather(*(controller.kill(identity) for identity in tuple(active)), return_exceptions=True)
         for identity, view in run['nodes'].items():
             if view['state'] in {'queued', 'running'}:
-                # A queued stage never started; a running stage was interrupted.
-                # Neither failed on its own, so do not label them failed.
-                state = ('blocked' if view['state'] == 'queued' and run['state'] != 'killed'
-                         else 'killed')
-                reason = run.get('reason', 'pipeline stopped')
-                if state == 'blocked':
+                # A queued stage never started, even when the operator stopped
+                # the run; a running stage was interrupted and is killed.
+                reason = run.get('reason') or 'pipeline stopped'
+                if view['state'] == 'queued':
+                    state = 'blocked'
                     reason += '; stage did not start'
+                else:
+                    state = 'killed'
                 view.update(state=state, reason=reason, ended=time.time())
             if run.get('state') != 'running':
                 controller._checkpoint_node_finished(

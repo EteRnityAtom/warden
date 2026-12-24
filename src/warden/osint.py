@@ -262,7 +262,7 @@ class OsintCrawler:
 
     def __init__(self, scope, *, event=None, fetch=None, admit=None, workers: int = 2,
                  max_pages: int = DEFAULT_MAX_PAGES, per_host_pages: int = DEFAULT_PER_HOST,
-                 request_timeout: float = 0, max_hosts: int = DEFAULT_MAX_HOSTS,
+                 request_timeout: float = 15, max_hosts: int = DEFAULT_MAX_HOSTS,
                  max_seconds: int = DEFAULT_MAX_SECONDS):
         self.scope = scope
         self.event = event or (lambda kind, **data: None)
@@ -271,7 +271,11 @@ class OsintCrawler:
         self.workers = max(1, int(workers))
         self.max_pages = max(0, int(max_pages))
         self.per_host_pages = max(0, int(per_host_pages))
-        self.request_timeout = max(0.0, float(request_timeout))
+        # A zero timeout would pass httpx.Timeout(None), so one slow or dead
+        # host could hold a worker forever. Keep a finite per-page bound even
+        # when an older caller passes zero.
+        requested_timeout = float(request_timeout)
+        self.request_timeout = requested_timeout if requested_timeout > 0 else 15.0
         self.max_hosts = max(0, int(max_hosts))
         self.max_seconds = max(0, int(max_seconds))
         self.hosts_seen: set[str] = set()
@@ -291,6 +295,7 @@ class OsintCrawler:
         self.client = None
         self._drain = False
         self._inflight = 0
+        self._generation = 0
         self.stats = {"pages": 0, "errors": 0, "bytes": 0, "queued_total": 0,
                       "last_url": "", "last_error": "", "last_page_at": None,
                       "started_at": None}
@@ -366,9 +371,13 @@ class OsintCrawler:
         if not active:
             self.stats["started_at"] = time.time()
             self._drain = False
+            # Old idle workers exit on generation change; replace them with a
+            # fresh pool so a restarted crawler always has live workers.
+            self.tasks = []
+            self._inflight = 0
         self.auto = True
         self.state = "running"
-        if not self.tasks or all(task.done() for task in self.tasks):
+        if not active or not self.tasks:
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
@@ -409,13 +418,10 @@ class OsintCrawler:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks = []
+        self._generation += 1
+        self._inflight = 0
         self._drain = False
-        if self.client is not None:
-            client, self.client = self.client, None
-            try:
-                await client.aclose()
-            except Exception:  # noqa: BLE001 - shutdown must continue
-                LOGGER.warning("failed to close OSINT HTTP client", exc_info=True)
+        await self._close_client()
         self.wake.clear()
         self.event("osint_stopped", pages=self.stats["pages"],
                    records=len(self.records))
@@ -487,18 +493,30 @@ class OsintCrawler:
         if self.fetch is None and self.client is None:
             import httpx
 
-            timeout = None if self.request_timeout <= 0 else httpx.Timeout(self.request_timeout)
-            self.client = httpx.AsyncClient(timeout=timeout,
+            self.client = httpx.AsyncClient(timeout=httpx.Timeout(self.request_timeout),
                                             verify=True, trust_env=False,
                                             follow_redirects=False,
                                             headers={"User-Agent": USER_AGENT})
-        self.tasks = [asyncio.create_task(self._worker(index))
+        self._generation += 1
+        generation = self._generation
+        self.tasks = [asyncio.create_task(self._worker(index, generation))
                       for index in range(self.workers)]
+        self.wake.set()
 
-    async def _worker(self, index: int) -> None:
+    async def _close_client(self) -> None:
+        if self.client is not None:
+            client, self.client = self.client, None
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001 - shutdown must continue
+                LOGGER.warning("failed to close OSINT HTTP client", exc_info=True)
+
+    async def _worker(self, index: int, generation: int) -> None:
         try:
             while True:
-                if self.state == "stopped":
+                if generation != self._generation:
+                    return
+                if self.state in {"stopped", "idle"}:
                     return
                 started = self.stats.get("started_at")
                 if self.max_seconds and started and time.time() - started >= self.max_seconds:
@@ -508,17 +526,22 @@ class OsintCrawler:
                                max_seconds=self.max_seconds)
                     return
                 if not self.queue:
-                    if self._drain and self._inflight == 0:
-                        self.state = "stopped"
+                    if self._inflight == 0:
+                        if self._drain:
+                            self.state = "stopped"
+                            self.wake.set()
+                            await self._close_client()
+                            self.event("osint_stopped", pages=self.stats["pages"],
+                                       records=len(self.records), reason="queue drained")
+                            return
+                        # Nothing is queued and no fetch is active: become idle
+                        # instead of keeping a permanent running job forever.
+                        self.state = "idle"
                         self.wake.set()
-                        if self.client is not None:
-                            client, self.client = self.client, None
-                            try:
-                                await client.aclose()
-                            except Exception:  # noqa: BLE001 - shutdown must continue
-                                LOGGER.warning("failed to close OSINT HTTP client", exc_info=True)
-                        self.event("osint_stopped", pages=self.stats["pages"],
-                                   records=len(self.records), reason="queue drained")
+                        await self._close_client()
+                        if self.state == "idle":
+                            self.event("osint_idle", pages=self.stats["pages"],
+                                       records=len(self.records), queued=0)
                         return
                     try:
                         # asyncio.timeout, not wait_for: on CPython 3.11 a worker
@@ -526,7 +549,7 @@ class OsintCrawler:
                         # Event.wait() task pending forever, so the loop teardown
                         # in asyncio.run()/unittest never returns. The timeout
                         # manager cancels the current task directly.
-                        async with asyncio.timeout(30):
+                        async with asyncio.timeout(1):
                             await self.wake.wait()
                     except TimeoutError:
                         pass
@@ -541,35 +564,38 @@ class OsintCrawler:
                     return
                 url = self.queue.popleft()
                 self.queued.discard(url)
-                if url in self.seen:
-                    continue
-                host = urlsplit(url).hostname or ""
-                if (self.per_host_pages
-                        and self.host_pages.get(host, 0) >= self.per_host_pages):
-                    continue
-                if self.admit is not None:
-                    try:
-                        allowed = await self.admit(host)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:  # noqa: BLE001 - admission failure must not crawl
-                        LOGGER.warning("OSINT admission failed for %s", host, exc_info=True)
-                        self.stats["errors"] += 1
-                        self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
-                        continue
-                    if not allowed:
-                        self.queue.appendleft(url)
-                        self.queued.add(url)
-                        await asyncio.sleep(0.5)
-                        continue
-                self.seen.add(url)
-                self.host_pages[host] = self.host_pages.get(host, 0) + 1
+                # Count a claimed URL as active before any await so another
+                # worker cannot declare idle while this URL is in admission.
                 self._inflight += 1
                 try:
+                    if url in self.seen:
+                        continue
+                    host = urlsplit(url).hostname or ""
+                    if (self.per_host_pages
+                            and self.host_pages.get(host, 0) >= self.per_host_pages):
+                        continue
+                    if self.admit is not None:
+                        try:
+                            allowed = await self.admit(host)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - admission failure must not crawl
+                            LOGGER.warning("OSINT admission failed for %s", host, exc_info=True)
+                            self.stats["errors"] += 1
+                            self.stats["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                            continue
+                        if not allowed:
+                            self.queue.appendleft(url)
+                            self.queued.add(url)
+                            await asyncio.sleep(0.5)
+                            continue
+                    self.seen.add(url)
+                    self.host_pages[host] = self.host_pages.get(host, 0) + 1
                     await self._crawl(url)
                     await asyncio.sleep(0.15)
                 finally:
                     self._inflight -= 1
+                    self.wake.set()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - one worker must not stop the crawler
@@ -580,7 +606,9 @@ class OsintCrawler:
     # -- crawling -------------------------------------------------------
     async def _crawl(self, url: str) -> None:
         try:
-            status, _content_type, body = await self._fetch(url)
+            # Hard per-page bound even if DNS or a peer stalls mid-request.
+            async with asyncio.timeout(self.request_timeout):
+                status, _content_type, body = await self._fetch(url)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - dead pages are normal

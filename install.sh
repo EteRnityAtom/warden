@@ -351,10 +351,10 @@ if ! "$warden_venv/bin/python" -c '
 import json
 import sys
 
-# No source to install from, reviewed as incompatible with this image, or an
-# optional manual build: a privileged rerun cannot change these, so they never
-# fail the install.
-PERMANENT = {"unavailable", "incompatible", "missing", "skipped"}
+# No source to install from, reviewed as incompatible with this image,
+# disabled by design, or an optional manual build: a privileged rerun cannot
+# change these, so they never fail the install.
+PERMANENT = {"unavailable", "incompatible", "missing", "skipped", "by_design"}
 OPTIONAL = {"optional"}
 OK = {"ready", "installed"}
 
