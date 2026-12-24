@@ -302,11 +302,21 @@ def _probe(name: str, binary: str) -> dict:
     try:
         if name in {"npm-audit", "yarn-audit"}:
             # `npm --help` exits 1 on a healthy npm install; probe the audit
-            # subcommand the bridge actually runs.
-            result = subprocess.run([path, "audit", "--help"], stdin=subprocess.DEVNULL,
-                                    capture_output=True, text=True, timeout=10, check=False)
-            text = (result.stdout + result.stderr).lower()
-            good = result.returncode == 0 and "audit" in text
+            # subcommand the bridge actually runs. Yarn 4 (Berry) removed
+            # `yarn audit` in favor of `yarn npm audit`, so accept either.
+            if name == "yarn-audit":
+                probes = (("npm", "audit", "--help"), ("audit", "--help"))
+            else:
+                probes = (("audit", "--help"),)
+            good = False
+            for probe in probes:
+                result = subprocess.run([path, *probe], stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=10,
+                                        check=False)
+                text = (result.stdout + result.stderr).lower()
+                if result.returncode == 0 and "audit" in text and "usage error" not in text:
+                    good = True
+                    break
             return {"state": "ready" if good else "incompatible", "path": path,
                     "detail": "" if good else f"{binary} audit is not available"}
         if name == "tlsx":

@@ -180,6 +180,39 @@ def test_probe_accepts_npm_audit_when_plain_help_exits_nonzero(tmp_path):
         assert install._probe("npm-audit", "npm")["state"] == "ready"
 
 
+def test_probe_accepts_yarn_berry_npm_audit(tmp_path):
+    binary = tmp_path / "yarn"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "npm" ] && [ "$2" = "audit" ]; then echo "vulnerability audit"; exit 0; fi\n'
+        'echo "Usage Error: Couldn\'t find a script named audit."; exit 1\n')
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("yarn-audit", "yarn")["state"] == "ready"
+
+
+def test_probe_accepts_yarn_classic_audit(tmp_path):
+    binary = tmp_path / "yarn"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "audit" ]; then echo "yarn audit"; exit 0; fi\n'
+        "exit 1\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("yarn-audit", "yarn")["state"] == "ready"
+
+
+def test_probe_rejects_yarn_usage_error_even_when_exit_is_zero(tmp_path):
+    binary = tmp_path / "yarn"
+    binary.write_text(
+        "#!/bin/sh\n"
+        'echo "Usage Error: Couldn\'t find a script named audit."\n'
+        "exit 0\n")
+    binary.chmod(0o755)
+    with patch.object(install, "_binary_path", return_value=str(binary)):
+        assert install._probe("yarn-audit", "yarn")["state"] == "incompatible"
+
+
 def test_readiness_rejects_old_waymore_and_tlsx_versions(tmp_path):
     from warden.core import Controller, Scope
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -119,6 +118,9 @@ def test_audit_bridge_parses_npm_and_yarn_formats(tmp_path, monkeypatch, capsys)
         json.dumps({"type": "auditSummary", "data": {}}),
     ]))
     assert yarn == [("moderate", "minimist", "minimist:99")]
+    berry = audit_bridge.parse_yarn(json.dumps({"value": "lodash", "children": {
+        "ID": 1106913, "Issue": "Command Injection in lodash", "Severity": "high"}}))
+    assert berry == [("high", "lodash", "lodash:1106913")]
     root = tmp_path / "snapshot"
     root.mkdir()
     (root / "package-lock.json").write_text("{}\n")
@@ -158,6 +160,31 @@ def test_audit_bridge_parses_npm_and_yarn_formats(tmp_path, monkeypatch, capsys)
         "package-lock.json") == 1
     emitted = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert emitted[0]["RuleID"] == "pkg:advisory" and "user:pass" not in json.dumps(emitted)
+
+
+def test_audit_bridge_uses_yarn_berry_npm_audit(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / "yarn.lock").write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    yarn_bin = bin_dir / "yarn"
+    yarn_bin.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> yarn-args.txt\n"
+        'if [ "$1" = "--version" ]; then echo 4.1.0; exit 0; fi\n'
+        "printf '%s\\n' '{\"value\":\"lodash\",\"children\":{\"ID\":1106913,"
+        "\"Issue\":\"Command Injection\",\"Severity\":\"high\"}}'\n"
+        "exit 1\n")
+    yarn_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("WARDEN_SOURCE_ALLOW_NETWORK", "1")
+    assert audit_bridge.main(["--tool", "yarn-audit", "--root", str(root)]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert rows == [{"File": "yarn.lock", "StartLine": 1,
+                     "RuleID": "lodash:1106913", "Package": "lodash", "Severity": "high"}]
+    calls = (root / "yarn-args.txt").read_text().splitlines()
+    assert "npm audit --json --all --recursive --no-deprecations" in calls
 
 
 def test_semgrep_source_job_end_to_end_reads_report_file(tmp_path):

@@ -85,6 +85,17 @@ def parse_npm(data) -> list[tuple]:
     return records
 
 
+def _yarn_audit_command(root: Path, env: dict[str, str]) -> list[str]:
+    """Yarn Classic uses `yarn audit`; Yarn 2+ (Berry) uses `yarn npm audit`."""
+    version = subprocess.run(["yarn", "--version"], cwd=root, stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=15, check=False,
+                             env=env)
+    match = re.match(r"\s*(\d+)", version.stdout)
+    if version.returncode == 0 and match and int(match.group(1)) >= 2:
+        return ["yarn", "npm", "audit", "--json", "--all", "--recursive", "--no-deprecations"]
+    return ["yarn", "audit", "--json"]
+
+
 def parse_yarn(text: str) -> list[tuple]:
     records = []
     for line in text.splitlines():
@@ -95,16 +106,28 @@ def parse_yarn(text: str) -> list[tuple]:
             item = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(item, dict) or item.get("type") != "auditAdvisory":
+        if not isinstance(item, dict):
             continue
-        data = item.get("data") if isinstance(item.get("data"), dict) else {}
-        advisory = data.get("advisory") if isinstance(data.get("advisory"), dict) else data
-        if not isinstance(advisory, dict):
+        # Yarn 4 (Berry) `yarn npm audit --json` emits one tree node per
+        # advisory: {"value": "<package>", "children": {"ID": ..., ...}}.
+        children = item.get("children")
+        if (isinstance(item.get("value"), str) and isinstance(children, dict)
+                and ("ID" in children or "Issue" in children)):
+            package = item["value"]
+            rule_id = children.get("ID") or children.get("Issue")
+            severity = children.get("Severity", "unknown")
+        elif item.get("type") == "auditAdvisory":
+            data = item.get("data") if isinstance(item.get("data"), dict) else {}
+            advisory = data.get("advisory") if isinstance(data.get("advisory"), dict) else data
+            if not isinstance(advisory, dict):
+                continue
+            package = advisory.get("module_name") or advisory.get("name") or ""
+            rule_id = advisory.get("id") or advisory.get("github_advisory_id") or advisory.get("title")
+            severity = advisory.get("severity", "unknown")
+        else:
             continue
-        package = advisory.get("module_name") or advisory.get("name") or ""
-        rule_id = advisory.get("id") or advisory.get("github_advisory_id") or advisory.get("title")
         rule = f"{package}:{rule_id}" if package else str(rule_id or "")
-        records.append((advisory.get("severity", "unknown"), package, rule))
+        records.append((severity, package, rule))
     return records
 
 
@@ -121,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     if not root.is_dir():
         print("audit-bridge: snapshot root is missing", file=sys.stderr)
         return 2
+    env = _child_env()
     if args.tool == "npm-audit":
         lockfile = "package-lock.json"
         if not (root / lockfile).is_file():
@@ -135,9 +159,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         command = ["yarn", "audit", "--json"]
     try:
+        if args.tool == "yarn-audit":
+            command = _yarn_audit_command(root, env)
         completed = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True,
-                                   check=False, env=_child_env())
+                                   check=False, env=env)
     except FileNotFoundError:
         print(f"audit-bridge: {command[0]} is not installed", file=sys.stderr)
         return 127
