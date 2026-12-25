@@ -71,7 +71,7 @@ def main():
                 request("status")
                 source = work / "source"
                 source.mkdir()
-                token = "ghp_" + "EXAMPLE" * 5 + "X"  # 36 chars, clearly fake
+                token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # 36 chars, clearly fake
                 fixture = source / "credentials.env"
                 fixture.write_text('GITHUB_TOKEN="' + token + '"\n')
                 original = hashlib.sha256(fixture.read_bytes()).hexdigest()

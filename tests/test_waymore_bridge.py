@@ -51,6 +51,9 @@ def test_waymore_bridge_keeps_silent_timeout_as_failure(tmp_path):
     fake = tmp_path / "fake_waymore.py"
     fake.write_text(
         "import sys, time\n"
+        "if '--help' in sys.argv:\n"
+        "    print('usage: waymore [--providers {wayback}] [--stream]')\n"
+        "    sys.exit(0)\n"
         "sys.stdin.readline()\n"
         "time.sleep(30)\n",
         encoding="utf-8",
@@ -180,6 +183,29 @@ def test_waymore_adapter_omits_modern_flags_for_a_legacy_build(monkeypatch, tmp_
     monkeypatch.setenv("PATH", str(modern) + os.pathsep + os.environ["PATH"])
     command = waymore_command("lab.test", {}, 100)
     assert "--stream" in command and "--providers" in command
+
+
+def test_waymore_capabilities_probe_python_launcher_script(tmp_path):
+    from warden import waymore_bridge
+
+    fake = tmp_path / "fake_waymore.py"
+    fake.write_text(
+        "import sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('usage: waymore [-h] [--providers {wayback,commoncrawl}] [--stream]')\n"
+        "    sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    prefix = [sys.executable, "-u", "-E", str(fake), "-i", "lab.test", "-mode", "U"]
+    waymore_bridge._CAPABILITY_CACHE.clear()
+    try:
+        capabilities = waymore_bridge.waymore_capabilities(prefix)
+    finally:
+        waymore_bridge._CAPABILITY_CACHE.clear()
+    assert capabilities["providers"] is True
+    assert capabilities["stream"] is True
+    assert capabilities["supported"] == {"wayback", "commoncrawl"}
+    assert "--providers" in waymore_bridge._help_text(prefix)
 
 
 def test_waymore_capabilities_fall_back_to_modern_when_help_probe_is_empty():

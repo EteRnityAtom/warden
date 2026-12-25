@@ -130,12 +130,38 @@ def waymore_version_ready(binary: str = "waymore") -> bool:
     return good
 
 
-def _help_text(binary: str) -> str:
+def _probe_target(binary: str | list[str] | tuple[str, ...]) -> tuple[list[str], str]:
+    """Return the launcher prefix to probe and the tool path used as its cache key.
+
+    ``build_cmd`` wraps Python console scripts as ``[python, -u, -E, script]``.
+    Probing only ``python`` would read the interpreter's help instead of
+    waymore's, so walk past interpreter flags to the script path.
+    """
+    if isinstance(binary, (list, tuple)):
+        parts = [str(part) for part in binary]
+        if not parts:
+            return [], ""
+        if os.path.basename(parts[0]).startswith("python"):
+            for index in range(1, len(parts)):
+                token = parts[index]
+                if token.startswith("-"):
+                    continue
+                if os.path.isfile(token):
+                    return parts[:index + 1], token
+        return [parts[0]], parts[0]
     executable = shutil.which(binary) or binary
+    return [executable], executable
+
+
+def _help_text(binary: str | list[str] | tuple[str, ...]) -> str:
+    prefix, executable = _probe_target(binary)
+    if not prefix:
+        return ""
     cached_key = None
     try:
         info = os.stat(executable)
-        cached_key = ("found", os.path.abspath(executable), info.st_mtime_ns, info.st_size)
+        cached_key = ("found", tuple(prefix), os.path.abspath(executable),
+                      info.st_mtime_ns, info.st_size)
         with _CAPABILITY_LOCK:
             cached = _CAPABILITY_CACHE.get(cached_key)
         if cached is not None:
@@ -144,7 +170,7 @@ def _help_text(binary: str) -> str:
         pass
     try:
         done = subprocess.run(
-            [executable, "--help"], stdin=subprocess.DEVNULL,
+            [*prefix, "--help"], stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=10, check=False,
         )
         text = (done.stdout or "") + "\n" + (done.stderr or "")
@@ -156,7 +182,7 @@ def _help_text(binary: str) -> str:
     return text
 
 
-def waymore_capabilities(binary: str = "waymore") -> dict:
+def waymore_capabilities(binary: str | list[str] | tuple[str, ...] = "waymore") -> dict:
     """Detect the installed waymore CLI from its own help text."""
     text = _help_text(binary)
     lowered = text.lower()
@@ -445,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"waymore bridge: no provider started: executable not found: {base[0]}",
               file=sys.stderr)
         return 127
-    capabilities = waymore_capabilities(base[0])
+    capabilities = waymore_capabilities(base)
     probe_failed = bool(capabilities.get("probe_failed"))
     if probe_failed:
         print("waymore bridge: capability probe failed; using modern provider arguments",
