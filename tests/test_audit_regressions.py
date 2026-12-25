@@ -91,13 +91,13 @@ class AuditRegressions(unittest.TestCase):
 
 
 class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
-    async def test_graphw00f_nonzero_exit_is_never_counted_as_success(self):
-        # Graphw00f exits 1 both for a clean no-GraphQL negative and for
-        # transport failures; the field report showed Warden accepting 25 of 27
-        # non-zero exits as successful jobs.
-        cases = [('[x] Could not find GraphQL anywhere.', '', 'failed'),
+    async def test_graphw00f_clean_negative_requires_exact_line_and_empty_stderr(self):
+        # Upstream exits 1 after its exact no-GraphQL verdict. Only that line
+        # with empty stderr is a clean negative; other exit-1 cases stay failed.
+        cases = [('[x] Could not find GraphQL anywhere.', '', 'succeeded'),
                  ('[x] Could not find GraphQL anywhere.', 'unexpected runtime failure', 'failed'),
-                 ('unrelated output', '', 'failed')]
+                 ('unrelated output', '', 'failed'),
+                 ('prefix [x] Could not find GraphQL anywhere.', '', 'failed')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary = root / 'graphw00f'

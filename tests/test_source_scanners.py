@@ -187,6 +187,38 @@ def test_audit_bridge_uses_yarn_berry_npm_audit(tmp_path, monkeypatch, capsys):
     assert "npm audit --json --all --recursive --no-deprecations" in calls
 
 
+@pytest.mark.parametrize(("tool", "lockfile", "binary"), [
+    ("npm-audit", "package-lock.json", "npm"),
+    ("yarn-audit", "yarn.lock", "yarn"),
+])
+def test_audit_bridge_fails_on_exit_one_with_no_advisories(
+        tmp_path, monkeypatch, capsys, tool, lockfile, binary):
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / lockfile).write_text("{}\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / binary
+    executable.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo 4.1.0; exit 0; fi\n'
+        'printf \'%s\\n\' \'{"error":{"summary":"registry error"}}\'\n'
+        "exit 1\n")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("WARDEN_SOURCE_ALLOW_NETWORK", "1")
+    assert audit_bridge.main(["--tool", tool, "--root", str(root)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"audit-bridge: {binary} exited with code 1" in captured.err
+    executable.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then echo 4.1.0; exit 0; fi\n'
+        'echo "{}"\n'
+        "exit 0\n")
+    assert audit_bridge.main(["--tool", tool, "--root", str(root)]) == 0
+
+
 def test_semgrep_source_job_end_to_end_reads_report_file(tmp_path):
     binary_dir = tmp_path / "bin"
     binary_dir.mkdir()

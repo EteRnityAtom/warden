@@ -150,12 +150,16 @@ BY_DESIGN: dict[str, str] = {
     "cloud_enum": "provider probes cannot be scope-gated; the adapter refuses to launch",
 }
 SECRETFINDER_SOURCE = "https://github.com/m4ll0k/SecretFinder.git"
+SECRETFINDER_COMMIT = "d06119dedd9c1505137d1ec4792d5d5b65c7425d"
 LINKFINDER_SOURCE = "https://github.com/GerbenJavado/LinkFinder.git"
+LINKFINDER_COMMIT = "1debac5dace4724fd6187c06f133578dae51c86f"
 CTFR_SOURCE = "https://github.com/UnaPibaGeek/ctfr.git"
+CTFR_COMMIT = "6c7fecdc6346c4f5322049e38f415d5bddaa420d"
 # PyPI's project of this name is a defensive-hold placeholder that only prints
 # "this is NOT the real tool"; upstream ships no pyproject/setup, so the
 # reviewed source is cloned and run from a private venv.
 GRAPHW00F_SOURCE = "https://github.com/dolevf/graphw00f.git"
+GRAPHW00F_COMMIT = "4901f824140a2da168876412593c213afbdd75fb"
 
 DISABLE_ENV = "WARDEN_AUTO_INSTALL"
 OFFLINE_ENV = "WARDEN_OFFLINE"
@@ -785,29 +789,66 @@ def _install_metered_subzy() -> None:
         os.replace(binary, target)
 
 
-def _install_secretfinder() -> None:
-    """Install upstream's script and requirements in a private, repairable venv."""
+def _clone_pinned(source_url: str, commit: str, destination: Path) -> None:
+    """Fetch one pinned commit into a fresh checkout with hooks disabled."""
+    git = ["git", "-c", "core.hooksPath=/dev/null"]
+    engine._command([*git, "init", "--quiet", str(destination)])
+    engine._command([*git, "-C", str(destination), "remote", "add", "origin", source_url])
+    engine._command([*git, "-C", str(destination), "fetch", "--depth", "1", "--no-tags",
+                     "origin", commit])
+    engine._command([*git, "-C", str(destination), "checkout", "--quiet", "--detach", commit])
+
+
+def _verify_pinned_checkout(source: Path, label: str, source_url: str, commit: str) -> None:
+    """Refuse a checkout that does not point at the declared origin and commit."""
     from .core import Rejected
 
+    if not source.is_dir() or not (source / ".git").is_dir():
+        raise Rejected(f"{label} destination is not a Git checkout")
+    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if remote.returncode != 0 or remote.stdout.strip() != source_url:
+        raise Rejected(f"{label} checkout origin differs from the declared source")
+    try:
+        head = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Rejected(f"{label} checkout commit cannot be verified: {exc}") from exc
+    actual = head.stdout.strip()
+    if head.returncode != 0 or actual != commit:
+        raise Rejected(f"{label} checkout is not at pinned commit {commit} "
+                       f"(found {actual or 'unknown'}); remove {source} and rerun setup")
+
+
+def _ensure_pinned_checkout(source: Path, label: str, source_url: str, commit: str,
+                            required: tuple[str, ...], missing: str) -> None:
+    """Clone or verify one managed upstream checkout at its pinned commit."""
+    from .core import Rejected
+
+    if source.is_symlink():
+        raise Rejected(f"{label} checkout must not be a symlink")
+    if not source.exists():
+        root = source.parent
+        root.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"warden-{source.name.lower()}-", dir=root) as temporary:
+            staged = Path(temporary) / source.name
+            _clone_pinned(source_url, commit, staged)
+            _verify_pinned_checkout(staged, label, source_url, commit)
+            if any(not (staged / name).is_file() for name in required):
+                raise Rejected(f"{label} checkout lacks {missing}")
+            staged.rename(source)
+    else:
+        _verify_pinned_checkout(source, label, source_url, commit)
+
+
+def _install_secretfinder() -> None:
+    """Install upstream's script and requirements in a private, repairable venv."""
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "SecretFinder"
-    if source.is_symlink():
-        raise Rejected("SecretFinder checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-secretfinder-", dir=root) as temporary:
-            staged = Path(temporary) / "SecretFinder"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", SECRETFINDER_SOURCE, str(staged)])
-            if not (staged / "SecretFinder.py").is_file() or not (staged / "requirements.txt").is_file():
-                raise Rejected("SecretFinder checkout lacks its script or requirements")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("SecretFinder destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != SECRETFINDER_SOURCE:
-        raise Rejected("SecretFinder checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "SecretFinder", SECRETFINDER_SOURCE,
+                            SECRETFINDER_COMMIT, ("SecretFinder.py", "requirements.txt"),
+                            "its script or requirements")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and not _venv_ready(python):
         stale = source / ("venv.stale." + str(int(time.time())))
@@ -832,27 +873,12 @@ def _install_secretfinder() -> None:
 
 def _install_linkfinder() -> None:
     """Install upstream LinkFinder with its requirements in an isolated venv."""
-    from .core import Rejected
-
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "LinkFinder"
-    if source.is_symlink():
-        raise Rejected("LinkFinder checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-linkfinder-", dir=root) as temporary:
-            staged = Path(temporary) / "LinkFinder"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", LINKFINDER_SOURCE, str(staged)])
-            if not (staged / "linkfinder.py").is_file() or not (staged / "requirements.txt").is_file():
-                raise Rejected("LinkFinder checkout lacks its script or requirements")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("LinkFinder destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != LINKFINDER_SOURCE:
-        raise Rejected("LinkFinder checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "LinkFinder", LINKFINDER_SOURCE,
+                            LINKFINDER_COMMIT, ("linkfinder.py", "requirements.txt"),
+                            "its script or requirements")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
@@ -876,27 +902,11 @@ def _install_linkfinder() -> None:
 
 def _install_ctfr() -> None:
     """Install upstream CTFR (crt.sh CT-log subdomain query) in an isolated venv."""
-    from .core import Rejected
-
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "ctfr"
-    if source.is_symlink():
-        raise Rejected("CTFR checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-ctfr-", dir=root) as temporary:
-            staged = Path(temporary) / "ctfr"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", CTFR_SOURCE, str(staged)])
-            if not (staged / "ctfr.py").is_file() or not (staged / "requirements.txt").is_file():
-                raise Rejected("CTFR checkout lacks its script or requirements")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("CTFR destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != CTFR_SOURCE:
-        raise Rejected("CTFR checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "CTFR", CTFR_SOURCE, CTFR_COMMIT,
+                            ("ctfr.py", "requirements.txt"), "its script or requirements")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
@@ -1067,27 +1077,11 @@ def _install_graphw00f() -> None:
     packaging metadata, so a checkout plus a launcher is the only install that
     actually produces the tool.
     """
-    from .core import Rejected
-
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "graphw00f"
-    if source.is_symlink():
-        raise Rejected("graphw00f checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-graphw00f-", dir=root) as temporary:
-            staged = Path(temporary) / "graphw00f"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", GRAPHW00F_SOURCE, str(staged)])
-            if not (staged / "main.py").is_file():
-                raise Rejected("graphw00f checkout lacks main.py")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("graphw00f destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != GRAPHW00F_SOURCE:
-        raise Rejected("graphw00f checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "graphw00f", GRAPHW00F_SOURCE, GRAPHW00F_COMMIT,
+                            ("main.py",), "main.py")
     python = source / "venv" / "bin" / "python"
     if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))

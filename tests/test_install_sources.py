@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import subprocess
 from unittest.mock import patch
 
+import pytest
+
 from warden import install
-from warden.core import Controller, Scope
+from warden.core import Controller, Rejected, Scope
 from warden.planning import readiness
 from warden.source_jobs import Snapshot, command
 
@@ -103,6 +107,59 @@ def test_graphw00f_is_declared_from_upstream_not_the_placeholder_package():
     plan = install._source_plan("graphw00f", "graphw00f", {})
     assert plan["method"] == "graphw00f"
     assert plan["source"] == install.GRAPHW00F_SOURCE
+
+
+def test_upstream_script_checkouts_pin_full_commit_shas():
+    pins = {
+        "secretfinder": install.SECRETFINDER_COMMIT,
+        "linkfinder": install.LINKFINDER_COMMIT,
+        "ctfr": install.CTFR_COMMIT,
+        "graphw00f": install.GRAPHW00F_COMMIT,
+    }
+    for label, commit in pins.items():
+        assert re.fullmatch(r"[0-9a-f]{40}", commit), label
+
+
+def test_clone_pinned_fetches_the_exact_commit(tmp_path):
+    commands = []
+    with patch.object(install.engine, "_command",
+                      side_effect=lambda command, **kwargs: commands.append(command)):
+        install._clone_pinned(install.CTFR_SOURCE, install.CTFR_COMMIT, tmp_path / "ctfr")
+    assert commands[0] == ["git", "-c", "core.hooksPath=/dev/null", "init", "--quiet",
+                           str(tmp_path / "ctfr")]
+    fetch = next(command for command in commands if "fetch" in command)
+    assert fetch[-2:] == ["origin", install.CTFR_COMMIT]
+    assert "clone" not in fetch
+
+
+def test_verify_pinned_checkout_rejects_a_checkout_at_another_commit(tmp_path):
+    source = tmp_path / "checkout"
+    (source / ".git").mkdir(parents=True)
+
+    def fake_run(command, **kwargs):
+        if "remote" in command:
+            output = install.SECRETFINDER_SOURCE + "\n"
+        else:
+            output = "0" * 40 + "\n"
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    with patch.object(install.subprocess, "run", side_effect=fake_run):
+        with pytest.raises(Rejected, match="pinned commit"):
+            install._verify_pinned_checkout(source, "SecretFinder",
+                                            install.SECRETFINDER_SOURCE,
+                                            install.SECRETFINDER_COMMIT)
+
+    def pinned_run(command, **kwargs):
+        if "remote" in command:
+            output = install.SECRETFINDER_SOURCE + "\n"
+        else:
+            output = install.SECRETFINDER_COMMIT + "\n"
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    with patch.object(install.subprocess, "run", side_effect=pinned_run):
+        install._verify_pinned_checkout(source, "SecretFinder",
+                                        install.SECRETFINDER_SOURCE,
+                                        install.SECRETFINDER_COMMIT)
 
 
 def test_probe_rejects_the_placeholder_graphw00f(tmp_path):

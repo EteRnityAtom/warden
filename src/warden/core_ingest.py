@@ -541,6 +541,7 @@ class CandidateIngestionMixin:
                     return
                 self._drop(job, "no candidate field", line)
                 return
+            job.valid_records += 1
             value, parsed, event_type = extracted.value, extracted.record, extracted.event_type
             ignored_target = getattr(getattr(adapter, "spec", None), "ignored_target", None)
             if ignored_target is not None and ignored_target(line, job.target):

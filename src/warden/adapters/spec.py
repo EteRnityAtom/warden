@@ -281,6 +281,9 @@ class ToolSpec:
     # Expected non-candidate lines (headers, banners, negative rows) that must
     # not inflate parse_failed. They still count as lines read.
     ignored_line: Callable[[str], bool] | None = None
+    # A nonzero exit is a clean negative when the tool prints this exact line
+    # (after ANSI colour is stripped) and writes nothing to stderr.
+    clean_negative_line: re.Pattern | None = None
     # A parsed target that is only an external reference (for example a
     # third-party URL copied out of JavaScript) is ignored rather than counted
     # as an out-of-scope error.

@@ -180,3 +180,85 @@ def test_waymore_adapter_omits_modern_flags_for_a_legacy_build(monkeypatch, tmp_
     monkeypatch.setenv("PATH", str(modern) + os.pathsep + os.environ["PATH"])
     command = waymore_command("lab.test", {}, 100)
     assert "--stream" in command and "--providers" in command
+
+
+def test_waymore_capabilities_fall_back_to_modern_when_help_probe_is_empty():
+    from unittest.mock import patch
+
+    from warden import waymore_bridge
+
+    with patch.object(waymore_bridge, "_help_text", return_value=""):
+        capabilities = waymore_bridge.waymore_capabilities("waymore")
+    assert capabilities["providers"] is True
+    assert capabilities["stream"] is True
+    assert capabilities.get("probe_failed") is True
+    assert "wayback" in capabilities["supported"]
+
+
+def test_waymore_bridge_uses_modern_argv_when_help_probe_fails(tmp_path):
+    fake = tmp_path / "waymore"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--help\" ]; then\n"
+        "  exit 1\n"
+        "fi\n"
+        "target=$(cat)\n"
+        "provider=\"\"\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = \"--providers\" ]; then\n"
+        "    provider=\"$2\"\n"
+        "    shift\n"
+        "  fi\n"
+        "  shift\n"
+        "done\n"
+        "printf 'https://%s/%s\\n' \"$target\" \"$provider\"\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-m", "warden.waymore_bridge",
+         "--target", "lab.test", "--providers", "wayback",
+         "--provider-timeout", "0",
+         "--command-json", json.dumps([str(fake), "-i", "lab.test", "-mode", "U"])],
+        capture_output=True, text=True, env=_project_env(), timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "https://lab.test/wayback" in result.stdout
+    assert "capability probe failed; using modern provider arguments" in result.stderr
+    assert "not supported by this build" not in result.stderr
+
+
+def test_waymore_bridge_uses_distinct_exit_for_unsupported_build(tmp_path):
+    fake = tmp_path / "legacy_waymore"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--help\" ]; then\n"
+        "  echo 'usage: waymore'\n"
+        "  echo '  -xwm -oU FILE'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-m", "warden.waymore_bridge",
+         "--target", "lab.test", "--providers", "intelx",
+         "--provider-timeout", "0",
+         "--command-json", json.dumps([str(fake)])],
+        capture_output=True, text=True, env=_project_env(), timeout=10,
+    )
+    assert result.returncode == 125
+    assert "no provider started" in result.stderr
+    assert "not supported by this build" in result.stderr
+
+
+def test_waymore_bridge_keeps_127_for_a_missing_executable(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-m", "warden.waymore_bridge",
+         "--target", "lab.test", "--providers", "wayback",
+         "--command-json", json.dumps([str(tmp_path / "not-installed")])],
+        capture_output=True, text=True, env=_project_env(), timeout=10,
+    )
+    assert result.returncode == 127
+    assert "executable not found" in result.stderr

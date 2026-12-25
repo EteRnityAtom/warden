@@ -40,8 +40,9 @@ from .errors import Rejected
 from .findings import TRIAGE_NOTE_REQUIRED, TRIAGE_STATES, normalize_triage
 from .health import remediate
 from .health.supervisor import Supervisor
-from .health.taxonomy import (REMEDIATIONS, STALL_MARKER, TIMEOUT_MARKER, bounded_negative,
-                              classify, diagnose, tolerated_crash)
+from .health.taxonomy import (REMEDIATIONS, REQUEST_FAILURE_PATTERNS, STALL_MARKER,
+                              TIMEOUT_MARKER, bounded_negative, classify, diagnose,
+                              tolerated_crash)
 from .store.model import SCHEMA, TOOL_COVERAGE_SCHEMA
 from .store.candidates import (URL_PREFIXES, BoundedSet, CandidateIndex, CandidateSelection,
                                CandidateStore, CandidateView, SurfaceSet)
@@ -362,52 +363,19 @@ SENSITIVE_TOKENS = ("otp|verify|verification|confirm|activate|reset|unlock|resen
 # Tools colour their output (dalfox marks a POC in magenta). An escape sequence
 # inside a captured URL is a control character, so it must never reach validation.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-REQUEST_FAILURE_MARKERS = {
-    # httpx exits 0 and prints nothing with -silent when every request fails.
-    # The verbose debug line names the real transport error; only a transient
-    # failure counts, so an ordinary refused/dead port stays a clean negative.
-    "httpx": re.compile(
-        r"\[DBG\]\s+Failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
-        r"connection reset|reset by peer|temporary failure|network is unreachable|"
-        r"no route to host|unexpected eof|connection closed)",
-        re.IGNORECASE),
-    "katana": re.compile(r"request failure", re.IGNORECASE),
-    "whatweb": re.compile(r"error opening|execution expired|request failure", re.IGNORECASE),
-    "wafw00f": re.compile(
-        r"site appears (?:to be )?down|(?:https? )?connection timed out|"
-        r"connection refused|connection reset|max retries exceeded|failed to connect|"
-        r"timed out|timeout|no such host|name or service not known|failed to resolve|"
-        r"temporary failure|network is unreachable|ssl error|certificate verify failed|"
-        r"request failure", re.IGNORECASE),
-    # sslscan exits 0 when a TLS handshake failed at the transport layer. Only
-    # the error line tells the difference between a negative certificate check
-    # and a target that was never reached.
-    "sslscan": re.compile(
-        r"connection timed out|connect timed out|timed out|timeout|"
-        r"connection refused|no route to host|network is unreachable|"
-        r"name or service not known|no such host|failed to resolve|could not resolve|"
-        r"temporary failure in name resolution|unable to connect|failed to connect|"
-        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE),
-    "ffuf": re.compile(r"(?:^|\s)::\s*error\b|request failure", re.IGNORECASE),
-    "graphw00f": re.compile(
-        r"connection refused|connection reset|no such host|timed out|timeout|"
-        r"temporary failure|network is unreachable|dial tcp|failed to connect|"
-        r"request failure|name or service not known|failed to resolve|"
-        r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
-        r"remotedisconnected|unexpected eof", re.IGNORECASE),
-    # dnsx exits 0 after warning that a resolver refused or failed a query. A
-    # batch with only those lines did not complete a clean negative scan.
-    "dnsx": re.compile(
-        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
-        r"timed out|no route to host|network is unreachable|temporary failure|"
-        r"no servers could be reached|failed to resolve", re.IGNORECASE),
-}
+DNSX_DROPPED = re.compile(r"\b(\d+)\s+domains?\s+failed\s+to\s+resolve\b",
+                          re.IGNORECASE)
+# Shared with health.taxonomy: one compiled table drives both job failure
+# detection here and failure classification there.
+REQUEST_FAILURE_MARKERS = REQUEST_FAILURE_PATTERNS
 
 
 def request_failure_line(tool: str, line: str) -> bool:
     """True when a tool line reports a request that did not complete."""
     text = ANSI_ESCAPE.sub("", str(line))
     marker = REQUEST_FAILURE_MARKERS.get(tool)
+    if marker is None and tool == "httpx-waf":
+        marker = REQUEST_FAILURE_MARKERS.get("httpx")
     if marker is not None and marker.search(text):
         return True
     if tool in {"ffuf", "httpx", "katana"} and text.lstrip().startswith("{"):
@@ -435,6 +403,23 @@ def request_failure_line(tool: str, line: str) -> bool:
             if status in {"REFUSED", "SERVFAIL", "FORMERR", "NOTIMP"}:
                 return True
     return False
+
+
+def _dnsx_partial_success(job: "Job") -> bool:
+    """True when a dnsx batch produced useful DNS work despite resolver errors.
+
+    Valid resolved records are always kept. A batch that only answered
+    NXDOMAIN/NOERROR-without-records lines is kept when failures are a minority;
+    dominant failures never resolved enough to count as a clean negative.
+    """
+    if job.valid_records > 0:
+        return True
+    failed = job.dnsx_failed + job.dropped_domains
+    if failed == 0:
+        failed = job.request_failures
+    return job.dnsx_answered > failed and job.dnsx_answered > 0
+
+
 URL_SCHEMES = frozenset(DEFAULT_PORTS)
 LOGGER = logging.getLogger(__name__)
 SENSITIVE = re.compile(rf"(?:^|[/_.])(?:{SENSITIVE_TOKENS})(?:$|[/_.])", re.IGNORECASE)
@@ -1218,6 +1203,10 @@ class Job:
     progress_total: int = 0
     rate_limit_hits: int = 0
     request_failures: int = 0
+    valid_records: int = 0
+    dnsx_answered: int = 0
+    dnsx_failed: int = 0
+    dropped_domains: int = 0
     blocked_parameters: set[str] = field(default_factory=set, repr=False)
     held_urls: OrderedDict = field(default_factory=OrderedDict, repr=False)
     requests_held: int = 0
@@ -2496,9 +2485,21 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             local_input = (job.options.get('exact_args') or job.adapter is not None and hasattr(job.adapter, 'definition') and
                            job.adapter.definition['input']['kind'] in {'path', 'text'})
             host = ('input:' + hashlib.sha256(job.target.encode()).hexdigest()[:24] if local_input else host_of(job.target))
+
+            def record_failure(cause: str) -> None:
+                key = (job.tool, host, cause)
+                self.failures[key] = self.failures.get(key, 0) + 1
+                if self.failures[key] >= 3:
+                    job.state = "quarantined"
+                    self.event("circuit_open", job=job.id, tool=job.tool, host=host, cause=cause)
+                else:
+                    job.state = "failed"
+
             for attempt in range(1, 4):
                 if exhausted():
                     fail_deadline()
+                    if attempt > 1:
+                        record_failure("timeout")
                     break
                 job.attempts = attempt
                 job.state = "queued" if attempt > 1 else job.state
@@ -2672,15 +2673,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     job.state = "failed"
                     break
                 cause = self._classify(job)
-                key = (job.tool, host, cause)
-                self.failures[key] = self.failures.get(key, 0) + 1
                 job.reason = self._diagnose(job)
                 job.cause = cause
                 job.remediation = REMEDIATIONS[cause]
-                if self.failures[key] >= 3:
-                    job.state = "quarantined"
-                    self.event("circuit_open", job=job.id, tool=job.tool, host=host, cause=cause)
-                    break
                 retryable = remediate.retryable(job.tool, job.options, cause)
                 if job.failure_stopped:
                     retryable = False
@@ -2688,7 +2683,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     retryable = False
                     job.remediation = "Configure a metered route or native rate control before retrying"
                 if not retryable or attempt == 3:
-                    job.state = "failed"
+                    # The circuit counts finished failed jobs, not attempts: a job
+                    # that retries to exhaustion is one failure, and a retried
+                    # success clears the streak on this host.
+                    record_failure(cause)
                     break
                 if cause in {"rate_limit", "waf"} and self._rate_controlled(job.tool):
                     job.rate = max(1, job.rate // 2)
@@ -2713,6 +2711,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     # A retry that cannot start inside the budget is a deadline
                     # failure, not a shorter sleep followed by another timeout.
                     fail_deadline()
+                    record_failure("timeout")
                     break
                 self.event("retry", job=job.id, cause=cause, delay=delay, next_rate=job.rate)
                 await asyncio.sleep(delay)
@@ -2825,6 +2824,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         job.failure_stopped = False
         job.rate_limit_hits = 0
         job.request_failures = 0
+        job.valid_records = 0
+        job.dnsx_answered = 0
+        job.dnsx_failed = 0
+        job.dropped_domains = 0
         job.progress_current = job.progress_total = 0
         command = job.command
         env = os.environ.copy()
@@ -3174,6 +3177,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     credential = header.partition(':')[2].strip()
                     if credential:
                         value = value.replace(credential, '[redacted]')
+                clean_negative_line = getattr(getattr(adapter, "spec", None),
+                                             "clean_negative_line", None)
+                if (clean_negative_line is not None
+                        and clean_negative_line.fullmatch(ANSI_ESCAPE.sub("", value).strip())):
+                    job.clean_negative = True
+                self._note_dnsx_response(job, value)
                 self._note_request_failure(job, value)
                 if not native_child_errors and job.tool == 'naabu' and job.options.get('service_detection') and any(
                         marker in value.lower() for marker in ('could not run nmap scan', 'could not create nmap scanner')):
@@ -3258,7 +3267,21 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 # the exit check above still treats as a failure.
                 job.clean_negative = True
             network_sensitive = job.tool in {"sslscan", "wafw00f", "graphw00f"}
-            if job.request_failures and (job.candidates == 0 or network_sensitive or job.failure_stopped):
+            if job.tool == "dnsx" and job.request_failures:
+                if _dnsx_partial_success(job):
+                    self.event("dnsx_partial_failures", job=job.id, resolved=job.valid_records,
+                               answered=job.dnsx_answered, failed=job.dnsx_failed,
+                               dropped=job.dropped_domains)
+                else:
+                    if job.returncode == 0 or job.clean_negative or job.failure_stopped:
+                        job.returncode = 1
+                    if not any(request_failure_line(job.tool, line) for line in job.stderr):
+                        job.stderr.append(
+                            f"{job.tool} request failure: {job.request_failures} "
+                            f"request(s) failed with no useful answers; "
+                            f"{job.dnsx_answered} answered, {job.dnsx_failed} failed, "
+                            f"{job.dropped_domains} dropped")
+            elif job.request_failures and (job.candidates == 0 or network_sensitive or job.failure_stopped):
                 if job.returncode == 0 or job.clean_negative or job.failure_stopped:
                     job.returncode = 1
                 if not any(request_failure_line(job.tool, line) for line in job.stderr):
@@ -3668,7 +3691,27 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             job.reaped_process = process
             await asyncio.wait_for(process.wait(), 5)
 
+    @staticmethod
+    def _note_dnsx_response(job: Job, value: str) -> None:
+        if job.tool != "dnsx":
+            return
+        try:
+            record = json.loads(ANSI_ESCAPE.sub("", value))
+        except (TypeError, ValueError):
+            return
+        if not isinstance(record, dict):
+            return
+        status = str(record.get("status_code", record.get("status", ""))).upper()
+        if status in {"REFUSED", "SERVFAIL", "FORMERR", "NOTIMP"}:
+            job.dnsx_failed += 1
+        elif status:
+            job.dnsx_answered += 1
+
     def _note_request_failure(self, job: Job, value: str):
+        if job.tool == "dnsx":
+            dropped = DNSX_DROPPED.search(value)
+            if dropped:
+                job.dropped_domains += int(dropped.group(1))
         if not request_failure_line(job.tool, value):
             return
         job.request_failures += 1

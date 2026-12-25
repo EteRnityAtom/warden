@@ -46,6 +46,8 @@ class DnsxAnswers(unittest.TestCase):
             resolv = root / "resolv.conf"
             resolv.write_text("nameserver 10.255.255.254\nnameserver 1.1.1.1\n")
             with patch.object(inputs, "RESOLV_CONF", resolv), \
+                    patch.object(inputs, "_probe_resolver", return_value=False), \
+                    patch.dict(inputs._RESOLVER_PROBE_CACHE, {}, clear=True), \
                     patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}):
                 supplied = inputs.default_input("dnsx", "resolvers")
                 self.assertIsNotNone(supplied)
@@ -54,6 +56,29 @@ class DnsxAnswers(unittest.TestCase):
                 options = inputs.supply_defaults("dnsx", {"rate": 5, "threads": 10})
                 command = command_for("dnsx", "example.com", options, 100)
                 self.assertEqual(command[command.index("-r") + 1], supplied)
+
+    def test_dnsx_pool_adds_reachable_public_resolvers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            resolv = root / "resolv.conf"
+            resolv.write_text("nameserver 10.255.255.254\n", encoding="utf-8")
+            calls = []
+
+            def probe(server):
+                calls.append(server)
+                return server in {"1.1.1.1", "8.8.8.8"}
+
+            with patch.object(inputs, "RESOLV_CONF", resolv), \
+                    patch.object(inputs, "_probe_resolver", side_effect=probe), \
+                    patch.dict(inputs._RESOLVER_PROBE_CACHE, {}, clear=True), \
+                    patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}):
+                supplied = inputs.default_input("dnsx", "resolvers")
+                again = inputs.system_resolvers()
+            self.assertIsNotNone(supplied)
+            self.assertEqual(Path(supplied).read_text().split(),
+                             ["10.255.255.254", "1.1.1.1", "8.8.8.8"])
+            self.assertEqual(again, supplied)
+            self.assertEqual(sorted(calls), sorted(inputs.PUBLIC_FALLBACK_RESOLVERS))
 
 
 class AsnmapOutcome(unittest.IsolatedAsyncioTestCase):

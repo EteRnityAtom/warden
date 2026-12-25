@@ -921,7 +921,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctrl.jobs, {})
         self.assertEqual(ctrl.reserved_rate, 0)
 
-    async def test_stall_watchdog_isolates_and_quarantines(self):
+    async def test_stall_watchdog_isolates_and_fails_after_retries(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "subfinder"
             binary.write_text("#!/bin/sh\nsleep 5\n")
@@ -932,9 +932,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                               {"timeout": 10, "stall_timeout": 1})
                 job = ctrl.jobs[submitted["id"]]
                 await job.task
-            self.assertEqual(job.state, "quarantined")
+            self.assertEqual(job.state, "failed")
             self.assertEqual(job.attempts, 3)
             self.assertIn("stalled", job.reason)
+            self.assertEqual(ctrl.failures[("subfinder", "example.com", "stall")], 1)
             self.assertEqual(ctrl.reserved_rate, 0)
 
     async def test_transient_retry_and_circuit(self):
@@ -950,14 +951,23 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctrl.jobs[first["id"]].state, "succeeded")
                 self.assertEqual(ctrl.jobs[first["id"]].attempts, 2)
                 self.assertEqual(ctrl.jobs[first["id"]].rate, 2)
+                # A retried success is not a finished failure and clears nothing.
+                self.assertNotIn(("subfinder", "example.com", "rate_limit"), ctrl.failures)
                 binary.write_text("#!/bin/sh\necho '429 rate limit' >&2\nexit 1\n")
-                second = await ctrl.submit("subfinder", "example.com", {})
-                await ctrl.jobs[second["id"]].task
-                self.assertEqual(ctrl.jobs[second["id"]].state, "quarantined")
+                failed_jobs = []
+                for _ in range(3):
+                    submitted = await ctrl.submit("subfinder", "example.com", {})
+                    failed_jobs.append(ctrl.jobs[submitted["id"]])
+                    await failed_jobs[-1].task
+                for job in failed_jobs[:2]:
+                    self.assertEqual(job.state, "failed")
+                    self.assertEqual(job.attempts, 3)
+                self.assertEqual(ctrl.failures[("subfinder", "example.com", "rate_limit")], 3)
+                self.assertEqual(failed_jobs[-1].state, "quarantined")
                 with self.assertRaises(Rejected):
                     await ctrl.submit("subfinder", "example.com", {})
                 binary.write_text("#!/bin/sh\necho fixed.example.com\n")
-                fixed = await ctrl.fix(second["id"])
+                fixed = await ctrl.fix(failed_jobs[-1].id)
                 await ctrl.jobs[fixed["id"]].task
                 self.assertEqual(ctrl.jobs[fixed["id"]].state, "succeeded")
 
@@ -1491,6 +1501,18 @@ class FieldRegressionTests(unittest.IsolatedAsyncioTestCase):
             "dnsx", '{"host":"www.example.com","a":["192.0.2.1"],"status_code":"NOERROR"}'))
         self.assertFalse(request_failure_line("sslscan", "Accepted  TLSv1.3  256 bits  TLS_AES_256_GCM_SHA384"))
 
+    def test_request_failure_markers_are_shared_with_failure_classifier(self):
+        from warden.core import REQUEST_FAILURE_MARKERS
+        from warden.health.taxonomy import REQUEST_FAILURE_PATTERNS, SIGNATURES
+
+        self.assertIs(REQUEST_FAILURE_MARKERS, REQUEST_FAILURE_PATTERNS)
+        for tool, pattern in REQUEST_FAILURE_PATTERNS.items():
+            self.assertTrue(any(item is pattern for item, _cause in SIGNATURES[tool]), tool)
+        self.assertTrue(any(item is REQUEST_FAILURE_PATTERNS["httpx"]
+                            for item, _cause in SIGNATURES["httpx-waf"]))
+        self.assertTrue(request_failure_line(
+            "httpx-waf", "[DBG] Failed 'https://example.com/': context deadline exceeded"))
+
     def test_scan_commands_add_bounded_ffuf_naabu_and_dns_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
             words = Path(directory) / "words.txt"
@@ -1520,12 +1542,82 @@ class FieldRegressionTests(unittest.IsolatedAsyncioTestCase):
                     submitted = await controller.submit("sslscan", "https://example.com", {})
                     job = controller.jobs[submitted["id"]]
                     await job.task
-                self.assertIn(job.state, {"failed", "quarantined"})
+                self.assertEqual(job.state, "failed")
                 self.assertEqual(job.cause, "network")
                 self.assertEqual(job.returncode, 1)
                 self.assertGreater(job.request_failures, 0)
+                self.assertEqual(
+                    controller.failures.get(("sslscan", "example.com", "network")), 1)
             finally:
                 await controller.close()
+
+    async def _run_dnsx(self, script):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "dnsx"
+            binary.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+            binary.chmod(0o755)
+            resolvers = root / "resolvers.txt"
+            resolvers.write_text("127.0.0.1\n", encoding="utf-8")
+            controller = Controller(Scope(["example.com", "*.example.com"]), True,
+                                    backoff_base=0.01)
+            try:
+                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
+                        patch("warden.routing.route_for", return_value="environment"):
+                    submitted = await controller.submit(
+                        "dnsx", "example.com", {"resolvers": str(resolvers)})
+                    job = controller.jobs[submitted["id"]]
+                    await asyncio.wait_for(job.task, timeout=10)
+                return (job, list(controller.candidates), dict(controller.failures),
+                        [event for event in controller.events
+                         if event.get("kind") == "dnsx_partial_failures"])
+            finally:
+                await controller.close()
+
+    async def test_dnsx_tolerates_partial_resolver_failures_when_records_resolve(self):
+        job, candidates, failures, partial = await self._run_dnsx(
+            "echo '[WRN] 569 domains failed to resolve (consider increasing -retry or reducing -threads)' >&2\n"
+            "echo '{\"host\":\"ok.example.com\",\"status_code\":\"NOERROR\",\"a\":[\"192.0.2.1\"]}'\n"
+            "echo '{\"host\":\"bad.example.com\",\"status_code\":\"REFUSED\"}'\n"
+            "exit 0\n")
+        self.assertEqual(job.state, "succeeded")
+        self.assertEqual(job.returncode, 0)
+        self.assertEqual(job.valid_records, 1)
+        self.assertEqual(job.candidates, 1)
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(job.dropped_domains, 569)
+        self.assertGreater(job.request_failures, 0)
+        self.assertTrue(partial)
+        self.assertEqual(failures, {})
+
+    async def test_dnsx_keeps_a_batch_when_failures_are_a_minority(self):
+        job, candidates, failures, partial = await self._run_dnsx(
+            "i=0\n"
+            "while [ $i -lt 25 ]; do\n"
+            "  echo '{\"host\":\"n.example.com\",\"status_code\":\"NXDOMAIN\"}'\n"
+            "  i=$((i+1))\n"
+            "done\n"
+            "echo '{\"host\":\"bad.example.com\",\"status_code\":\"REFUSED\"}'\n"
+            "exit 0\n")
+        self.assertEqual(job.state, "succeeded")
+        self.assertEqual(job.candidates, 0)
+        self.assertEqual(job.dnsx_answered, 25)
+        self.assertEqual(job.dnsx_failed, 1)
+        self.assertTrue(partial)
+        self.assertEqual(failures, {})
+
+    async def test_dnsx_dominant_failures_fail_and_count_one_finished_job(self):
+        job, candidates, failures, partial = await self._run_dnsx(
+            "echo '[WRN] 5 domains failed to resolve (consider increasing -retry or reducing -threads)' >&2\n"
+            "echo '{\"host\":\"a.example.com\",\"status_code\":\"REFUSED\"}'\n"
+            "echo '{\"host\":\"b.example.com\",\"status_code\":\"NXDOMAIN\"}'\n"
+            "exit 0\n")
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(job.cause, "network")
+        self.assertEqual(job.returncode, 1)
+        self.assertEqual(job.attempts, 3)
+        self.assertFalse(partial)
+        self.assertEqual(failures.get(("dnsx", "example.com", "network")), 1)
 
     async def test_ffuf_stops_early_after_repeated_request_errors_without_results(self):
         with tempfile.TemporaryDirectory() as directory:

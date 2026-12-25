@@ -28,6 +28,48 @@ RESOURCE_WORDS = ("out of memory", "cannot allocate memory",
 BAD_INPUT_WORDS = ("invalid input", "invalid target", "invalid wordlist",
                    "unsupported option")
 
+# Request-failure signatures are shared with the job runner so the line that
+# forces a failed job and the line that classifies it come from one table.
+REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
+    # httpx exits 0 and prints nothing with -silent when every request fails.
+    # The verbose debug line names the real transport error; only a transient
+    # failure counts, so an ordinary refused/dead port stays a clean negative.
+    "httpx": re.compile(
+        r"request failure|\[dbg\]\s+failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
+        r"connection reset|reset by peer|temporary failure|network is unreachable|"
+        r"no route to host|unexpected eof|connection closed)", re.IGNORECASE),
+    "katana": re.compile(r"request failure|\"error\"\s*:", re.IGNORECASE),
+    "whatweb": re.compile(r"error opening|execution expired|request failure", re.IGNORECASE),
+    "wafw00f": re.compile(
+        r"site appears (?:to be )?down|(?:https? )?connection timed out|"
+        r"connection refused|connection reset|max retries exceeded|failed to connect|"
+        r"timed out|timeout|no such host|name or service not known|failed to resolve|"
+        r"temporary failure|network is unreachable|ssl error|certificate verify failed|"
+        r"request failure", re.IGNORECASE),
+    # sslscan exits 0 when a TLS handshake failed at the transport layer. Only
+    # the error line tells the difference between a negative certificate check
+    # and a target that was never reached.
+    "sslscan": re.compile(
+        r"connection timed out|connect timed out|timed out|timeout|"
+        r"connection refused|no route to host|network is unreachable|"
+        r"name or service not known|no such host|failed to resolve|could not resolve|"
+        r"temporary failure in name resolution|unable to connect|failed to connect|"
+        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE),
+    "ffuf": re.compile(r"(?:^|\s)::\s*error\b|request failure", re.IGNORECASE),
+    "graphw00f": re.compile(
+        r"connection refused|connection reset|no such host|timed out|timeout|"
+        r"temporary failure|network is unreachable|dial tcp|failed to connect|"
+        r"request failure|name or service not known|failed to resolve|"
+        r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
+        r"remotedisconnected|unexpected eof", re.IGNORECASE),
+    # dnsx exits 0 after warning that a resolver refused or failed a query. A
+    # batch with only those lines did not complete a clean negative scan.
+    "dnsx": re.compile(
+        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
+        r"timed out|no route to host|network is unreachable|temporary failure|"
+        r"no servers could be reached|failed to resolve", re.IGNORECASE),
+}
+
 # Per-tool signatures. Generic words are ambiguous across tools - "invalid" is
 # printed by successful runs - so a signature is only added here from output this
 # build actually produced, and it wins over the generic vocabulary below.
@@ -40,39 +82,8 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                             re.IGNORECASE), "missing"),),
     "nuclei": ((re.compile(r"could not load templates", re.IGNORECASE), "bad_input"),),
     "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
-    "whatweb": ((re.compile(r"error opening|execution expired|request failure", re.IGNORECASE), "network"),),
-    "httpx": ((re.compile(
-        r"request failure|\[dbg\]\s+failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
-        r"connection reset|reset by peer|temporary failure|network is unreachable|"
-        r"no route to host|unexpected eof|connection closed)", re.IGNORECASE), "network"),),
-    "httpx-waf": ((re.compile(
-        r"request failure|\[dbg\]\s+failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
-        r"connection reset|reset by peer|temporary failure|network is unreachable|"
-        r"no route to host|unexpected eof|connection closed)", re.IGNORECASE), "network"),),
-    "katana": ((re.compile(r"request failure|\"error\"\s*:", re.IGNORECASE), "network"),),
-    "wafw00f": ((re.compile(
-        r"site appears (?:to be )?down|(?:https? )?connection timed out|"
-        r"connection refused|connection reset|max retries exceeded|failed to connect|"
-        r"timed out|timeout|no such host|name or service not known|failed to resolve|"
-        r"temporary failure|network is unreachable|ssl error|certificate verify failed|"
-        r"request failure", re.IGNORECASE), "network"),),
-    "sslscan": ((re.compile(
-        r"connection timed out|connect timed out|timed out|timeout|"
-        r"connection refused|no route to host|network is unreachable|"
-        r"name or service not known|no such host|failed to resolve|could not resolve|"
-        r"temporary failure in name resolution|unable to connect|failed to connect|"
-        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE), "network"),),
-    "ffuf": ((re.compile(r"::\s*error|request failure", re.IGNORECASE), "network"),),
-    "graphw00f": ((re.compile(
-        r"connection refused|connection reset|no such host|timed out|timeout|"
-        r"temporary failure|network is unreachable|dial tcp|failed to connect|"
-        r"request failure|name or service not known|failed to resolve|"
-        r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
-        r"remotedisconnected|unexpected eof", re.IGNORECASE), "network"),),
-    "dnsx": ((re.compile(
-        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
-        r"timed out|no route to host|network is unreachable|temporary failure|"
-        r"no servers could be reached|failed to resolve", re.IGNORECASE), "network"),),
+    **{tool: ((pattern, "network"),) for tool, pattern in REQUEST_FAILURE_PATTERNS.items()},
+    "httpx-waf": ((REQUEST_FAILURE_PATTERNS["httpx"], "network"),),
 }
 
 # A crash whose circumstances are known: the cause stays "crash" so the job is
@@ -338,6 +349,7 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["BOUNDED_NEGATIVES", "CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "STALL_MARKER",
-           "TIMEOUT_MARKER", "TOLERATED_CRASHES", "bounded_negative", "classify",
-           "crash_note", "diagnose", "signature", "statuses", "tail_of", "tolerated_crash"]
+__all__ = ["BOUNDED_NEGATIVES", "CRASH_NOTES", "REMEDIATIONS", "REQUEST_FAILURE_PATTERNS",
+           "SIGNATURES", "STALL_MARKER", "TIMEOUT_MARKER", "TOLERATED_CRASHES",
+           "bounded_negative", "classify", "crash_note", "diagnose", "signature",
+           "statuses", "tail_of", "tolerated_crash"]

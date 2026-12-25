@@ -35,6 +35,7 @@ STATIC_ARTIFACT_TOTAL = 1_500_000
 SERVER_ARTIFACT_LIMIT = 2_000_000
 MAX_ROWS = 500
 URL_PREFIXES = ("http://", "https://", "ws://", "wss://")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 TABLE_SPECS = {
     "jobs": {
@@ -1207,7 +1208,7 @@ class OfflineViewer:
 
     def __init__(self, archive, host: str = "127.0.0.1", port: int = 0,
                  data_root=None, token: str | None = None):
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        if host not in LOOPBACK_HOSTS:
             raise ValueError("offline viewer binds loopback hosts only")
         self.archive = resolve_archive(archive)
         self.host = host
@@ -1304,7 +1305,21 @@ class OfflineViewer:
                     return False
                 return hmac.compare_digest(supplied, viewer.token)
 
+            def _host_ok(self) -> bool:
+                host = self.headers.get("Host", "")
+                try:
+                    parts = urlsplit("//" + host)
+                    name, port = parts.hostname, parts.port
+                except ValueError:
+                    return False
+                return (name in LOOPBACK_HOSTS and port == self.server.server_address[1]
+                        and not parts.username and not parts.password and not parts.path
+                        and not parts.query and not parts.fragment)
+
             def do_GET(self):
+                if not self._host_ok():
+                    self._json(403, {"error": "forbidden: loopback Host header required"})
+                    return
                 if not self._authorized():
                     self._json(403, {"error": "forbidden: valid viewer token required"})
                     return
@@ -1350,6 +1365,9 @@ class OfflineViewer:
                     self._json(500, {"error": f"archive read failed: {exc}"})
 
             def _read_only(self):
+                if not self._host_ok():
+                    self._json(403, {"error": "forbidden: loopback Host header required"})
+                    return
                 self._json(405, {"error": "offline viewer is read-only"})
 
             do_POST = _read_only

@@ -230,6 +230,33 @@ def test_offline_server_serves_full_screen_and_artifacts_read_only(tmp_path):
         with pytest.raises(urllib.error.HTTPError) as error:
             get("/api/offline/summary", use_token=False)
         assert error.value.code == 403
+
+        def raw_host_status(host, method="GET"):
+            connection = http.client.HTTPConnection("127.0.0.1", viewer.port, timeout=5)
+            try:
+                connection.putrequest(method, "/api/offline/summary?token=" + token,
+                                      skip_host=True)
+                connection.putheader("Host", host)
+                if method != "GET":
+                    connection.putheader("Content-Length", "0")
+                connection.endheaders()
+                response = connection.getresponse()
+                body = response.read()
+                return response.status, body
+            finally:
+                connection.close()
+
+        status, body = raw_host_status("attacker.invalid")
+        assert status == 403 and b"loopback Host" in body
+        status, body = raw_host_status("attacker.invalid", method="POST")
+        assert status == 403 and b"loopback Host" in body
+        status, _ = raw_host_status("127.0.0.1:1")
+        assert status == 403
+        status, _ = raw_host_status(f"localhost:{viewer.port}")
+        assert status == 200
+        status, _ = raw_host_status(f"[::1]:{viewer.port}")
+        assert status == 200
+
         status, page = get("/")
         assert status == 200 and "JS reports" in page and "Candidates" in page
         assert token in page

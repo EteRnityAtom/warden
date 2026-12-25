@@ -39,8 +39,8 @@ _CAPABILITY_CACHE: dict[tuple, dict] = {}
 _CAPABILITY_LOCK = threading.Lock()
 
 
-def _modern_capabilities() -> dict:
-    return {
+def _modern_capabilities(*, probe_failed: bool = False) -> dict:
+    capabilities = {
         "stream": True,
         "providers": True,
         "rate_retry": True,
@@ -48,6 +48,9 @@ def _modern_capabilities() -> dict:
         "excludes": dict(_PROVIDER_EXCLUDE_FLAGS),
         "supported": set(ALL_WAYMORE_PROVIDERS),
     }
+    if probe_failed:
+        capabilities["probe_failed"] = True
+    return capabilities
 
 
 def _legacy_capabilities(excludes: dict | None = None, text: str = "") -> dict:
@@ -142,12 +145,12 @@ def _help_text(binary: str) -> str:
     try:
         done = subprocess.run(
             [executable, "--help"], stdin=subprocess.DEVNULL,
-            capture_output=True, text=True, timeout=3, check=False,
+            capture_output=True, text=True, timeout=10, check=False,
         )
         text = (done.stdout or "") + "\n" + (done.stderr or "")
     except (OSError, subprocess.SubprocessError):
         text = ""
-    if cached_key is not None and text:
+    if cached_key is not None and text.strip():
         with _CAPABILITY_LOCK:
             _CAPABILITY_CACHE[cached_key] = text
     return text
@@ -157,10 +160,11 @@ def waymore_capabilities(binary: str = "waymore") -> dict:
     """Detect the installed waymore CLI from its own help text."""
     text = _help_text(binary)
     lowered = text.lower()
-    if not text or ("usage:" not in lowered and "options:" not in lowered):
-        # No usable help text is an unknown build: stay conservative and do not
-        # advertise --providers/--stream that an older CLI would reject.
-        return _legacy_capabilities()
+    if not text.strip() or ("usage:" not in lowered and "options:" not in lowered):
+        # A failed or empty help probe says nothing about which providers the
+        # build supports. Fall back to the modern argv instead of skipping every
+        # provider, and mark the failure so the bridge reports it distinctly.
+        return _modern_capabilities(probe_failed=True)
     has_providers = "--providers" in text
     excludes = {name: flag for name, flag in _PROVIDER_EXCLUDE_FLAGS.items()
                 if flag in text}
@@ -437,7 +441,15 @@ def main(argv: list[str] | None = None) -> int:
         print("waymore bridge: base command must not include --providers",
               file=sys.stderr)
         return 2
+    if shutil.which(base[0]) is None and not os.path.isfile(base[0]):
+        print(f"waymore bridge: no provider started: executable not found: {base[0]}",
+              file=sys.stderr)
+        return 127
     capabilities = waymore_capabilities(base[0])
+    probe_failed = bool(capabilities.get("probe_failed"))
+    if probe_failed:
+        print("waymore bridge: capability probe failed; using modern provider arguments",
+              file=sys.stderr, flush=True)
     base = _adapt_base(base, capabilities)
 
     output_lock = threading.Lock()
@@ -457,8 +469,13 @@ def main(argv: list[str] | None = None) -> int:
             started += int(provider_started)
             succeeded += int(provider_succeeded)
     if not started:
-        print("waymore bridge: no provider started", file=sys.stderr)
-        return 127
+        if probe_failed:
+            print("waymore bridge: capability probe failed; no provider started",
+                  file=sys.stderr)
+        else:
+            print("waymore bridge: no provider started: selected providers are unsupported "
+                  "by this build", file=sys.stderr)
+        return 125
     if not succeeded:
         print("waymore bridge: no provider succeeded", file=sys.stderr)
         return 1

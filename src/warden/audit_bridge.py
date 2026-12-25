@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         records = parse_yarn(stdout)
-    if completed.returncode not in {0, 1} and not records:
+    if completed.returncode != 0 and not records:
         print(f"audit-bridge: {command[0]} exited with code {completed.returncode}",
               file=sys.stderr)
         return 1

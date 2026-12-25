@@ -550,6 +550,8 @@ SPECS = (
              graphw00f_line,
              parse_target=graphw00f_line,
              ignored_line=graphw00f_ignored,
+             # Upstream exits 1 after this exact clean no-GraphQL verdict.
+             clean_negative_line=re.compile(r"\[x\] Could not find GraphQL anywhere\."),
              options=frozenset(),
              proxy_flag="-p",
              http=True,
