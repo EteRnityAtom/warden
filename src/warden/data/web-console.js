@@ -3701,7 +3701,7 @@ function renderJobs() {
     else if(job.raw_output)button(tr,'Raw NDJSON',()=>message('Raw NDJSON: ' + job.raw_output, true));
     else cell(tr,'—');
     if (['running', 'queued'].includes(job.state)) button(tr, 'Stop', () => perform(null, 'stop-job', { job: job.id }), 'danger');
-    else if (job.state === 'failed') button(tr, 'Fix', () => perform(null, 'fix', { job: job.id }));
+    else if (['failed', 'quarantined'].includes(job.state)) button(tr, 'Fix', () => perform(null, 'fix', { job: job.id }));
     else cell(tr, '');
   }, 'No jobs yet.');
   setText('jobs-note', state.jobs.length + ' job(s) in view; running jobs are shown first. Use the state filter to narrow queued or finished work. Output is the full captured tool report and can contain secrets; large reports are paged. Raw NDJSON is shown only when the launch asked to keep it.');

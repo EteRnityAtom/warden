@@ -134,6 +134,54 @@ class NativeCircuitTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_fix_relaunches_quarantined_batch_with_all_original_targets(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / "httpx"
+                binary.write_text(
+                    "#!/bin/sh\n"
+                    "cat >/dev/null\n"
+                    "printf \"[dbg] failed request 'https://demo.vflyorions.in/': "
+                    "context deadline exceeded\\n\" >&2\n"
+                    "exit 0\n", encoding="utf-8")
+                binary.chmod(0o700)
+                controller = Controller(Scope(["vflyorions.in", "*.vflyorions.in"]),
+                                       True, native_mode=True, backoff_base=0.01)
+                try:
+                    batch = ["https://ciproject.vflyorions.in/",
+                             "https://demo.vflyorions.in/"]
+                    with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                        jobs = []
+                        for _ in range(3):
+                            submitted = await controller.submit(
+                                "httpx", batch[0], {}, stdin_values=batch)
+                            job = controller.jobs[submitted["id"]]
+                            jobs.append(job)
+                            await job.task
+                        self.assertEqual(jobs[-1].state, "quarantined")
+                        seen = Path(directory) / "seen.txt"
+                        binary.write_text(
+                            "#!/bin/sh\n"
+                            f"cat > '{seen}'\n", encoding="utf-8")
+                        binary.chmod(0o700)
+                        fixed = await controller.fix(jobs[-1].id)
+                        relaunched = controller.jobs[fixed["id"]]
+                        self.assertEqual(fixed["batch_size"], 2)
+                        self.assertEqual(relaunched.stdin_targets, batch)
+                        await relaunched.task
+                    self.assertEqual(relaunched.state, "succeeded", relaunched.reason)
+                    self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), batch)
+                    self.assertEqual(controller.failures, {})
+                finally:
+                    await controller.close()
+
+        asyncio.run(scenario())
+
 
 class SupervisorTests(unittest.TestCase):
     def test_stall_detection_uses_the_newest_activity(self):

@@ -55,6 +55,13 @@ def test_run_job_never_falls_back_to_an_unrelated_job_with_the_same_target():
     assert '|| null' in body
 
 
+def test_quarantined_jobs_offer_the_fix_action():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    jobs = script.split('function renderJobs()', 1)[1].split('function renderSchedules()', 1)[0]
+    assert "['failed', 'quarantined'].includes(job.state)" in jobs
+    assert "perform(null, 'fix', { job: job.id })" in jobs
+
+
 def test_builder_and_stage_editor_offer_the_same_transform_options():
     html = files('warden').joinpath('data/web-console.html').read_text()
 

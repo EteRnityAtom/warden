@@ -4815,7 +4815,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                                           job.options.get("skip_keyless", True))
         if job.cause == "stall":
             job.options["stall_timeout"] = job.options.get("stall_timeout", 0) * 2
-        return await self.submit(job.tool, job.target, job.options)
+        # Relaunch a batched job with every original target, not only the
+        # first URL: dropping the rest silently skipped the whole batch.
+        return await self.submit(job.tool, job.target, job.options,
+                                 stdin_values=job.stdin_targets or None)
 
     async def smoke(self, tool: str, target: str, options: dict,
                     expected_kind: str = "asset") -> dict:
