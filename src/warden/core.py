@@ -2338,8 +2338,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if stdin_values is not None:
             # A batched stage hands one job several targets. Only a tool whose
             # stdin contract is one independent target per line can batch, and
-            # every extra target passes the same scope gate as the first.
-            # HTTPX reads a target list on stdin when -u is omitted.
+            # every extra target passes the same scope and circuit gates as the
+            # first. HTTPX reads a target list on stdin when -u is omitted.
             if job.stdin_data is None and tool != "httpx":
                 raise Rejected(f"{tool} does not read a target list on stdin")
             values = [str(value) for value in stdin_values]
@@ -2353,9 +2353,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     self.event("scope_block", target=value)
                     raise Rejected("target is out of scope")
                 if url_stdin:
-                    lines.append(value if "://" in value else "https://" + value)
+                    line = value if "://" in value else "https://" + value
+                    batch_host = host_of(line)
                 else:
-                    lines.append(host_of(value))
+                    line = batch_host = host_of(value)
+                if remediate.circuit_open(self.failures, tool, batch_host):
+                    raise Rejected(f"{tool} circuit is open for {batch_host}; "
+                                   "inspect why and use fix after remediation")
+                lines.append(line)
             unique_hosts = list(dict.fromkeys(lines))
             if tool == "naabu":
                 resolutions = {}

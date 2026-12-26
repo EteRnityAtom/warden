@@ -134,6 +134,21 @@ class NativeCircuitTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_batched_submit_checks_circuit_for_every_target(self):
+        async def scenario():
+            controller = Controller(Scope(["127.0.0.0/24"]), True, native_mode=True)
+            try:
+                controller.failures[("httpx", "127.0.0.2", "network")] = 3
+                with self.assertRaisesRegex(Rejected, "circuit is open for 127.0.0.2"):
+                    await controller.submit(
+                        "httpx", "http://127.0.0.1/", {},
+                        stdin_values=["http://127.0.0.1/", "http://127.0.0.2:8080/"])
+                self.assertEqual(controller.jobs, {})
+            finally:
+                await controller.close()
+
+        asyncio.run(scenario())
+
     def test_fix_relaunches_quarantined_batch_with_all_original_targets(self):
         import os
         import tempfile
