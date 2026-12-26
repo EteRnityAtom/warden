@@ -67,7 +67,7 @@ def test_uninstalled_builtin_exits_nonzero(monkeypatch, capsys):
             "tools": {"amass": {"state": "skipped", "method": "go", "detail": "go is missing"}},
             "installed": [],
             "install_enabled": False,
-            "notes": ["installation disabled outside Kali WSL"],
+            "notes": ["installation disabled: platform not supported"],
         }
 
     adapter = registry.get("amass")

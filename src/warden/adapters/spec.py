@@ -69,11 +69,11 @@ def literal_ip(target: str) -> str:
     raise Rejected("target resolved to no addresses")
 
 
-def packet_rate(values: dict, default: int = 1000) -> int:
+def packet_rate(values: dict, default: int = 100_000) -> int:
     """masscan's --rate is packets per second, not requests; it has its own band."""
     from warden.core import positive_int
 
-    return positive_int(values.get("rate", default), "packet rate", 100_000)
+    return positive_int(values.get("rate", default), "packet rate")
 
 
 def plain_line(line: str) -> ParsedLine | None:
@@ -154,27 +154,36 @@ def rate(values: dict, cap: int, default: int = 1) -> int:
     from warden.core import Rejected
 
     value = values.get("rate", default)
-    if type(value) is not int or not 1 <= value <= cap:
-        raise Rejected(f"rate must be an integer from 1 to {cap}")
+    if type(value) is not int or value < 1 or (cap not in (None, 0) and value > cap):
+        bounds = "a positive integer" if cap in (None, 0) else f"an integer from 1 to {cap}"
+        raise Rejected(f"rate must be {bounds}")
     return value
 
 
-def threads(values: dict, default: int = 5, ceiling: int = 100) -> int:
+def threads(values: dict, default: int = 5, ceiling: int | None = None) -> int:
     from warden.core import Rejected
 
+    if ceiling is not None and ceiling <= 0:
+        ceiling = None
     value = values.get("threads", default)
-    if type(value) is not int or not 1 <= value <= ceiling:
-        raise Rejected(f"threads must be an integer from 1 to {ceiling}")
+    if type(value) is not int or value < 1 or (ceiling is not None and value > ceiling):
+        bounds = f"an integer from 1 to {ceiling}" if ceiling is not None else "a positive integer"
+        raise Rejected(f"threads must be {bounds}")
     return value
 
 
 def wordlist(values: dict, tool: str) -> str:
     from warden.core import Rejected
 
+    from warden.wordlists import resolve_wordlist
+
     path = values.get("wordlist")
-    if not isinstance(path, str) or not Path(path).is_file():
+    if not isinstance(path, str):
         raise Rejected(f"{tool} requires an existing wordlist")
-    return str(Path(path).resolve())
+    try:
+        return resolve_wordlist(path)
+    except Rejected as exc:
+        raise Rejected(f"{tool} requires an existing wordlist") from exc
 
 
 def dmarc_db(values: dict, tool: str) -> str:
@@ -184,6 +193,16 @@ def dmarc_db(values: dict, tool: str) -> str:
     path = values.get("dmarc_db")
     if not isinstance(path, str) or not Path(path).is_file():
         raise Rejected(f"{tool} requires an existing dmarc_db SQLite file")
+    return str(Path(path).resolve())
+
+
+def openintel_db(values: dict, tool: str) -> str:
+    """The operator's own OpenINTEL subs.db; Warden never supplies or fetches one."""
+    from warden.core import Rejected
+
+    path = values.get("openintel_db")
+    if not isinstance(path, str) or not Path(path).is_file():
+        raise Rejected(f"{tool} requires an existing openintel_db SQLite file")
     return str(Path(path).resolve())
 
 
@@ -259,6 +278,16 @@ class ToolSpec:
     proxy_env: bool = False
     notes: str = ""
     parse_many_target: Callable[[str, str], list[ParsedLine] | None] | None = None
+    # Expected non-candidate lines (headers, banners, negative rows) that must
+    # not inflate parse_failed. They still count as lines read.
+    ignored_line: Callable[[str], bool] | None = None
+    # A nonzero exit is a clean negative when the tool prints this exact line
+    # (after ANSI colour is stripped) and writes nothing to stderr.
+    clean_negative_line: re.Pattern | None = None
+    # A parsed target that is only an external reference (for example a
+    # third-party URL copied out of JavaScript) is ignored rather than counted
+    # as an out-of-scope error.
+    ignored_target: Callable[[str, str], bool] | None = None
     stdin_kind: str = "host"
     # A tool that opens an interactive shell after a confirmed hit has nothing to
     # read in a batch job and loops forever. This constant answer is written to
@@ -329,10 +358,10 @@ class SpecAdapter(Adapter):
             raise Rejected(f"{self.name} has no native rate control; rate must be 1")
         command = self.spec.argv(target, options, rate_cap)
         # Check a plugin's base argv before manipulating it.
-        if (not isinstance(command, list) or not 1 <= len(command) <= 1000 or
-                any(not isinstance(value, str) or "\x00" in value or len(value) > 65536
-                    for value in command) or not command[0]):
-            raise Rejected("adapter argv must produce a bounded list of text arguments")
+        if (not isinstance(command, list) or not command
+                or any(not isinstance(value, str) or "\x00" in value or len(value) > 65536
+                       for value in command) or not command[0]):
+            raise Rejected("adapter argv must produce a non-empty list of text arguments")
         if self.spec.proxy_flag and options.get("proxy"):
             command.extend([self.spec.proxy_flag, options["proxy"]])
         final = apply(self.name, command, options)
@@ -346,6 +375,16 @@ class SpecAdapter(Adapter):
                     f"{self.name} does not accept {', '.join(rejected)}: the installed "
                     "binary's help does not list it, so this adapter's argv is out of "
                     "date with the build that would run it")
+        # A Python tool started from its shebang buffers stdout when the pipe is
+        # not a terminal, so its progress can stay invisible until it exits.  Run
+        # it under its own interpreter with -u; compiled tools and shell/Ruby
+        # wrappers are left exactly as written.  Applied after help verification,
+        # which must still read the tool's own binary.
+        from .launch import python_launch
+
+        prefix = python_launch(final[0])
+        if prefix is not None:
+            final = [*prefix, *final[1:]]
         return final
 
     def parse_line(self, line: str) -> ParsedLine | None:
@@ -366,11 +405,10 @@ class SpecAdapter(Adapter):
     def progress(self, line: str) -> Progress | None:
         if self.spec.progress_re is None:
             return None
-        match = None
-        for match in self.spec.progress_re.finditer(line):
-            pass
-        if not match:
+        matches = list(self.spec.progress_re.finditer(line))
+        if not matches:
             return None
+        match = matches[-1]
         try:
             current, total = int(match[1]), int(match[2])
         except (ValueError, TypeError):

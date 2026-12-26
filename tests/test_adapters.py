@@ -3,11 +3,31 @@
 import unittest
 
 from warden.adapters.base import Adapter
-from warden.adapters.mvp import ADAPTERS
+from warden.adapters.mvp import ADAPTERS, proxy_error_response
 from warden.core import TOOLS
 
 
 class AdapterTests(unittest.TestCase):
+    def test_rotated_5xx_responses_are_proxy_noise(self):
+        self.assertTrue(proxy_error_response({"status_code": 500, "webserver": "nginx"}))
+        self.assertTrue(proxy_error_response({"status_code": 502, "webserver": "nginx"}))
+        self.assertTrue(proxy_error_response({"status": 503}))
+        self.assertFalse(proxy_error_response({"status_code": 404, "webserver": "nginx"}))
+
+    def test_rotated_cloudflare_409_response_is_proxy_noise(self):
+        self.assertTrue(proxy_error_response({"status_code": 409, "webserver": "cloudflare"}))
+        self.assertTrue(proxy_error_response({"status_code": 409, "tech": ["Cloudflare"]}))
+        self.assertTrue(proxy_error_response({"status_code": 409, "tech": [{"name": "Cloudflare"}]}))
+        self.assertFalse(proxy_error_response({"status_code": 409, "webserver": "nginx"}))
+        self.assertFalse(proxy_error_response({"status_code": 403, "webserver": "cloudflare"}))
+
+    def test_rotated_proxy_server_banners_are_proxy_noise(self):
+        self.assertTrue(proxy_error_response({"status_code": 200, "webserver": "squid/4.10"}))
+        self.assertTrue(proxy_error_response({"status_code": 200, "tech": [{"name": "TinyProxy"}]}))
+        self.assertTrue(proxy_error_response({"status_code": 200, "tech": "Privoxy"}))
+        self.assertFalse(proxy_error_response({"status_code": 200, "webserver": "LiteSpeed"}))
+        self.assertFalse(proxy_error_response("not a record"))
+
     def test_mvp_registry_has_all_four_contract_methods(self):
         self.assertEqual(set(ADAPTERS), {"subfinder", "httpx", "ffuf", "nuclei", "katana"})
         self.assertTrue(set(ADAPTERS) <= TOOLS)

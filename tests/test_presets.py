@@ -114,14 +114,10 @@ def test_custom_tools_are_resolved_by_the_selected_daemon_not_the_preset_store(t
     asyncio.run(scenario())
 
 
-def test_preset_links_permissions_and_capacity_are_checked(tmp_path, monkeypatch):
-    import warden.presets as module
-
+def test_preset_links_and_permissions_are_checked(tmp_path):
     store = PresetStore(tmp_path / 'presets')
     store.save('one', pipeline())
-    monkeypatch.setattr(module, 'MAX_PRESETS', 1)
-    with pytest.raises(Rejected, match='capacity'):
-        store.save('two', pipeline())
+    store.save('two', pipeline())
     foreign = tmp_path / 'outside.json'
     foreign.write_text(json.dumps(pipeline()))
     foreign.chmod(0o600)

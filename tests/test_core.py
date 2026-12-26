@@ -15,6 +15,7 @@ from warden.core import (
     Rejected,
     Scope,
     command_for,
+    request_failure_line,
     scan_wordlist,
 )
 from warden.daemon import request, serve
@@ -60,9 +61,14 @@ class ScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             template = Path(directory) / "safe.yaml"
             template.write_text("id: local-template\n")
-            self.assertIn("-ni", command_for("nuclei", "https://example.com",
-                                              {"templates": str(template),
-                                               "templates_approved": True}, 5))
+            nuclei = command_for("nuclei", "https://example.com",
+                                 {"templates": str(template),
+                                  "templates_approved": True}, 5)
+            self.assertIn("-ni", nuclei)
+            # A finding-only scan prints nothing for minutes: the stats line
+            # keeps the stall watchdog fed while the scan is alive.
+            self.assertIn("-stats", nuclei)
+            self.assertEqual(nuclei[nuclei.index("-si") + 1], "10")
             wordlist = Path(directory) / "words.txt"
             wordlist.write_text("public\nreset-password\n")
             self.assertEqual(scan_wordlist(str(wordlist)), 2)
@@ -150,8 +156,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(event.get("covered_hosts") == 1 for event in pruned))
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
-    async def test_sequential_probe_run_prunes_once_when_it_finishes(self):
-        """Coverage belongs to the run, not the job: two sequential probes scan once."""
+    async def test_sequential_probe_run_prunes_covered_hosts(self):
+        """Each finished probe queues its host; debounced scans prune both."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "httpx"
             binary.write_text(
@@ -188,11 +194,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://seen.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             last = ctrl.database_view()["auto_prune"]
-            self.assertEqual(last["removed"], 2)
-            self.assertEqual(last["covered_hosts"], 2)
+            self.assertEqual(last["removed"], pruned[-1]["removed"])
+            self.assertEqual(last["covered_hosts"], pruned[-1]["covered_hosts"])
             self.assertIsInstance(last["time"], float)
 
     async def test_last_auto_prune_survives_a_store_reopen(self):
@@ -325,8 +332,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                  for event in ctrl.events))
             self.assertIsNone(ctrl.database_view()["auto_prune"])
 
-    async def test_pipeline_finalizer_prunes_run_coverage_once(self):
-        """The pipeline finalizer, not the job hook, performs the run scan."""
+    async def test_pipeline_probe_coverage_prunes_run_hosts(self):
+        """A pipeline run queues probe coverage and prunes dead hosts promptly."""
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "httpx"
             binary.write_text(
@@ -368,12 +375,13 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://seen.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
-    async def test_recipe_finalizer_prunes_run_coverage_once(self):
-        """The recipe finalizer is the third run kind and scans once per run."""
+    async def test_recipe_probe_coverage_prunes_run_hosts(self):
+        """A recipe run queues probe coverage from every probe stage."""
         with tempfile.TemporaryDirectory() as directory:
             binaries = {
                 "subfinder": "#!/bin/sh\necho a.recipe.example.com\n",
@@ -413,8 +421,9 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("https://live.recipe.example.com/", values)
             pruned = [event for event in ctrl.events
                       if event["kind"] == "dead_candidates_pruned"]
-            self.assertEqual(len(pruned), 1)
-            self.assertEqual(pruned[0]["covered_hosts"], 2)
+            self.assertTrue(pruned)
+            self.assertTrue(all(event.get("auto") is True for event in pruned))
+            self.assertGreaterEqual(sum(event["covered_hosts"] for event in pruned), 2)
             self.assertEqual(ctrl._prune_hosts_pending, set())
 
     async def test_failed_httpx_probe_prunes_nothing(self):
@@ -524,6 +533,28 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                              [("sqlmap", "finding_candidate"),
                               ("crlfuzz", "finding_candidate")])
 
+    async def test_sqlmap_on_a_page_that_is_gone_is_an_empty_result(self):
+        """A stale bucket URL answers 404, and sqlmap quits with code 1 before it
+        tests a parameter. Failing that job marked the stage and the whole deep
+        recon run partial, though there was nothing left to inject into."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sqlmap"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "echo '[11:30:14] [INFO] testing connection to the target URL'\n"
+                "echo '[11:30:16] [CRITICAL] page not found (404)'\n"
+                "exit 1\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["127.0.0.1/32"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("sqlmap", "http://127.0.0.1:8080/mock?id=1", {})
+                job = ctrl.jobs[submitted["id"]]
+                await job.task
+        self.assertEqual(job.state, "succeeded")
+        self.assertIn("page gone", job.reason)
+        self.assertEqual(job.cause, "")
+        self.assertEqual(ctrl.candidates, [])
+
     async def test_long_running_collector_is_not_stalled_out(self):
         """interactsh-client never exits on its own, so the stall watchdog would
         quarantine a healthy listener; it runs until the operator stops it."""
@@ -572,6 +603,46 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("asset", "b.example.com"), job.outputs)
         self.assertEqual([e["reason"] for e in ctrl.events if e["kind"] == "candidate_dropped"],
                          ["out of scope", "candidate buffer full"])
+
+    async def test_rotated_httpx_5xx_and_proxy_banner_are_not_target_evidence(self):
+        import json
+        from warden.core import Job
+
+        ctrl = Controller(Scope(["example.com", "*.example.com"]), True)
+        job = Job("a", "httpx", "example.com", [], options={"rotate_ip": True})
+        waf = Job("w", "httpx-waf", "example.com", [], options={"rotate_ip": True})
+        direct = Job("b", "httpx", "example.com", [])
+        ctrl._candidate(job, json.dumps({"url": "https://example.com/", "status_code": 200,
+                                        "webserver": "LiteSpeed"}))
+        ctrl._candidate(job, json.dumps({"url": "https://dead.example.com/", "status_code": 502,
+                                        "webserver": "nginx"}))
+        ctrl._candidate(job, json.dumps({"url": "http://fake.example.com/", "status_code": 200,
+                                        "webserver": "squid/4.10"}))
+        ctrl._candidate(waf, json.dumps({"url": "http://wafdown.example.com/", "status_code": 503,
+                                        "webserver": "nginx"}))
+        ctrl._candidate(direct, json.dumps({"url": "https://down.example.com/", "status_code": 502,
+                                           "webserver": "nginx"}))
+        self.assertEqual([row["value"] for row in ctrl.candidates],
+                         ["https://example.com/", "https://down.example.com/"])
+
+    async def test_rotated_httpx_cloudflare_409_is_not_target_evidence(self):
+        import json
+        from warden.core import Job
+
+        ctrl = Controller(Scope(["example.com", "*.example.com"]), True)
+        job = Job("a", "httpx", "example.com", [], options={"rotate_ip": True})
+        waf = Job("w", "httpx-waf", "example.com", [], options={"rotate_ip": True})
+        direct = Job("b", "httpx", "example.com", [])
+        ctrl._candidate(job, json.dumps({"url": "https://cf.example.com/", "status_code": 409,
+                                        "webserver": "cloudflare"}))
+        ctrl._candidate(job, json.dumps({"url": "https://cftech.example.com/", "status_code": 409,
+                                        "tech": ["Cloudflare"]}))
+        ctrl._candidate(waf, json.dumps({"url": "http://wafcf.example.com/", "status_code": 409,
+                                        "webserver": "cloudflare"}))
+        ctrl._candidate(direct, json.dumps({"url": "https://realcf.example.com/", "status_code": 409,
+                                           "webserver": "cloudflare"}))
+        self.assertEqual([row["value"] for row in ctrl.candidates],
+                         ["https://realcf.example.com/"])
 
     async def test_candidate_url_path_case_is_distinct(self):
         from warden.core import Job
@@ -763,8 +834,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         ctrl = Controller(Scope(["example.com"]), True, parallel=3, host_parallel=3)
         changed = await ctrl.set_parallel(2, 1)
         self.assertEqual(changed, {"parallel": 2, "host_parallel": 1})
+        changed = await ctrl.set_parallel(0, 0)
+        self.assertEqual(changed, {"parallel": 0, "host_parallel": 0})
+        changed = await ctrl.set_parallel(1000000, 1000000)
+        self.assertEqual(changed, {"parallel": 1000000, "host_parallel": 1000000})
         with self.assertRaises(Rejected):
-            await ctrl.set_parallel(0)
+            await ctrl.set_parallel(-1)
 
     async def test_resource_failure_does_not_repeat_nuclei_template(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -846,7 +921,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctrl.jobs, {})
         self.assertEqual(ctrl.reserved_rate, 0)
 
-    async def test_stall_watchdog_isolates_and_quarantines(self):
+    async def test_stall_watchdog_isolates_and_fails_after_retries(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / "subfinder"
             binary.write_text("#!/bin/sh\nsleep 5\n")
@@ -857,9 +932,10 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                               {"timeout": 10, "stall_timeout": 1})
                 job = ctrl.jobs[submitted["id"]]
                 await job.task
-            self.assertEqual(job.state, "quarantined")
+            self.assertEqual(job.state, "failed")
             self.assertEqual(job.attempts, 3)
             self.assertIn("stalled", job.reason)
+            self.assertEqual(ctrl.failures[("subfinder", "example.com", "stall")], 1)
             self.assertEqual(ctrl.reserved_rate, 0)
 
     async def test_transient_retry_and_circuit(self):
@@ -875,14 +951,23 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ctrl.jobs[first["id"]].state, "succeeded")
                 self.assertEqual(ctrl.jobs[first["id"]].attempts, 2)
                 self.assertEqual(ctrl.jobs[first["id"]].rate, 2)
+                # A retried success is not a finished failure and clears nothing.
+                self.assertNotIn(("subfinder", "example.com", "rate_limit"), ctrl.failures)
                 binary.write_text("#!/bin/sh\necho '429 rate limit' >&2\nexit 1\n")
-                second = await ctrl.submit("subfinder", "example.com", {})
-                await ctrl.jobs[second["id"]].task
-                self.assertEqual(ctrl.jobs[second["id"]].state, "quarantined")
+                failed_jobs = []
+                for _ in range(3):
+                    submitted = await ctrl.submit("subfinder", "example.com", {})
+                    failed_jobs.append(ctrl.jobs[submitted["id"]])
+                    await failed_jobs[-1].task
+                for job in failed_jobs[:2]:
+                    self.assertEqual(job.state, "failed")
+                    self.assertEqual(job.attempts, 3)
+                self.assertEqual(ctrl.failures[("subfinder", "example.com", "rate_limit")], 3)
+                self.assertEqual(failed_jobs[-1].state, "quarantined")
                 with self.assertRaises(Rejected):
                     await ctrl.submit("subfinder", "example.com", {})
                 binary.write_text("#!/bin/sh\necho fixed.example.com\n")
-                fixed = await ctrl.fix(second["id"])
+                fixed = await ctrl.fix(failed_jobs[-1].id)
                 await ctrl.jobs[fixed["id"]].task
                 self.assertEqual(ctrl.jobs[fixed["id"]].state, "succeeded")
 
@@ -1051,6 +1136,64 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             ctrl = Controller(Scope(["example.com"]), True)
             with self.assertRaises(Rejected):
                 await ctrl.attach("subfinder", str(path), "evil.example.net")
+
+    async def test_bbot_launch_primes_dependency_cache_before_warmup(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as data:
+            binary = Path(directory) / "bbot"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  --help) grep -q '\"ansible:community.general\": true' "
+                "\"$HOME/.bbot/cache/depsinstaller/setup_status.json\" || exit 9; exit 0;;\n"
+                "esac\n"
+                "echo '{\"type\":\"DNS_NAME\",\"data\":\"example.com\"}'\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True)
+            environment = {"PATH": directory + os.pathsep + os.environ["PATH"],
+                           "XDG_DATA_HOME": data}
+            with patch.dict(os.environ, environment):
+                submitted = await ctrl.launch_bbot("example.com", timeout=0)
+                job = ctrl.jobs[submitted["id"]]
+                await asyncio.wait_for(job.task, 30)
+            self.assertEqual(job.state, "succeeded", job.reason)
+            self.assertEqual(job.candidates, 1)
+            self.assertEqual(job.options["timeout"], 0)
+
+    async def test_alterx_has_no_implicit_limit(self):
+        ctrl = Controller(Scope(["example.com"]), True)
+        _options, command = ctrl._prepare("alterx", "example.com", {})
+        self.assertNotIn("-limit", command)
+        _options, command = ctrl._prepare("alterx", "example.com", {"result_limit": 0})
+        self.assertEqual(command[command.index("-limit") + 1], "0")
+
+    def test_zero_depth_and_full_port_scan_are_unlimited(self):
+        ctrl = Controller(Scope(["example.com"]), True)
+        _options, command = ctrl._prepare("katana", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "2147483647")
+        _options, command = ctrl._prepare("gospider", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "0")
+        _options, command = ctrl._prepare("hakrawler", "https://example.com/", {"depth": 0})
+        self.assertEqual(command[command.index("-d") + 1], "0")
+        _options, command = ctrl._prepare("naabu", "example.com", {"top_ports": 0})
+        self.assertEqual(command[command.index("-top-ports") + 1], "full")
+        _options, command = ctrl._prepare("naabu", "example.com", {"ports": "1-65535"})
+        self.assertEqual(command[command.index("-p") + 1], "1-65535")
+
+    async def test_zero_timeout_and_stall_timeout_are_accepted_as_unlimited(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "subfinder"
+            binary.write_text("#!/bin/sh\nsleep 0.3\necho www.example.com\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                submitted = await ctrl.submit("subfinder", "example.com",
+                                              {"timeout": 0, "stall_timeout": 0})
+                job = ctrl.jobs[submitted["id"]]
+                await asyncio.wait_for(job.task, 10)
+            self.assertEqual(job.state, "succeeded", job.reason)
+            self.assertEqual(job.options["timeout"], 0)
+            self.assertEqual(job.options["stall_timeout"], 0)
+            self.assertTrue(job.command)
 
     async def test_bbot_launch_passive_and_strict_scope(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1320,11 +1463,193 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job.state, "failed")
         self.assertIn("deadline", job.reason)
 
+    async def test_queue_wait_does_not_consume_the_job_timeout(self):
+        """A job queued behind a full scheduler keeps its full execution budget."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "subfinder"
+            binary.write_text("#!/bin/sh\nsleep 1.2\necho www.example.com\n")
+            binary.chmod(0o755)
+            ctrl = Controller(Scope(["example.com"]), True, parallel=1)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                first = await ctrl.submit("subfinder", "example.com", {"timeout": 2})
+                second = await ctrl.submit("subfinder", "example.com", {"timeout": 2})
+                await asyncio.gather(ctrl.jobs[first["id"]].task,
+                                     ctrl.jobs[second["id"]].task)
+            self.assertEqual(ctrl.jobs[first["id"]].state, "succeeded")
+            self.assertEqual(ctrl.jobs[second["id"]].state, "succeeded")
+
     async def test_attempt_timeout_cannot_exceed_the_job_timeout(self):
         ctrl = Controller(Scope(["127.0.0.1/32"]), True)
         with self.assertRaisesRegex(Rejected, "attempt timeout"):
             await ctrl.submit("whatweb", "http://127.0.0.1/",
                               {"timeout": 10, "attempt_timeout": 60})
+
+
+class FieldRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def test_request_failure_markers_cover_tls_waf_graph_and_dns(self):
+        from warden.core import request_failure_line
+
+        self.assertTrue(request_failure_line("sslscan", "ERROR: Could not connect: Connection timed out"))
+        self.assertTrue(request_failure_line("sslscan", "Unable to resolve host: no such host"))
+        self.assertTrue(request_failure_line("wafw00f", "Site appears to be down"))
+        self.assertTrue(request_failure_line("wafw00f", "HTTPS connection timed out"))
+        self.assertTrue(request_failure_line(
+            "graphw00f", "HTTPSConnectionPool(host='example.com', port=443): Max retries exceeded"))
+        self.assertTrue(request_failure_line("dnsx", '{"host":"a.example.com","status_code":"REFUSED"}'))
+        self.assertTrue(request_failure_line("dnsx", "[WRN] Failed to resolve guess.example.com"))
+        self.assertFalse(request_failure_line(
+            "dnsx", '{"host":"www.example.com","a":["192.0.2.1"],"status_code":"NOERROR"}'))
+        self.assertFalse(request_failure_line("sslscan", "Accepted  TLSv1.3  256 bits  TLS_AES_256_GCM_SHA384"))
+
+    def test_request_failure_markers_are_shared_with_failure_classifier(self):
+        from warden.core import REQUEST_FAILURE_MARKERS
+        from warden.health.taxonomy import REQUEST_FAILURE_PATTERNS, SIGNATURES
+
+        self.assertIs(REQUEST_FAILURE_MARKERS, REQUEST_FAILURE_PATTERNS)
+        for tool, pattern in REQUEST_FAILURE_PATTERNS.items():
+            self.assertTrue(any(item is pattern for item, _cause in SIGNATURES[tool]), tool)
+        self.assertTrue(any(item is REQUEST_FAILURE_PATTERNS["httpx"]
+                            for item, _cause in SIGNATURES["httpx-waf"]))
+        self.assertTrue(request_failure_line(
+            "httpx-waf", "[DBG] Failed 'https://example.com/': context deadline exceeded"))
+
+    def test_scan_commands_add_bounded_ffuf_naabu_and_dns_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            words = Path(directory) / "words.txt"
+            words.write_text("admin\n", encoding="utf-8")
+            ffuf = command_for("ffuf", "https://example.com/", {"wordlist": str(words)}, 5)
+            self.assertEqual(ffuf[ffuf.index("-timeout") + 1], "5")
+            self.assertEqual(ffuf[ffuf.index("-maxtime-job") + 1], "300")
+            overridden = command_for("ffuf", "https://example.com/",
+                                     {"wordlist": str(words), "native_timeout": 12}, 5)
+            self.assertEqual(overridden.count("-timeout"), 1)
+            self.assertEqual(overridden[overridden.index("-timeout") + 1], "12")
+        naabu = command_for("naabu", "example.com", {}, 5)
+        self.assertEqual(naabu[naabu.index("-retries") + 1], "0")
+        self.assertEqual(naabu[naabu.index("-timeout") + 1], "1000")
+        dnsx = command_for("dnsx", "example.com", {}, 5)
+        self.assertEqual(dnsx[dnsx.index("-retry") + 1], "1")
+
+    async def test_sslscan_exit_zero_with_transport_error_is_a_failed_network_job(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "sslscan"
+            binary.write_text("#!/bin/sh\necho 'ERROR: Could not connect: Connection timed out' >&2\nexit 0\n")
+            binary.chmod(0o755)
+            controller = Controller(Scope(["example.com"]), True)
+            try:
+                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
+                        patch("warden.routing.route_for", return_value="environment"):
+                    submitted = await controller.submit("sslscan", "https://example.com", {})
+                    job = controller.jobs[submitted["id"]]
+                    await job.task
+                self.assertEqual(job.state, "failed")
+                self.assertEqual(job.cause, "network")
+                self.assertEqual(job.returncode, 1)
+                self.assertGreater(job.request_failures, 0)
+                self.assertEqual(
+                    controller.failures.get(("sslscan", "example.com", "network")), 1)
+            finally:
+                await controller.close()
+
+    async def _run_dnsx(self, script):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "dnsx"
+            binary.write_text("#!/bin/sh\n" + script, encoding="utf-8")
+            binary.chmod(0o755)
+            resolvers = root / "resolvers.txt"
+            resolvers.write_text("127.0.0.1\n", encoding="utf-8")
+            controller = Controller(Scope(["example.com", "*.example.com"]), True,
+                                    backoff_base=0.01)
+            try:
+                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
+                        patch("warden.routing.route_for", return_value="environment"):
+                    submitted = await controller.submit(
+                        "dnsx", "example.com", {"resolvers": str(resolvers)})
+                    job = controller.jobs[submitted["id"]]
+                    await asyncio.wait_for(job.task, timeout=10)
+                return (job, list(controller.candidates), dict(controller.failures),
+                        [event for event in controller.events
+                         if event.get("kind") == "dnsx_partial_failures"])
+            finally:
+                await controller.close()
+
+    async def test_dnsx_tolerates_partial_resolver_failures_when_records_resolve(self):
+        job, candidates, failures, partial = await self._run_dnsx(
+            "echo '[WRN] 569 domains failed to resolve (consider increasing -retry or reducing -threads)' >&2\n"
+            "echo '{\"host\":\"ok.example.com\",\"status_code\":\"NOERROR\",\"a\":[\"192.0.2.1\"]}'\n"
+            "echo '{\"host\":\"bad.example.com\",\"status_code\":\"REFUSED\"}'\n"
+            "exit 0\n")
+        self.assertEqual(job.state, "succeeded")
+        self.assertEqual(job.returncode, 0)
+        self.assertEqual(job.valid_records, 1)
+        self.assertEqual(job.candidates, 1)
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(job.dropped_domains, 569)
+        self.assertGreater(job.request_failures, 0)
+        self.assertTrue(partial)
+        self.assertEqual(failures, {})
+
+    async def test_dnsx_keeps_a_batch_when_failures_are_a_minority(self):
+        job, candidates, failures, partial = await self._run_dnsx(
+            "i=0\n"
+            "while [ $i -lt 25 ]; do\n"
+            "  echo '{\"host\":\"n.example.com\",\"status_code\":\"NXDOMAIN\"}'\n"
+            "  i=$((i+1))\n"
+            "done\n"
+            "echo '{\"host\":\"bad.example.com\",\"status_code\":\"REFUSED\"}'\n"
+            "exit 0\n")
+        self.assertEqual(job.state, "succeeded")
+        self.assertEqual(job.candidates, 0)
+        self.assertEqual(job.dnsx_answered, 25)
+        self.assertEqual(job.dnsx_failed, 1)
+        self.assertTrue(partial)
+        self.assertEqual(failures, {})
+
+    async def test_dnsx_dominant_failures_fail_and_count_one_finished_job(self):
+        job, candidates, failures, partial = await self._run_dnsx(
+            "echo '[WRN] 5 domains failed to resolve (consider increasing -retry or reducing -threads)' >&2\n"
+            "echo '{\"host\":\"a.example.com\",\"status_code\":\"REFUSED\"}'\n"
+            "echo '{\"host\":\"b.example.com\",\"status_code\":\"NXDOMAIN\"}'\n"
+            "exit 0\n")
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(job.cause, "network")
+        self.assertEqual(job.returncode, 1)
+        self.assertEqual(job.attempts, 3)
+        self.assertFalse(partial)
+        self.assertEqual(failures.get(("dnsx", "example.com", "network")), 1)
+
+    async def test_ffuf_stops_early_after_repeated_request_errors_without_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "ffuf"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "i=0\n"
+                "while [ $i -lt 100 ]; do\n"
+                "  echo ':: Error: dial tcp: i/o timeout' >&2\n"
+                "  i=$((i+1))\n"
+                "  sleep 0.01\n"
+                "done\n"
+                "sleep 30\n")
+            binary.chmod(0o755)
+            words = root / "words.txt"
+            words.write_text("admin\nlogin\n", encoding="utf-8")
+            controller = Controller(Scope(["example.com"]), True)
+            try:
+                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
+                        patch("warden.routing.route_for", return_value="environment"):
+                    submitted = await controller.submit("ffuf", "https://example.com/",
+                                                        {"wordlist": str(words)})
+                    job = controller.jobs[submitted["id"]]
+                    await asyncio.wait_for(job.task, timeout=10)
+                self.assertEqual(job.state, "failed")
+                self.assertTrue(job.failure_stopped)
+                self.assertEqual(job.attempts, 1)
+                self.assertGreaterEqual(job.request_failures, 25)
+                self.assertTrue(any("stopped early" in line for line in job.stderr))
+            finally:
+                await controller.close()
 
 
 if __name__ == "__main__":

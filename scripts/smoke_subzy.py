@@ -147,8 +147,13 @@ async def main():
                 server.shutdown()
                 server.server_close()
         passed = all(row['passed'] for row in results.values())
-        if passed:
-            record_smoke(data_root() / 'smoke.json', positives)
+        # The positive runs are the evidence that the adapter executes and
+        # parses. A failed redirect-safety check still fails this script (and
+        # stays in the report) but must not discard those real smoke results.
+        compatible = [result for result in positives if result.get('compatible')]
+        if compatible:
+            record_smoke(data_root() / 'smoke.json', compatible)
+            print(f"recorded {len(compatible)} positive smoke result(s)", flush=True)
         (ROOT / 'reports').mkdir(exist_ok=True)
         (ROOT / 'reports/subzy_route_matrix.json').write_text(json.dumps(results, indent=2))
         print(json.dumps({'passed': passed, 'checks': results}), flush=True)

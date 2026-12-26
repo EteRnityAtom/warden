@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -9,6 +11,7 @@ import pytest
 from test_tui_selection import ConsoleDaemon, point_at
 from textual.widgets import Button, Checkbox, Input, TextArea
 
+from warden.capacity import workspace_limits
 from warden.core import Rejected
 from warden.daemon import request
 from warden.tui import WardenApp
@@ -54,6 +57,43 @@ def test_real_daemon_create_restart_persist_and_optional_scope():
             finally:
                 await cleanup(manager)
     asyncio.run(scenario())
+
+
+def test_moved_root_rebases_workspace_registry_paths(tmp_path):
+    old_root = tmp_path / 'old' / 'workspaces'
+    old_root.mkdir(parents=True, mode=0o700)
+    old_root.chmod(0o700)
+    manager = WorkspaceManager(old_root)
+    directory = manager._directory('recon')
+    directory.mkdir(mode=0o700)
+    content = 'lab.invalid\n'
+    scope = directory / 'scope.txt'
+    scope.write_text(content)
+    scope.chmod(0o600)
+    record = {'name': 'recon', 'directory': str(directory), 'scope': str(scope),
+              'socket': str(directory / 'run/warden.sock'), 'data': str(directory / 'data'),
+              'log': str(directory / 'daemon.log'),
+              'scope_sha256': hashlib.sha256(content.encode()).hexdigest(),
+              'auto_setup': False, 'pid': None, 'state': 'stopped', 'error': '',
+              'limits': workspace_limits(None), 'enforce_scope': False}
+    registry = old_root / 'registry.json'
+    registry.write_text(json.dumps({'recon': record}))
+    registry.chmod(0o600)
+    new_parent = tmp_path / 'new'
+    new_parent.mkdir(mode=0o700)
+    os.rename(tmp_path / 'old', new_parent / 'moved')
+    new_root = new_parent / 'moved' / 'workspaces'
+    moved = WorkspaceManager(new_root)
+    loaded = moved.records()['recon']
+    expected = str(new_root / directory.name)
+    assert loaded['directory'] == expected
+    assert loaded['scope'] == expected + '/scope.txt'
+    assert loaded['socket'] == expected + '/run/warden.sock'
+    assert loaded['data'] == expected + '/data'
+    assert loaded['log'] == expected + '/daemon.log'
+    saved = json.loads((new_root / 'registry.json').read_text())
+    assert saved['recon']['directory'] == expected
+    assert (new_root / 'registry.json').stat().st_mode & 0o077 == 0
 
 
 def test_real_workspace_unsaved_state_requires_choice_and_failed_save_retains_data():
@@ -107,6 +147,34 @@ def test_real_workspace_unsaved_state_requires_choice_and_failed_save_retains_da
     asyncio.run(scenario())
 
 
+def test_managed_daemon_outlives_short_lived_manager_and_loop(tmp_path, monkeypatch):
+    import gc
+    import time
+
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    monkeypatch.delenv('WARDEN_HOME', raising=False)
+
+    async def start_once():
+        manager = WorkspaceManager(tmp_path / 'workspaces')
+        await manager.create('brief', ['lab.invalid'], True, False, 30)
+        return manager.records()['brief']
+
+    record = asyncio.run(start_once())
+    # The CLI closes its loop and drops the manager right after startup. An
+    # asyncio subprocess transport used to kill the daemon during collection.
+    gc.collect()
+    time.sleep(.3)
+    manager = WorkspaceManager(tmp_path / 'workspaces')
+    try:
+        assert manager._owned(record) is not None
+        status = asyncio.run(manager.status('brief'))
+        assert status['state'] == 'running'
+    finally:
+        async def cleanup_brief():
+            await manager.stop('brief', discard=True)
+        asyncio.run(cleanup_brief())
+
+
 def test_workspace_invalid_inputs_and_startup_failure_are_clean():
     async def scenario():
         with tempfile.TemporaryDirectory(prefix='ww-') as directory:
@@ -115,10 +183,11 @@ def test_workspace_invalid_inputs_and_startup_failure_are_clean():
                 await manager.create('x', ['lab.invalid'], True, False)
             assert not manager._directory('x').exists()
             manager = WorkspaceManager(Path(directory) / 'workspaces')
-            for timeout in (0, -1, float('nan'), float('inf'), True, 601):
+            for timeout in (0, -1, float('nan'), float('inf'), True):
                 with pytest.raises(Rejected, match='timeout'):
                     await manager.create('invalid', ['lab.invalid'], True, False, timeout)
             assert manager.records() == {}
+            assert manager._timeout(601) == 601
             with (patch('warden.workspaces.request', side_effect=ConnectionError('fixture not ready')),
                   pytest.raises(Rejected, match='timed out')):
                 await manager.create('timeout', ['lab.invalid'], True, False, .1)
@@ -136,6 +205,33 @@ def test_workspace_invalid_inputs_and_startup_failure_are_clean():
                 with pytest.raises(asyncio.CancelledError):
                     await task
             assert manager.records()['cancel']['pid'] is None and not manager._children
+    asyncio.run(scenario())
+
+
+def test_workspace_start_reports_early_exit_without_leaking_child(tmp_path):
+    import subprocess
+
+    async def scenario():
+        manager = WorkspaceManager(tmp_path / 'workspaces')
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def quick_exit(*args, **kwargs):
+            child = real_popen(['/bin/sh', '-c', 'exit 3'], cwd=kwargs['cwd'],
+                               env=kwargs['env'], stdin=subprocess.DEVNULL,
+                               stdout=kwargs['stdout'], stderr=kwargs['stderr'],
+                               start_new_session=True, close_fds=True)
+            spawned.append(child)
+            return child
+
+        with patch('warden.workspaces.subprocess.Popen', side_effect=quick_exit), \
+             pytest.raises(Rejected, match='exited during startup'):
+            await manager.create('brief', ['lab.invalid'], True, False, 30)
+        assert len(spawned) == 1 and spawned[0].poll() == 3
+        record = manager.records()['brief']
+        assert record['state'] == 'failed' and record['pid'] is None
+        assert not manager._children
+
     asyncio.run(scenario())
 
 

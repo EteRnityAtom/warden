@@ -39,8 +39,8 @@ def help_text(path: str, mtime_ns: int, size: int, subcommand: str | None,
     for suffix in ("--help", *probes):
         probe = [path, *([subcommand] if subcommand else []), suffix]
         try:
-            result = subprocess.run(probe, capture_output=True, text=True, timeout=5,
-                                    check=False)
+            result = subprocess.run(probe, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=5, check=False)
         except (OSError, subprocess.TimeoutExpired, UnicodeError):
             continue
         candidate = (result.stdout or "") + (result.stderr or "")

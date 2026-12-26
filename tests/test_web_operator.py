@@ -4,6 +4,8 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from warden.daemon import request, serve
 from warden.planning import readiness
 from warden.presets import PresetStore
 from warden.web import Dashboard, Handler
+from warden.web_sessions import WebSessions
 from warden.workspaces import WorkspaceManager
 
 
@@ -32,19 +35,37 @@ def isolated_dashboard(tmp_path, **kwargs):
                      profiles={'external': tmp_path / 'external.sock'}, preset_store=PresetStore(tmp_path / 'presets'), **kwargs).start()
 
 
-def test_browser_assets_are_authenticated_and_origin_is_exact(tmp_path):
+def test_browser_assets_are_authenticated_and_origin_matches_host(tmp_path):
     dashboard = isolated_dashboard(tmp_path)
     try:
         status, _, _ = _get(dashboard, '/console.js')
         assert status == 401
         status, _, body = _get(dashboard, '/console.js', token=dashboard.token)
         assert status == 200 and b'workspace-switch' in body
-        for origin in ('http://127.0.0.1:1', f'https://127.0.0.1:{dashboard.port}',
+        for origin in ('http://127.0.0.1:1', 'https://127.0.0.1:1',
                        f'http://localhost:{dashboard.port}', 'null'):
             status, _ = _post(dashboard, {'action': 'pause'}, origin=origin)
             assert status == 403, origin
-        status, _, _ = _get(dashboard, '/api/status', token=dashboard.token, host='127.0.0.1:1')
+        # A TLS-terminating proxy sends an https Origin for the same host.
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin=f'https://127.0.0.1:{dashboard.port}')
+        assert status in {200, 503}
+        # A proxy may rewrite Host; the browser still marks the request same-origin.
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin='https://warden.tunnel.example', fetch_site='same-origin')
+        assert status in {200, 503}
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin='https://attacker.example', fetch_site='cross-site')
         assert status == 403
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin='https://warden.tunnel.example', fetch_site='same-site')
+        assert status == 403
+        # A port-forward, tunnel or proxy can rewrite Host; the token still governs reads.
+        for host in ('127.0.0.1:1', '127.0.0.1', 'warden.tunnel.example'):
+            status, _, _ = _get(dashboard, '/api/status', token=dashboard.token, host=host)
+            assert status in {200, 503}, host
+        status, _, _ = _get(dashboard, '/api/status', host='warden.tunnel.example')
+        assert status == 401
         status, _, _ = _get(dashboard, '/api/status', token='\xff')
         assert status == 401
         connection = http.client.HTTPConnection('127.0.0.1', dashboard.port)
@@ -55,6 +76,33 @@ def test_browser_assets_are_authenticated_and_origin_is_exact(tmp_path):
         connection.close()
     finally:
         dashboard.stop()
+
+
+def test_shortcut_delete_keeps_profile_when_preference_save_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    socket = tmp_path / 'external.sock'
+    sessions = WebSessions(socket, manager=WorkspaceManager(tmp_path / 'managed'),
+                           profiles={'external': socket})
+    inspected = asyncio.run(sessions.inspect_delete('external'))
+    calls = []
+
+    def fail_hide(target, hide=True):
+        calls.append((Path(target), hide))
+        raise OSError('read-only preference directory')
+
+    monkeypatch.setattr('warden.web_sessions.hide_profile', fail_hide)
+    with pytest.raises(OSError, match='read-only'):
+        asyncio.run(sessions.delete('external', inspected['revision']))
+    assert 'external' in sessions.profiles
+    assert calls == [(socket, True)]
+
+    saved = []
+    monkeypatch.setattr('warden.web_sessions.hide_profile',
+                        lambda target, hide=True: saved.append((Path(target), hide)))
+    result = asyncio.run(sessions.delete('external', inspected['revision']))
+    assert result == {'removed_shortcut': 'external', 'daemon_retained': True}
+    assert 'external' not in sessions.profiles
+    assert saved == [(socket, True)]
 
 
 def test_workspace_token_rotation_binds_queued_actions_and_old_reads(tmp_path):
@@ -199,6 +247,33 @@ def test_preset_api_uses_the_selected_daemon_without_implicit_execution(tmp_path
         dashboard.stop()
 
 
+def test_exploit_url_action_requires_a_parameterized_url_and_forwards_selected_tools(tmp_path):
+    dashboard = isolated_dashboard(tmp_path)
+    try:
+        calls = []
+
+        def fake(payload, timeout=90, **kwargs):
+            calls.append(payload)
+            return {'ok': True, 'result': {'id': 'run-fixture', 'state': 'running'}}
+
+        dashboard.fetch = fake
+        code, reply = post(dashboard, {
+            'action': 'exploit-url', 'url': 'https://lab.invalid/item', 'tools': ['sqlmap']})
+        assert code == 400 and 'query parameter' in reply['error']
+        assert calls == []
+        code, reply = post(dashboard, {
+            'action': 'exploit-url', 'url': 'https://lab.invalid/item?id=1',
+            'tools': ['sqlmap', 'dalfox']})
+        assert code == 200, reply
+        assert calls[-1]['cmd'] == 'run-pipeline'
+        spec = calls[-1]['spec']
+        assert spec['target'] == 'https://lab.invalid/item?id=1'
+        assert [node['tool'] for node in spec['nodes']] == ['sqlmap', 'dalfox']
+        assert all(node['input'] == 'target' for node in spec['nodes'])
+    finally:
+        dashboard.stop()
+
+
 def test_tool_default_api_uses_tool_field_and_validates(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
     dashboard = isolated_dashboard(tmp_path)
@@ -216,6 +291,147 @@ def test_tool_default_api_uses_tool_field_and_validates(tmp_path, monkeypatch):
         code, _, raw = _get(dashboard, '/api/tool-defaults?tool=sqlmap', token=dashboard.token)
         assert code == 200 and json.loads(raw)['options'] == {}
     finally:
+        dashboard.stop()
+
+
+def test_web_tool_defaults_persist_prefix_flags_and_directory_wordlists(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    dashboard = isolated_dashboard(tmp_path)
+    first = tmp_path / 'first.txt'
+    second = tmp_path / 'second.txt'
+    first.write_text('admin\n')
+    second.write_text('login\n')
+    try:
+        code, reply = post(dashboard, {
+            'action': 'tool-default-save', 'tool': 'ffuf',
+            'options': {'wordlist': str(first), 'prefix_flags': '-mc 200 -t 2'}})
+        assert code == 200, reply
+        assert reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+        code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+        saved = json.loads(raw)
+        assert code == 200
+        assert saved['options']['prefix_flags'] == '-mc 200 -t 2'
+        assert saved['default_prefix_flags'] == '-json -noninteractive'
+        assert saved['pinned_prefix_flags'] == ''
+        assert saved['directory_bruteforce'] is True
+        code, reply = post(dashboard, {'action': 'tool-default-save', 'tool': 'ffuf',
+                                       'options': {'wordlist': str(first),
+                                                   'prefix_flags': '-json -noninteractive -mc 200'}})
+        assert code == 200, reply
+        assert reply['result']['options']['prefix_flags'] == '-json -noninteractive -mc 200'
+        # Entering a replacement wordlist keeps the saved prefix flags.
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                       'wordlist': str(second)})
+        assert code == 200, reply
+        assert reply['result']['options']['wordlist'] == str(second.resolve())
+        assert reply['result']['options']['prefix_flags'] == '-json -noninteractive -mc 200'
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'httpx',
+                                       'wordlist': str(second)})
+        assert code == 400 and 'directory brute-force' in reply['error']
+        code, reply = post(dashboard, {'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                       'wordlist': str(tmp_path / 'missing.txt')})
+        assert code == 400
+        code, reply = post(dashboard, {'action': 'tool-default-remove', 'tool': 'ffuf'})
+        assert code == 200
+        code, _, raw = _get(dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+        assert json.loads(raw)['options'] == {}
+    finally:
+        dashboard.stop()
+
+
+def test_ffuf_web_schema_defaults_and_prepare_keep_custom_wordlist_and_threads(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    from warden import inputs
+
+    default_wordlist = inputs.default_input('ffuf', 'wordlist')
+    words = tmp_path / 'words.txt'
+    words.write_text('admin\nlogin\n')
+    custom_wordlist = str(words.resolve())
+
+    async def scenario():
+        sock = tmp_path / 'external.sock'
+        daemon = asyncio.create_task(serve(sock, None, True, 3, 5, native_mode=True,
+                                           enforce_scope=False))
+        dashboard = None
+        try:
+            for _ in range(300):
+                if sock.exists():
+                    break
+                await asyncio.sleep(.02)
+            assert sock.exists(), 'daemon socket did not appear'
+            dashboard = Dashboard(
+                sock, workspace_manager=WorkspaceManager(tmp_path / 'managed'),
+                profiles={'external': sock}, preset_store=PresetStore(tmp_path / 'presets')).start()
+
+            code, _, raw = await asyncio.to_thread(
+                _get, dashboard, '/api/tool-schema?tool=ffuf', token=dashboard.token)
+            schema = json.loads(raw)
+            assert code == 200
+            assert schema['default_inputs']['wordlist'] == default_wordlist
+            assert schema['default_prefix_flags'] == '-json -noninteractive'
+            assert schema['pinned_prefix_flags'] == ''
+
+            async def action(payload):
+                return await asyncio.to_thread(post, dashboard, payload)
+
+            code, reply = await action({'action': 'tool-wordlist-save', 'tool': 'ffuf',
+                                        'wordlist': custom_wordlist})
+            assert code == 200 and reply['result']['options']['wordlist'] == custom_wordlist
+            code, reply = await action({'action': 'tool-default-save', 'tool': 'ffuf',
+                                        'options': {'wordlist': custom_wordlist,
+                                                    'prefix_flags': '-mc 200 -t 2'}})
+            assert code == 200 and reply['result']['options']['prefix_flags'] == '-mc 200 -t 2'
+
+            code, reply = await action({
+                'action': 'prepare', 'tool': 'ffuf', 'target': 'https://example.com/',
+                'native': '-mc 201 -t 3', 'options': {'wordlist': custom_wordlist},
+                'timeout': 3600})
+            assert code == 200, reply
+            receipt = reply['result']
+            assert receipt['options']['wordlist'] == custom_wordlist
+            assert receipt['options']['threads'] == 3
+            argv = receipt['argv']
+            assert argv[argv.index('-mc') + 1] == '201'
+            assert argv[argv.index('-w') + 1] == custom_wordlist
+            assert argv[argv.index('-t') + 1] == '3'
+
+            code, reply = await action({'action': 'tool-default-remove', 'tool': 'ffuf'})
+            assert code == 200
+            code, _, raw = await asyncio.to_thread(
+                _get, dashboard, '/api/tool-defaults?tool=ffuf', token=dashboard.token)
+            assert code == 200 and json.loads(raw)['options'] == {}
+            code, _, raw = await asyncio.to_thread(
+                _get, dashboard, '/api/tool-schema?tool=ffuf', token=dashboard.token)
+            assert code == 200 and json.loads(raw)['default_inputs']['wordlist'] == default_wordlist
+        finally:
+            if dashboard is not None:
+                dashboard.stop()
+            daemon.cancel()
+            await asyncio.gather(daemon, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_workspace_action_waits_for_a_routine_workspace_list_refresh(tmp_path):
+    dashboard = isolated_dashboard(tmp_path)
+    other = tmp_path / 'second.sock'
+    dashboard.sessions.profiles['second'] = other
+    try:
+        dashboard.operation_lock.acquire()
+
+        def finish_view():
+            time.sleep(0.1)
+            dashboard.operation_lock.release()
+
+        worker = threading.Thread(target=finish_view)
+        worker.start()
+        code, reply = post(dashboard, {'action': 'workspace-switch', 'name': 'second'})
+        worker.join(5)
+        assert code == 200, reply
+        assert dashboard.socket == other
+    finally:
+        if dashboard.operation_lock.locked():
+            dashboard.operation_lock.release()
         dashboard.stop()
 
 
@@ -278,6 +494,21 @@ def test_readiness_reports_effective_native_or_explicit_meter_mode():
     assert metered['traffic']['mode'] == 'shared-http-meter' and metered['traffic']['http_requests_measured']
     exact = readiness(controller, 'whatweb', {'meter_http': True, 'exact_args': '{target}'})
     assert exact['traffic']['mode'] == 'native' and not exact['traffic']['http_requests_measured']
+
+
+def test_readiness_keeps_a_route_blocker_when_the_meter_is_selected():
+    # smuggler has no proxy flag and its own socket transport, so it cannot use
+    # the shared meter. Its card must not say ready and measured when a run
+    # with --meter-http is rejected for having no verified proxy route.
+    controller = Controller(Scope([], enforce=False), True, native_mode=True)
+    metered = readiness(controller, 'smuggler', {'meter_http': True})
+    assert metered['ready'] is False
+    assert metered['blocked_reason']
+    assert metered['blocked_reason'] in metered['reasons']
+    assert metered['traffic']['mode'] == 'blocked'
+    assert metered['traffic']['http_requests_measured'] is False
+    direct = readiness(controller, 'smuggler')
+    assert direct['ready'] is True and direct['traffic']['mode'] == 'native'
 
 
 def test_cookie_reload_bootstraps_the_authenticated_page_token(tmp_path):

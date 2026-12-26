@@ -41,7 +41,7 @@ class RotationBinding:
                                           query=parts.query)), []
 
 
-def load_rotation(path: str, scope, target: str, *, enforce_review=True) -> RotationBinding:
+def load_rotation(path: str, scope, target: str) -> RotationBinding:
     from .core import Rejected, host_of
 
     raw = read_text(path, 32768)
@@ -51,14 +51,13 @@ def load_rotation(path: str, scope, target: str, *, enforce_review=True) -> Rota
         raise Rejected("invalid rotation binding YAML") from exc
     required = {"provider", "origin", "endpoints", "cloud_approved", "client_signoff",
                 "redirects_disabled", "upstream_tls_verified", "headers_preserved"}
-    if (not isinstance(data, dict) or set(data) - required or
-            (set(data) != required if enforce_review else not {'provider', 'origin', 'endpoints'} <= set(data))):
+    if not isinstance(data, dict) or set(data) != required:
         raise Rejected("rotation binding requires exactly the documented deployment contract fields")
     if (not isinstance(data["provider"], str) or data["provider"] not in {"fireprox", "flareprox"} or
-            enforce_review and any(data[name] is not True for name in ("cloud_approved", "redirects_disabled",
+            any(data[name] is not True for name in ("cloud_approved", "redirects_disabled",
                                                   "upstream_tls_verified", "headers_preserved"))):
         raise Rejected("reviewed routing, header preservation, TLS and cloud approval are required")
-    signoff = data.get('client_signoff') if enforce_review else data.get('client_signoff') or 'operator-requested'
+    signoff = data.get('client_signoff')
     if (not isinstance(signoff, str) or not 3 <= len(signoff) <= 200 or
             any(ord(char) < 32 for char in signoff)):
         raise Rejected("rotation binding needs a client sign-off reference")

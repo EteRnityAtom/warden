@@ -52,7 +52,9 @@ class ConsoleDaemon:
             result = []
         elif cmd == 'candidates':
             result = {'rows': [], 'total': 0, 'next_offset': 0, 'has_more': False,
-                      'filters': {key: data.get(key) for key in ('kind', 'params_only', 'job')}}
+                      'filters': {'kind': data.get('kind'), 'params_only': data.get('params_only', False),
+                                  'job': data.get('job'), 'scripts': data.get('scripts', False),
+                                  **({'run': data['run']} if data.get('run') is not None else {})}}
         elif cmd == 'why':
             result = next(job.view() for job in self.jobs if job.id == data['job'])
             result['stderr'] = []
@@ -310,10 +312,14 @@ def test_selected_launch_crosses_real_ipc_without_launching_other_tools():
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             scope = root / 'scope.txt'
-            scope.write_text('lab.invalid\n')
+            scope.write_text('lab.invalid\n*.lab.invalid\n')
             for tool in ('subfinder', 'amass'):
                 binary = root / tool
-                binary.write_text('#!/bin/sh\necho lab.invalid\n')
+                binary.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "$1" = -version ]; then echo "amass version v4.1.0"; exit 0; fi\n'
+                    'if [ "$1" = db ]; then echo api.lab.invalid; exit 0; fi\n'
+                    'echo api.lab.invalid\n')
                 binary.chmod(0o700)
             socket = root / 'warden.sock'
             with patch.dict(os.environ, {'PATH': str(root) + os.pathsep + os.environ['PATH']}):

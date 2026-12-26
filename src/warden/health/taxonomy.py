@@ -18,13 +18,68 @@ WAF_WORDS = ("cloudflare", "akamai", "incapsula", "imperva", "sucuri",
              "waf block", "web application firewall")
 AUTH_WORDS = ("unauthorized", "api key", "invalid token", "auth failure",
               "authentication failed", "not logged in")
-NETWORK_WORDS = ("timed out", "connection refused", "network unreachable",
+NETWORK_WORDS = ("timed out", "deadline exceeded", "i/o timeout",
+                 "connection refused", "network unreachable", "network is unreachable",
                  "nxdomain", "no such host", "temporary failure in name resolution",
-                 "connection reset by peer")
+                 "connection reset", "connection closed", "unexpected eof",
+                 "no route to host", "execution expired", "request failure")
 RESOURCE_WORDS = ("out of memory", "cannot allocate memory",
                   "resource temporarily unavailable", "too many open files")
 BAD_INPUT_WORDS = ("invalid input", "invalid target", "invalid wordlist",
                    "unsupported option")
+
+# Request-failure signatures are shared with the job runner so the line that
+# forces a failed job and the line that classifies it come from one table.
+REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
+    # httpx exits 0 and prints nothing with -silent when every request fails.
+    # The verbose debug line names the real transport error; only a transient
+    # failure counts, so an ordinary refused/dead port stays a clean negative.
+    "httpx": re.compile(
+        r"request failure|\[dbg\]\s+failed\b.*['\"]:\s*.*(?:timed out|timeout|deadline exceeded|"
+        r"connection reset|reset by peer|temporary failure|network is unreachable|"
+        r"no route to host|unexpected eof|connection closed)", re.IGNORECASE),
+    "katana": re.compile(r"request failure|\"error\"\s*:", re.IGNORECASE),
+    "whatweb": re.compile(r"error opening|execution expired|request failure", re.IGNORECASE),
+    "wafw00f": re.compile(
+        r"site appears (?:to be )?down|(?:https? )?connection timed out|"
+        r"connection refused|connection reset|max retries exceeded|failed to connect|"
+        r"timed out|timeout|no such host|name or service not known|failed to resolve|"
+        r"temporary failure|network is unreachable|ssl error|certificate verify failed|"
+        r"request failure", re.IGNORECASE),
+    # sslscan exits 0 when a TLS handshake failed at the transport layer. Only
+    # the error line tells the difference between a negative certificate check
+    # and a target that was never reached.
+    "sslscan": re.compile(
+        r"connection timed out|connect timed out|timed out|timeout|"
+        r"connection refused|no route to host|network is unreachable|"
+        r"name or service not known|no such host|failed to resolve|could not resolve|"
+        r"temporary failure in name resolution|unable to connect|failed to connect|"
+        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE),
+    "ffuf": re.compile(r"(?:^|\s)::\s*error\b|request failure", re.IGNORECASE),
+    "graphw00f": re.compile(
+        r"connection refused|connection reset|no such host|timed out|timeout|"
+        r"temporary failure|network is unreachable|dial tcp|failed to connect|"
+        r"request failure|name or service not known|failed to resolve|"
+        r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
+        r"remotedisconnected|unexpected eof", re.IGNORECASE),
+    # dnsx exits 0 after warning that a resolver refused or failed a query. A
+    # batch with only those lines did not complete a clean negative scan.
+    "dnsx": re.compile(
+        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
+        r"timed out|no route to host|network is unreachable|temporary failure|"
+        r"no servers could be reached|failed to resolve", re.IGNORECASE),
+    # arjun 2.2.7 exits 0 after its chunk requests hit HTTP 400/413 (bad
+    # request), rate limits or transport errors and prints a skip line. Those
+    # terminal lines mean the target was not scanned, not a clean negative.
+    # The per-request bad-request warnings are left out: the wrapper retries
+    # with smaller chunks and a completed retry can legitimately find nothing.
+    "arjun": re.compile(
+        r"skipped\s+.*\s+due to errors|"
+        r"target has a rate limit in place|target might have a rate limit in place|"
+        r"target is unable to process requests|"
+        r"connection timed out, unable to increase timeout|"
+        r"encountered an error:", re.IGNORECASE),
+}
 
 # Per-tool signatures. Generic words are ambiguous across tools - "invalid" is
 # printed by successful runs - so a signature is only added here from output this
@@ -38,6 +93,13 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                             re.IGNORECASE), "missing"),),
     "nuclei": ((re.compile(r"could not load templates", re.IGNORECASE), "bad_input"),),
     "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
+    **{tool: ((pattern, "network"),) for tool, pattern in REQUEST_FAILURE_PATTERNS.items()},
+    "httpx-waf": ((REQUEST_FAILURE_PATTERNS["httpx"], "network"),),
+    "arjun": ((re.compile(r"server received a bad request", re.IGNORECASE), "bad_input"),
+              (re.compile(r"target has a rate limit in place|hit rate limit|"
+                          r"target might have a rate limit in place", re.IGNORECASE),
+               "rate_limit"),
+              (REQUEST_FAILURE_PATTERNS["arjun"], "network")),
 }
 
 # A crash whose circumstances are known: the cause stays "crash" so the job is
@@ -51,6 +113,83 @@ CRASH_NOTES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                 "case is a metered target that answered only with proxy errors, where the "
                 "answers did arrive and the crash was still inside dalfox"),),
 }
+
+# A crash that produces no work at all, measured on a real target: arjun 2.2.7
+# dies inside its own stability probe when the base URL answers an error, before
+# it tests a single parameter, so the job has discovered exactly nothing. That is
+# an empty result, not a stage failure: the tool never reached the target.
+# The whole probe frame chain is required, in order: the ``initialize`` frame,
+# then the print of the bad status, then the AttributeError it dies on. A crash
+# that merely quotes one of those lines, or fails somewhere else in arjun, does
+# not match and stays a failure.
+TOLERATED_CRASHES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
+    "dalfox": ((re.compile(r"chromedp", re.IGNORECASE),
+                "dalfox panicked inside its headless browser step after the request "
+                "scan; only that browser verification failed, so there is no result "
+                "to report"),),
+    "arjun": ((re.compile(
+        r"in initialize\s*\n"
+        r"(?=[\s\S]*target returned http[\s\S]*"
+        r"'dict' object has no attribute 'status_code')",
+        re.IGNORECASE), "arjun crashed in its own stability probe on a base URL "
+        "that answered an error, before testing a parameter; there was nothing "
+        "to discover"),),
+    # Measured on sqlmap 1.10.11.88: www.coderabbit.ai/change-stack/mock?view=overview
+    # answers 404, so sqlmap quits during its connection test with code 1. The
+    # [CRITICAL] line is printed only for that pre-flight, not for a 404 met while
+    # injecting, and the HTTP error summary alone stays a failure.
+    "sqlmap": ((re.compile(r"\[CRITICAL\]\s+page not found\s*\((?:404|410)\)",
+                           re.IGNORECASE), "sqlmap found the target page gone (404/410) "
+                "when it tested the connection, before it tested a parameter; there "
+                "was no input to inject into"),),
+}
+
+# Both markers below are written by Warden itself when it bounds a job: the
+# stall watchdog and the job's own wall-clock allowance. Neither is the tool
+# reporting trouble.
+STALL_MARKER = "stalled: no output within configured interval"
+TIMEOUT_MARKER = "wall clock timeout"
+
+# A findings-only scanner reports what it finds and nothing else: arjun writes
+# output when it discovers a parameter, sstimap when it confirms an injected
+# template. Reaching either bound without a line therefore means no finding on
+# that target, and the job has nothing left to retry for. Letting such a job
+# fail marked the stage and an otherwise complete deep recon run partial on a
+# target that simply had nothing to find. Every other tool keeps its bound as a
+# failure: a discovery tool that streams progress is hung or over budget.
+BOUNDED_NEGATIVES: dict[str, str] = {
+    "arjun": "no parameter to report on this target",
+    # commix prints a confirmed command injection and nothing else, so a job
+    # that spends its whole 600 s budget on a target with no injectable
+    # parameter has a finished negative. Without this entry the job retried
+    # until its deadline, and 39 of 40 cmdi jobs marked the stage and the run
+    # partial.
+    "commix": "no command injection to report on this target",
+    "sstimap": "no injected template to report on this target",
+}
+
+
+def bounded_negative(stderr, tool: str | None) -> str:
+    """The note for a bounded job that leaves nothing to report, or ``""``.
+
+    Only a marker Warden appends itself counts, and only as the last thing the
+    job wrote: an earlier attempt's stall followed by another failure is that
+    failure, not a completed negative. Tools outside BOUNDED_NEGATIVES keep
+    their bound as a failure.
+    """
+    subject = BOUNDED_NEGATIVES.get(tool or "")
+    if not subject:
+        return ""
+    lines = list(stderr or ())
+    if not lines:
+        return ""
+    last = lines[-1].strip()
+    if last == STALL_MARKER:
+        return f"{tool} went quiet without a finding; there was {subject}"
+    if last == TIMEOUT_MARKER:
+        return f"{tool} used its whole configured budget without a finding; there was {subject}"
+    return ""
+
 
 REMEDIATIONS = {
     "missing": "Install or repair the executable, then run fix",
@@ -79,11 +218,60 @@ def has(tail: str, words) -> bool:
     return any(word in tail for word in words)
 
 
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _clean_line(raw, limit: int = 240) -> str:
+    text = ANSI.sub("", str(raw))
+    text = " ".join(text.split())
+    text = re.sub(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\s+", "", text)
+    return text[:limit]
+
+
+def first_message(stderr, limit: int = 160) -> str:
+    """The tool's own first line, without the log prefix Go tools prepend.
+
+    A recognised cause wins over this text; it is the fallback for a failure the
+    vocabulary does not name, where "tool exited with code 1" alone leaves the
+    operator with no idea whether the target, the argv or the tool is at fault.
+    """
+    for raw in stderr or ():
+        text = _clean_line(raw, limit)
+        if text:
+            return text
+    return ""
+
+
+def signature_line(stderr, tool: str | None, limit: int = 240) -> str:
+    """The captured line that matched the tool's own failure signature."""
+    for raw in stderr or ():
+        text = _clean_line(raw, 4000)
+        if not text:
+            continue
+        lowered = text.lower()
+        for pattern, _cause in SIGNATURES.get(tool or "", ()):
+            if pattern.search(lowered):
+                return text[:limit]
+    return ""
+
+
+def network_line(stderr, limit: int = 240) -> str:
+    """The captured line that names the transport error, not a banner notice."""
+    for raw in stderr or ():
+        text = _clean_line(raw, 4000)
+        if not text:
+            continue
+        if has(text.lower(), NETWORK_WORDS):
+            return text[:limit]
+    return ""
+
+
 def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     """Human-readable diagnosis recorded on the job and printed by ``why``."""
     tail = tail_of(stderr)
     codes = statuses(tail)
-    if tool == "ctfr" and signature(tail, tool) == "network":
+    known = signature(tail, tool)
+    if tool == "ctfr" and known == "network":
         return "Certificate Transparency provider did not return usable data"
     if "stalled" in tail:
         return "stalled with no output"
@@ -94,6 +282,12 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     note = crash_note(tail, tool)
     if note:
         return note
+    if known == "network":
+        detail = signature_line(stderr, tool) or network_line(stderr)
+        return f"network failure: {detail}" if detail else "network failure"
+    if known == "bad_input":
+        detail = signature_line(stderr, tool)
+        return f"invalid input: {detail}" if detail else "invalid input"
     if 429 in codes or "rate limit" in tail:
         return "rate limited; reduce rate and retry"
     if 403 in codes or has(tail, WAF_WORDS):
@@ -101,7 +295,11 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     if 401 in codes or has(tail, AUTH_WORDS):
         return "authentication or API key failure"
     if has(tail, NETWORK_WORDS):
-        return "network failure"
+        detail = network_line(stderr)
+        return f"network failure: {detail}" if detail else "network failure"
+    message = first_message(stderr)
+    if message:
+        return f"tool exited with code {returncode}: {message}"
     return f"tool exited with code {returncode}"
 
 
@@ -110,6 +308,19 @@ def signature(tail: str, tool: str | None) -> str:
     for pattern, cause in SIGNATURES.get(tool or "", ()):
         if pattern.search(tail):
             return cause
+    return ""
+
+
+def tolerated_crash(stderr, tool: str | None) -> str:
+    """The note for a crash that leaves nothing to test, or an empty string.
+
+    Only the measured signature counts, and only for the tool it was measured
+    on: the same words in another tool's output are that tool's own failure.
+    """
+    tail = tail_of(stderr)
+    for pattern, note in TOLERATED_CRASHES.get(tool or "", ()):
+        if pattern.search(tail):
+            return note
     return ""
 
 
@@ -154,5 +365,7 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     return "crash"
 
 
-__all__ = ["CRASH_NOTES", "REMEDIATIONS", "SIGNATURES", "classify", "crash_note",
-           "diagnose", "signature", "statuses", "tail_of"]
+__all__ = ["BOUNDED_NEGATIVES", "CRASH_NOTES", "REMEDIATIONS", "REQUEST_FAILURE_PATTERNS",
+           "SIGNATURES", "STALL_MARKER", "TIMEOUT_MARKER", "TOLERATED_CRASHES",
+           "bounded_negative", "classify", "crash_note", "diagnose", "signature",
+           "statuses", "tail_of", "tolerated_crash"]

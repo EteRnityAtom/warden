@@ -119,7 +119,7 @@ def test_explicit_journal_flushes_off_loop_and_exposes_errors(tmp_path):
 def test_x8_missing_package_uses_pinned_rust_source_not_pypi():
     from warden.install import resolve
 
-    with patch('warden.install._binary_path', return_value=None), patch('warden.install._apt_available', return_value=False):
+    with patch('warden.install._binary_path', return_value=None), patch('warden.install._package_available', return_value=False):
         plan = resolve('x8')
     assert plan['method'] == 'cargo'
     assert plan['source'].startswith('https://github.com/Sh1Yo/x8.git@')

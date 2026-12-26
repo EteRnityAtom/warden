@@ -105,7 +105,7 @@ def _node_states(loaded):
     return {node["node_id"]: node["state"] for node in loaded["nodes"]}
 
 
-def test_job_budget_is_reported_as_a_limit_not_a_stage_error(tmp_path):
+def test_legacy_job_budget_field_does_not_limit_pipeline_stages(tmp_path):
     async def scenario():
         scope = Scope(["example.com"])
         controller = Controller(scope, True, native_mode=True)
@@ -115,12 +115,12 @@ def test_job_budget_is_reported_as_a_limit_not_a_stage_error(tmp_path):
                 run = await controller.run_pipeline({**_spec(), "max_jobs": 1})
                 await controller.runs[run["id"]]["task"]
                 state = controller.runs[run["id"]]
-                assert state["state"] == "partial"
-                assert state["summary"]["capped"] == 1
-                assert "job budget reached" in state["reason"]
-                assert "stage error" not in state["reason"]
-                assert state["nodes"]["probe"]["state"] == "partial"
-                assert "job budget reached" in state["nodes"]["probe"]["reason"]
+                assert state["state"] == "succeeded"
+                assert "capped" not in state["summary"]
+                assert state["nodes"]["seed"]["state"] == "succeeded"
+                assert state["nodes"]["probe"]["state"] == "succeeded"
+                assert state["nodes"]["final"]["state"] == "succeeded"
+                assert len(state["job_ids"]) == 3
         finally:
             await controller.close()
 

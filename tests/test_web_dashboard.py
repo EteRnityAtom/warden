@@ -9,7 +9,8 @@ import pytest
 from warden.adapters.base import ParsedLine
 from warden.core import Controller, Job, Scope
 from warden.daemon import serve
-from warden.web import MAX_BODY, Dashboard
+from warden.web import MAX_BODY, Dashboard, Handler, _bool_field
+from warden.workspaces import WorkspaceManager
 
 
 def _get(dashboard, path, *, token=None, host=None, method='GET'):
@@ -28,7 +29,7 @@ def _get(dashboard, path, *, token=None, host=None, method='GET'):
 
 
 def _post(dashboard, payload, *, header=True, cookie=None, origin=None,
-          content_type='application/json', path='/api/action'):
+          content_type='application/json', path='/api/action', fetch_site=None):
     body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     connection = http.client.HTTPConnection('127.0.0.1', dashboard.port, timeout=60)
     headers = {'Content-Type': content_type}
@@ -38,6 +39,8 @@ def _post(dashboard, payload, *, header=True, cookie=None, origin=None,
         headers['Cookie'] = 'warden_token=' + cookie
     if origin:
         headers['Origin'] = origin
+    if fetch_site:
+        headers['Sec-Fetch-Site'] = fetch_site
     connection.request('POST', path, body=body, headers=headers)
     response = connection.getresponse()
     reply = response.read()
@@ -128,16 +131,24 @@ def test_dashboard_html_sets_an_httponly_cookie_and_limits_methods(tmp_path):
         dashboard.stop()
 
 
-def test_dashboard_rejects_rebinding_hosts_and_unknown_routes(tmp_path):
+def test_dashboard_accepts_forwarded_hosts_and_rejects_malformed_hosts(tmp_path):
     dashboard = Dashboard(tmp_path / 'missing.sock')
     dashboard.start()
     try:
-        status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
-                                      host='attacker.example')
-        assert status == 403
-        status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
-                                      host=f'localhost:{dashboard.port}')
-        assert status in {200, 503}
+        # Port-forwards, proxies and tunnels can change Host and its port.
+        for host in (f'127.0.0.1:{dashboard.port}', '127.0.0.1', '127.0.0.1:9999',
+                     f'localhost:{dashboard.port}', 'warden.tunnel.example'):
+            status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
+                                          host=host)
+            assert status in {200, 503}, host
+        # A different Host still needs the token before it can read anything.
+        status, _cookie, _body = _get(dashboard, '/api/status', host='warden.tunnel.example')
+        assert status == 401
+        for host in ('127.0.0.1:bad', 'user@127.0.0.1', '127.0.0.1/path',
+                     '127.0.0.1?x', '127.0.0.1#x'):
+            status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
+                                          host=host)
+            assert status == 403, host
         status, _cookie, _body = _get(dashboard, '/api/nope', token=dashboard.token)
         assert status == 404
         status, _cookie, _body = _get(dashboard, '/api/candidates?limit=5000',
@@ -146,6 +157,58 @@ def test_dashboard_rejects_rebinding_hosts_and_unknown_routes(tmp_path):
         status, _cookie, _body = _get(dashboard, '/api/candidates?kind=unknown',
                                       token=dashboard.token)
         assert status == 400
+    finally:
+        dashboard.stop()
+
+
+def test_api_with_retry_retries_connection_reset_and_broken_pipe(monkeypatch):
+    handler = object.__new__(Handler)
+    calls = []
+    errors = [ConnectionResetError('daemon restarting'), BrokenPipeError('daemon restarting')]
+
+    def fake_api(path, query):
+        calls.append(path)
+        if errors:
+            raise errors.pop(0)
+        return {'ok': True}
+
+    handler._api = fake_api
+    monkeypatch.setattr('warden.web.time.sleep', lambda _delay: None)
+    assert handler._api_with_retry('/api/status', {}) == {'ok': True}
+    assert calls == ['/api/status', '/api/status', '/api/status']
+
+    def slow_api(path, query):
+        raise ConnectionError('daemon did not reply within 60 seconds')
+
+    handler._api = slow_api
+    with pytest.raises(ConnectionError, match='did not reply'):
+        handler._api_with_retry('/api/status', {})
+
+
+def test_bool_field_treats_explicit_null_as_default():
+    assert _bool_field({'flag': None}, 'flag') is False
+    assert _bool_field({'flag': None}, 'flag', True) is True
+    assert _bool_field({}, 'flag', True) is True
+    with pytest.raises(ValueError, match='true or false'):
+        _bool_field({'flag': 'true'}, 'flag')
+
+
+def test_dashboard_starts_when_target_restore_hangs(tmp_path, monkeypatch):
+    import warden.web as web
+
+    manager = WorkspaceManager(tmp_path / 'managed')
+
+    async def hang(_timeout=120):
+        await asyncio.sleep(60)
+        return []
+
+    monkeypatch.setattr(manager, 'restore_targets', hang, raising=False)
+    monkeypatch.setattr(web, 'TARGET_RESTORE_WAIT', 0.05)
+    dashboard = Dashboard(tmp_path / 'external.sock', workspace_manager=manager,
+                          profiles={'external': tmp_path / 'external.sock'})
+    try:
+        assert 'did not finish' in dashboard.target_restore_error
+        assert dashboard.target_restore == []
     finally:
         dashboard.stop()
 

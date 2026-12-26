@@ -43,7 +43,7 @@ from .tui_dialogs import (
     OptionsDialog,
     StopWorkspaceDialog,
 )
-from .workspaces import WorkspaceManager
+from .targets import UnifiedWorkspaceManager
 
 KEY_HELP = (
     "Tab/Shift+Tab: move focus. In the roster: arrows browse, Space toggles a tool, "
@@ -52,19 +52,21 @@ KEY_HELP = (
     "E edits options (saved defaults prefill, Save as default stores them); F2 shows native flags; F3 previews and edits the exact argv/plan. U runs selected discovery plus optional dalfox/sqlmap/ghauri/commix/nuclei stages as a parameter-URL pipeline. "
     "N creates an engagement workspace; P switches workspaces; F6 opens pipeline presets. "
     "Enter on a process shows its detail/output. "
+    "To test one page for XSS, type: xss URL. It tries GET parameters and POST form fields. "
     "F1 or ?: help. F5: refresh. Ctrl+C: detach (daemon jobs continue)."
 )
 COMMAND_HELP = (
     "Command input (Enter submits the typed command):\n"
     "run TOOL TARGET [rate=N] [threads=N] [wordlist=PATH] [verb=GET]\n"
     "run nmap TARGET -- -Pn -sV -p22,443 (native syntax; exact_args supplies complete native arguments)\n"
+    "xss URL [params=a,b] [max_params=N] [max_payloads=N] (headless Chrome; GET parameters and POST form fields)\n"
     "run-source TOOL PATH SOURCE_ROOT | run-urls kxss FILE\n"
     "preview TOOL TARGET [options] | readiness [TOOL]\n"
     "jobs | status | events | candidates [OFFSET] [kind=endpoint] [params_only=true] [job=ID]\n"
     "pause | resume | parallel N [HOST_N]\n"
     "candidate-get INDEX | candidate-handoff INDEX | candidate-verify INDEX PROOF\n"
     "evidence-list [JOB] | evidence-get ID | candidate-evidence INDEX ID\n"
-    "candidate-burp INDEX | burp-inspect\n"
+    "candidate-burp INDEX approved=true | burp-inspect\n"
     "attach-bbot PATH TARGET | launch-bbot TARGET [profile=NAME] [rate=N] [keep_raw=true] [skip_keyless=false]\n"
     "run-dag FILE | run-pipeline FILE | pipeline-preview FILE | run-progress ID\n"
     "pipeline-schedule FILE [interval=N] [name=NAME] | pipeline-schedules | pipeline-unschedule ID\n"
@@ -81,8 +83,8 @@ COMMAND_HELP = (
     "wordlists [SEARCH] | profile-add NAME FILE | profile-remove NAME | profile-list\n"
     "profile-diff TARGET TOOL LEFT RIGHT | health | recipes\n"
     "trickest-inspect URL | trickest-inspect WORKFLOW SPACE [PROJECT]\n"
-    "run-trickest BINDING SEED\n"
-    "notify-enable CONFIG [provider=NAME]\n"
+    "run-trickest BINDING SEED SIGNOFF cloud_approved=true\n"
+    "notify-enable CONFIG [provider=NAME] external_approved=true\n"
     "notify-disable | notify-status | key-list | key-remove NAME\n"
     "smoke TOOL TARGET [expected=KIND] [rate=N] [wordlist=PATH]\n"
     "save PATH [force=true] | export PATH FORMAT [kind=endpoint] [params_only=true] [job=ID] | help\n\n"
@@ -186,8 +188,8 @@ class WatchDialog(ModalScreen[int | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id='watch-dialog'):
             yield Static(f'Watch {self.tool} on {self.target}', markup=False)
-            yield Static('Interval in seconds (1–86400). Jobs repeat until stopped.', markup=False)
-            yield Input('86400', id='watch-interval', max_length=5)
+            yield Static('Interval in seconds (at least 1). Jobs repeat until stopped.', markup=False)
+            yield Input('86400', id='watch-interval')
             yield Static('', id='watch-error', markup=False)
             with Horizontal(classes='dialog-buttons'):
                 yield Button('Start watch', id='watch-save', variant='primary')
@@ -201,8 +203,8 @@ class WatchDialog(ModalScreen[int | None]):
 
     def _save(self):
         value = self.query_one('#watch-interval', Input).value
-        if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 86400:
-            self.query_one('#watch-error', Static).update('Interval must be 1 to 86400 seconds')
+        if not value.isascii() or not value.isdigit() or int(value) < 1:
+            self.query_one('#watch-error', Static).update('Interval must be at least 1 second')
             return
         self.dismiss(int(value))
 
@@ -356,7 +358,7 @@ class WardenApp(App):
         super().__init__()
         self.socket = socket
         self.profiles = dict({'current': socket} if profiles is None else profiles)
-        self.workspace_manager = workspace_manager or WorkspaceManager()
+        self.workspace_manager = workspace_manager or UnifiedWorkspaceManager()
         for name, record in self.workspace_manager.records().items():
             path = Path(record['socket'])
             if name in self.profiles and self.profiles[name] != path:
@@ -480,8 +482,19 @@ class WardenApp(App):
         yield Footer()
 
     async def on_mount(self):
-        # A registry left claiming a daemon a reboot killed is corrected before
-        # the workspace table is drawn, not displayed as if it were running.
+        # Restore persistent target folders interrupted by a reboot, then
+        # correct any remaining record that claims a daemon that is gone.
+        restore_targets = getattr(self.workspace_manager, 'restore_targets', None)
+        if restore_targets is not None:
+            try:
+                restored = await restore_targets(120)
+            except (OSError, ValueError) as exc:
+                self._log(f'Target workspaces could not be restored: {exc}', show=True)
+            else:
+                for item in restored:
+                    if item.get('state') == 'failed':
+                        self._log(f"Target workspace {item['name']} was not restored: "
+                                  f"{item.get('error', '')}", show=True)
         await self.workspace_manager.reconcile()
         roster = self.query_one("#roster", DataTable)
         for key, title in (("tool", "Tool"), ("category", "Category"), ("state", "State"), ("count", "Last-candidates")):
@@ -774,7 +787,10 @@ class WardenApp(App):
             result = await self._rpc(socket, {'cmd': 'candidates', 'limit': 200, 'offset': offset, **filters})
             if not self.is_running or epoch != self._epoch or filters != self._candidate_options() or offset != self.cand_offset:
                 return
-            if any(value is not None and value is not False for value in filters.values()) and result.get('filters') != filters:
+            active_filters = {key: value for key, value in filters.items()
+                              if value is not None and value is not False}
+            if active_filters and any(result.get('filters', {}).get(key) != value
+                                     for key, value in active_filters.items()):
                 raise RuntimeError('daemon does not support candidate filters; save state and restart the updated daemon')
             self._sync_table('candidates', [(str(r['index']), [str(r['index']), r['kind'], r['value']]) for r in result['rows']])
             self._cand_next = result['next_offset']
@@ -1115,14 +1131,18 @@ class WardenApp(App):
 
         try:
             result = {'removed_shortcut': True, 'daemon_retained': True}
-            if managed:
-                save, discard = choice
-                result = await self.workspace_manager.delete(managed, expected_revision=revision,
-                    save_path=save, discard=discard)
+            await asyncio.to_thread(hide_profile, socket)
             try:
-                await asyncio.to_thread(hide_profile, socket)
-            except (OSError, ValueError) as error:
-                self._log(f'Profile removed; preference persistence failed: {error}', show=True)
+                if managed:
+                    save, discard = choice
+                    result = await self.workspace_manager.delete(managed, expected_revision=revision,
+                        save_path=save, discard=discard)
+            except BaseException:
+                try:
+                    await asyncio.to_thread(hide_profile, socket, False)
+                except (OSError, ValueError):
+                    pass
+                raise
             if self.profiles.get(profile) == socket:
                 self.profiles.pop(profile)
                 if self.profile == profile:
@@ -1850,6 +1870,11 @@ class WardenApp(App):
             options = WardenApp._parse_tool_options(args[0], args[2:])
             return {"cmd": 'prepare-run' if cmd == 'preview' else cmd, "tool": args[0], "target": args[1],
                     "options": resolve_tool_files(options)}
+        if cmd == "xss" and args:
+            # One page URL is enough: GET parameters and POST form fields are found by the tool.
+            options = WardenApp._parse_tool_options("xss-chrome", args[1:])
+            return {"cmd": "run", "tool": "xss-chrome", "target": args[0],
+                    "options": resolve_tool_files(options)}
         if cmd == "run-source" and len(args) == 3:
             return {"cmd": cmd, "tool": args[0], "path": client_path(args[1]), "source_root": client_path(args[2])}
         if cmd == "run-urls" and len(args) == 2:
@@ -1878,9 +1903,9 @@ class WardenApp(App):
                 else:
                     options[key] = int(raw) if key == "rate" else raw
             return options
-        if cmd == "run-trickest" and len(args) == 2:
-            return {"cmd": cmd, "binding": client_path(args[0]), "seeds": [args[1]], "client_signoff": '', "cloud_approved": False}
-        if cmd == "run-trickest" and len(args) == 4 and args[3] == "cloud_approved=true":
+        if cmd == "run-trickest":
+            if len(args) != 4 or args[3] != "cloud_approved=true":
+                raise ValueError("run-trickest needs BINDING SEED SIGNOFF cloud_approved=true")
             return {"cmd": cmd, "binding": client_path(args[0]), "seeds": [args[1]],
                     "client_signoff": args[2], "cloud_approved": True}
         if cmd == "trickest-inspect" and len(args) in {1, 2, 3}:
@@ -1959,12 +1984,21 @@ class WardenApp(App):
             return {"cmd": cmd, "search": args[0] if args else ""}
         if cmd == "notify-enable" and 1 <= len(args) <= 3:
             provider = None
+            approved = False
             for option in args[1:]:
-                if option == 'external_approved=true':
-                    continue
-                key, separator, provider = option.partition("=")
-                if key != "provider" or not separator:
-                    raise ValueError("notification option must be provider=NAME")
+                key, separator, value = option.partition("=")
+                if not separator:
+                    raise ValueError("notification options are provider=NAME and external_approved=true")
+                if key == "external_approved":
+                    if value != "true":
+                        raise ValueError("external_approved must be true")
+                    approved = True
+                elif key == "provider" and value:
+                    provider = value
+                else:
+                    raise ValueError("notification options are provider=NAME and external_approved=true")
+            if not approved:
+                raise ValueError("notify-enable needs external_approved=true")
             return {"cmd": cmd, "config": client_path(args[0]), "external_approved": True,
                     "provider": provider}
         if cmd in {"harness", 'harness-job'} and len(args) in {1, 2}:
@@ -2063,11 +2097,10 @@ class WardenApp(App):
             options = WardenApp._parse_tool_options(args[0], pairs)
             return {"cmd": cmd, "tool": args[0], "target": args[1],
                     "expected": expected, "options": resolve_tool_files(options)}
-        if cmd == "candidate-burp" and 1 <= len(args) <= 2:
-            approved = len(args) == 2 and args[1] == "approved=true"
-            if len(args) == 2 and not approved:
-                raise ValueError("candidate-burp approval must be approved=true")
-            return {"cmd": cmd, "index": int(args[0]), "approved": approved}
+        if cmd == "candidate-burp":
+            if len(args) != 2 or args[1] != "approved=true":
+                raise ValueError("candidate-burp needs INDEX approved=true")
+            return {"cmd": cmd, "index": int(args[0]), "approved": True}
         if cmd in {"jobs", "status", "events", "runs", "monitors", "pipeline-schedules",
                    "pause", "resume", "notify-disable", "notify-status", "key-list",
                    "profile-list", "health", "recipes", "burp-inspect"} and not args:

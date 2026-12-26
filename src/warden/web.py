@@ -9,7 +9,7 @@ policy stay in one place.
 
 Safety properties:
 
-* loopback bind and loopback Host/Origin checks (DNS rebinding)
+* loopback bind; well-formed Host and same-origin Origin/Sec-Fetch-Site checks
 * per-process bearer token, required in the ``X-Warden-Token`` header for every
   mutation (a cookie alone is never sufficient, so cross-site POSTs fail)
 * JSON content type, 1 MiB body limit and a closed action allowlist
@@ -43,6 +43,7 @@ COVERAGE_STATUS = ("attempted", "candidate", "tested-clean", "not-applicable",
 RECIPES = ("subdomain-web", "subdomain-nuclei", "url-params")
 MAX_BODY = 1_048_576
 MAX_DRAIN = MAX_BODY + 65_536
+TARGET_RESTORE_WAIT = 125
 UNSET = object()
 
 INDEX = files('warden').joinpath('data/web-console.html').read_text(encoding='utf-8')
@@ -72,6 +73,7 @@ class Dashboard:
         self.preset_store = preset_store if preset_store is not None else PresetStore()
         self.operation_lock = threading.Lock()
         self.state_lock = threading.RLock()
+        self._watch_tasks: set[asyncio.Task] = set()
         self.epoch = 0
         self.token = secrets.token_urlsafe(32)
         self.open_browser = open_browser
@@ -96,6 +98,19 @@ class Dashboard:
                 self.loop.close()
         self.async_thread = threading.Thread(target=run_loop, name='warden-web-ipc', daemon=True)
         self.async_thread.start()
+        self.target_restore = []
+        self.target_restore_error = ''
+        restore_targets = getattr(self.sessions.manager, 'restore_targets', None)
+        if restore_targets is not None:
+            future = asyncio.run_coroutine_threadsafe(restore_targets(120), self.loop)
+            try:
+                self.target_restore = future.result(timeout=TARGET_RESTORE_WAIT) or []
+            except TimeoutError:
+                self.target_restore_error = (
+                    f'target restore did not finish within {TARGET_RESTORE_WAIT:g} seconds; '
+                    'it continues in the background')
+            except Exception as exc:  # noqa: BLE001 - keep the console available if restore fails
+                self.target_restore_error = str(exc)[:300]
 
     def call(self, coroutine, timeout=120):
         async def bounded():
@@ -158,12 +173,15 @@ class Dashboard:
                 # canceller directly and bound the wait on this side.
                 asyncio.run_coroutine_threadsafe(cancel_pending(), self.loop).result(20)
             finally:
-                children = [child for child in self.sessions.manager._children.values() if child.returncode is None]
+                manager = self.sessions.manager
+                children = [child for child in manager._children.values()
+                            if manager._child_running(child)]
                 if children:
                     # Closing a client leaves completed managed startups alive.
-                    # Keep their asyncio child watcher valid until they exit.
+                    # Keep their child watcher valid until they exit.
                     async def retire():
-                        await asyncio.gather(*(child.wait() for child in children), return_exceptions=True)
+                        await asyncio.gather(*(manager._wait_child(child) for child in children),
+                                             return_exceptions=True)
                         self.loop.stop()
                     asyncio.run_coroutine_threadsafe(retire(), self.loop)
                 else:
@@ -243,21 +261,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 host = str(row.get("host") or "").strip().lower().rstrip(".")
                 code = row.get("status")
-                if host:
-                    observed[host] = code if type(code) is int and 100 <= code <= 599 else None
-        if not observed:
-            # Daemons built before host_rows still prove reachability: a record
-            # exists only for a page that was fetched with a successful status.
-            for record in result.get("records") or []:
-                if not isinstance(record, dict):
-                    continue
-                names = record.get("hosts")
-                if not isinstance(names, list):
-                    names = [record.get("host")]
-                for name in names:
-                    host = str(name or "").strip().lower().rstrip(".")
-                    if host:
-                        observed.setdefault(host, None)
+                if host and type(code) is int and 200 <= code <= 500:
+                    observed[host] = code
         self.dashboard._osint_host_cache = (time.time(), observed)
         return observed
 
@@ -370,7 +375,7 @@ class Handler(BaseHTTPRequestHandler):
                     code = record.get("status_code")
                     if host:
                         endpoint_counts[host] = endpoint_counts.get(host, 0) + 1
-                        if type(code) is int and 100 <= code <= 599:
+                        if type(code) is int and 200 <= code <= 500:
                             statuses.setdefault(host, set()).add(code)
             finally:
                 db.close()
@@ -421,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
                 "findings": 0, "parameters": [],
                 "technologies": sorted(technologies.get(host, {}).values(),
                                        key=lambda item: (item["name"].casefold(),
-                                                         item["version"].casefold()))[:20],
+                                                         item["version"].casefold())),
                 "asn": [], "waf": [], "priority": 0,
             })
             seen_hosts.add(host)
@@ -499,7 +504,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parts.path == '/api/screenshot':
             try:
-                payload, content_type = _screenshot_payload(_text(query, 'path'))
+                root = screenshot_root(self.dashboard, _text(query, 'workspace'),
+                                       getattr(self, 'bound_socket', None))
+                payload, content_type = _screenshot_payload(_text(query, 'path'), root)
             except ValueError as exc:
                 self._send(400, {'error': str(exc)})
                 return
@@ -536,18 +543,19 @@ class Handler(BaseHTTPRequestHandler):
         Scoped deliberately to the GET/read path: ``_dispatch`` is the only
         caller, and it is never reached from a mutation (``do_POST`` goes
         through ``_post`` -> ``_locked_action`` -> ``_action`` directly). A
-        connection-refused/missing-socket error is the signature of a daemon
-        between unbind and rebind during a restart; a few hundred
-        milliseconds usually outlasts that gap, which turns what would be a
-        console full of individual 503s into one slightly slower request.
-        A reply timeout is a different thing -- the daemon is up but slow --
-        and is deliberately not retried here, since doing so would just double
-        an already-exhausted wait.
+        connection-refused, connection-reset, broken-pipe, or missing-socket
+        error is the signature of a daemon between unbind and rebind during a
+        restart; a few hundred milliseconds usually outlasts that gap, which
+        turns what would be a console full of individual 503s into one slightly
+        slower request. A reply timeout is a different thing -- the daemon is
+        up but slow -- and is deliberately not retried here, since doing so
+        would just double an already-exhausted wait.
         """
         for delay in (0.15, 0.4, None):
             try:
                 return self._api(path, query)
-            except (ConnectionRefusedError, FileNotFoundError):
+            except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError,
+                    ConnectionAbortedError, FileNotFoundError):
                 if delay is None:
                     raise
                 time.sleep(delay)
@@ -556,7 +564,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             reply = self._fetch({"cmd": "status"})
         elif path == "/api/jobs":
-            reply = self._fetch({"cmd": "jobs", "limit": _int(query, "limit", 200, 1, 500)})
+            payload = {"cmd": "jobs", "limit": _int(query, "limit", 200, 1, 500),
+                       "offset": _int(query, "offset", 0, 0, 10_000_000)}
+            state = _text(query, "state")
+            if state:
+                payload["state"] = state
+            if _bool(query, "active_first"):
+                payload["active_first"] = True
+            reply = self._fetch(payload)
         elif path == "/api/candidates":
             payload = {"cmd": "candidates", "offset": _int(query, "offset", 0, 0, 10_000_000),
                        "limit": _int(query, "limit", 100, 1, 200),
@@ -568,11 +583,27 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("invalid candidate kind")
                 payload["kind"] = kind
             reply = self._fetch(payload)
+        elif path == "/api/screenshots":
+            from .screenshots import group_screenshot_rows
+
+            reply = self._fetch({"cmd": "candidates", "offset": 0, "limit": 200,
+                                 "kind": "endpoint"})
+            if reply.get("ok") and isinstance(reply.get("result"), dict):
+                rows = (reply["result"].get("candidates")
+                        or reply["result"].get("rows") or [])
+                if rows:
+                    root = screenshot_root(self.dashboard, _text(query, "workspace"),
+                                           getattr(self, "bound_socket", None))
+                    reply = {**reply, "result": group_screenshot_rows(rows, root)}
         elif path == "/api/surface":
             surface_limit = _int(query, "limit", 1000, 1, 10000)
             surface_search = _text(query, "search")
             reply = self._fetch({"cmd": "surface", "limit": surface_limit,
                                  "search": surface_search,
+                                 "endpoint_limit": _int(query, "endpoint_limit", 200, 1, 10_000),
+                                 "endpoint_offset": _int(query, "endpoint_offset", 0, 0, 10_000_000),
+                                 "endpoint_search": _text(query, "endpoint_search"),
+                                 "parameter_limit": _int(query, "parameter_limit", 0, 0, 1_000_000),
                                  "refresh": _bool(query, "refresh")})
             if reply.get("ok") and isinstance(reply.get("result"), dict):
                 reply["result"] = self._surface_statuses(reply["result"], surface_search, surface_limit)
@@ -589,12 +620,17 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("invalid triage state")
                 payload["state"] = state
             reply = self._fetch(payload)
+        elif path == "/api/tracking":
+            payload = {"cmd": "tracking", "limit": _int(query, "limit", 200, 1, 1000)}
+            if _bool(query, "shared_only"):
+                payload["shared_only"] = True
+            reply = self._fetch(payload)
         elif path == "/api/job-output":
             job = _text(query, "job")
             if not job:
                 raise ValueError("job is required")
             reply = self._fetch({"cmd": "tool-output", "job": job,
-                                          "offset": _int(query, "offset", 0, 0, 100_000_000)})
+                                          "offset": _int(query, "offset", 0, 0, 10**15)})
             if reply.get("ok"):
                 result = dict(reply["result"])
                 result["text"] = base64.b64decode(result.pop("base64", "")).decode("utf-8", "replace")
@@ -655,11 +691,13 @@ class Handler(BaseHTTPRequestHandler):
             # archives it collected, and that is exactly when they matter.
             from .sessions import list_sessions
 
-            return list_sessions(results_root(self.dashboard, _text(query, 'workspace')))
+            return list_sessions(results_root(self.dashboard, _text(query, 'workspace'),
+                                              getattr(self, 'bound_socket', None)))
         elif path == '/api/results-session':
             from .sessions import read_candidates
 
-            return read_candidates(results_root(self.dashboard, _text(query, 'workspace')),
+            return read_candidates(results_root(self.dashboard, _text(query, 'workspace'),
+                                                getattr(self, 'bound_socket', None)),
                                    _text(query, 'file'),
                                    _int(query, 'offset', 0, 0, 10 ** 9),
                                    _int(query, 'limit', 100, 1, 500))
@@ -678,13 +716,18 @@ class Handler(BaseHTTPRequestHandler):
             reply = self._fetch({'cmd': 'resume-plan', 'run': run,
                                  'fresh_budget': _bool(query, 'fresh_budget'),
                                  'retry_failed': _bool(query, 'retry_failed'),
-                                 'timeout': _int(query, 'timeout', None, 1, 86400),
-                                 'max_jobs': _int(query, 'max_jobs', None, 0, 10**9)})
+                                 'timeout': _int(query, 'timeout', None, 0)})
         elif path == '/api/checkpoint-runs':
             reply = self._fetch({'cmd': 'checkpoint-runs',
                                  'limit': _int(query, 'limit', 100, 1, 1000)})
         elif path == '/api/pipeline-schedules':
             reply = self._fetch({'cmd': 'pipeline-schedules'})
+        elif path == '/api/targets':
+            manager = self.dashboard.sessions.manager
+            targets = getattr(manager, 'targets', None)
+            if targets is None:
+                return {'targets': []}
+            return {'targets': self.dashboard.call(targets.list_targets(), 120)}
         elif path == '/api/workspaces':
             if self.dashboard.operation_lock.acquire(blocking=False):
                 try:
@@ -702,11 +745,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/preset':
             return self.dashboard.preset_store.get(_text(query, 'name'))
         elif path == '/api/tool-defaults':
+            from .prefix_flags import (DIRECTORY_BRUTEFORCE_TOOLS, default_prefix_flags,
+                                       pinned_prefix_flags)
             from .tool_defaults import ToolDefaultStore
 
             store = ToolDefaultStore()
             tool = _text(query, 'tool')
-            return {'tool': tool, 'options': store.get(tool)}
+            return {'tool': tool, 'options': store.get(tool),
+                    'default_prefix_flags': default_prefix_flags(tool),
+                    'pinned_prefix_flags': pinned_prefix_flags(tool),
+                    'directory_bruteforce': tool in DIRECTORY_BRUTEFORCE_TOOLS}
         elif path == '/api/workflow-archetypes':
             from .workflow_archetypes import list_archetypes
 
@@ -831,9 +879,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, reply, cookie_token=reply.get('session_token'))
 
     def _locked_action(self, action, payload, token):
-        workspace_action = action.startswith('workspace-')
-        if workspace_action and not self.dashboard.operation_lock.acquire(blocking=False):
-            raise ValueError('a workspace operation is already in progress; status and Stop remain available')
+        workspace_action = action.startswith('workspace-') or action == 'target-new'
+        if workspace_action:
+            # Wait briefly for a routine workspace-list refresh to finish. A
+            # real workspace change that holds the lock longer still rejects.
+            if not self.dashboard.operation_lock.acquire(timeout=2.0):
+                raise ValueError('a workspace operation is already in progress; status and Stop remain available')
         try:
             with self.dashboard.state_lock:
                 if not self._token_matches(token):
@@ -848,10 +899,23 @@ class Handler(BaseHTTPRequestHandler):
         if action in LOCAL_ACTIONS:
             return self._local_action(action, payload)
         options = _options(payload)
+        if action in {"prepare", "run", "smoke", "monitor-start"}:
+            from .errors import Rejected
+            from .prefix_flags import DIRECTORY_BRUTEFORCE_TOOLS
+            from .tool_defaults import save_wordlist_default
+
+            tool_name = payload.get("tool")
+            wordlist = options.get("wordlist") if isinstance(options, dict) else None
+            if (isinstance(tool_name, str) and tool_name in DIRECTORY_BRUTEFORCE_TOOLS
+                    and isinstance(wordlist, str) and wordlist.strip()):
+                try:
+                    save_wordlist_default(tool_name, wordlist)
+                except (Rejected, OSError, ValueError):
+                    pass  # launch validation reports the exact wordlist error
         if action in {"prepare", "run", "smoke"}:
             tool = _text_field(payload, "tool", limit=64)
             command = {"prepare": "prepare-run", "run": "run", "smoke": "smoke"}[action]
-            options = {**options, "timeout": _int_field(payload, "timeout", 3600, 1, 86400)}
+            options = {**options, "timeout": _int_field(payload, "timeout", 0, 0)}
             body = {"cmd": command, "tool": tool,
                     "target": _text_field(payload, "target", limit=4096),
                     "options": options}
@@ -879,8 +943,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "resume-run":
             body = {"cmd": "resume-run", "run": _text_field(payload, "run", limit=64),
                     "fresh_budget": _bool_field(payload, "fresh_budget"),
-                    "timeout": _int_field(payload, "timeout", None, 1, 86400),
-                    "max_jobs": _int_field(payload, "max_jobs", None, 0, 10**9)}
+                    "timeout": _int_field(payload, "timeout", None, 0)}
             timeout = 120
         elif action == "save":
             body = {"cmd": "save", "path": _text_field(payload, "path", limit=4096),
@@ -914,11 +977,11 @@ class Handler(BaseHTTPRequestHandler):
             timeout = 120
         elif action == "run-recipe":
             name = _choice_field(payload, "name", set(RECIPES), "url-params")
-            tools = _string_list(payload, "tools", 64, count=1000)
+            tools = _string_list(payload, "tools", 64)
             body = {"cmd": "run-recipe", "name": name,
                     "target": _text_field(payload, "target", limit=4096),
-                    "max_hosts": _int_field(payload, "max_hosts", 0, 0, 10**9),
-                    "timeout": _int_field(payload, "timeout", 3600, 1, 86400),
+                    "max_hosts": _int_field(payload, "max_hosts", 0, 0),
+                    "timeout": _int_field(payload, "timeout", 0, 0),
                     "options": options}
             if tools:
                 body["tools"] = tools
@@ -943,6 +1006,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("spec must be a pipeline object or list")
             if len(json.dumps(spec)) > 1_000_000:
                 raise ValueError("pipeline specification is too large")
+            confirm_repairs = _bool_field(payload, "confirm_attack_repairs", False)
+            if confirm_repairs and isinstance(spec, dict):
+                spec = {**spec, "confirm_attack_repairs": True}
             body = {"cmd": action, "spec": spec}
             timeout = 120
         elif action in {"osint-start", "osint-stop", "osint-clear",
@@ -959,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
             if action == "monitor-start":
                 body = {"cmd": "monitor-start", "tool": _text_field(payload, "tool", limit=64),
                         "target": _text_field(payload, "target", limit=4096),
-                        "interval": _int_field(payload, "interval", 3600, 1, 86400),
+                        "interval": _int_field(payload, "interval", 3600, 1),
                         "options": options}
             else:
                 body = {"cmd": "monitor-stop",
@@ -970,8 +1036,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(spec, dict):
                 raise ValueError("spec must be a pipeline object")
             name = _optional_field(payload, "name", 120)
+            if _bool_field(payload, "confirm_attack_repairs", False):
+                spec = {**spec, "confirm_attack_repairs": True}
             body = {"cmd": "pipeline-schedule", "spec": spec,
-                    "interval": _int_field(payload, "interval", 3600, 60, 86400)}
+                    "interval": _int_field(payload, "interval", 3600, 1)}
             if name:
                 body["name"] = name
             timeout = 120
@@ -987,10 +1055,10 @@ class Handler(BaseHTTPRequestHandler):
                             "custom-tool-reload": "tool-reload"}[action]}
             timeout = 90
         elif action == "set-parallel":
-            body = {"cmd": "parallel", "value": _int_field(payload, "value", 3, 1, 256)}
+            body = {"cmd": "parallel", "value": _int_field(payload, "value", 0, 0)}
             host_parallel = payload.get("host_parallel")
             if host_parallel is not None:
-                body["host_parallel"] = _int_field(payload, "host_parallel", 3, 1, 256)
+                body["host_parallel"] = _int_field(payload, "host_parallel", 0, 0)
             timeout = 90
         elif action == "candidate-verify":
             proof = _text_field(payload, "proof", limit=2000)
@@ -1075,10 +1143,10 @@ class Handler(BaseHTTPRequestHandler):
             body = {"cmd": "run-source", "tool": _text_field(payload, "tool", limit=64),
                     "path": _text_field(payload, "path", limit=4096),
                     "source_root": _text_field(payload, "source_root", limit=4096),
-                    "timeout": _int_field(payload, "timeout", 300, 1, 86400)}
+                    "timeout": _int_field(payload, "timeout", 0, 0)}
             timeout = 120
         elif action == "run-urls":
-            urls = _string_list(payload, "urls", 4096, count=100)
+            urls = _string_list(payload, "urls", 4096)
             if not urls:
                 raise ValueError("urls must be a nonempty list")
             body = {"cmd": "run-urls", "tool": _text_field(payload, "tool", limit=64),
@@ -1096,11 +1164,11 @@ class Handler(BaseHTTPRequestHandler):
 
             body = {'cmd': action, 'target': _text_field(payload, 'target'),
                     'profile': _choice_field(payload, 'profile', set(PROFILES), 'passive-subdomains'),
-                    'timeout': _int_field(payload, 'timeout', 3600, 1, 86400),
+                    'timeout': _int_field(payload, 'timeout', 0, 0),
                     'keep_raw': _bool_field(payload, 'keep_raw'),
                     'skip_keyless': _bool_field(payload, 'skip_keyless', True)}
             if payload.get('rate') is not None:
-                body['rate'] = _int_field(payload, 'rate', 1, 1, 100000)
+                body['rate'] = _int_field(payload, 'rate', 1, 1)
             timeout = 120
         elif action == 'bbot-raw-prune':
             body = {'cmd': action}
@@ -1111,13 +1179,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('provide a workflow URL or workflow and space')
             timeout = 120
         elif action == 'run-trickest':
-            seeds = _string_list(payload, 'seeds', 4096, count=1000)
+            seeds = _string_list(payload, 'seeds', 4096)
             if not seeds:
                 raise ValueError('seeds must be nonempty')
             body = {'cmd': action, 'binding': _text_field(payload, 'binding'), 'seeds': seeds,
                     'cloud_approved': _bool_field(payload, 'cloud_approved'),
                     'client_signoff': _optional_field(payload, 'client_signoff', 4096) or '',
-                    'timeout': _int_field(payload, 'timeout', 7200, 1, 86400)}
+                    'timeout': _int_field(payload, 'timeout', 0, 0)}
             timeout = 120
         elif action == 'run-dag':
             nodes = payload.get('nodes')
@@ -1153,10 +1221,14 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "action": action, "result": result}
 
     def _local_action(self, action, payload):
+        if action == 'target-new':
+            return self._target_new(payload)
         if action in {'workflow-bind', 'workflow-unbind'}:
             name = _text_field(payload, 'profile', limit=32)
-        elif action in {'tool-default-save', 'tool-default-remove'}:
+        elif action in {'tool-default-save', 'tool-default-remove', 'tool-wordlist-save'}:
             name = _optional_field(payload, 'name', 64)
+        elif action == 'exploit-url':
+            name = None
         else:
             name = _text_field(payload, 'name', limit=64)
         token = None
@@ -1196,20 +1268,34 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.dashboard.preset_store.save(name, payload.get('spec'), replace=overwrite)
         elif action == 'preset-remove':
             result = self.dashboard.preset_store.remove(name)
-        elif action in {'tool-default-save', 'tool-default-remove'}:
-            from .tool_defaults import ToolDefaultStore
+        elif action in {'tool-default-save', 'tool-default-remove', 'tool-wordlist-save'}:
+            from .tool_defaults import ToolDefaultStore, save_wordlist_default
 
             store = ToolDefaultStore()
             tool = _text_field(payload, 'tool', limit=128)
             if action == 'tool-default-save':
                 result = store.save(tool, payload.get('options'))
+            elif action == 'tool-wordlist-save':
+                result = save_wordlist_default(tool, _text_field(payload, 'wordlist', limit=4096), store)
             else:
                 result = store.remove(tool)
         elif action in {'preset-preview', 'preset-run'}:
             spec = self.dashboard.preset_store.resolve(name, _optional_field(payload, 'target', 4096))
+            if action == 'preset-run' and isinstance(spec, dict) and _bool_field(payload, 'confirm_attack_repairs', False):
+                spec = {**spec, 'confirm_attack_repairs': True}
             reply = self._fetch({'cmd': 'pipeline-preview' if action == 'preset-preview' else 'run-pipeline', 'spec': spec}, timeout=120)
             if not reply.get('ok'):
                 raise ValueError(str(reply.get('error') or 'preset action rejected'))
+            result = reply['result']
+        elif action == 'exploit-url':
+            from .workflow_archetypes import exploitation_spec
+
+            url = _text_field(payload, 'url', limit=4096)
+            tools = _string_list(payload, 'tools', 64)
+            spec = exploitation_spec(url, tools)
+            reply = self._fetch({'cmd': 'run-pipeline', 'spec': spec}, timeout=120)
+            if not reply.get('ok'):
+                raise ValueError(str(reply.get('error') or 'exploitation action rejected'))
             result = reply['result']
         elif action == 'workflow-bind':
             from .workflow_bindings import WorkflowBindingStore
@@ -1221,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
             # run time; validate the reference now while the operator is present.
             self.dashboard.preset_store.get(preset)
             mode = _choice_field(payload, 'mode', {'oneshot', 'continuous'}, 'oneshot')
-            interval = _int_field(payload, 'interval', 3600, 60, 86400)
+            interval = _int_field(payload, 'interval', 3600, 1)
             result = WorkflowBindingStore().save(name, preset, mode, interval)
         elif action == 'workflow-unbind':
             from .workflow_bindings import WorkflowBindingStore
@@ -1231,6 +1317,99 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('unknown local action')
         self.dashboard.record(action, True, json.dumps(result, default=str))
         reply = {'ok': True, 'action': action, 'result': result}
+        if token is not None:
+            reply['session_token'] = token
+        return reply
+
+    def _target_new(self, payload):
+        from .core import Rejected
+        from .daemon import request
+        from .targets import (DEFAULT_WORKFLOW, ensure_rotator_ready, normalize_target,
+                              target_pipeline, target_storage_view)
+
+        name = normalize_target(_text_field(payload, 'target', limit=4096))
+        workflow = _optional_field(payload, 'workflow', 120) or DEFAULT_WORKFLOW
+        target_pipeline(name, workflow)
+        rotate_ip = _bool_field({'rotate_ip': payload.get('rotate_ip', True)}, 'rotate_ip')
+        auto_setup = _bool_field({'auto_setup': payload.get('auto_setup', True)}, 'auto_setup')
+        rescan = _bool_field({'rescan': payload.get('rescan', False)}, 'rescan')
+        switch = _bool_field({'switch': payload.get('switch', True)}, 'switch')
+        limits = payload.get('limits')
+        if limits is not None:
+            from .capacity import workspace_limits
+
+            workspace_limits(limits)
+        manager = self.dashboard.sessions.manager
+        targets = getattr(manager, 'targets', None)
+        if targets is None:
+            raise ValueError('target folders require the unified workspace manager')
+
+        async def scenario():
+            records = await asyncio.to_thread(targets.records)
+            existing = records.get(name)
+            if existing is not None and not rescan:
+                last = existing.get('last_scan') or {}
+                if last.get('workflow') == workflow:
+                    state = str(last.get('state') or '')
+                    details = await targets.status(name)
+                    if details.get('status') is not None and last.get('run'):
+                        try:
+                            async with asyncio.timeout(5):
+                                reply = await request(Path(existing['socket']),
+                                                      {'cmd': 'run-get', 'run': last['run']})
+                            if reply.get('ok'):
+                                state = str((reply.get('result') or {}).get('state') or state)
+                        except (OSError, ConnectionError, TimeoutError, ValueError):
+                            pass
+                    if state not in {'failed', 'cancelled', 'killed', 'stopped', 'interrupted'}:
+                        raise Rejected(f'{name} was already scanned with {workflow} (run {last.get("run")}); '
+                                       'open the stored target or choose another workflow, or enable Rescan')
+            record = await targets.ensure(name, authorized=True, auto_setup=auto_setup,
+                                          startup_timeout=600, limits=limits)
+            socket = Path(record['socket'])
+            if rotate_ip:
+                await ensure_rotator_ready(socket)
+            spec = target_pipeline(name, workflow, rotate_ip=rotate_ip,
+                                   limits=record.get('limits'))
+            reply = await request(socket, {'cmd': 'run-pipeline', 'spec': spec})
+            if not reply.get('ok'):
+                raise Rejected(reply.get('error', 'pipeline submission failed'))
+            result = reply.get('result') or {}
+            run_id = result.get('id')
+            saved = await targets.record_scan(name, run=run_id, workflow=workflow, state='running')
+
+            async def watch():
+                # Persist the terminal run state in target.json so a later
+                # console restart can report it without a live daemon.
+                terminal = {'succeeded', 'partial', 'empty', 'failed', 'cancelled',
+                            'killed', 'interrupted'}
+                for _ in range(17280):
+                    await asyncio.sleep(5)
+                    try:
+                        async with asyncio.timeout(5):
+                            check = await request(socket,
+                                                  {'cmd': 'run-get', 'run': run_id})
+                        state = str(((check.get('result') or {}).get('state') if check.get('ok') else '') or '')
+                        if state in terminal:
+                            await targets.update_scan_state(name, run_id, state)
+                            return
+                    except (OSError, ConnectionError, TimeoutError, ValueError, Rejected):
+                        return
+
+            if isinstance(run_id, str) and run_id:
+                task = asyncio.create_task(watch())
+                self.dashboard._watch_tasks.add(task)
+                task.add_done_callback(self.dashboard._watch_tasks.discard)
+            return {'target': name, 'name': name, 'directory': record['directory'],
+                    'socket': record['socket'], 'state': record.get('state'),
+                    'workflow': workflow, 'run': result, 'storage': target_storage_view(saved)}
+
+        result = self.dashboard.call(scenario(), 600)
+        socket = Path(result['socket'])
+        self.dashboard.sessions.profiles[name] = socket
+        token = self.dashboard.select(socket) if switch else None
+        self.dashboard.record('target-new', True, json.dumps(result, default=str), socket)
+        reply = {'ok': True, 'action': 'target-new', 'result': result}
         if token is not None:
             reply['session_token'] = token
         return reply
@@ -1251,12 +1430,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _host_ok(self) -> bool:
         host = self.headers.get("Host", "")
+        if not host or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                           for character in host):
+            return False
         try:
             parts = urlsplit('//' + host)
             name, port = parts.hostname, parts.port
         except ValueError:
             return False
-        return name in LOOPBACK_HOSTS and port == self.dashboard.port and not parts.username and not parts.password and not parts.path
+        if not name or (port is not None and not 1 <= port <= 65535):
+            return False
+        return not (parts.username or parts.password or parts.path or parts.query or parts.fragment)
 
     def _same_origin(self) -> bool:
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
@@ -1267,10 +1451,30 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             parsed = urlsplit(origin)
-            return (parsed.scheme == 'http' and parsed.netloc.casefold() == self.headers.get('Host', '').casefold()
-                    and not parsed.path and not parsed.query and not parsed.fragment and not parsed.username and not parsed.password)
         except ValueError:
             return False
+        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
+            return False
+        # The browser verified the request is same-origin. A tunnel or proxy
+        # may still rewrite Host, so do not compare that rewritten value.
+        if fetch_site in {"same-origin", "none"}:
+            return True
+        host_header = self.headers.get('Host', '')
+        try:
+            host = urlsplit('//' + host_header)
+            origin_port, host_port = parsed.port, host.port
+        except ValueError:
+            return False
+        if (not host.hostname or host.username or host.password or host.path
+                or host.query or host.fragment):
+            return False
+        default_port = 443 if parsed.scheme == 'https' else 80
+        if origin_port is None:
+            origin_port = default_port
+        if host_port is None:
+            host_port = default_port
+        return parsed.hostname.casefold() == host.hostname.casefold() and origin_port == host_port
 
     def _send(self, status: int, payload, *, body: bytes | None = None, cookie_token=None):
         if body is None:
@@ -1308,13 +1512,34 @@ class Handler(BaseHTTPRequestHandler):
 SCREENSHOT_PATH = re.compile(r"[a-f0-9]{12}/[a-f0-9]{20}\.(?:png|jpe?g)\Z")
 
 
-def _screenshot_payload(relative: str):
+def screenshot_root(dashboard, workspace=None, socket=None) -> Path:
+    """Screenshots directory of the workspace the console is showing.
+
+    A managed workspace writes screenshots under its own data root; anything
+    else falls back to this process's data root.
+    """
+    from .environment import data_root
+
+    bound = socket if socket is not None else dashboard.socket
+    name = workspace or next((key for key, path in dashboard.sessions.profiles.items()
+                              if path == bound), None)
+    managed = dashboard.sessions.managed_name(name) if name else None
+    if managed:
+        record = dashboard.sessions.manager.records().get(managed)
+        if record:
+            return Path(record['data']) / 'warden' / 'screenshots'
+    return data_root() / 'screenshots'
+
+
+def _screenshot_payload(relative: str, root: Path | None = None):
     """Read one captured image without accepting an arbitrary filesystem path."""
     from .environment import data_root
 
     if not SCREENSHOT_PATH.fullmatch(relative or ""):
         raise ValueError('invalid screenshot path')
-    root = (data_root() / 'screenshots').resolve()
+    if root is None:
+        root = data_root() / 'screenshots'
+    root = Path(root).resolve()
     target = (root / relative).resolve()
     if root not in target.parents:
         raise ValueError('invalid screenshot path')
@@ -1355,7 +1580,7 @@ def _text(query, name):
     return value[0] if value else ""
 
 
-def _int(query, name, default, low, high):
+def _int(query, name, default, low, high=None):
     raw = _text(query, name)
     if not raw:
         return default
@@ -1363,8 +1588,9 @@ def _int(query, name, default, low, high):
         value = int(raw)
     except ValueError as exc:
         raise ValueError(f"{name} must be an integer") from exc
-    if not low <= value <= high:
-        raise ValueError(f"{name} must be between {low} and {high}")
+    if value < low or (high is not None and value > high):
+        bounds = f"between {low} and {high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{name} must be an integer {bounds}")
     return value
 
 
@@ -1402,17 +1628,20 @@ def _optional_field(payload: dict, name: str, limit: int) -> str | None:
     return value
 
 
-def _int_field(payload: dict, name: str, default: int, low: int, high: int) -> int:
+def _int_field(payload: dict, name: str, default: int, low: int, high: int | None = None) -> int:
     if payload.get(name) is None:
         return default
     value = payload[name]
-    if type(value) is not int or not low <= value <= high:
-        raise ValueError(f"{name} must be an integer between {low} and {high}")
+    if type(value) is not int or value < low or (high is not None and value > high):
+        bounds = f"between {low} and {high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{name} must be an integer {bounds}")
     return value
 
 
 def _bool_field(payload: dict, name: str, default: bool = False) -> bool:
-    value = payload.get(name, default)
+    value = payload.get(name)
+    if value is None:
+        return default
     if type(value) is not bool:
         raise ValueError(f"{name} must be true or false")
     return value
@@ -1425,12 +1654,12 @@ def _choice_field(payload: dict, name: str, choices: set[str], default: str) -> 
     return value
 
 
-def _string_list(payload: dict, name: str, item_limit: int, *, count: int = 64) -> list[str]:
+def _string_list(payload: dict, name: str, item_limit: int) -> list[str]:
     value = payload.get(name)
     if value in (None, []):
         return []
-    if not isinstance(value, list) or len(value) > count:
-        raise ValueError(f"{name} must be a list of up to {count} strings")
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list of strings")
     result = []
     for item in value:
         if not isinstance(item, str) or not item or len(item) > item_limit or any(ord(c) < 32 for c in item):
@@ -1452,8 +1681,8 @@ def _options(payload: dict) -> dict:
     value = payload.get("options", {})
     if value is None:
         value = {}
-    if not isinstance(value, dict) or len(value) > 128:
-        raise ValueError("options must be an object with at most 128 entries")
+    if not isinstance(value, dict):
+        raise ValueError("options must be an object")
     try:
         options = json.loads(json.dumps(value, allow_nan=False))
     except (TypeError, ValueError, RecursionError) as exc:
@@ -1462,25 +1691,10 @@ def _options(payload: dict) -> dict:
     if native is not None:
         if not isinstance(native, str) or len(native) > 8192 or any(ord(c) < 32 and c != "\n" for c in native):
             raise ValueError("native flags must be text up to 8192 characters")
-        if native.strip():
-            options["native_args"] = native
+        options["native_args"] = native
     # The selected daemon owns current built-in/custom adapters and expands
     # native syntax in _prepare; the web process's registry can be older.
     return options
-
-
-def _custom_tool_text(name: str) -> str:
-    from .adapters.registry import get
-
-    if not isinstance(name, str) or not name:
-        raise ValueError("name is required")
-    adapter = get(name)
-    path = getattr(adapter, "definition_path", None)
-    if path is None:
-        raise ValueError("unknown custom tool")
-    import yaml
-
-    return yaml.safe_dump(adapter.definition, sort_keys=False)
 
 
 _DIRECT_ACTIONS = frozenset({
@@ -1499,13 +1713,15 @@ ACTION_COMMANDS = {action: frozenset({{'prepare': 'prepare-run', 'stop-job': 'ki
     'set-parallel': 'parallel', 'custom-tool-reload': 'tool-reload', 'custom-tool-save': 'tool-save',
     'custom-tool-remove': 'tool-remove', 'custom-tool-install': 'tool-install'}.get(action, action)})
     for action in _DIRECT_ACTIONS}
-LOCAL_ACTIONS = frozenset({'workspace-new', 'workspace-switch', 'workspace-inspect-delete', 'workspace-delete',
-    'tool-default-save', 'tool-default-remove', 'workflow-bind', 'workflow-unbind',
-                           'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run'})
+LOCAL_ACTIONS = frozenset({'target-new', 'workspace-new', 'workspace-switch', 'workspace-inspect-delete', 'workspace-delete',
+    'tool-default-save', 'tool-default-remove', 'tool-wordlist-save', 'workflow-bind', 'workflow-unbind',
+                           'workspace-start', 'preset-save', 'preset-remove', 'preset-preview', 'preset-run',
+                           'exploit-url'})
 ACTIONS = frozenset(ACTION_COMMANDS) | LOCAL_ACTIONS
 GET_COMMANDS = {path: frozenset({command}) for path, command in {
-    '/api/status': 'status', '/api/jobs': 'jobs', '/api/candidates': 'candidates', '/api/surface': 'surface', '/api/candidate': 'candidate-get',
-    '/api/finding-groups': 'finding-groups',
+    '/api/status': 'status', '/api/jobs': 'jobs', '/api/candidates': 'candidates',
+    '/api/screenshots': 'candidates', '/api/surface': 'surface', '/api/candidate': 'candidate-get',
+    '/api/finding-groups': 'finding-groups', '/api/tracking': 'tracking',
     '/api/job-output': 'tool-output', '/api/events': 'events', '/api/runs': 'runs', '/api/monitors': 'monitors',
     '/api/recipes': 'recipes', '/api/wordlists': 'wordlists', '/api/tool-schema': 'tool-schema',
     '/api/coverage': 'coverage', '/api/evidence': 'evidence-list', '/api/evidence-item': 'evidence-get',
@@ -1519,14 +1735,14 @@ GET_COMMANDS = {path: frozenset({command}) for path, command in {
 # host evidence, because older daemons report neither in their surface payload.
 GET_COMMANDS['/api/surface'] = frozenset({'surface', 'status', 'osint'})
 GET_COMMANDS['/api/tools'] = frozenset({'tool-list', 'readiness'})
-LOCAL_GET_ROUTES = frozenset({'/api/audit', '/api/workspaces', '/api/presets', '/api/preset',
+LOCAL_GET_ROUTES = frozenset({'/api/audit', '/api/targets', '/api/workspaces', '/api/presets', '/api/preset',
                               '/api/results-sessions', '/api/results-session',
                               '/api/tool-defaults', '/api/workflow-archetypes',
                               '/api/param-catalog', '/api/param-attacks', '/api/tool-compatibility',
                               '/api/workflow-bindings', '/api/workflow-binding'})
 
 
-def results_root(dashboard, workspace):
+def results_root(dashboard, workspace, socket=None):
     """Results directory of the workspace the console is showing.
 
     A managed workspace keeps its archives under its own data root; anything
@@ -1536,12 +1752,10 @@ def results_root(dashboard, workspace):
 
     from .environment import results_dir
 
+    bound = socket if socket is not None else dashboard.socket
     name = workspace or next((key for key, path in dashboard.sessions.profiles.items()
-                              if path == dashboard.bound_socket), None)
-    try:
-        managed = dashboard.sessions.managed_name(name) if name else None
-    except ValueError:
-        managed = None
+                              if path == bound), None)
+    managed = dashboard.sessions.managed_name(name) if name else None
     if managed:
         record = dashboard.sessions.manager.records().get(managed)
         if record:

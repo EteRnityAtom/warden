@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .model import verify
-from .restore import _json_value, _scope_allows, _text
+from .restore import _json_value, _number, _scope_allows, _text
 
 # Far above a normal session but still a bound.  The archive is written by this
 # daemon, so the cap only guards against a damaged or foreign file.
@@ -23,7 +23,6 @@ MAX_OSINT_HOSTS = 100_000
 MAX_VALUE = 8_192
 MAX_RAW = 20_000
 MAX_JSON = 65_536
-MAX_SOURCES = 5
 BATCH = 2_000
 KINDS = frozenset({"asset", "endpoint", "service", "finding_candidate"})
 OSINT_KINDS = ("email", "phone", "address", "social", "document", "bucket")
@@ -98,10 +97,10 @@ def stream_candidates(path: Path, scope, *, limit: int = MAX_CANDIDATES, stats=N
         raise ValueError(f"session archive could not be read: {exc}") from exc
 
 
-def _text_list(value, limit: int, *, sources: bool = False) -> list:
+def _text_list(value, *, sources: bool = False) -> list:
     parsed = _json_value(value, list)
     rows = []
-    for item in parsed[:limit]:
+    for item in parsed:
         if sources:
             if not isinstance(item, dict):
                 continue
@@ -150,7 +149,7 @@ def read_osint_hosts(path: Path, scope, *, limit: int = MAX_OSINT_HOSTS,
                 pages = row["pages"]
                 hosts.append({
                     "host": host,
-                    "status": code if type(code) is int and 100 <= code <= 599 else None,
+                    "status": code if type(code) is int and 200 <= code <= 500 else None,
                     "pages": pages if type(pages) is int and pages > 0 else 0,
                 })
     except sqlite3.Error as exc:
@@ -165,6 +164,10 @@ def read_osint(path: Path, scope, *, limit: int = MAX_OSINT, stats=None) -> list
     records = []
     try:
         with closing(_connect(path)) as db:
+            table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='osint_records'").fetchone()
+            if table is None:
+                return records
             cursor = db.execute(
                 "SELECT kind,value,host,first_seen,last_seen,count,sources,hosts"
                 " FROM osint_records LIMIT ?", (int(limit) + 1,))
@@ -178,16 +181,24 @@ def read_osint(path: Path, scope, *, limit: int = MAX_OSINT, stats=None) -> list
                         or not _text(host, 253)):
                     stats["skipped"] += 1
                     continue
-                if getattr(scope, "enforce", False) and host:
-                    if not _scope_allows(scope, "https://" + host + "/"):
+                if getattr(scope, "enforce", False):
+                    if not host or not _scope_allows(scope, "https://" + host + "/"):
                         stats["skipped"] += 1
                         continue
+                sources = _text_list(row["sources"], sources=True)
+                hosts_list = _text_list(row["hosts"])
+                if getattr(scope, "enforce", False):
+                    sources = [source for source in sources
+                               if _scope_allows(scope, source["url"])]
+                    hosts_list = [name for name in hosts_list
+                                  if _scope_allows(scope, "https://" + name + "/")]
                 records.append({
                     "kind": kind, "value": value, "host": host,
-                    "first_seen": row["first_seen"], "last_seen": row["last_seen"],
-                    "count": row["count"],
-                    "sources": _text_list(row["sources"], MAX_SOURCES, sources=True),
-                    "hosts": _text_list(row["hosts"], MAX_SOURCES),
+                    "first_seen": _number(row["first_seen"], 0),
+                    "last_seen": _number(row["last_seen"], 0),
+                    "count": _number(row["count"], 0),
+                    "sources": sources,
+                    "hosts": hosts_list,
                 })
     except sqlite3.Error as exc:
         raise ValueError(f"session archive could not be read: {exc}") from exc

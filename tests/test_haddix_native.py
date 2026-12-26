@@ -39,15 +39,80 @@ def test_haddix_httpx_preset_adds_the_wide_probe_without_duplicating_threads():
                  '-pa', '-random-agent', '-hash', '-ss', '-esb', '-ehb'):
         assert flag in command, flag
     assert command[command.index('-ports') + 1] == '80,8080,443,8443,4443,8888'
-    assert command[command.index('-t') + 1] == '15'
+    assert command[command.index('-t') + 1] == '5'
     assert command[command.index('-hash') + 1] == 'sha256'
     assert command.count('-t') == 1
+
+
+def test_httpx_spells_out_a_status_range_because_its_parser_rejects_one():
+    # "-mc 200-500" is a fatal strconv error in the installed httpx build, so
+    # the reviewed status grammar's range is expanded before it reaches argv.
+    command = command_for('httpx', 'https://lab.test', {'match_codes': '200-500'}, 5)
+    codes = command[command.index('-mc') + 1].split(',')
+    assert (codes[0], codes[-1], len(codes)) == ('200', '500', 301)
+    assert '200-500' not in command
+
+
+def test_alive_gate_probe_drops_the_per_ip_dialing_but_keeps_the_ports():
+    # Measured on five coderabbit.ai hosts: -pa turned 20 URLs into 68 rows at
+    # 239 s, while the gate probe emitted the same 20 URLs in 122 s. -ports is
+    # what adds the :8080 and :8443 endpoints, so the gate keeps it, and
+    # -timeout/-retries made no measurable difference (228.7 s against 239.5 s).
+    command = command_for('httpx', 'https://lab.test', {
+        'gate_probe': True, 'body_hash': True, 'threads': 5,
+    }, 5)
+    for flag in ('-sc', '-title', '-cl', '-server', '-asn', '-location', '-fr',
+                 '-ports', '-random-agent', '-hash', '-td'):
+        assert flag in command, flag
+    assert '-pa' not in command
+    assert command[command.index('-ports') + 1] == '80,8080,443,8443,4443,8888'
+    assert command[command.index('-t') + 1] == '5'
+
+
+def test_wide_preset_and_gate_probe_are_mutually_exclusive():
+    # gate_probe is the wide preset minus -pa, so both together would silently
+    # drop the flag haddix_preset documents; the builder refuses instead, with
+    # the message the shared predicate owns.
+    from warden.adapters.options import probe_preset_conflict
+
+    options = {'haddix_preset': True, 'gate_probe': True}
+    message = probe_preset_conflict(options)
+    assert message and "mutually exclusive" in message
+    assert probe_preset_conflict({'gate_probe': True}) is None
+    with pytest.raises(Rejected) as refused:
+        command_for('httpx', 'https://lab.test', options, 5)
+    assert str(refused.value) == message
+
+
+def test_pipeline_submit_rejects_conflicting_probe_presets():
+    # The builder refuses the pair, but a submitted pipeline used to find out
+    # only when its stage launched the first job; it must fail at submit.
+    from warden.adapters.options import probe_preset_conflict
+    from warden.pipelines import validate
+
+    message = probe_preset_conflict({"haddix_preset": True, "gate_probe": True})
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+    try:
+        spec = {"version": 1, "target": "https://lab.test/", "nodes": [
+            {"id": "probe", "tool": "httpx", "input": "target",
+             "output": "endpoint",
+             "options": {"haddix_preset": True, "gate_probe": True}}]}
+        with pytest.raises(Rejected) as refused:
+            validate(controller, spec, check_tools=False)
+        # Same predicate, so submit-time and build-time refusals cannot drift.
+        assert message in str(refused.value)
+        for options in ({"haddix_preset": True}, {"gate_probe": True}):
+            spec["nodes"][0]["options"] = dict(options)
+            checked = validate(controller, spec, check_tools=False)
+            assert checked["nodes"][0]["options"] == options
+    finally:
+        asyncio.run(controller.close())
 
 
 def test_haddix_preset_is_opt_in():
     command = command_for('httpx', 'https://lab.test', {'rate': 2}, 5)
     assert '-pa' not in command and '-sc' not in command
-    assert command[command.index('-t') + 1] == '5'
+    assert command[command.index('-t') + 1] == '100'
 
 
 def test_screenshot_requires_native_execution_instead_of_bypassing_the_meter():

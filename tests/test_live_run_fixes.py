@@ -46,6 +46,8 @@ class DnsxAnswers(unittest.TestCase):
             resolv = root / "resolv.conf"
             resolv.write_text("nameserver 10.255.255.254\nnameserver 1.1.1.1\n")
             with patch.object(inputs, "RESOLV_CONF", resolv), \
+                    patch.object(inputs, "_probe_resolver", return_value=False), \
+                    patch.dict(inputs._RESOLVER_PROBE_CACHE, {}, clear=True), \
                     patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}):
                 supplied = inputs.default_input("dnsx", "resolvers")
                 self.assertIsNotNone(supplied)
@@ -54,6 +56,29 @@ class DnsxAnswers(unittest.TestCase):
                 options = inputs.supply_defaults("dnsx", {"rate": 5, "threads": 10})
                 command = command_for("dnsx", "example.com", options, 100)
                 self.assertEqual(command[command.index("-r") + 1], supplied)
+
+    def test_dnsx_pool_adds_reachable_public_resolvers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            resolv = root / "resolv.conf"
+            resolv.write_text("nameserver 10.255.255.254\n", encoding="utf-8")
+            calls = []
+
+            def probe(server):
+                calls.append(server)
+                return server in {"1.1.1.1", "8.8.8.8"}
+
+            with patch.object(inputs, "RESOLV_CONF", resolv), \
+                    patch.object(inputs, "_probe_resolver", side_effect=probe), \
+                    patch.dict(inputs._RESOLVER_PROBE_CACHE, {}, clear=True), \
+                    patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}):
+                supplied = inputs.default_input("dnsx", "resolvers")
+                again = inputs.system_resolvers()
+            self.assertIsNotNone(supplied)
+            self.assertEqual(Path(supplied).read_text().split(),
+                             ["10.255.255.254", "1.1.1.1", "8.8.8.8"])
+            self.assertEqual(again, supplied)
+            self.assertEqual(sorted(calls), sorted(inputs.PUBLIC_FALLBACK_RESOLVERS))
 
 
 class AsnmapOutcome(unittest.IsolatedAsyncioTestCase):
@@ -68,6 +93,9 @@ class AsnmapOutcome(unittest.IsolatedAsyncioTestCase):
             from warden.core import Controller, Scope
 
             controller = Controller(Scope(["example.com"]), True)
+            # A PDCP key is required before asnmap may launch at all; this
+            # fixture only exercises the silent-exit classification.
+            controller.secrets.set("PDCP_API_KEY", "test-key-not-real")
             try:
                 with patch.dict(os.environ, {"PATH": str(root) + os.pathsep + os.environ["PATH"]}):
                     submitted = await controller.submit("asnmap", "example.com", {})
@@ -85,10 +113,10 @@ class StageBounds(unittest.TestCase):
         from warden.workflow_archetypes import get_archetype
 
         nodes = {node["id"]: node for node in get_archetype("haddix-deep-recon")["pipeline"]["nodes"]}
-        self.assertEqual(nodes["permutations"]["max_targets"], 10)
-        self.assertEqual(nodes["permutations"]["options"]["result_limit"], 100)
+        self.assertNotIn("max_targets", nodes["permutations"])
+        self.assertNotIn("result_limit", nodes["permutations"].get("options", {}))
 
-    def test_an_uncapped_stored_preset_gets_both_caps(self):
+    def test_an_uncapped_stored_preset_is_not_rewritten_at_run_time(self):
         from warden.pipelines import repair_stage_budgets
 
         spec = {"version": 1, "target": "https://lab.test/", "max_targets": 0,
@@ -96,9 +124,9 @@ class StageBounds(unittest.TestCase):
                            "output": "asset"}]}
         checked, repairs = repair_stage_budgets(spec)
         node = checked["nodes"][0]
-        self.assertEqual(node["max_targets"], 10)
-        self.assertEqual(node["options"]["result_limit"], 100)
-        self.assertEqual(repairs[0]["result_limit"], 100)
+        self.assertNotIn("max_targets", node)
+        self.assertNotIn("options", node)
+        self.assertEqual(repairs, [])
 
 
 class DmarcDatabase(unittest.TestCase):

@@ -9,14 +9,18 @@ class Supervisor:
     """Watches one running process without ever blocking the event loop."""
 
     def __init__(self, stall_timeout: float):
-        if stall_timeout <= 0:
-            raise ValueError("stall timeout must be positive")
+        if stall_timeout < 0:
+            raise ValueError("stall timeout must not be negative")
         self.stall_timeout = stall_timeout
 
     def interval(self) -> float:
+        if self.stall_timeout == 0:
+            return 0.5
         return min(0.5, max(0.1, self.stall_timeout / 4))
 
     def stalled(self, last_output: float | None, started: float | None) -> bool:
+        if self.stall_timeout == 0:
+            return False
         reference = max(last_output or 0, started or 0)
         if not reference:
             return False
@@ -32,6 +36,8 @@ class Supervisor:
 
     def next_timeout(self) -> float:
         """Backing off a stall doubles the interval the job will tolerate."""
+        if self.stall_timeout == 0:
+            return 0.0
         return min(86_400.0, self.stall_timeout * 2)
 
 
@@ -45,7 +51,10 @@ def health_report(controller) -> dict:
     jobs = []
     for job in controller.jobs.values():
         if job.state in {"failed", "quarantined", "killed"}:
-            jobs.append({"job": job.id, "tool": job.tool, "state": job.state,
+            jobs.append({"job": job.id, "tool": job.tool, "target": job.target,
+                         "targets": list(job.stdin_targets) if job.stdin_targets else [job.target],
+                         "failed_hosts": sorted(job.failed_hosts),
+                         "state": job.state,
                          "cause": job.cause, "reason": job.reason,
                          "remediation": job.remediation, "attempts": job.attempts})
     return {

@@ -56,11 +56,12 @@ DIST = ROOT / "dist"
 ENTRY_POINT = "warden = warden.cli:main"
 
 # Modules that must stay importable source. Warden launches these as scripts
-# (``python -m warden.gau_bridge`` and ``python -m warden.deep_crawler_bridge``),
-# and an extension module can be imported but not executed as ``__main__``.
+# (``python -m warden.gau_bridge``, ``python -m warden.waymore_bridge`` and
+# ``python -m warden.deep_crawler_bridge``), and an extension module can be
+# imported but not executed as ``__main__``.
 # ``__init__`` must also stay source: a compiled one has no ``__path__``, which
 # turns its package into a plain module and breaks every submodule import.
-KEEP_SOURCE = {"__main__.py", "__init__.py", "gau_bridge.py", "deep_crawler_bridge.py"}
+KEEP_SOURCE = {"__main__.py", "__init__.py", "gau_bridge.py", "waymore_bridge.py", "deep_crawler_bridge.py"}
 
 
 def _metadata() -> dict:

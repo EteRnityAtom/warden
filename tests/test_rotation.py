@@ -52,6 +52,27 @@ def test_flareprox_target_is_set_by_warden_not_by_scanner_headers(tmp_path):
         [(b"x-target-url", b"http://example.com/public?url=https%3A%2F%2Foutside.invalid")])
 
 
+def test_rotation_is_rejected_when_exact_args_would_ignore_it(tmp_path):
+    from warden.core import Controller
+
+    controller = Controller(Scope(['example.com']), True, native_mode=True)
+    with pytest.raises(Rejected, match='exact_args'):
+        controller._prepare('ffuf', 'http://example.com/admin',
+                            {'exact_args': '-u {target}', 'rotation': binding_file(tmp_path)})
+
+
+def test_rotation_with_exact_args_is_rejected_in_non_native_mode(tmp_path):
+    from warden.core import Controller
+
+    words = tmp_path / 'words.txt'
+    words.write_text('admin\n')
+    controller = Controller(Scope(['example.com']), True, native_mode=False)
+    with pytest.raises(Rejected, match='exact_args'):
+        controller._prepare('ffuf', 'http://example.com/admin',
+                            {'exact_args': '-u {target}', 'rotation': binding_file(tmp_path),
+                             'wordlist': str(words)})
+
+
 def test_rotation_binding_rejects_fifo_without_blocking(tmp_path):
     fifo = tmp_path / "rotation.fifo"
     os.mkfifo(fifo)

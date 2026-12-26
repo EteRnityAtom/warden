@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_tui_selection import ConsoleDaemon, apply_defaults, cell, point_at
-from textual.widgets import DataTable, Input, RichLog, TabbedContent
+from textual.widgets import DataTable, Input, RichLog, Static, TabbedContent
 
 from warden.core import Job, url_has_parameters
 from warden.tui import WardenApp, WatchDialog
@@ -28,7 +28,9 @@ class PanelDaemon(ConsoleDaemon):
                 rows = pool[offset:offset + limit]
                 result = {'rows': rows, 'total': len(pool), 'next_offset': offset + len(rows),
                           'has_more': offset + len(rows) < len(pool),
-                          'filters': {key: data.get(key) for key in ('kind', 'params_only', 'job')}}
+                          'filters': {'kind': data.get('kind'), 'params_only': data.get('params_only', False),
+                                      'job': data.get('job'), 'scripts': data.get('scripts', False),
+                                      **({'run': data['run']} if data.get('run') is not None else {})}}
             elif cmd == 'events':
                 result = self.events
             elif cmd == 'coverage':
@@ -95,6 +97,35 @@ def test_incremental_tables_preserve_scroll_and_coverage_is_opt_in():
                 daemon.calls.clear()
                 await app.refresh_view()
                 assert not any(c['cmd'] == 'coverage' for c in daemon.calls)
+    asyncio.run(scenario())
+
+
+def test_candidate_filter_accepts_real_filter_echo_with_scripts_false():
+    async def scenario():
+        daemon = PanelDaemon()
+        daemon.records = [
+            {'index': 0, 'job': 'one', 'kind': 'endpoint', 'value': 'https://lab.invalid/api?q=1'},
+            {'index': 1, 'job': 'one', 'kind': 'finding_candidate', 'value': 'inline finding'},
+        ]
+        with patch('warden.tui.request', side_effect=daemon.request):
+            app = WardenApp(Path('/unused.sock'))
+            async with app.run_test(size=(140, 40)) as pilot:
+                point_at(app, 'subfinder')
+                await pilot.press('c')
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert app.cand_filter == 'endpoint'
+                title = str(app.query_one('#candidate-title', Static).render())
+                assert title.startswith('Endpoints | 1 results'), title
+                assert 'Results unavailable' not in title, title
+                assert app.query_one('#candidates', DataTable).row_count == 1
+                # The next forced poll repeats the same echo with scripts=False.
+                await app.refresh_view(force=True)
+                title = str(app.query_one('#candidate-title', Static).render())
+                assert title.startswith('Endpoints | 1 results'), title
+                assert 'Results unavailable' not in title, title
+                call = next(c for c in reversed(daemon.calls) if c['cmd'] == 'candidates')
+                assert call['kind'] == 'endpoint'
     asyncio.run(scenario())
 
 

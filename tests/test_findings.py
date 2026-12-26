@@ -31,7 +31,7 @@ def test_cross_tool_findings_share_one_canonical_group():
     assert candidate["tool"] == "nuclei" and candidate["finding_id"]
     assert candidate["observations"][0]["tool"] == "dalfox"
     assert candidate["severity"] == "high"
-    assert second.candidates == 1
+    assert second.candidates == 0 and second.observations == 1
     groups = controller.finding_groups_view()
     assert groups["total"] == 1 and groups["groups"][0]["sightings"] == 2
     assert groups["groups"][0]["tools"] == ["dalfox", "nuclei"]

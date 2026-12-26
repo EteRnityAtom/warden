@@ -26,6 +26,63 @@ def test_every_roster_adapter_has_typed_metadata():
     assert tool_schema('dmarc-recon')['dmarc_db'].required
 
 
+def test_default_prefix_flags_cover_every_adapter_and_directory_tools_require_wordlists():
+    from warden.adapters.native_args import PINNED, tokens
+    from warden.prefix_flags import (DEFAULT_PREFIX_FLAGS, DIRECTORY_BRUTEFORCE_TOOLS,
+                                     PINNED_PREFIX_FLAGS, default_prefix_flags,
+                                     pinned_prefix_flags)
+
+    assert set(DEFAULT_PREFIX_FLAGS) == set(registry.ADAPTERS)
+    assert set(PINNED_PREFIX_FLAGS) == set(registry.ADAPTERS)
+    for name in registry.ADAPTERS:
+        editable, pinned = default_prefix_flags(name), pinned_prefix_flags(name)
+        assert isinstance(editable, str) and isinstance(pinned, str)
+        tokens(editable)
+        tokens(pinned)
+        assert pinned == '', name
+    assert default_prefix_flags('ffuf') == '-json -noninteractive' and pinned_prefix_flags('ffuf') == ''
+    assert default_prefix_flags('feroxbuster') == '--json --silent --depth 1'
+    assert pinned_prefix_flags('feroxbuster') == ''
+    assert default_prefix_flags('hakrawler') == '-u' and pinned_prefix_flags('hakrawler') == ''
+    assert set(DIRECTORY_BRUTEFORCE_TOOLS) <= set(registry.ADAPTERS)
+    for name in DIRECTORY_BRUTEFORCE_TOOLS:
+        meta = tool_schema(name)['wordlist']
+        assert meta.required and meta.label == 'Wordlist file path (required)'
+
+
+def test_directory_wordlists_parameter_wordlist_and_nuclei_templates_have_defaults(tmp_path, monkeypatch):
+    from warden import inputs
+    from warden.prefix_flags import DIRECTORY_BRUTEFORCE_TOOLS
+
+    words = tmp_path / 'big.txt'
+    words.write_text('admin\n', encoding='utf-8')
+    monkeypatch.setattr(inputs, 'default_wordlist', lambda: '/fallback/common.txt')
+    with patch('warden.prefix_flags.DEFAULT_DIRECTORY_WORDLIST', str(words)):
+        for tool in sorted(DIRECTORY_BRUTEFORCE_TOOLS):
+            assert inputs.default_input(tool, 'wordlist') == str(words), tool
+    with patch('warden.prefix_flags.DEFAULT_DIRECTORY_WORDLIST', str(tmp_path / 'missing')):
+        for tool in sorted(DIRECTORY_BRUTEFORCE_TOOLS):
+            assert inputs.default_input(tool, 'wordlist') == '/fallback/common.txt', tool
+
+    params = tmp_path / 'params.txt'
+    params.write_text('q\n', encoding='utf-8')
+    monkeypatch.setattr(inputs, 'DEFAULT_PARAMETER_WORDLIST', str(params))
+    assert inputs.default_input('x8', 'wordlist') == str(params)
+    monkeypatch.setattr(inputs, 'DEFAULT_PARAMETER_WORDLIST', str(tmp_path / 'missing-params'))
+    assert inputs.default_input('x8', 'wordlist') is None
+
+    root = tmp_path / 'nuclei'
+    curated = root / 'http' / 'exposures'
+    curated.mkdir(parents=True)
+    with patch('warden.environment.nuclei_templates_dir', return_value=root), \
+         patch('warden.environment.nuclei_default_templates', return_value=str(curated)):
+        assert inputs.default_input('nuclei', 'templates') == str(curated)
+        assert inputs.supply_defaults('nuclei', {})['templates'] == str(curated)
+    with patch('warden.environment.nuclei_templates_dir', return_value=root), \
+         patch('warden.environment.nuclei_default_templates', return_value=''):
+        assert inputs.default_input('nuclei', 'templates') == str(root)
+
+
 def test_dmarc_recon_requires_its_db_path(tmp_path):
     db = tmp_path / 'reverse.sqlite'
     db.write_text('')
@@ -47,7 +104,7 @@ def test_forms_validate_dependencies_files_and_types(tmp_path):
     assert '-recursion' in argv and '-recursion-strategy' in argv
     for invalid in ({'rate': '0'}, {'rate': True}, {'rate': '6'}, {'threads': 'abc'},
                     {'recursion_depth': '2'}, {'wordlist': '/missing/file'}, {'bad': 'flag'},
-                    {'recursion': True, 'recursion_depth': '6'}):
+                    {'recursion': True, 'recursion_depth': '0'}):
         with pytest.raises(Rejected):
             parse_form('ffuf', schema, {'wordlist': str(words), **invalid})
     assert parse_form('ffuf', schema, {'wordlist': str(words), 'verb': 'POST'})['verb'] == 'POST'
@@ -122,7 +179,7 @@ def test_popup_cancel_apply_edit_launch_and_workspace_reset():
     asyncio.run(scenario())
 
 
-def test_ffuf_popup_displays_recursion_and_requires_wordlist(tmp_path):
+def test_ffuf_popup_displays_recursion_and_accepts_wordlist(tmp_path):
     async def scenario():
         daemon = ConsoleDaemon()
         words = tmp_path / 'words'
@@ -132,9 +189,6 @@ def test_ffuf_popup_displays_recursion_and_requires_wordlist(tmp_path):
             async with app.run_test(size=(80, 24)) as pilot:
                 point_at(app, 'ffuf')
                 await pilot.press('space')
-                app.screen.query_one('#options-apply', Button).press()
-                await pilot.pause()
-                await app.workers.wait_for_complete()
                 assert isinstance(app.screen, OptionsDialog) and not app.selected
                 app.screen.query_one('#option-wordlist', Input).value = str(words)
                 app.screen.query_one('#option-recursion', Checkbox).value = True
@@ -143,5 +197,6 @@ def test_ffuf_popup_displays_recursion_and_requires_wordlist(tmp_path):
                 await apply_defaults(app, pilot)
                 assert app.selected == {'ffuf'}
                 assert app.selected_options['ffuf']['recursion'] is True
+                assert app.selected_options['ffuf']['wordlist'] == str(words)
                 assert not daemon.launches
     asyncio.run(scenario())

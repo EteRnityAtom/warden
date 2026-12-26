@@ -21,15 +21,18 @@ class Chunks:
 class StreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_ctfr_provider_errors_on_stdout_are_diagnosed_without_claiming_a_hit(self):
         with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "ctfr"
+            # The ctfr adapter runs the Warden bridge through sys.executable.
+            # Point that interpreter at a stub that prints the bridge's provider
+            # failure line, so the stdout diagnosis contract is still tested.
+            binary = Path(directory) / "python-ctfr-stub"
             binary.write_text("#!/bin/sh\necho '[X] Information not available!'\nexit 1\n")
             binary.chmod(0o700)
             controller = Controller(Scope(["lab.invalid"]), True)
             try:
-                with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                with patch("warden.adapters.extra.sys.executable", str(binary)):
                     submitted = await controller.submit("ctfr", "lab.invalid", {"timeout": 5})
-                    job = controller.jobs[submitted["id"]]
-                    await job.task
+                job = controller.jobs[submitted["id"]]
+                await job.task
                 assert job.state == "failed" and job.cause == "network"
                 assert "provider" in job.reason and job.candidates == 0
                 assert job.attempts == 1

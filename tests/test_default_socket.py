@@ -7,17 +7,17 @@ from the CLI in the same environment.
 
 The path test, the parser-wiring test, the example-profile test, the ``sun_path``
 boundary test and ``test_daemon_command_reports_an_unbindable_socket_on_one_line``
-start nothing, so the host gate covers them.
-``test_status_names_the_socket_and_data_root_that_answered`` runs the daemon
-in-process, which needs no Kali platform either, so it also stays in the host
-gate.
-``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
-drives the real entry point with no ``--socket`` at all, so it needs a Kali
-daemon and is the entry listed in ``tests/kali_only.txt``.
+start nothing. ``test_connection_refused_names_the_dead_daemon_and_removes_the_stale_socket``
+starts no daemon at all, and ``test_status_names_the_socket_and_data_root_that_answered``
+and ``test_daemon_starts_cleanly_after_the_cli_removed_the_dead_socket`` run the
+daemon in-process. ``test_default_socket_follows_xdg_data_home_and_rejects_another_data_root``
+drives the real entry point with no ``--socket`` at all, so it is also listed in
+``tests/kali_only.txt`` for the Kali compatibility job.
 """
 import asyncio
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -29,7 +29,7 @@ import pytest
 from warden import environment
 from warden.cli import default_socket, main, parser
 from warden.core import Rejected
-from warden.daemon import request, serve, socket_path_problem
+from warden.daemon import remove_stale_socket, request, serve, socket_path_problem
 
 
 def _environment(data):
@@ -59,6 +59,97 @@ def test_cli_socket_default_is_the_data_root_socket(tmp_path, monkeypatch):
 
     chosen = tmp_path / 'explicit.sock'
     assert parser().parse_args(['--socket', str(chosen), 'status']).socket == chosen
+
+
+def _stale_socket(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.chmod(0o700)  # the daemon refuses a group-readable socket dir
+    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    held.bind(str(path))
+    held.close()  # the file stays behind once its listener is gone
+    assert stat.S_ISSOCK(path.stat().st_mode)
+
+
+def test_connection_refused_names_the_dead_daemon_and_removes_the_stale_socket(tmp_path):
+    stale = tmp_path / 'run' / 'warden.sock'
+    _stale_socket(stale)
+
+    failed = _cli(tmp_path, '--socket', str(stale), 'status')
+
+    assert failed.returncode != 0, 'a stale socket must not look like a working daemon'
+    assert 'daemon unavailable' in failed.stderr
+    assert 'daemon is dead' in failed.stderr
+    assert 'stale socket' in failed.stderr
+    assert str(stale) in failed.stderr, 'the operator needs to know which path was dead'
+    assert 'removed the dead socket file' in failed.stderr
+    assert not stale.exists(), 'the CLI must remove a socket file nothing listens on'
+
+    # With the dead file gone the next command names the real state instead of
+    # repeating "stale socket", and tells the operator what to do.
+    again = _cli(tmp_path, '--socket', str(stale), 'status')
+    assert again.returncode != 0
+    assert 'no daemon is listening' in again.stderr
+    assert 'start the daemon' in again.stderr
+
+
+def test_removal_never_unlinks_a_socket_that_something_accepts(tmp_path):
+    live = tmp_path / 'run' / 'warden.sock'
+    live.parent.mkdir(mode=0o700)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(live))
+    listener.listen(1)
+    try:
+        assert remove_stale_socket(live) is False, 'a live listener is not stale'
+        assert live.exists()
+    finally:
+        listener.close()
+
+    note = tmp_path / 'run' / 'warden.sock'
+    note.unlink()
+    note.write_text('operator note')
+    assert remove_stale_socket(note) is False, 'a regular file is not a socket'
+    assert note.read_text() == 'operator note'
+
+
+@pytest.mark.skipif(not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                    reason='root and non-POSIX hosts ignore directory permissions')
+def test_removal_that_cannot_lock_reports_failure_instead_of_raising(tmp_path):
+    stale = tmp_path / 'run' / 'warden.sock'
+    _stale_socket(stale)
+    parent = stale.parent
+    parent.chmod(0o500)  # the lock file cannot be created here
+    try:
+        assert remove_stale_socket(stale) is False
+        assert stale.exists(), 'an unlocked path must be left alone'
+    finally:
+        parent.chmod(0o700)
+
+
+def test_daemon_starts_cleanly_after_the_cli_removed_the_dead_socket(tmp_path, monkeypatch):
+    data = tmp_path / 'profile'
+    monkeypatch.setenv('XDG_DATA_HOME', str(data))
+    socket = default_socket()
+    _stale_socket(socket)
+    assert _cli(data, 'status').returncode != 0
+    assert not socket.exists()
+
+    # Measured: the daemon binds the same path the CLI just cleaned, with no
+    # manual unlink in between.
+    async def scenario():
+        server = asyncio.create_task(serve(socket, None, True, 1, 1,
+                                           native_mode=True, enforce_scope=False))
+        try:
+            for _ in range(400):
+                if socket.exists() or server.done():
+                    break
+                await asyncio.sleep(.025)
+            assert not server.done(), 'the daemon failed on the cleaned path'
+            return await request(socket, {'cmd': 'status'})
+        finally:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
+
+    assert asyncio.run(scenario())['ok'] is True
 
 
 def test_example_profiles_name_the_default_socket_of_their_data_roots(tmp_path, monkeypatch):
@@ -139,10 +230,9 @@ def test_daemon_command_reports_an_unbindable_socket_on_one_line(tmp_path, monke
     deep = tmp_path / ('d' * 60) / ('e' * 60)
     monkeypatch.setenv('XDG_DATA_HOME', str(deep))
     assert len(os.fsencode(default_socket())) > 107, 'this data root must exceed the limit'
-    # The daemon branch checks Kali before it reaches the socket, so stand in for
-    # that check; this test still runs on an Ubuntu host in the full gate.
-    monkeypatch.setattr(environment, 'require_kali_wsl',
-                        lambda: {'wsl': True, 'distro': 'kali', 'supported': True})
+    # Stand in for the platform check so this test can assert the socket error.
+    monkeypatch.setattr(environment, 'require_linux',
+                        lambda: {'linux': True, 'wsl': False, 'distro': 'ubuntu', 'supported': True})
     monkeypatch.setattr(sys, 'argv', ['warden', 'daemon', '--no-auto-setup',
                                       '--no-results-db', '--no-checkpoints'])
 
@@ -169,7 +259,7 @@ def test_default_socket_follows_xdg_data_home_and_rejects_another_data_root(tmp_
              '--scope', str(scope), '--authorized', '--parallel', '1'],
             env=_environment(data), stdout=log, stderr=log)
         try:
-            for _ in range(400):
+            for _ in range(800):
                 if expected.exists() or daemon.poll() is not None:
                     break
                 time.sleep(.025)

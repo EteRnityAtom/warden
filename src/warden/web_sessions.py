@@ -99,8 +99,17 @@ class WebSessions:
 
         async def row(name, socket):
             managed = next((key for key, record in records.items() if Path(record['socket']) == socket), None)
+            record = records[managed] if managed else None
+            storage = None
+            if record is not None and record.get('kind') == 'target':
+                from .targets import target_storage_view
+
+                storage = target_storage_view(record)
             result = {'name': name, 'socket': str(socket), 'managed': bool(managed), 'selected': socket == current,
-                      'state': 'offline', 'jobs': None, 'candidates': None, 'pid': None}
+                      'state': 'offline', 'jobs': None, 'candidates': None, 'pid': None,
+                      'kind': (record or {}).get('kind', 'workspace') if record else 'external',
+                      'workflow': storage.get('workflow') if storage else None,
+                      'storage': storage}
             async with gate:
                 try:
                     async with asyncio.timeout(1):
@@ -117,14 +126,19 @@ class WebSessions:
                         result['state'] = 'stopped' if self.manager._owned(records[managed]) is None else 'unavailable'
                         if result['state'] == 'stopped':
                             result['retained'] = retained_data(records[managed])
+                            if storage:
+                                result['jobs'] = storage.get('jobs')
+                                result['candidates'] = storage.get('candidates')
             return result
 
         return await asyncio.gather(*(row(name, socket) for name, socket in list(self.profiles.items())))
 
-    async def create(self, name, scope_lines, auto_setup, limits, enforce_scope):
+    async def create(self, name, scope_lines, auto_setup, limits, enforce_scope,
+                     meter_http=False):
         if name in self.profiles:
             raise ValueError('workspace name already exists')
-        record = await self.manager.create(name, scope_lines, True, auto_setup, limits=limits, enforce_scope=enforce_scope)
+        record = await self.manager.create(name, scope_lines, True, auto_setup, limits=limits,
+                                           enforce_scope=enforce_scope, meter_http=meter_http)
         self.profiles[name] = Path(record['socket'])
         return {'name': name, 'socket': record['socket'], 'state': record['state']}
 
@@ -168,18 +182,25 @@ class WebSessions:
             raise ValueError('workspace changed since confirmation; inspect it again')
         socket = self.socket_for(name)
         managed = self.managed_name(name)
+        if not managed and (discard or save_path):
+            raise ValueError('external connections do not accept save/discard lifecycle operations')
+        # Save the hidden-profile preference first. If it fails, the shortcut
+        # stays in memory and on disk; a success reply always means the
+        # shortcut will not return after a restart.
+        await asyncio.to_thread(hide_profile, socket)
         result = {'removed_shortcut': name, 'daemon_retained': True}
         if managed:
-            # The confirmation token above ignores process-state churn; the
-            # registry check inside delete still wants the record's own hash.
-            record = self.manager.records().get(managed) or {}
-            result = await self.manager.delete(managed, expected_revision=self.manager.revision(record),
-                                               discard=discard, save_path=save_path)
-        elif discard or save_path:
-            raise ValueError('external connections do not accept save/discard lifecycle operations')
-        try:
-            await asyncio.to_thread(hide_profile, socket)
-        except (OSError, ValueError) as error:
-            result['preference_warning'] = str(error)
-        self.profiles.pop(name)
+            try:
+                # The confirmation token above ignores process-state churn; the
+                # registry check inside delete still wants the record's own hash.
+                record = self.manager.records().get(managed) or {}
+                result = await self.manager.delete(managed, expected_revision=self.manager.revision(record),
+                                                   discard=discard, save_path=save_path)
+            except BaseException:
+                try:
+                    await asyncio.to_thread(hide_profile, socket, False)
+                except (OSError, ValueError):
+                    pass
+                raise
+        self.profiles.pop(name, None)
         return result

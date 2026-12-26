@@ -1,11 +1,11 @@
-"""Check and install every tool Warden can drive, on any Kali WSL install.
+"""Check and install every tool Warden can drive, on a Linux install.
 
 Two rules shape this module.
 
-*Discovery, never assumption*: an apt package is used only when this image's own
-apt index actually offers it. Otherwise the declared upstream module is used, and
-a tool with no declared source is reported as ``unavailable`` instead of being
-guessed at.
+*Discovery, never assumption*: a distribution package is used only when this
+host's package manager offers it. Otherwise the declared upstream module is used,
+and a tool with no declared source is reported as ``unavailable`` instead of
+being guessed at.
 
 *No failure is fatal*: a tool that cannot be installed becomes one degraded
 report entry. Every other tool, and the daemon itself, keeps working, so Warden
@@ -15,17 +15,24 @@ still runs its own adapters and can still run partial recipes.
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import http.client
 import os
+import platform
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from . import bootstrap as engine
-from .environment import configure_path, managed_bin, nuclei_templates_dir
+from . import package_manager
+from .environment import configure_path, managed_bin, nuclei_templates_dir, toolchain_env
 
 # Upstream sources for tools Kali does not package (or packages too old to keep
 # the reviewed CLI contract). Verified by execution, not by reputation: a tool
@@ -40,11 +47,13 @@ GO_MODULES: dict[str, str] = {
     "alterx": "github.com/projectdiscovery/alterx/cmd/alterx@v0.1.0",
     "asnmap": "github.com/projectdiscovery/asnmap/cmd/asnmap@v1.2.0",
     # Kali packages amass 5.1.1, whose passive enum loads no datasource and
-    # returns no names however its configuration is written. Only v4 collects
-    # anything against real domains, so the pinned v4 build is the declared
-    # source and _probe() refuses a v5 launcher instead of shipping it.
-    "amass": "github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0",
-    "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.4.5",
+    # returns no names however its configuration is written. amass 4.2.0 ignores
+    # -passive (running active Reverse DNS/DNS SRV floods) and removed the db
+    # subcommand. The pinned 4.1.0 build truly applies passive mode and exposes
+    # `amass db -names`, which Warden's passive launcher reads.
+    "amass": "github.com/owasp-amass/amass/v4/cmd/amass@v4.1.0",
+    "tlsx": "github.com/projectdiscovery/tlsx/cmd/tlsx@v1.5.0",
+    "github-subdomains": "github.com/gwen001/github-subdomains@v1.2.2",
     "urlfinder": "github.com/projectdiscovery/urlfinder/cmd/urlfinder@v0.0.3",
     "shuffledns": "github.com/projectdiscovery/shuffledns/cmd/shuffledns@v1.2.1",
     "cdncheck": "github.com/projectdiscovery/cdncheck/cmd/cdncheck@v1.4.0",
@@ -65,13 +74,7 @@ GO_MODULES: dict[str, str] = {
     "kxss": "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840",
 }
 
-# Kali renames a few binaries to avoid collisions with similarly named tools.
-APT_PACKAGES: dict[str, tuple[str, ...]] = {
-    "httpx": ("httpx-toolkit", "httpx"),
-    # Kali packages TestSSL under its upstream name while the adapter runs
-    # `testssl`, so the apt probe has to look for the real package.
-    "testssl": ("testssl.sh",),
-}
+# Distribution package aliases are declared in package_manager.TOOL_PACKAGES.
 
 PIPX_PACKAGES: dict[str, str] = {
     "bbot": "bbot==2.7.1",
@@ -79,7 +82,34 @@ PIPX_PACKAGES: dict[str, str] = {
     # PyPI's ghauri project is gone (404); upstream's tagged release is the
     # reviewed source. Pin the tag so setup cannot pull a different commit.
     "ghauri": "git+https://github.com/r0oth3x49/ghauri.git@1.4.3",
-    "waymore": "waymore",
+    "semgrep": "semgrep==1.190.0",
+    # 8.9 is the reviewed release that accepts --providers/--stream; an older
+    # system binary must be replaced by this pinned package.
+    "waymore": "waymore==8.9",
+}
+
+# Official release binaries. tlsx v1.4.5 needed Go 1.27.5 (tls.MLKEM1024) and
+# could not be built by the reviewed Go toolchain; v1.5.0 ships a Linux binary.
+# Hashes are from the upstream release checksums file.
+TLSX_RELEASE_TAG = "v1.5.0"
+TLSX_RELEASE_URL = "https://github.com/projectdiscovery/tlsx/releases/download/v1.5.0"
+TLSX_ASSETS = {
+    "x86_64": ("tlsx_1.5.0_linux_amd64.zip", "9458e2066d311f9d96973a6a103922fe2529ee98f1061eff464917f6f22809d4"),
+    "amd64": ("tlsx_1.5.0_linux_amd64.zip", "9458e2066d311f9d96973a6a103922fe2529ee98f1061eff464917f6f22809d4"),
+    "aarch64": ("tlsx_1.5.0_linux_arm64.zip", "04238d8df8f4e3ec4bd11608d2bcb9528287c0e8723bd57f5687818b9d71b9af"),
+    "arm64": ("tlsx_1.5.0_linux_arm64.zip", "04238d8df8f4e3ec4bd11608d2bcb9528287c0e8723bd57f5687818b9d71b9af"),
+    "i386": ("tlsx_1.5.0_linux_386.zip", "1059c3a48ae7b86452db97d96c158f63ba9e1fcc1af6d18be0aa8978b93f36a7"),
+    "i686": ("tlsx_1.5.0_linux_386.zip", "1059c3a48ae7b86452db97d96c158f63ba9e1fcc1af6d18be0aa8978b93f36a7"),
+    "armv7l": ("tlsx_1.5.0_linux_arm.zip", "e471f02aef2aa51057cb0b06e23b9c7bba538790da9d54b3018f3eadd167c811"),
+    "armv6l": ("tlsx_1.5.0_linux_arm.zip", "e471f02aef2aa51057cb0b06e23b9c7bba538790da9d54b3018f3eadd167c811"),
+}
+OPENGREP_RELEASE_TAG = "v2.2.0"
+OPENGREP_RELEASE_URL = "https://github.com/opengrep/opengrep/releases/download/v2.2.0"
+OPENGREP_ASSETS = {
+    "x86_64": ("opengrep_linux_x86", "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"),
+    "amd64": ("opengrep_linux_x86", "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"),
+    "aarch64": ("opengrep_linux_aarch64", "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca"),
+    "arm64": ("opengrep_linux_aarch64", "135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca"),
 }
 
 # Nuclei ships no templates and refuses to run without an explicitly reviewed
@@ -99,9 +129,19 @@ RUST_MODULES = {'x8': 'https://github.com/Sh1Yo/x8.git@ab1ba6cd6b32fb7772f6d186f
 # No trustworthy unattended source: installing these needs a manual decision
 # (a repo clone, a licence, a credential). Reported with the step to take,
 # never silently guessed.
+# Tools that are reported and usable when present but do not make a workspace
+# degraded when absent. httpx-waf has no maintained upstream source.
+OPTIONAL_TOOLS = frozenset({"httpx-waf"})
 MANUAL_SOURCES: dict[str, str] = {
-    "smuggler": "pipx install smuggler; Warden keeps it unlaunchable until malformed "
-                "HTTP can be metered and scope-gated",
+    # There is no `smuggler` package on PyPI, so pipx cannot supply it: upstream
+    # ships a single script and the payload directories next to it.
+    "smuggler": "clone https://github.com/defparam/smuggler and put smuggler.py on "
+                "PATH; Warden keeps it unlaunchable until malformed HTTP can be "
+                "metered and scope-gated",
+    "httpx-waf": "build the TBHM httpx-waf fork into your Warden bin folder: "
+                 "cd httpx-waf && go build -o \"${WARDEN_HOME:-$HOME/warden}/bin/httpx-waf\" ./cmd/httpx",
+    "npm-audit": "install Node.js/npm on PATH; run-source scans package-lock.json snapshots",
+    "yarn-audit": "install Yarn on PATH; run-source scans yarn.lock snapshots",
 }
 # Implemented but deliberately unlaunchable. Doctor separates "cannot" from
 # "not installed" so an operator does not hunt for a package that must not exist.
@@ -110,12 +150,16 @@ BY_DESIGN: dict[str, str] = {
     "cloud_enum": "provider probes cannot be scope-gated; the adapter refuses to launch",
 }
 SECRETFINDER_SOURCE = "https://github.com/m4ll0k/SecretFinder.git"
+SECRETFINDER_COMMIT = "d06119dedd9c1505137d1ec4792d5d5b65c7425d"
 LINKFINDER_SOURCE = "https://github.com/GerbenJavado/LinkFinder.git"
+LINKFINDER_COMMIT = "1debac5dace4724fd6187c06f133578dae51c86f"
 CTFR_SOURCE = "https://github.com/UnaPibaGeek/ctfr.git"
+CTFR_COMMIT = "6c7fecdc6346c4f5322049e38f415d5bddaa420d"
 # PyPI's project of this name is a defensive-hold placeholder that only prints
 # "this is NOT the real tool"; upstream ships no pyproject/setup, so the
 # reviewed source is cloned and run from a private venv.
 GRAPHW00F_SOURCE = "https://github.com/dolevf/graphw00f.git"
+GRAPHW00F_COMMIT = "4901f824140a2da168876412593c213afbdd75fb"
 
 DISABLE_ENV = "WARDEN_AUTO_INSTALL"
 OFFLINE_ENV = "WARDEN_OFFLINE"
@@ -148,6 +192,10 @@ def shipped_tools() -> dict[str, str]:
     mapping.setdefault("testssl-openssl", "warden-testssl-openssl")
     mapping.setdefault("gitleaks", "gitleaks")
     mapping.setdefault("trufflehog", "trufflehog")
+    mapping.setdefault("semgrep", "semgrep")
+    mapping.setdefault("opengrep", "opengrep")
+    mapping.setdefault("npm-audit", "npm")
+    mapping.setdefault("yarn-audit", "yarn")
     return mapping
 
 
@@ -156,15 +204,10 @@ def _binary_path(binary: str) -> str | None:
     return shutil.which(binary)
 
 
-def _apt_available(package: str, cache: dict[str, bool]) -> bool:
+def _package_available(package: str, cache: dict[str, bool]) -> bool:
     if package not in cache:
-        try:
-            result = subprocess.run(["apt-cache", "show", "--no-all-versions", package],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=20, check=False)
-            cache[package] = result.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            cache[package] = False
+        manager = package_manager.detect()
+        cache[package] = bool(manager and package_manager.available(manager, package))
     return cache[package]
 
 
@@ -187,11 +230,17 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
     if name == "subzy":
         return {"method": "subzy-metered", "binary": "warden-subzy", "source": GO_MODULES['subzy']}
     if name == "amass":
-        # Never Kali's apt package: its v5 collects nothing, so the declared
-        # module (not the packaged binary) is the only usable source.
+        # Never a distribution package: Kali's v5 collects nothing, so the
+        # declared module (not the packaged binary) is the only usable source.
         return {"method": "go", "binary": binary, "source": GO_MODULES["amass"]}
     if name == "graphw00f":
         return {"method": "graphw00f", "binary": binary, "source": GRAPHW00F_SOURCE}
+    if name == "tlsx":
+        return {"method": "tlsx-release", "binary": binary,
+                "source": f"https://github.com/projectdiscovery/tlsx/releases/tag/{TLSX_RELEASE_TAG}"}
+    if name == "opengrep":
+        return {"method": "opengrep-release", "binary": binary,
+                "source": f"https://github.com/opengrep/opengrep/releases/tag/{OPENGREP_RELEASE_TAG}"}
     if name == 'masscan':
         from .config.masscan import SOURCE_COMMIT, SOURCE_URL
 
@@ -206,6 +255,8 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "ctfr", "binary": binary, "source": CTFR_SOURCE}
     if name == "dmarc-recon":
         return {"method": "dmarc-recon", "binary": binary, "source": "warden/data/dmarc_recon.py"}
+    if name == "openintel-subs":
+        return {"method": "openintel-subs", "binary": binary, "source": "warden/data/openintel_subs.py"}
     if name == "tracking-relations":
         return {"method": "tracking-relations", "binary": binary, "source": "warden/data/tracking_relations.py"}
     if repair and name in RUST_MODULES:
@@ -214,11 +265,17 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
         return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
     if repair and name in PIPX_PACKAGES:
         return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
-    for package in APT_PACKAGES.get(name, ()) or (()):
-        if _apt_available(package, cache):
-            return {"method": "apt", "binary": binary, "source": package}
-    if _apt_available(name, cache):
-        return {"method": "apt", "binary": binary, "source": name}
+    # These two have no trustworthy distribution package: waymore 3.x rejects
+    # the reviewed provider flags and an old semgrep build lacks the current
+    # CLI. Always use the pinned upstream package from pipx.
+    if name in {"waymore", "semgrep"}:
+        return {"method": "pipx", "binary": binary, "source": PIPX_PACKAGES[name]}
+    manager = package_manager.detect()
+    if manager is not None:
+        for package in package_manager.tool_candidates(manager.name, name):
+            if _package_available(package, cache):
+                return {"method": "package", "binary": binary, "source": package,
+                        "manager": manager.name}
     if name in GO_MODULES:
         return {"method": "go", "binary": binary, "source": GO_MODULES[name]}
     if name in RUST_MODULES:
@@ -228,7 +285,7 @@ def _source_plan(name: str, binary: str, cache: dict[str, bool], *, repair: bool
     if name in MANUAL_SOURCES:
         return {"method": "manual", "binary": binary, "detail": MANUAL_SOURCES[name]}
     return {"method": "unknown", "binary": binary,
-            "detail": "no apt package and no declared upstream source"}
+            "detail": "no distribution package and no declared upstream source"}
 
 
 def _probe(name: str, binary: str) -> dict:
@@ -236,26 +293,58 @@ def _probe(name: str, binary: str) -> dict:
     path = _binary_path(binary)
     if not path:
         return {"state": "missing", "path": None}
+    if name == "waymore":
+        from .waymore_bridge import waymore_version_ready
+
+        good = waymore_version_ready(path)
+        return {"state": "ready" if good else "incompatible", "path": path,
+                "detail": "" if good else "waymore 8.9 is required; older system builds reject the reviewed provider flags"}
     reviewed = next((spec for spec in engine.EXTENDED_REQUIRED
                      if spec.name == name and not spec.built_name), None)
     if reviewed is not None:
         return engine._probe(reviewed)
     try:
-        if name == "amass":
-            result = subprocess.run([path, "-version"], capture_output=True, text=True,
-                                    timeout=10, check=False)
-            text = result.stdout + result.stderr
-            good = "v4." in text
+        if name in {"npm-audit", "yarn-audit"}:
+            # `npm --help` exits 1 on a healthy npm install; probe the audit
+            # subcommand the bridge actually runs. Yarn 4 (Berry) removed
+            # `yarn audit` in favor of `yarn npm audit`, so accept either.
+            if name == "yarn-audit":
+                probes = (("npm", "audit", "--help"), ("audit", "--help"))
+            else:
+                probes = (("audit", "--help"),)
+            good = False
+            for probe in probes:
+                result = subprocess.run([path, *probe], stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=10,
+                                        check=False)
+                text = (result.stdout + result.stderr).lower()
+                if result.returncode == 0 and "audit" in text and "usage error" not in text:
+                    good = True
+                    break
             return {"state": "ready" if good else "incompatible", "path": path,
-                    'detail': '' if good else 'amass v4 is required; Kali\'s v5 loads no datasource and returns no names'}
+                    "detail": "" if good else f"{binary} audit is not available"}
+        if name == "tlsx":
+            result = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
+            text = result.stdout + result.stderr
+            good = result.returncode == 0 and "1.5.0" in text
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    "detail": "" if good else "tlsx 1.5.0 release binary is required; older builds need a newer Go toolchain"}
+        if name == "amass":
+            result = subprocess.run([path, "-version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
+            text = result.stdout + result.stderr
+            good = "v4.1." in text
+            return {"state": "ready" if good else "incompatible", "path": path,
+                    'detail': '' if good else 'amass v4.1.0 is required; v4.2 ignores -passive and removed db, and Kali\'s v5 loads no datasource'}
         if name == "graphw00f":
             with Path(path).open("rb") as stream:
                 prefix = stream.read(8192)
             if b"DEFENSIVE-HOLD" in prefix or b"this is NOT the real tool" in prefix:
                 return {"state": "incompatible", "path": path,
                         "detail": "PyPI's graphw00f is a placeholder, not the tool; run setup to install dolevf/graphw00f"}
-            result = subprocess.run([path, "-l"], capture_output=True, text=True,
-                                    timeout=10, check=False)
+            result = subprocess.run([path, "-l"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
             good = result.returncode == 0 and "graphql" in (result.stdout + result.stderr).lower()
             return {"state": "ready" if good else "incompatible", "path": path,
                     "detail": "" if good else "graphw00f did not list its detection technologies"}
@@ -266,14 +355,17 @@ def _probe(name: str, binary: str) -> dict:
                 default_fingerprints,
                 validate_fingerprints,
             )
+            from .core import Rejected
 
-            version = subprocess.run([path, '--version'], capture_output=True, text=True, timeout=10, check=False)
+            version = subprocess.run([path, '--version'], stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=10, check=False)
             if version.returncode or BUILD_VERSION not in version.stdout:
                 return {'state': 'incompatible', 'path': path, 'detail': 'reviewed proxy-required Subzy build is missing'}
             try:
                 validate_fingerprints(read_text(default_fingerprints(), 2_000_000))
-            except ValueError:
-                return {'state': 'incompatible', 'path': path, 'detail': 'local Subzy fingerprint data is missing or invalid'}
+            except (ValueError, Rejected, OSError) as exc:
+                return {'state': 'incompatible', 'path': path,
+                        'detail': f'local Subzy fingerprint data is missing or invalid: {exc}'[:300]}
         if name == "testssl-openssl":
             with Path(path).open("rb") as stream:
                 prefix = stream.read(512)
@@ -286,8 +378,8 @@ def _probe(name: str, binary: str) -> dict:
         if name == "masscan":
             from .config.masscan import BUILD_VERSION
 
-            result = subprocess.run([path, "--version"], capture_output=True,
-                                    text=True, timeout=10, check=False)
+            result = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10, check=False)
             good = result.returncode in {0, 1} and BUILD_VERSION in result.stdout + result.stderr
             return {"state": "ready" if good else "incompatible", "path": path,
                     'detail': '' if good else 'reviewed nonblocking-capture Masscan build is required; run setup'}
@@ -301,8 +393,10 @@ def _probe(name: str, binary: str) -> dict:
             return {"state": "ready" if result.returncode == 0 else "incompatible",
                     "path": path,
                     "detail": "" if result.returncode == 0 else "kxss did not accept an empty URL batch"}
-        result = subprocess.run([path, "--help"], capture_output=True,
-                                text=True, timeout=10, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([path, "--help"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10, check=False)
         text = (result.stdout + result.stderr).lower()
         broken = any(marker in text for marker in (
             "traceback (most recent call last)", "modulenotfounderror:", "importerror:",
@@ -323,9 +417,9 @@ def _install_enabled() -> tuple[bool, str]:
     return True, ""
 
 
-def _apt_batch(packages: list[str]) -> None:
-    """One apt transaction for every apt-installable tool."""
-    engine._apt(sorted(set(packages)))
+def _package_batch(packages: list[str]) -> None:
+    """One package-manager transaction for every package-installable tool."""
+    engine._install_packages(sorted(set(packages)))
 
 
 def _prefer_working_apt_launcher(binary: str) -> None:
@@ -340,8 +434,9 @@ def _prefer_working_apt_launcher(binary: str) -> None:
     command = (["/usr/bin/python3", "/usr/lib/python3/dist-packages/dirsearch/dirsearch.py"]
                if binary == "dirsearch" else [str(candidate)])
     try:
-        probe = subprocess.run([*command, "--help"], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=10, check=False)
+        probe = subprocess.run([*command, "--help"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return
     if probe.returncode != 0:
@@ -367,15 +462,193 @@ def _prefer_working_apt_launcher(binary: str) -> None:
 
 
 def _go_install(name: str, module: str) -> None:
-    env = os.environ.copy()
+    if name == "amass":
+        _install_amass(module)
+        return
+    env = toolchain_env(os.environ)
     env["GOBIN"] = str(managed_bin())
     env["GOTOOLCHAIN"] = "auto"
     env["CGO_ENABLED"] = "1"
     engine._command(["go", "install", module], env=env, timeout=1800)
 
 
+def _download_verified(url: str, destination: Path, expected_sha256: str) -> None:
+    """Download a release asset with retries and refuse an unexpected hash."""
+    from .core import Rejected
+
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            digest = hashlib.sha256()
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "warden-setup/1", "Accept": "*/*"})
+            with urllib.request.urlopen(request, timeout=90) as response, \
+                    destination.open("wb") as stream:
+                while True:
+                    chunk = response.read(1 << 16)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    stream.write(chunk)
+            actual = digest.hexdigest()
+            if actual != expected_sha256:
+                destination.unlink(missing_ok=True)
+                raise Rejected(f"release asset checksum mismatch for {url}: got {actual}")
+            return
+        except Rejected:
+            raise
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            destination.unlink(missing_ok=True)
+            if exc.code not in {408, 425, 429, 500, 502, 503, 504}:
+                raise Rejected(f"release asset download failed for {url}: HTTP {exc.code}") from exc
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+            last_error = exc
+            destination.unlink(missing_ok=True)
+        if attempt < 3:
+            time.sleep(min(2 ** (attempt - 1), 4))
+    raise Rejected(f"release asset download failed for {url}: {last_error}")
+
+
+def _install_tlsx() -> None:
+    """Install the reviewed official tlsx 1.5.0 Linux release binary."""
+    from .core import Rejected
+
+    arch = platform.machine().strip().lower()
+    asset = TLSX_ASSETS.get(arch)
+    if asset is None:
+        raise Rejected(f"tlsx release has no prebuilt Linux binary for architecture {arch!r}")
+    name, checksum = asset
+    url = f"{TLSX_RELEASE_URL}/{name}"
+    with tempfile.TemporaryDirectory(prefix="warden-tlsx-", dir=engine._private_root()) as temporary:
+        archive = Path(temporary) / name
+        _download_verified(url, archive, checksum)
+        try:
+            with zipfile.ZipFile(archive) as bundle:
+                members = [member for member in bundle.infolist()
+                           if not member.is_dir() and Path(member.filename).name == "tlsx"]
+                if len(members) != 1:
+                    raise Rejected("tlsx release archive does not contain one tlsx binary")
+                payload = bundle.read(members[0])
+        except zipfile.BadZipFile as exc:
+            raise Rejected("tlsx release download is not a valid zip archive") from exc
+        binary = Path(temporary) / "tlsx"
+        binary.write_bytes(payload)
+        binary.chmod(0o700)
+        probe = subprocess.run([str(binary), "-version"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=15, check=False)
+        if probe.returncode != 0 or "1.5.0" not in probe.stdout + probe.stderr:
+            raise Rejected("downloaded tlsx release binary did not report version 1.5.0")
+        target = managed_bin() / "tlsx"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
+
+
+def _install_opengrep() -> None:
+    """Install the reviewed official opengrep Linux release binary."""
+    from .core import Rejected
+
+    arch = platform.machine().strip().lower()
+    asset = OPENGREP_ASSETS.get(arch)
+    if asset is None:
+        raise Rejected(f"opengrep release has no prebuilt Linux binary for architecture {arch!r}")
+    name, checksum = asset
+    url = f"{OPENGREP_RELEASE_URL}/{name}"
+    with tempfile.TemporaryDirectory(prefix="warden-opengrep-", dir=engine._private_root()) as temporary:
+        binary = Path(temporary) / "opengrep"
+        _download_verified(url, binary, checksum)
+        binary.chmod(0o700)
+        probe = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=15, check=False)
+        if probe.returncode != 0:
+            raise Rejected("downloaded opengrep release binary did not launch cleanly")
+        target = managed_bin() / "opengrep"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
+
+
+def _ensure_yarn_launcher() -> None:
+    """Provide the `yarn` name when a distribution installed only `yarnpkg`."""
+    if _binary_path("yarn") is not None:
+        return
+    yarnpkg = shutil.which("yarnpkg") or (str(Path("/usr/bin/yarnpkg"))
+                                           if Path("/usr/bin/yarnpkg").is_file() else None)
+    if yarnpkg is None:
+        return
+    launcher = managed_bin() / "yarn"
+    try:
+        if launcher.is_symlink() or launcher.exists():
+            return
+        launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        launcher.symlink_to(yarnpkg)
+    except OSError:
+        return
+
+
+def _install_amass(module_source: str) -> None:
+    """Build pinned amass 4.1.0 with its passive CT source and idle wait fixed.
+
+    The upstream crt.sh Lua script queries only the exact domain, and the enum
+    loop stops after ten seconds without a new source result. On a slow crt.sh
+    response or a rate-limited secondary source, passive enumeration ended with
+    only the apex and www names. Warden can own a reviewed source patch, as it
+    already does for the metered kxss and subzy builds; the original module
+    cache stays untouched.
+    """
+    import json
+    from .core import Rejected
+
+    package, _, version = module_source.rpartition("@")
+    if not package or not version:
+        raise Rejected("amass source must be a pinned Go module")
+    module_path = package.rsplit("/cmd/", 1)[0]
+    result = subprocess.run(["go", "mod", "download", "-json", module_path + "@" + version],
+                            capture_output=True, text=True, timeout=180, check=False,
+                            env=toolchain_env(os.environ))
+    if result.returncode or len(result.stdout) > 100_000:
+        raise Rejected("cannot obtain pinned amass source")
+    downloaded = json.loads(result.stdout)
+    if downloaded.get("Error") or not downloaded.get("Dir"):
+        raise Rejected("cannot obtain pinned amass source")
+    source = Path(downloaded["Dir"])
+    input_path = source / "enum" / "input.go"
+    crtsh_path = source / "resources" / "scripts" / "cert" / "crtsh.ads"
+    if not input_path.is_file() or not crtsh_path.is_file():
+        raise Rejected("pinned amass source lacks the reviewed files")
+    old_wait = "const waitForDuration = 10 * time.Second"
+    old_crtsh = '    local url = "https://crt.sh/?q=" .. domain .. "&output=json"'
+    new_crtsh = '    local url = "https://crt.sh/?q=%25." .. domain .. "&output=json"'
+    input_text = input_path.read_text()
+    crtsh_text = crtsh_path.read_text()
+    if input_text.count(old_wait) != 1 or crtsh_text.count(old_crtsh) != 1:
+        raise Rejected("pinned amass source no longer matches the reviewed patch")
+    input_text = input_text.replace(old_wait, "const waitForDuration = 35 * time.Second", 1)
+    crtsh_text = crtsh_text.replace(old_crtsh, new_crtsh, 1)
+    with tempfile.TemporaryDirectory(prefix="warden-amass-build-",
+                                     dir=engine._private_root()) as temporary:
+        build = Path(temporary) / "source"
+        shutil.copytree(source, build, copy_function=shutil.copyfile)
+        build.chmod(0o700)
+        for path in build.rglob("*"):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        (build / "enum" / "input.go").write_text(input_text)
+        (build / "resources" / "scripts" / "cert" / "crtsh.ads").write_text(crtsh_text)
+        binary = Path(temporary) / "amass"
+        env = {**toolchain_env(os.environ), "GOTOOLCHAIN": "auto", "CGO_ENABLED": "1"}
+        engine._command(["go", "-C", str(build), "build", "-trimpath", "-o", str(binary),
+                         "./cmd/amass"], env=env, timeout=1800)
+        probe = subprocess.run([str(binary), "-version"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10, check=False)
+        if "v4.1." not in probe.stdout + probe.stderr:
+            raise Rejected("built amass does not report the reviewed v4.1 version")
+        binary.chmod(0o700)
+        target = managed_bin() / "amass"
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.replace(binary, target)
+
+
 def _pipx_install(module: str) -> None:
-    env = os.environ.copy()
+    env = toolchain_env(os.environ)
     env["PIPX_HOME"] = str(engine.data_root() / "pipx")
     env["PIPX_BIN_DIR"] = str(managed_bin())
     # uv refuses to create a venv where an interrupted install left one, so a
@@ -394,7 +667,7 @@ def _cargo_install(name: str, source: str) -> None:
 
     repository, revision = source.rsplit('@', 1)
     with tempfile.TemporaryDirectory(prefix='warden-cargo-', dir=engine._private_root()) as stage:
-        env = os.environ.copy()
+        env = toolchain_env(os.environ)
         env.update(CARGO_NET_GIT_FETCH_WITH_CLI='true', GIT_TERMINAL_PROMPT='0',
                    CARGO_TARGET_DIR=str(Path(stage) / 'target'), CARGO_BUILD_JOBS=str(min(4, os.cpu_count() or 1)))
         checkout = Path(stage) / 'source'
@@ -428,7 +701,7 @@ def _install_metered_kxss() -> None:
 
     module = "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840"
     result = subprocess.run(["go", "mod", "download", "-json", module], capture_output=True,
-                            text=True, timeout=180, check=False)
+                            text=True, timeout=180, check=False, env=toolchain_env(os.environ))
     if result.returncode or len(result.stdout) > 100_000:
         raise Rejected("cannot obtain the pinned kxss source")
     import json
@@ -446,6 +719,7 @@ def _install_metered_kxss() -> None:
     },'''
     main = main.replace(marker, marker + callback, 1)
     directory = engine._private_root()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="warden-kxss-build-", dir=directory) as temporary:
         build = Path(temporary)
         (build / "main.go").write_text(main)
@@ -453,7 +727,7 @@ def _install_metered_kxss() -> None:
             if (source / name).is_file():
                 shutil.copyfile(source / name, build / name)
         output = build / "warden-kxss"
-        env = {**os.environ, "GOTOOLCHAIN": "auto", "CGO_ENABLED": "0"}
+        env = {**toolchain_env(os.environ), "GOTOOLCHAIN": "auto", "CGO_ENABLED": "0"}
         engine._command(["go", "-C", str(build), "build", "-trimpath", "-o", str(output), "."], env=env)
         target = managed_bin() / "warden-kxss"
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -477,11 +751,13 @@ def _install_metered_subzy() -> None:
     from .core import Rejected
 
     result = subprocess.run(['go', 'mod', 'download', '-json', GO_MODULES['subzy']],
-                            capture_output=True, text=True, timeout=180, check=False)
+                            capture_output=True, text=True, timeout=180, check=False,
+                            env=toolchain_env(os.environ))
     if result.returncode or len(result.stdout) > 100_000:
         raise Rejected('cannot obtain pinned Subzy source')
     source = Path(json.loads(result.stdout)['Dir'])
     private = engine._private_root()
+    private.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='warden-subzy-build-', dir=private) as temporary:
         build = Path(temporary) / 'source'
         shutil.copytree(source, build, copy_function=shutil.copyfile)
@@ -491,7 +767,7 @@ def _install_metered_subzy() -> None:
         patch_source(build)
         binary = Path(temporary) / 'warden-subzy'
         engine._command(['go', '-C', str(build), 'build', '-trimpath', '-o', str(binary), '.'],
-                         env={**os.environ, 'GOTOOLCHAIN': 'auto', 'CGO_ENABLED': '0'})
+                         env={**toolchain_env(os.environ), 'GOTOOLCHAIN': 'auto', 'CGO_ENABLED': '0'})
         # Dataset acquisition happens only during setup, never during a scan.
         with urllib.request.urlopen(FINGERPRINT_URL, timeout=30) as response:
             content = response.read(2_000_001)
@@ -513,41 +789,72 @@ def _install_metered_subzy() -> None:
         os.replace(binary, target)
 
 
-def _install_secretfinder() -> None:
-    """Install upstream's script and requirements in a private, repairable venv."""
+def _clone_pinned(source_url: str, commit: str, destination: Path) -> None:
+    """Fetch one pinned commit into a fresh checkout with hooks disabled."""
+    git = ["git", "-c", "core.hooksPath=/dev/null"]
+    engine._command([*git, "init", "--quiet", str(destination)])
+    engine._command([*git, "-C", str(destination), "remote", "add", "origin", source_url])
+    engine._command([*git, "-C", str(destination), "fetch", "--depth", "1", "--no-tags",
+                     "origin", commit])
+    engine._command([*git, "-C", str(destination), "checkout", "--quiet", "--detach", commit])
+
+
+def _verify_pinned_checkout(source: Path, label: str, source_url: str, commit: str) -> None:
+    """Refuse a checkout that does not point at the declared origin and commit."""
     from .core import Rejected
 
+    if not source.is_dir() or not (source / ".git").is_dir():
+        raise Rejected(f"{label} destination is not a Git checkout")
+    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
+                            capture_output=True, text=True, timeout=10, check=False)
+    if remote.returncode != 0 or remote.stdout.strip() != source_url:
+        raise Rejected(f"{label} checkout origin differs from the declared source")
+    try:
+        head = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Rejected(f"{label} checkout commit cannot be verified: {exc}") from exc
+    actual = head.stdout.strip()
+    if head.returncode != 0 or actual != commit:
+        raise Rejected(f"{label} checkout is not at pinned commit {commit} "
+                       f"(found {actual or 'unknown'}); remove {source} and rerun setup")
+
+
+def _ensure_pinned_checkout(source: Path, label: str, source_url: str, commit: str,
+                            required: tuple[str, ...], missing: str) -> None:
+    """Clone or verify one managed upstream checkout at its pinned commit."""
+    from .core import Rejected
+
+    if source.is_symlink():
+        raise Rejected(f"{label} checkout must not be a symlink")
+    if not source.exists():
+        root = source.parent
+        root.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f"warden-{source.name.lower()}-", dir=root) as temporary:
+            staged = Path(temporary) / source.name
+            _clone_pinned(source_url, commit, staged)
+            _verify_pinned_checkout(staged, label, source_url, commit)
+            if any(not (staged / name).is_file() for name in required):
+                raise Rejected(f"{label} checkout lacks {missing}")
+            staged.rename(source)
+    else:
+        _verify_pinned_checkout(source, label, source_url, commit)
+
+
+def _install_secretfinder() -> None:
+    """Install upstream's script and requirements in a private, repairable venv."""
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "SecretFinder"
-    if source.is_symlink():
-        raise Rejected("SecretFinder checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-secretfinder-", dir=root) as temporary:
-            staged = Path(temporary) / "SecretFinder"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", SECRETFINDER_SOURCE, str(staged)])
-            if not (staged / "SecretFinder.py").is_file() or not (staged / "requirements.txt").is_file():
-                raise Rejected("SecretFinder checkout lacks its script or requirements")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("SecretFinder destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != SECRETFINDER_SOURCE:
-        raise Rejected("SecretFinder checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "SecretFinder", SECRETFINDER_SOURCE,
+                            SECRETFINDER_COMMIT, ("SecretFinder.py", "requirements.txt"),
+                            "its script or requirements")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         stale = source / ("venv.stale." + str(int(time.time())))
         (source / "venv").rename(stale)
     if not python.is_file():
-        try:
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
-        except Rejected:
-            engine._apt(["python3-venv"])
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
                      "-r", str(source / "requirements.txt")])
     engine._command([str(python), str(source / "SecretFinder.py"), "--help"], timeout=30)
@@ -566,34 +873,17 @@ def _install_secretfinder() -> None:
 
 def _install_linkfinder() -> None:
     """Install upstream LinkFinder with its requirements in an isolated venv."""
-    from .core import Rejected
-
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "LinkFinder"
-    if source.is_symlink():
-        raise Rejected("LinkFinder checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-linkfinder-", dir=root) as temporary:
-            staged = Path(temporary) / "LinkFinder"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", LINKFINDER_SOURCE, str(staged)])
-            if not (staged / "linkfinder.py").is_file() or not (staged / "requirements.txt").is_file():
-                raise Rejected("LinkFinder checkout lacks its script or requirements")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("LinkFinder destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != LINKFINDER_SOURCE:
-        raise Rejected("LinkFinder checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "LinkFinder", LINKFINDER_SOURCE,
+                            LINKFINDER_COMMIT, ("linkfinder.py", "requirements.txt"),
+                            "its script or requirements")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
     if not python.is_file():
-        engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
                      "-r", str(source / "requirements.txt")])
     engine._command([str(python), str(source / "linkfinder.py"), "--help"], timeout=30)
@@ -612,34 +902,16 @@ def _install_linkfinder() -> None:
 
 def _install_ctfr() -> None:
     """Install upstream CTFR (crt.sh CT-log subdomain query) in an isolated venv."""
-    from .core import Rejected
-
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "ctfr"
-    if source.is_symlink():
-        raise Rejected("CTFR checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-ctfr-", dir=root) as temporary:
-            staged = Path(temporary) / "ctfr"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", CTFR_SOURCE, str(staged)])
-            if not (staged / "ctfr.py").is_file() or not (staged / "requirements.txt").is_file():
-                raise Rejected("CTFR checkout lacks its script or requirements")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("CTFR destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != CTFR_SOURCE:
-        raise Rejected("CTFR checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "CTFR", CTFR_SOURCE, CTFR_COMMIT,
+                            ("ctfr.py", "requirements.txt"), "its script or requirements")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
     if not python.is_file():
-        engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check",
                      "-r", str(source / "requirements.txt")])
     engine._command([str(python), str(source / "ctfr.py"), "--help"], timeout=30)
@@ -654,6 +926,34 @@ def _install_ctfr() -> None:
         os.replace(temporary, launcher)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+# Warden-authored scripts are copied into the private staging directory at
+# install time and launched from there, so a changed script only takes effect
+# once staging runs again. Presence alone would keep launching the old copy.
+BUNDLED_SCRIPTS: dict[str, tuple[str, str]] = {
+    "dmarc-recon": ("dmarc_recon.py", "dmarc_recon.py"),
+    "openintel-subs": ("openintel_subs.py", "openintel_subs.py"),
+    "tracking-relations": ("tracking_relations.py", "tracking_relations.py"),
+}
+
+
+def _stale_bundled_script(name: str) -> bool:
+    """Whether a staged Warden script no longer matches the packaged copy."""
+    entry = BUNDLED_SCRIPTS.get(name)
+    if entry is None:
+        return False
+    data_name, stage_name = entry
+    staged = engine._private_root() / 'warden-scripts' / stage_name
+    if not staged.is_file():
+        return False
+    from importlib import resources
+
+    try:
+        packaged = resources.files('warden').joinpath(f'data/{data_name}').read_bytes()
+        return staged.read_bytes() != packaged
+    except OSError:
+        return False
 
 
 def _stage_bundled_script(data_name: str, stage_name: str) -> Path:
@@ -705,6 +1005,18 @@ def _install_dmarc_recon() -> None:
     script = _stage_bundled_script('dmarc_recon.py', 'dmarc_recon.py')
     engine._command([python, str(script), '--help'], timeout=30)
     _write_script_launcher('warden-dmarc-recon', python, script)
+
+
+def _install_openintel_subs() -> None:
+    """Stage Warden's own OpenINTEL reader; stdlib-only, so system python3 is enough."""
+    from .core import Rejected
+
+    python = shutil.which('python3')
+    if python is None:
+        raise Rejected('openintel-subs requires a system python3')
+    script = _stage_bundled_script('openintel_subs.py', 'openintel_subs.py')
+    engine._command([python, str(script), '--help'], timeout=30)
+    _write_script_launcher('warden-openintel-subs', python, script)
 
 
 def _install_tracking_relations() -> None:
@@ -765,38 +1077,16 @@ def _install_graphw00f() -> None:
     packaging metadata, so a checkout plus a launcher is the only install that
     actually produces the tool.
     """
-    from .core import Rejected
-
     root = engine._private_root() / "third-party"
     root.mkdir(mode=0o700, exist_ok=True)
     source = root / "graphw00f"
-    if source.is_symlink():
-        raise Rejected("graphw00f checkout must not be a symlink")
-    if not source.exists():
-        with tempfile.TemporaryDirectory(prefix="warden-graphw00f-", dir=root) as temporary:
-            staged = Path(temporary) / "graphw00f"
-            engine._command(["git", "-c", "core.hooksPath=/dev/null", "clone", "--depth", "1",
-                             "--", GRAPHW00F_SOURCE, str(staged)])
-            if not (staged / "main.py").is_file():
-                raise Rejected("graphw00f checkout lacks main.py")
-            staged.rename(source)
-    if not source.is_dir() or not (source / ".git").is_dir():
-        raise Rejected("graphw00f destination is not a Git checkout")
-    remote = subprocess.run(["git", "-C", str(source), "remote", "get-url", "origin"],
-                            capture_output=True, text=True, timeout=10, check=False)
-    if remote.returncode != 0 or remote.stdout.strip() != GRAPHW00F_SOURCE:
-        raise Rejected("graphw00f checkout origin differs from the declared source")
+    _ensure_pinned_checkout(source, "graphw00f", GRAPHW00F_SOURCE, GRAPHW00F_COMMIT,
+                            ("main.py",), "main.py")
     python = source / "venv" / "bin" / "python"
-    if python.is_file() and subprocess.run([str(python), "-m", "pip", "--version"],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                           timeout=10, check=False).returncode != 0:
+    if python.is_file() and not _venv_ready(python):
         (source / "venv").rename(source / ("venv.stale." + str(int(time.time()))))
     if not python.is_file():
-        try:
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
-        except Rejected:
-            engine._apt(["python3-venv"])
-            engine._command(["python3", "-m", "venv", str(source / "venv")])
+        _create_venv(source / "venv")
     requirements = source / "requirements.txt"
     packages = ["-r", str(requirements)] if requirements.is_file() else ["requests"]
     engine._command([str(python), "-m", "pip", "install", "--disable-pip-version-check", *packages])
@@ -815,13 +1105,44 @@ def _install_graphw00f() -> None:
 
 
 def _python_module(python: str, *arguments: str) -> bool:
-    """True when this interpreter already provides the module apt would add."""
+    """True when this interpreter already provides the requested module or command."""
     try:
         return subprocess.run([python, *arguments], stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, timeout=20,
                               check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _venv_ready(python: Path) -> bool:
+    return python.is_file() and _python_module(str(python), "-m", "pip", "--version")
+
+
+def _create_venv(destination: Path) -> None:
+    """Create a private venv with pip, including on ensurepip-less Python builds."""
+    from .core import Rejected
+
+    python3 = shutil.which("python3")
+    if python3 is None:
+        raise Rejected("Python 3 is required to create a virtual environment")
+
+    def create(*options: str) -> bool:
+        try:
+            engine._command([python3, "-m", "venv", "--clear", *options, str(destination)],
+                            timeout=300)
+        except Rejected:
+            return False
+        return _venv_ready(destination / "bin" / "python")
+
+    if create():
+        return
+    engine._install_packages(["python3-venv", "python3-pip"])
+    if create():
+        return
+    if _python_module(python3, "-m", "pip", "--version") and create(
+            "--without-pip", "--system-site-packages"):
+        return
+    raise Rejected("could not create a Python virtual environment with pip")
 
 
 def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
@@ -858,12 +1179,15 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
         if python is None:
             needed.append("python3")
         else:
-            # python3-venv ships the venv/ensurepip modules and python3-pip the
-            # pip module. Asking apt for either on a box that already has them
-            # only produced a spurious sudo failure in the setup report.
-            if not _python_module(python, "-c", "import venv, ensurepip"):
+            # python3-venv supplies venv/ensurepip on Debian-family hosts. Other
+            # distributions bundle them or use a system pip with a
+            # system-site-packages venv. Ask only for what is missing.
+            venv_ok = _python_module(python, "-c", "import venv")
+            ensurepip_ok = _python_module(python, "-c", "import ensurepip")
+            pip_ok = _python_module(python, "-m", "pip", "--version")
+            if not venv_ok or (not ensurepip_ok and not pip_ok):
                 needed.append("python3-venv")
-            if not _python_module(python, "-m", "pip", "--version"):
+            if not pip_ok:
                 needed.append("python3-pip")
         if shutil.which("git") is None:
             needed.append("git")
@@ -874,9 +1198,11 @@ def _prerequisites(plans: dict[str, dict], progress=None) -> tuple[bool, str]:
     if progress:
         progress(f"Installing build prerequisites: {', '.join(needed)}")
     try:
-        engine._apt(needed)
+        skipped = engine._install_packages(needed)
     except Exception as exc:  # noqa: BLE001 - degraded, never fatal
         return False, f"prerequisites failed: {exc}"
+    if skipped:
+        return False, f"prerequisites unavailable: {', '.join(skipped)}"
     return True, ""
 
 
@@ -909,6 +1235,8 @@ def inspect_tools(names: list[str] | None = None) -> dict:
             "ready": sorted(name for name, row in rows.items() if row["ready"]),
             "unready": sorted(name for name, row in rows.items() if not row["ready"]),
             "missing": sorted(name for name, row in rows.items() if not row["present"]),
+            "optional": sorted(name for name in rows if name in OPTIONAL_TOOLS),
+            "by_design": sorted(name for name in rows if name in BY_DESIGN),
             # Nuclei cannot run without these, so a setup check that hid them
             # reported a tool as launch-ready that always failed its first job.
             "nuclei_templates": {"path": str(templates),
@@ -942,7 +1270,7 @@ def ensure_tools(names: list[str] | None = None, install: bool = True,
     """Serialize repair operations across daemon, doctor and setup processes."""
     try:
         enabled = _install_enabled()[0] and install
-        supported = engine.require_kali_wsl().get("supported") is True if enabled else False
+        supported = engine.require_linux().get("supported") is True if enabled else False
         if enabled and supported:
             root = engine._private_root()
             descriptor = os.open(root / "setup.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -969,11 +1297,11 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
     """
     report: dict = {"tools": {}, "installed": [], "missing": [], "unavailable": [],
                     "failed": [], "degraded": False, "install_enabled": False,
-                    "notes": []}
+                    "optional_missing": [], "notes": []}
     try:
         configure_path()
         try:
-            report["platform"] = engine.require_kali_wsl()
+            report["platform"] = engine.require_linux()
         except Exception as exc:  # noqa: BLE001 - still report, never abort
             report["platform"] = {"supported": False, "detail": str(exc)}
             report["notes"].append(f"platform check failed: {exc}")
@@ -987,12 +1315,13 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
         enabled, reason = _install_enabled()
         enabled = enabled and install and report["platform"].get("supported") is True
         if not report["platform"].get("supported"):
-            report["notes"].append("installation disabled outside Kali WSL")
+            report["notes"].append("installation disabled: platform not supported")
         report["install_enabled"] = enabled
         if reason:
             report["notes"].append(reason)
 
         plans: dict[str, dict] = {}
+        repair_notes: dict[str, str] = {}
         for name in names:
             binary = mapping.get(name, name)
             from .adapters.registry import get
@@ -1031,7 +1360,14 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                 checked = _probe(name, binary)
                 if checked["state"] != "ready":
                     plan = _source_plan(name, binary, {}, repair=True)
-                    report["notes"].append(f"{name} launcher is present but broken; repair requested")
+                    note = f"{name} launcher is present but broken; repair requested"
+                    report["notes"].append(note)
+                    repair_notes[name] = note
+                elif _stale_bundled_script(name):
+                    # The launcher works; the script it launches is an older
+                    # copy than this checkout ships, so staging must run again.
+                    plan = _source_plan(name, binary, {}, repair=True)
+                    report["notes"].append(f"{name} staged script is out of date; refreshing it")
             plans[name] = plan
             if plan["method"] == "present":
                 report["tools"][name] = {"state": "ready", "method": "present",
@@ -1041,18 +1377,24 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
 
         if pending and not enabled:
             for name, plan in pending.items():
-                report["tools"][name] = {"state": "skipped", "method": plan["method"],
+                state = ("by_design" if name in BY_DESIGN
+                         else "optional" if name in OPTIONAL_TOOLS else "skipped")
+                report["tools"][name] = {"state": state, "method": plan["method"],
                                          "binary": plan["binary"],
-                                         "detail": plan.get("detail") or reason}
+                                         "detail": BY_DESIGN.get(name) or plan.get("detail") or reason,
+                                         "by_design": name in BY_DESIGN}
             report["degraded"] = bool(pending)
             for name, plan in pending.items():
-                if plan["method"] in {"manual", "unknown"}:
+                if (plan["method"] in {"manual", "unknown"} and name not in OPTIONAL_TOOLS
+                        and name not in BY_DESIGN):
                     report["unavailable"].append(name)
             if _binary_path("massdns") is None:
                 for name in {"puredns", "shuffledns"} & report["tools"].keys():
                     report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
             report['missing'] = sorted(name for name, row in report['tools'].items() if row['state'] not in {'ready', 'installed'})
-            report['degraded'] = bool(report['missing'])
+            report['optional_missing'] = sorted(name for name in report['missing'] if name in OPTIONAL_TOOLS)
+            report['degraded'] = bool([name for name in report['missing']
+                                       if name not in OPTIONAL_TOOLS and name not in BY_DESIGN])
             return report
 
         if pending:
@@ -1060,17 +1402,23 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             if not ok:
                 report["notes"].append(detail)
 
-        # One apt transaction, then one build per remaining tool.
-        apt_packages = [plan["source"] for plan in pending.values() if plan["method"] == "apt"]
-        if "wfuzz" in pending and pending["wfuzz"]["method"] == "apt":
-            apt_packages.append("python3-pkg-resources")
-        if apt_packages:
+        # One package-manager transaction, then one build per remaining tool.
+        manager = package_manager.detect()
+        package_packages = [plan["source"] for plan in pending.values()
+                            if plan["method"] == "package"]
+        if ("wfuzz" in pending and pending["wfuzz"]["method"] == "package"
+                and manager is not None and manager.name == "apt"):
+            package_packages.append("python3-pkg-resources")
+        if package_packages:
             if progress:
-                progress(f"Installing apt packages: {', '.join(sorted(set(apt_packages)))}")
+                progress(f"Installing system packages: {', '.join(sorted(set(package_packages)))}")
             try:
-                _apt_batch(apt_packages)
+                _package_batch(package_packages)
+                if any(plan["method"] == "package" for name, plan in pending.items()
+                       if name in {"npm-audit", "yarn-audit"}):
+                    _ensure_yarn_launcher()
             except Exception as exc:  # noqa: BLE001 - degraded, never fatal
-                report["notes"].append(f"apt install failed: {exc}")
+                report["notes"].append(f"package install failed: {exc}")
 
         for name, plan in pending.items():
             if progress:
@@ -1078,6 +1426,10 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             try:
                 if plan["method"] == "go":
                     _go_install(name, plan["source"])
+                elif plan["method"] == "tlsx-release":
+                    _install_tlsx()
+                elif plan["method"] == "opengrep-release":
+                    _install_opengrep()
                 elif plan["method"] == "kxss-metered":
                     _install_metered_kxss()
                 elif plan["method"] == "subzy-metered":
@@ -1100,26 +1452,40 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                     _install_graphw00f()
                 elif plan["method"] == "dmarc-recon":
                     _install_dmarc_recon()
+                elif plan["method"] == "openintel-subs":
+                    _install_openintel_subs()
                 elif plan["method"] == "tracking-relations":
                     _install_tracking_relations()
                 elif plan["method"] == "testssl-runtime":
                     _install_testssl_runtime()
-                elif plan["method"] == "apt":
+                elif plan["method"] == "package":
                     if _probe(name, plan["binary"])["state"] != "ready":
                         _prefer_working_apt_launcher(plan["binary"])
                 else:
-                    report["tools"][name] = {"state": "unavailable", "method": plan["method"],
+                    optional = name in OPTIONAL_TOOLS
+                    deliberate = name in BY_DESIGN
+                    state = "by_design" if deliberate else ("optional" if optional else "unavailable")
+                    detail = (BY_DESIGN.get(name) if deliberate
+                              else plan.get("detail", "no installation source"))
+                    report["tools"][name] = {"state": state,
+                                             "method": plan["method"],
                                              "binary": plan["binary"],
-                                             "detail": plan.get("detail", "no installation source"),
-                                             "by_design": name in BY_DESIGN}
-                    report["unavailable"].append(name)
+                                             "detail": detail,
+                                             "by_design": deliberate}
+                    if deliberate:
+                        report.setdefault("by_design", []).append(name)
+                        report["notes"].append(f"{name} is disabled by design: {detail}")
+                    elif optional:
+                        report["notes"].append(f"{name} is optional: {detail}")
+                    else:
+                        report["unavailable"].append(name)
                     continue
                 found = _binary_path(plan["binary"])
                 after = _probe(name, plan["binary"]) if found else {"state": "missing"}
-                if after.get("state") != "ready" and plan["method"] == "apt":
+                if after.get("state") != "ready" and plan["method"] == "package":
                     repair = _source_plan(name, plan["binary"], {}, repair=True)
                     if repair["method"] in {"go", "pipx", 'cargo'}:
-                        report["notes"].append(f"{name} apt package is incompatible; using its reviewed upstream source")
+                        report["notes"].append(f"{name} distribution package is incompatible; using its reviewed upstream source")
                         ok, detail = _prerequisites({name: repair}, progress)
                         if not ok:
                             report["notes"].append(detail)
@@ -1137,6 +1503,9 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
                                              "binary": plan["binary"], "path": found,
                                              "launch": "ready"}
                     report["installed"].append(name)
+                    warning = repair_notes.get(name)
+                    if warning and warning in report["notes"]:
+                        report["notes"].remove(warning)
                 elif found:
                     # On PATH but it never launched cleanly: present is not compatible.
                     report["tools"][name] = {"state": "incompatible", "method": plan["method"],
@@ -1168,23 +1537,35 @@ def _ensure_tools(names: list[str] | None = None, install: bool = True,
             report["tools"][name].update(state="unavailable", detail="massdns dependency is missing")
     report["missing"] = sorted(name for name, row in report["tools"].items()
                                if row["state"] not in {"ready", "installed"})
+    report["optional_missing"] = sorted(name for name in report["missing"]
+                                        if name in OPTIONAL_TOOLS)
     report["incompatible"] = sorted(name for name, row in report["tools"].items()
                                     if row["state"] == "incompatible")
-    report["degraded"] = bool(report["missing"])
+    report["degraded"] = bool([name for name in report["missing"]
+                               if name not in OPTIONAL_TOOLS and name not in BY_DESIGN])
     return report
 
 
 def summary(report: dict) -> str:
     """One line an operator can act on."""
-    ready = sum(1 for row in report["tools"].values() if row["state"] in {"ready", "installed"})
+    ready = sum(1 for row in report["tools"].values()
+                if row.get("state") in {"ready", "installed"} or row.get("ready"))
     total = len(report["tools"])
     parts = [f"{ready}/{total} tools ready"]
-    if report["installed"]:
+    if report.get("installed"):
         parts.append(f"installed: {', '.join(report['installed'])}")
-    if report["failed"]:
+    if report.get("failed"):
         parts.append(f"failed: {', '.join(report['failed'])}")
-    if report["unavailable"]:
-        parts.append(f"no source: {', '.join(report['unavailable'])}")
-    if report["notes"]:
+    unavailable = [name for name in report.get("unavailable", [])
+                   if name not in OPTIONAL_TOOLS and name not in BY_DESIGN]
+    if unavailable:
+        parts.append(f"no source: {', '.join(unavailable)}")
+    deliberate = [name for name, row in report["tools"].items()
+                  if row.get("state") == "by_design"]
+    if deliberate:
+        parts.append(f"disabled by design: {', '.join(deliberate)}")
+    if report.get("optional_missing"):
+        parts.append(f"optional missing: {', '.join(report['optional_missing'])}")
+    if report.get("notes"):
         parts.append(f"notes: {'; '.join(report['notes'])}")
     return " | ".join(parts)

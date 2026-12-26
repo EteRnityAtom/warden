@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 import pytest
 
-from warden.core import Controller, Job, Rejected, Scope, scan_wordlist
-from warden.pipelines import (bounded_job_options, execute, stage_width, target_priority,
-                              url_params, validate)
+from warden.core import (Controller, GAU_PROVIDER_TIMEOUT, Job, Rejected, Scope,
+                         WAYMORE_PROVIDER_TIMEOUT, scan_wordlist)
+from warden.pipelines import (bounded_gather, bounded_job_options, execute, stage_width,
+                              target_priority, url_params, validate)
 from warden.planning import prepare
 
 
@@ -31,10 +32,11 @@ def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrid
     assert "warden.gau_bridge" in command
     assert command[command.index("--providers") + 1] == "wayback,commoncrawl,otx,urlscan"
     assert command[command.index("--concurrency") + 1] == "4"
-    assert command[command.index("--provider-timeout") + 1] == "45"
+    assert command[command.index("--provider-timeout") + 1] == str(GAU_PROVIDER_TIMEOUT)
     base = json.loads(command[command.index("--base-json") + 1])
-    assert "--threads" in base and base[base.index("--threads") + 1] == "1"
+    assert "--threads" in base and base[base.index("--threads") + 1] == "100"
     assert base[base.index("--timeout") + 1] == "20"
+    assert base[base.index("--retries") + 1] == "0"
 
     options, command = controller._prepare("gau", "lab.test", {"providers": "wayback"})
     assert options["providers"] == "wayback"
@@ -42,6 +44,49 @@ def test_gau_default_keeps_every_provider_in_a_bounded_fanout_and_honors_overrid
     assert "warden.gau_bridge" in command
     assert command[command.index("--providers") + 1] == "wayback"
     assert command[command.index("--concurrency") + 1] == "1"
+
+    # Unlimited workflow stages still give every provider lane a hard cap.
+    _options, command = controller._prepare("gau", "lab.test",
+                                            {"timeout": 0, "stall_timeout": 0})
+    assert int(command[command.index("--provider-timeout") + 1]) == GAU_PROVIDER_TIMEOUT
+
+
+def test_waymore_default_uses_bounded_per_provider_lanes_for_unlimited_stages():
+    from warden import waymore_bridge
+
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+    # The host build may be an older Waymore without --stream; this contract
+    # covers the reviewed modern CLI, while the legacy path has its own tests.
+    with patch.object(waymore_bridge, "waymore_capabilities",
+                      waymore_bridge._modern_capabilities):
+        _options, command = controller._prepare("waymore", "lab.test",
+                                                {"timeout": 0, "stall_timeout": 0})
+    assert command[0] == sys.executable
+    assert "warden.waymore_bridge" in command
+    providers = ("wayback", "commoncrawl", "otx", "urlscan",
+                 "virustotal", "intelx", "ghostarchive")
+    assert command[command.index("--providers") + 1] == ",".join(providers)
+    assert command[command.index("--provider-timeout") + 1] == str(WAYMORE_PROVIDER_TIMEOUT)
+    base = json.loads(command[command.index("--command-json") + 1])
+    assert "--providers" not in base
+    assert "--stream" in base
+    assert base[base.index("-t") + 1] == "30"
+    assert base[base.index("-r") + 1] == "1"
+    assert base[base.index("-wrlr") + 1] == "0"
+    assert base[base.index("-urlr") + 1] == "0"
+    assert base[base.index("-lr") + 1] == "2"
+    assert base[base.index("-mode") + 1] == "U"
+
+
+def test_gau_fanout_passes_a_proxy_to_every_provider_lane():
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True)
+    _options, command = controller._prepare("gau", "lab.test",
+                                           {"proxy": "http://127.0.0.1:8080"})
+    base = json.loads(command[command.index("--base-json") + 1])
+    assert base[base.index("--proxy") + 1] == "http://127.0.0.1:8080"
+    # The bridge adds the target per lane; a second copy in the base would
+    # give gau two positional arguments.
+    assert "lab.test" not in base
 
 
 def test_gau_fanout_rejects_empty_providers_and_malformed_threads():
@@ -86,7 +131,12 @@ def test_selected_pipeline_routes_scoped_outputs_and_returns_only_parameter_urls
             job.task = asyncio.create_task(emit())
             return job.view()
 
-        with patch.object(controller, 'submit', side_effect=submit):
+        # submit() is replaced by a fake runner, so do not require the host's
+        # PATH to contain subfinder and katana for this routing test.
+        with (
+            patch.object(controller, 'submit', side_effect=submit),
+            patch('warden.pipelines.missing_executable', return_value=''),
+        ):
             result = await controller.run_recipe('url-params', 'lab.test', {}, 100,
                                                  ['subfinder', 'katana'])
             await controller.runs[result['id']]['task']
@@ -105,15 +155,19 @@ def test_selected_pipeline_routes_scoped_outputs_and_returns_only_parameter_urls
     asyncio.run(scenario())
 
 
-def test_pipeline_limits_default_to_a_job_budget_and_accept_explicit_zero():
+def test_pipeline_limits_have_no_job_budget_and_drop_the_legacy_field():
     controller = Controller(Scope(['lab.test']), True)
     spec = validate(controller, {'version': 1, 'target': 'lab.test', 'nodes': [
         {'id': 'probe', 'tool': 'httpx'}]})
-    assert spec['max_targets'] == 0 and spec['max_jobs'] == 1000 and spec['timeout'] == 3600
+    assert spec['max_targets'] == 0 and 'max_jobs' not in spec and spec['timeout'] == 0
     explicit = validate(controller, {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                                      'max_jobs': 0, 'timeout': 0,
                                      'nodes': [{'id': 'probe', 'tool': 'httpx'}]})
-    assert explicit['max_targets'] == 0 and explicit['max_jobs'] == 0 and explicit['timeout'] == 0
+    assert (explicit['max_targets'] == 0 and 'max_jobs' not in explicit
+            and explicit['timeout'] == 0)
+    legacy = validate(controller, {'version': 1, 'target': 'lab.test', 'max_jobs': 1,
+                                   'nodes': [{'id': 'probe', 'tool': 'httpx'}]})
+    assert 'max_jobs' not in legacy
     with pytest.raises(Rejected, match='max_jobs'):
         validate(controller, {'version': 1, 'target': 'lab.test', 'max_jobs': -1,
                               'nodes': [{'id': 'probe', 'tool': 'httpx'}]})
@@ -168,7 +222,7 @@ def test_pipeline_without_a_budget_keeps_every_stage_input():
                 return job.view()
 
         controller = FakeController()
-        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0, 'max_jobs': 0,
+        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                 'timeout': 3600, 'params_only': False, 'name': 'unlimited',
                 'nodes': [
                     {'id': 'seed', 'tool': 'katana', 'input': 'target',
@@ -187,6 +241,98 @@ def test_pipeline_without_a_budget_keeps_every_stage_input():
         await execute(controller, run, spec)
         assert run['state'] == 'succeeded'
         assert len([tool for tool, _target in controller.submitted if tool == 'httpx']) == 120
+
+
+def test_uncapped_preparams_and_params_launch_past_the_old_4000_job_budget():
+    async def scenario():
+        class FakeController:
+            parallel = 64
+
+            def __init__(self):
+                self.scope = Scope(['lab.test'])
+                self.jobs, self.candidates, self.checkpoints = {}, [], None
+                self.submitted = []
+
+            def event(self, *args, **kwargs):
+                pass
+
+            def _checkpoint_inputs(self, run_id, node_id, values):
+                return {value: f'{node_id}-{index}' for index, value in enumerate(values)}
+
+            async def _checkpoint_inputs_async(self, run_id, node_id, values, *, kind='endpoint'):
+                return self._checkpoint_inputs(run_id, node_id, values)
+
+            def _checkpoint_node_state(self, *args, **kwargs):
+                pass
+
+            def _checkpoint_node_finished(self, *args, **kwargs):
+                pass
+
+            async def _checkpoint_node_finished_async(self, *args, **kwargs):
+                pass
+
+            def _checkpoint_finish_run(self, *args, **kwargs):
+                pass
+
+            def _finish_run_probe_coverage(self, jobs):
+                pass
+
+            async def kill(self, job_id):
+                pass
+
+            async def submit(self, tool, target, options, *, stdin_values=None, **kwargs):
+                self.submitted.append((tool, target))
+                job = Job(f'j{len(self.submitted)}', tool, target, [], options=dict(options))
+                self.jobs[job.id] = job
+                if tool == 'seed-fixture':
+                    job.outputs.update(('endpoint', f'https://lab.test/item{index}?id={index}')
+                                       for index in range(4100))
+                elif stdin_values:
+                    job.outputs.update(('endpoint', value) for value in stdin_values)
+                else:
+                    job.outputs.add(('endpoint', target))
+                job.state = 'succeeded'
+                job.task = asyncio.create_task(asyncio.sleep(0))
+                return job.view()
+
+        controller = FakeController()
+        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0, 'max_jobs': 4000,
+                'timeout': 3600, 'params_only': False, 'name': 'uncapped-params',
+                'nodes': [
+                    {'id': 'seed', 'tool': 'seed-fixture', 'input': 'target',
+                     'output': 'endpoint', 'options': {}},
+                    {'id': 'preparams', 'tool': 'httpx',
+                     'input': {'from': ['seed'], 'kind': 'endpoint', 'transform': 'url'},
+                     'output': 'endpoint', 'options': {'rank_params': True}},
+                    {'id': 'params', 'tool': 'arjun',
+                     'input': {'from': ['preparams', 'seed'], 'kind': 'endpoint',
+                               'transform': 'url'},
+                     'output': 'endpoint', 'options': {}},
+                ], '_deadline_at': None}
+        run = {'id': 'run', 'kind': 'pipeline', 'recipe': 'uncapped-params',
+               'target': 'lab.test', 'state': 'running', 'started': time.time(),
+               'ended': None, 'params_only': False, 'job_ids': [], 'max_hosts': 0,
+               'summary': {'submitted': 0, 'truncated': 0, 'held': 0, 'params_only': False},
+               'nodes': {node['id']: {'tool': node['tool'], 'state': 'queued', 'jobs': [],
+                                      'reason': '', 'dependencies': [], 'started': None,
+                                      'ended': None} for node in spec['nodes']}}
+        await execute(controller, run, spec)
+        assert run['state'] == 'succeeded'
+        assert 'capped' not in run['summary']
+        # HTTPX batches 100 URLs per job; arjun is still one job per URL.
+        assert run['summary']['submitted'] == 1 + 41 + 4100
+        for identity in ('preparams', 'params'):
+            node = run['nodes'][identity]
+            assert node['state'] == 'succeeded'
+            assert node['input_count'] == 4100
+            assert node['output_count'] == 4100
+            assert 'job budget' not in node['reason']
+        assert len(run['nodes']['preparams']['jobs']) == 41
+        assert len(run['nodes']['params']['jobs']) == 4100
+        assert sum(1 for tool, _target in controller.submitted if tool == 'httpx') == 41
+        assert sum(1 for tool, _target in controller.submitted if tool == 'arjun') == 4100
+
+    asyncio.run(scenario())
 
 
 def test_pipeline_stage_bounds_concurrent_launches():
@@ -239,12 +385,12 @@ def test_pipeline_stage_bounds_concurrent_launches():
                 return job.view()
 
         controller = FakeController()
-        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0, 'max_jobs': 0,
+        spec = {'version': 1, 'target': 'lab.test', 'max_targets': 0,
                 'timeout': 3600, 'params_only': False, 'name': 'unlimited',
                 'nodes': [
                     {'id': 'seed', 'tool': 'katana', 'input': 'target',
                      'output': 'endpoint', 'options': {}},
-                    {'id': 'probe', 'tool': 'httpx',
+                    {'id': 'probe', 'tool': 'arjun',
                      'input': {'from': ['seed'], 'kind': 'endpoint'},
                      'output': 'endpoint', 'options': {}},
                 ], '_deadline_at': None}
@@ -274,7 +420,30 @@ def test_stage_width_follows_the_configured_parallel_limit():
     assert stage_width(Config(3)) == 3
     # No fixed ceiling: a workspace with 64 slots gets 64 stage launches.
     assert stage_width(Config(64)) == 64
-    assert stage_width(Config(0)) == 1
+    # 0 means unlimited, so the stage must not become one sequential worker.
+    assert stage_width(Config(0)) == 0
+
+
+def test_unlimited_stage_width_runs_every_launch_concurrently():
+    async def scenario():
+        started = []
+        release = asyncio.Event()
+
+        async def factory(value):
+            started.append(value)
+            await release.wait()
+            return value
+
+        task = asyncio.create_task(bounded_gather(factory, [1, 2, 3, 4], 0))
+        for _ in range(100):
+            if len(started) == 4:
+                break
+            await asyncio.sleep(0.01)
+        assert sorted(started) == [1, 2, 3, 4]
+        release.set()
+        assert sorted(await task) == [1, 2, 3, 4]
+
+    asyncio.run(scenario())
 
 
 def test_pipeline_rejects_cycles_unknown_tools_and_implicit_selection():
@@ -481,6 +650,40 @@ def test_readiness_rejects_a_python_httpx_binary(tmp_path):
         assert result['ready'] == expected_ready
         if not expected_ready:
             assert any('ProjectDiscovery httpx' in reason for reason in result['reasons'])
+
+
+def test_readiness_requires_a_trickest_binding_even_in_native_mode():
+    from warden.planning import readiness
+
+    with patch('warden.secrets._keyring', return_value=None):
+        controller = Controller(Scope(['127.0.0.1']), True, native_mode=True)
+    with patch('warden.planning.shutil.which', return_value='/fixture/trickest-cli'):
+        result = readiness(controller, 'trickest')
+    # Native mode used to hide both gaps, so the card said ready while
+    # run-trickest refused every launch.
+    assert result['ready'] is False
+    assert result['missing_keys'] == ['TRICKEST_TOKEN']
+    assert result['required_options'] == ['binding']
+    assert any(reason.startswith('runtime input required: binding') for reason in result['reasons'])
+
+
+def test_a_missing_trickest_token_rejects_the_launch_the_card_calls_unready():
+    from warden.planning import readiness
+
+    controller = Controller(Scope(['127.0.0.1']), True)  # metered, not native
+    with patch('warden.planning.shutil.which', return_value='/fixture/trickest-cli'), \
+         patch('warden.core.shutil.which', return_value='/fixture/trickest-cli'), \
+         patch.object(controller.secrets, 'get', return_value=None):
+        card = readiness(controller, 'trickest')
+        # The card and the launcher must agree in the mode a daemon normally
+        # runs: the missing token is the reason the launch is refused.
+        with pytest.raises(Rejected, match='TRICKEST_TOKEN'):
+            asyncio.run(controller.launch_trickest('/fixture/binding.yaml',
+                                                   ['127.0.0.1'], True, 'client-42'))
+    assert card['ready'] is False
+    assert card['missing_keys'] == ['TRICKEST_TOKEN']
+    assert card['required_options'] == ['binding']
+    assert any('TRICKEST_TOKEN' in reason for reason in card['reasons'])
 
 
 def test_readiness_roster_includes_source_scanners_and_separate_integrations():

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .core import Controller, Rejected, Scope
 from .environment import checklist_index as bundled_checklist_index
-from .environment import data_root, ensure_data_root, kit_root as default_kit_root
+from .environment import data_root, ensure_data_layout, kit_root as default_kit_root
 from .harness import HarnessReader
 from .wordlists import list_wordlists
 
@@ -43,6 +43,7 @@ COMMANDS = frozenset({
     'run-trickest', 'run-urls', 'runs', 'save', 'smoke', 'status', 'stop-jobs', 'surface',
     'tool-install',
     'tool-list', 'tool-output', 'tool-reload', 'tool-remove', 'tool-save', 'tool-schema',
+    'tracking',
     'trickest-inspect', 'why', 'wordlists', 'workflow-import', 'workflow-inspect',
     'workflow-run', 'workspace-prepare-stop',
 })
@@ -57,7 +58,12 @@ async def run_service(*args, **kwargs):
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     previous = signal.getsignal(signal.SIGTERM)
-    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+
+    def cancel_once():
+        if not task.done() and not task.cancelling():
+            task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, cancel_once)
     try:
         await serve(*args, **kwargs)
     except asyncio.CancelledError:
@@ -180,7 +186,10 @@ def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
                 if exc.errno not in (errno.EADDRINUSE, errno.EEXIST):
                     raise
             else:
-                info = os.fstat(bound.fileno())
+                # The path's own filesystem inode is what shutdown compares
+                # with os.lstat(path). fstat on an AF_UNIX fd reports the
+                # sockfs inode, which never matches the path on Linux.
+                info = os.lstat(path)
                 return bound, (info.st_dev, info.st_ino)
             try:
                 existing = os.lstat(path)
@@ -200,8 +209,55 @@ def _claim_socket(path: Path) -> tuple[socket_module.socket, tuple[int, int]]:
         os.close(lock_fd)
 
 
+def remove_stale_socket(path: Path) -> bool:
+    """Unlink a socket file that nothing accepts on, else leave it alone.
+
+    A daemon that died without unlinking its socket leaves the file behind, and
+    every later CLI command then reports a dead daemon until someone removes
+    it. The CLI calls this on a refused connection so the next ``daemon`` start
+    is clean. Only a socket path with no listener is removed: the daemon's own
+    ``.lock`` file is taken first, so a start that already holds it (and has
+    bound the path but not yet accepted) is never pulled out from under it.
+    """
+    import fcntl
+
+    lock_fd = None
+    try:
+        try:
+            lock_fd = os.open(str(path) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            # No lock means no proof that the socket is safe to remove. The
+            # caller is already reporting a dead daemon, so a removal failure
+            # must not replace that report with a traceback.
+            return False
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # a daemon is starting on this path right now
+        try:
+            current = os.lstat(path)
+        except OSError:
+            return False  # already gone, so there is nothing to remove
+        if not stat.S_ISSOCK(current.st_mode):
+            return False
+        if _socket_accepts(path):
+            return False
+        try:
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+
+
 async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int, rate: int,
-                host_parallel: int = 3, max_candidates: int | None = None,
+                host_parallel: int = 0, max_candidates: int | None = None,
                 checklist_index: Path | None = None,
                 kit_root: Path | None = None,
                 host_rate_cap: int | None = None,
@@ -209,13 +265,16 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 *, native_mode=False, enforce_scope=True, meter_http=False,
                 results_db: Path | None = None, checkpoints: Path | None = None,
                 max_output_lines: int | None = None, resume_import: bool = True,
-                reset_candidates: bool = False, auto_prune_dead: bool = False):
+                reset_candidates: bool = False, auto_prune_dead: bool = False,
+                persistent_session: bool = False):
     os.umask(0o077)
+    if type(persistent_session) is not bool:
+        raise Rejected('persistent_session must be a boolean')
     problem = socket_path_problem(socket)
     if problem:
         raise Rejected(problem)
     if results_db is not None:
-        ensure_data_root()
+        ensure_data_layout()
     checklist_index = checklist_index or bundled_checklist_index()
     kit_root = kit_root or default_kit_root()
     scope = await asyncio.to_thread(load_scope_file, scope_file, enforce_scope)
@@ -254,7 +313,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
         if reset_candidates:
             for suffix in ("", "-wal", "-shm"):
                 Path(str(candidate_path) + suffix).unlink(missing_ok=True)
-        elif clean_shutdown:
+        elif clean_shutdown and not persistent_session:
             _rotate_candidates(candidate_path)
         _clean_marker(candidate_path).unlink(missing_ok=True)
         _resume_marker(candidate_path).unlink(missing_ok=True)
@@ -328,21 +387,60 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
 
         checkpoint_task = asyncio.create_task(checkpoint_heartbeat())
     if results_db is not None:
-        if clean_shutdown:
-            # A clean start begins a new session, so the archive it replaces is
-            # moved under results/archive/ instead of being overwritten.
-            try:
-                from .environment import archive_previous_results
+        destination = Path(results_db)
+        had_database = destination.exists() or destination.is_symlink()
+        previous_archive = None
+        if destination.is_symlink():
+            error = "results database path must not be a symlink"
+            controller.results_db_status.update(enabled=True, path=str(destination),
+                                                state="error", error=error)
+            controller.event("results_db_error", error=error)
+        else:
+            archive_error = None
+            if destination.is_file():
+                # Every start rotates an existing current.sqlite, whether the
+                # previous stop was clean or not, so a new session can never
+                # overwrite the previous database.
+                try:
+                    from .environment import archive_previous_results
 
-                archive_previous_results(Path(results_db))
-            except OSError as exc:
-                controller.event("results_db_archive_error", error=str(exc)[:300])
-        try:
-            controller.start_results_archive(results_db)
-        except Exception as exc:  # noqa: BLE001 - archive failure is reported, not fatal
-            controller.results_db_status.update(enabled=True, path=str(results_db),
-                                                state="error", error=str(exc)[:400])
-            controller.event("results_db_error", error=str(exc)[:400])
+                    previous_archive = archive_previous_results(destination)
+                except OSError as exc:
+                    archive_error = str(exc)[:300]
+                    controller.event("results_db_archive_error", error=archive_error)
+            if archive_error is not None:
+                controller.results_db_status.update(
+                    enabled=True, path=str(destination), state="error",
+                    error="previous results archive could not be rotated; database left untouched")
+            else:
+                try:
+                    controller.start_results_archive(destination)
+                except Exception as exc:  # noqa: BLE001 - archive failure is reported, not fatal
+                    controller.results_db_status.update(enabled=True, path=str(destination),
+                                                        state="error", error=str(exc)[:400])
+                    controller.event("results_db_error", error=str(exc)[:400])
+        if (destination.name == "current.sqlite" and resume is None
+                and resume_import and not controller.candidates
+                and not destination.is_symlink()
+                and (previous_archive is not None or not had_database)):
+            # Every startup finds this folder's latest completed session without
+            # a manual import. Never import an older archive over a database that
+            # was already present but could not be rotated. --fresh disables this
+            # path; archived files stay in results/archive/ untouched.
+            try:
+                from .sessions import latest_archive
+
+                source = previous_archive or await asyncio.to_thread(
+                    latest_archive, destination.parent)
+                if source is not None and Path(source).is_file():
+                    restored = await controller.session_import(str(source))
+                    controller.event("session_restored", archive=restored["path"],
+                                     candidates=restored["candidates"],
+                                     osint=restored["osint"],
+                                     osint_hosts=restored["osint_hosts"])
+            except Exception as exc:  # noqa: BLE001 - restore must not stop the daemon
+                controller.event("session_restore_failed",
+                                 error=f"{type(exc).__name__}: {exc}"[:300])
     # Tool availability at startup; a degraded environment is reported, never fatal.
     controller.environment = startup or {}
     instance_id = uuid.uuid4().hex
@@ -376,7 +474,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             if controller.closing and cmd not in {
                     'status', 'jobs', 'why', 'events', 'candidates', 'surface', 'candidate-get', 'candidate-handoff',
                     'evidence-list', 'evidence-get', 'tool-output', 'tool-list', 'tool-schema', 'save', 'export', 'workspace-prepare-stop', 'key-list',
-                    'profile-list', 'coverage', 'health', 'monitors', 'pipeline-schedules', 'runs', 'run-get', 'run-results', 'readiness', 'pipeline-preview', 'run-progress', 'resume-plan', 'checkpoint-runs', 'diff', 'finding-groups'}:
+                    'profile-list', 'coverage', 'health', 'monitors', 'pipeline-schedules', 'runs', 'run-get', 'run-results', 'readiness', 'pipeline-preview', 'run-progress', 'resume-plan', 'checkpoint-runs', 'diff', 'finding-groups', 'tracking'}:
                 raise Rejected('workspace is stopping; only inspection and saving are available')
             if cmd == 'tool-reload':
                 from .adapters.registry import read_custom, reload_custom
@@ -432,9 +530,23 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 adapter = get(name)
                 if adapter is None:
                     raise Rejected('unknown tool')
-                result = {'tool': name, 'options': {key: asdict(meta) for key, meta in
-                    tool_schema(name, None if controller.native_mode else controller.rate_cap).items()},
-                    'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {}}
+                from .inputs import default_input
+                from .prefix_flags import (DIRECTORY_BRUTEFORCE_TOOLS, default_prefix_flags,
+                                           pinned_prefix_flags)
+
+                schema = tool_schema(name, None if controller.native_mode else controller.rate_cap)
+                default_inputs = {}
+                for key, meta in schema.items():
+                    if meta.required:
+                        value = default_input(name, key)
+                        if value:
+                            default_inputs[key] = value
+                result = {'tool': name, 'options': {key: asdict(meta) for key, meta in schema.items()},
+                    'defaults': adapter.defaults() if hasattr(adapter, 'defaults') else {},
+                    'default_prefix_flags': default_prefix_flags(name),
+                    'pinned_prefix_flags': pinned_prefix_flags(name),
+                    'default_inputs': default_inputs,
+                    'directory_bruteforce': name in DIRECTORY_BRUTEFORCE_TOOLS}
             elif cmd == 'tool-output':
                 result = controller.tool_reports.get(request['job'], request.get('offset', 0), request.get('limit', 240000))
             elif cmd == "prepare-run":
@@ -478,7 +590,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             elif cmd == "attach":
                 result = await controller.attach(request["tool"], request["path"], request["target"])
             elif cmd == "launch-bbot":
-                result = await controller.launch_bbot(request["target"], request.get("timeout", 3600),
+                result = await controller.launch_bbot(request["target"], request.get("timeout", 0),
                                                       request.get("profile", "passive-subdomains"),
                                                       request.get("rate"),
                                                       request.get("keep_raw", False),
@@ -489,7 +601,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.launch_trickest(
                     request["binding"], request["seeds"],
                     request.get("cloud_approved", False), request.get("client_signoff", ""),
-                    request.get("timeout", 7200))
+                    request.get("timeout", 0))
             elif cmd == "trickest-inspect":
                 result = await controller.inspect_trickest(request.get("workflow"),
                                                            request.get("space"),
@@ -601,7 +713,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await asyncio.to_thread(
                     controller.surface_snapshot, request.get("limit", 1000),
                     request.get("search", ""), background=True, max_age=60,
-                    refresh=bool(request.get("refresh")))
+                    refresh=bool(request.get("refresh")),
+                    endpoint_limit=request.get("endpoint_limit", 200),
+                    endpoint_offset=request.get("endpoint_offset", 0),
+                    endpoint_search=request.get("endpoint_search", ""),
+                    parameter_limit=request.get("parameter_limit", 0))
             elif cmd == "db":
                 result = await asyncio.to_thread(controller.database_view)
             elif cmd == "db-prune":
@@ -657,6 +773,10 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
             elif cmd == "finding-groups":
                 result = controller.finding_groups_view(request.get("state"),
                                                         request.get("limit", 200))
+            elif cmd == "tracking":
+                result = await asyncio.to_thread(
+                    controller.tracking_view, request.get("limit", 200),
+                    request.get("shared_only", False))
             elif cmd == "evidence-list":
                 result = controller.evidence.summaries(request.get("job"))
             elif cmd == "evidence-get":
@@ -687,7 +807,6 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.export_async(request["path"], request["format"], request.get("kind"),
                                                        request.get("params_only", False), request.get("job"), request.get("run"))
             elif cmd == "status":
-                from .capacity import MAX_PARALLEL, MAX_WORKSPACES
                 from .planning import protocol
 
                 result = {"authorized": controller.authorized, "jobs": len(controller.jobs),
@@ -699,7 +818,9 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           # for, so several profiles can be told apart by one call.
                           'socket_path': str(socket),
                           'data_root': str(data_root()),
-                          'capacity': {'workspaces': MAX_WORKSPACES, 'parallel_per_workspace': MAX_PARALLEL},
+                          'capacity': {'workspaces': 0, 'parallel_per_workspace': controller.parallel,
+                                       'host_parallel': controller.host_parallel, 'rate_cap': controller.rate_cap,
+                                       'host_rate_cap': controller.host_rate_cap},
                           'protocol': protocol(),
                           'commands': sorted(COMMANDS),
                           'capabilities': {'custom_tools': True, 'tool_write': True, 'candidate_filters': True, 'prepare_run': True, 'event_pages': True,
@@ -710,6 +831,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           'checkpointing': controller.checkpoints is not None,
                           'journal': controller.journal.status() if controller.journal else {'enabled': False},
                           'results_db': dict(controller.results_db_status),
+                          'persistent_session': persistent_session,
                           'key_storage': controller.secrets.storage_status(),
                           'closing': controller.closing,
                           'workspace_id': os.environ.get('WARDEN_MANAGED_WORKSPACE_ID'),
@@ -875,13 +997,11 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                     controller.resume_plan,
                     request["run"], fresh_budget=request.get("fresh_budget", False),
                     retry_failed=request.get("retry_failed", False),
-                    timeout=request.get("timeout"),
-                    max_jobs=request.get("max_jobs"))
+                    timeout=request.get("timeout"))
             elif cmd == "resume-run":
                 result = await controller.resume_run(
                     request["run"], fresh_budget=request.get("fresh_budget", False),
-                    timeout=request.get("timeout"),
-                    max_jobs=request.get("max_jobs"))
+                    timeout=request.get("timeout"))
             elif cmd == "checkpoint-runs":
                 result = controller.checkpoint_runs(limit=request.get("limit", 100))
             elif cmd == "checkpoint-run-delete":
@@ -900,7 +1020,7 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = await controller.run_recipe(request["name"], request["target"],
                                                      request.get("options", {}),
                                                      request.get("max_hosts", 0), request.get('tools'),
-                                                     request.get('timeout', 3600))
+                                                     request.get('timeout', 0))
             elif cmd == "runs":
                 result = [controller._run_view(run, detail=False)
                           for run in list(controller.runs.values())[-200:]]
@@ -1031,16 +1151,32 @@ async def request(socket: Path, data: dict) -> dict:
     problem = socket_path_problem(socket)
     if problem:
         raise ConnectionError(problem)
-    reader, writer = await asyncio.open_unix_connection(str(socket), limit=2_000_000)
+    reader, writer = await asyncio.open_unix_connection(str(socket))
+
+    async def read_reply() -> bytes:
+        # Surface replies grow with the endpoint inventory and can exceed a
+        # fixed StreamReader line limit. Read chunks until the daemon's single
+        # newline-terminated JSON reply is complete; memory is already bounded
+        # by the response object the daemon built.
+        buffer = bytearray()
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if b"\n" in chunk:
+                break
+        return bytes(buffer)
+
     try:
         writer.write(encoded)
         await writer.drain()
         try:
-            line = await asyncio.wait_for(reader.readline(), timeout)
+            line = await asyncio.wait_for(read_reply(), timeout)
         except TimeoutError as exc:
             raise ConnectionError(f"daemon did not reply within {timeout} seconds") from exc
-        except (ValueError, asyncio.LimitOverrunError) as exc:
-            raise ConnectionError("daemon reply exceeded the IPC size limit") from exc
+        if b"\n" in line:
+            line = line.split(b"\n", 1)[0] + b"\n"
         if not line or not line.endswith(b"\n"):
             raise ConnectionError("daemon closed the connection without a complete reply")
         try:

@@ -31,14 +31,21 @@ def tool_schema(tool: str, rate_cap: int | None = None) -> dict[str, OptionMeta]
     if not getattr(spec, 'long_running', False):
         for name in ('timeout', 'stall_timeout', 'attempt_timeout'):
             schema.setdefault(name, OPTION_META[name])
+    from .prefix_flags import DIRECTORY_BRUTEFORCE_TOOLS
+
     for name in ('wordlist', 'resolvers'):
         if name in schema and tool in {'ffuf', 'puredns', 'shuffledns', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz', 'x8', 'kiterunner'}:
             schema[name] = replace(schema[name], required=True)
+    if tool in DIRECTORY_BRUTEFORCE_TOOLS and 'wordlist' in schema:
+        schema['wordlist'] = replace(schema['wordlist'], required=True,
+                                    label='Wordlist file path (required)')
     if tool == 'nuclei':
         for name in ('templates',):
             schema[name] = replace(schema[name], required=True)
     if tool == 'dmarc-recon' and 'dmarc_db' in schema:
         schema['dmarc_db'] = replace(schema['dmarc_db'], required=True)
+    if tool == 'openintel-subs' and 'openintel_db' in schema:
+        schema['openintel_db'] = replace(schema['openintel_db'], required=True)
     if 'rate' in schema:
         if tool == 'masscan':
             schema['rate'] = replace(schema['rate'], label='Rate (packets/sec)')
@@ -46,18 +53,17 @@ def tool_schema(tool: str, rate_cap: int | None = None) -> dict[str, OptionMeta]
             schema['rate'] = replace(schema['rate'], label='Rate (DNS queries/sec)')
         elif tool == 'naabu':
             schema['rate'] = replace(schema['rate'], label='Native packet rate within scheduler cap (packets/sec)', help='Use packet_rate for a separately bounded native port-scan rate.')
-        if tool in {'gau', 'assetfinder', 'waybackurls'}:
-            schema['rate'] = replace(schema['rate'], maximum=1)
-        elif tool != 'masscan' and rate_cap is not None:
-            schema['rate'] = replace(schema['rate'], maximum=min(schema['rate'].maximum, rate_cap))
+        if tool != 'masscan' and rate_cap is not None and rate_cap > 0:
+            current = schema['rate'].maximum
+            schema['rate'] = replace(schema['rate'],
+                                      maximum=rate_cap if current is None else min(current, rate_cap))
     if tool == 'shuffledns' and 'trusted_resolvers' in schema:
         schema['trusted_resolvers'] = replace(schema['trusted_resolvers'], help='This native build appends :53; use IPv4 or bracketed IPv6 addresses without port numbers.')
-    if tool in {'gau', 'assetfinder', 'waybackurls'} and 'threads' in schema:
-        schema['threads'] = replace(schema['threads'], maximum=1)
-    for retired in ('sensitive_approved', 'unsafe_verb_approved', 'templates_approved'):
+    for retired in ('sensitive_approved', 'unsafe_verb_approved', 'templates_approved',
+                    'allow_domains'):
         schema.pop(retired, None)
     schema.setdefault('exact_args', OPTION_META['exact_args'])
-    return {'native_args': OptionMeta('str', 'Native flags (tool syntax)', help='Use spaces or new lines between flags; quote text/path values. F2 shows native help.'), **schema}
+    return {'native_args': OptionMeta('str', 'Prefix flags (native tool syntax)', help='Use spaces or new lines between flags; quote text/path values. F2 shows native help.'), **schema}
 
 
 def parse_form(tool: str, schema: dict[str, OptionMeta], values: dict) -> dict:
@@ -70,6 +76,11 @@ def parse_form(tool: str, schema: dict[str, OptionMeta], values: dict) -> dict:
     defaults = adapter.defaults() if hasattr(adapter, 'defaults') else {}
     values = {name: value for name, value in values.items() if name not in {
         'sensitive_approved', 'unsafe_verb_approved', 'templates_approved'}}
+    if 'prefix_flags' in values:
+        if 'native_args' in values and str(values['native_args']).strip():
+            raise Rejected('Use Prefix flags or Native flags, not both')
+        values = dict(values)
+        values['native_args'] = values.pop('prefix_flags')
     values = {name: value for name, value in values.items()
               if value is not None and value != '' and not (schema.get(name) and schema[name].kind == 'bool'
                   and value is False and defaults.get(name) is not True)}

@@ -20,19 +20,36 @@ class LegacyAdapter(MvpAdapter):
     def __init__(self, name):
         super().__init__(name)
         self.http = name == "whatweb"
-        self.stdin = name in {"dnsx", "waybackurls"}
+        self.stdin = name in {"dnsx", "naabu", "waybackurls"}
 
     def parse_line(self, line):
         if self.name in {"assetfinder", "waybackurls"}:
             value = line.strip()
+            if self.name == "assetfinder" and value.startswith("*."):
+                return None
             return ParsedLine(value) if value else None
         if self.name == "whatweb":
-            value = line.split(" ", 1)[0]
+            text = line.strip()
+            if text.startswith("{"):
+                # --log-json records: target plus a plugins map. Accept one
+                # record per line when a log is streamed back into Warden.
+                try:
+                    record = json.loads(text)
+                except ValueError:
+                    record = None
+                if isinstance(record, dict) and isinstance(record.get("target"), str):
+                    value = record["target"]
+                    if not value.startswith(("http://", "https://")):
+                        return None
+                    return ParsedLine(value, {"tech": tech.whatweb_json_technologies(record),
+                                               "plugins": sorted((record.get("plugins") or {}).keys())},
+                                      "ENDPOINT")
+            value = text.split(" ", 1)[0]
             if not value.startswith(("http://", "https://")):
                 return None
             # Preserve whatweb's fingerprints; the manager still treats the URL
             # as the candidate value and never promotes a technology to a finding.
-            return ParsedLine(value, {"tech": tech.whatweb_technologies(line)}, "ENDPOINT")
+            return ParsedLine(value, {"tech": tech.whatweb_technologies(text)}, "ENDPOINT")
         if self.name == "dnsx":
             try:
                 record = json.loads(line)
@@ -52,19 +69,25 @@ class LegacyAdapter(MvpAdapter):
                 return None
             host = record.get("host")
             return ParsedLine(host, record) if isinstance(host, str) and host else None
-        if self.name == "naabu":
+        return super().parse_line(line)
+
+    def ignored_line(self, line):
+        """Expected negative DNS answers and wildcard notices are not parse gaps."""
+        value = line.strip()
+        if self.name == "assetfinder":
+            return value.startswith("*.")
+        if self.name == "dnsx":
             try:
                 record = json.loads(line)
             except ValueError:
-                return None
-            if not isinstance(record, dict) or type(record.get("port")) is not int or not 1 <= record["port"] <= 65535:
-                return None
-            host = record.get("host") or record.get("ip")
-            if not isinstance(host, str):
-                return None
-            return ParsedLine(f"[{host}]:{record['port']}" if ":" in host else f"{host}:{record['port']}",
-                              record, "OPEN_TCP_PORT")
-        return super().parse_line(line)
+                return False
+            if not isinstance(record, dict):
+                return False
+            if str(record.get("status_code", "")).upper() != "NOERROR":
+                return True
+            return not any(isinstance(record.get(key), list) and record[key]
+                           for key in DNSX_ASSET_RECORDS)
+        return False
 
 
 ADAPTERS = {name: LegacyAdapter(name) for name in

@@ -179,6 +179,85 @@ def test_restore_rejects_missing_symlink_corrupt_and_modified_snapshots(tmp_path
         asyncio.run(controller.restore_async(str(modified)))
 
 
+def test_restore_replaces_non_finite_numbers_with_safe_defaults(tmp_path):
+    _source, path, _saved = _seed(tmp_path)
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO job_metrics(job,requests_sent,progress_current,"
+            "progress_total,proxy_route,declared_rate) VALUES (?,?,?,?,?,?)",
+            ("job-1", float("inf"), 0, 0, "", float("nan")))
+        db.execute(
+            "UPDATE jobs SET started=?, ended=?, last_output=?, returncode=?, lines=?,"
+            " dropped=?, attempts=?, rss_bytes=?, cpu_seconds=? WHERE id='job-1'",
+            (float("inf"), float("nan"), float("-inf"), float("nan"),
+             float("inf"), float("nan"), float("inf"), float("nan"), float("inf")))
+        db.commit()
+
+    fresh = Controller(Scope(["example.com"]), True)
+    result = asyncio.run(fresh.restore_async(str(path)))
+    assert result["restored"]["jobs"] == 1
+    job = fresh.jobs["job-1"]
+    assert job.started is None and job.ended is None and job.last_output is None
+    assert job.returncode is None
+    assert job.lines == 0 and job.dropped == 0 and job.attempts == 0
+    assert job.rss_bytes == 0 and job.cpu_seconds == 0.0
+    assert job.requests_sent == 0 and job.rate == 1
+
+
+def test_restore_dedups_legacy_duplicate_endpoints(tmp_path):
+    source = Controller(Scope(["example.com"]), True)
+    job = Job("multi", "gospider", "example.com", [], state="succeeded")
+    source.jobs[job.id] = job
+    for tool in ("gospider", "ffuf"):
+        source.candidates.append({
+            "job": job.id, "tool": tool, "profile": "unauth", "kind": "endpoint",
+            "value": "https://example.com/admin/", "raw": tool, "anomalies": [],
+            "verified": False, "proof": None, "evidence": {},
+        })
+        job.candidates += 1
+    path = tmp_path / "dupes.sqlite"
+    source.save(str(path))
+
+    fresh = Controller(Scope(["example.com"]), True)
+    result = asyncio.run(fresh.restore_async(str(path)))
+    assert result["restored"]["candidates"] == 1
+    assert result["skipped"]["duplicate"] == 1
+    assert len(fresh.candidates) == 1
+    assert fresh.candidates[0]["value"] == "https://example.com/admin/"
+
+
+def test_restore_drops_legacy_ffuf_wildcard_leftovers(tmp_path):
+    source = Controller(Scope(["example.com"]), True)
+    job = Job("legacy-ffuf", "ffuf", "https://example.com", [], state="succeeded")
+    source.jobs[job.id] = job
+    for index in range(25):
+        source.candidates.append({
+            "job": job.id, "tool": "ffuf", "profile": "unauth", "kind": "endpoint",
+            "value": f"https://example.com/wild-{index}", "raw": "{}",
+            "anomalies": [], "verified": False, "proof": None,
+            "evidence": {"record": {"status": 403, "length": 4576,
+                                   "words": 656, "lines": 90}},
+        })
+    source.candidates.append({
+        "job": job.id, "tool": "ffuf", "profile": "unauth", "kind": "endpoint",
+        "value": "https://example.com/real", "raw": "{}",
+        "anomalies": [], "verified": False, "proof": None,
+        "evidence": {"record": {"status": 200, "length": 120,
+                               "words": 10, "lines": 2}},
+    })
+    job.candidates = 26
+    path = tmp_path / "legacy-wildcards.sqlite"
+    source.save(str(path))
+
+    fresh = Controller(Scope(["example.com"]), True)
+    result = asyncio.run(fresh.restore_async(str(path)))
+    assert result["restored"]["candidates"] == 1
+    assert result["skipped"]["legacy_wildcard"] == 25
+    assert [row["value"] for row in fresh.candidates] == ["https://example.com/real"]
+    assert "https://example.com/real" in fresh.endpoints
+    assert "https://example.com/wild-0" not in fresh.endpoints
+
+
 def test_restore_command_is_exposed_by_the_cli_and_daemon():
     from warden.daemon import COMMANDS
 

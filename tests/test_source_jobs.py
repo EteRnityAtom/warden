@@ -66,6 +66,32 @@ def test_gitleaks_distinct_matches_on_one_line_are_not_silently_deduplicated(tmp
         snapshot.cleanup()
 
 
+def test_a_source_job_records_tool_coverage_against_the_source_root(tmp_path):
+    binary_dir = tmp_path / "bin"
+    binary_dir.mkdir()
+    binary = binary_dir / "trufflehog"
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    source = tmp_path / "code.py"
+    source.write_text("test data\n")
+
+    async def scenario():
+        controller = Controller(Scope(["127.0.0.1"]), True)
+        with patch.dict(os.environ, {"PATH": str(binary_dir) + os.pathsep + os.environ["PATH"]}):
+            submitted = await controller.submit_source("trufflehog", str(source), str(tmp_path),
+                                                       timeout=60)
+            job = controller.jobs[submitted["id"]]
+            await asyncio.wait_for(job.task, 10)
+        assert job.state == "succeeded"
+        records = [record for record in controller.tool_coverage.values()
+                   if record["tool"] == "trufflehog"]
+        assert records, "a source scan must appear in tool coverage"
+        assert records[0]["target"] == str(tmp_path)
+        assert records[0]["status"] == "succeeded"
+
+    asyncio.run(scenario())
+
+
 def test_trufflehog_output_line_cap_stops_the_scanner_and_succeeds(tmp_path):
     """Source scanners must stop at the total cap and keep the accepted rows."""
     binary_dir = tmp_path / "bin"

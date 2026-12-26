@@ -1,11 +1,12 @@
 """Self-heal contracts: taxonomy, remediation policy, supervision."""
 
+import asyncio
 import time
 import unittest
 
 import psutil
 
-from warden.core import Controller, Job, Scope
+from warden.core import Controller, Job, Rejected, Scope
 from warden.health import remediate
 from warden.health.supervisor import Supervisor, health_report
 from warden.health.taxonomy import REMEDIATIONS, classify, diagnose
@@ -68,6 +69,135 @@ class RemediationTests(unittest.TestCase):
         self.assertIsNone(remediate.thread_flag("subfinder"))
 
 
+class NativeCircuitTests(unittest.TestCase):
+    def test_circuit_state_blocks_new_jobs_in_native_mode_too(self):
+        async def scenario():
+            controller = Controller(Scope(["example.com"]), True, native_mode=True)
+            try:
+                controller.failures[("whatweb", "example.com", "network")] = 3
+                with self.assertRaisesRegex(Rejected, "circuit is open"):
+                    await controller.submit("whatweb", "https://example.com/", {})
+            finally:
+                await controller.close()
+
+        asyncio.run(scenario())
+
+    def test_batched_httpx_failure_quarantines_the_failing_host_not_first_url(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / "httpx"
+                binary.write_text(
+                    "#!/bin/sh\n"
+                    "cat >/dev/null\n"
+                    "printf \"[dbg] failed request 'https://demo.vflyorions.in/': "
+                    "context deadline exceeded\\n\" >&2\n"
+                    "exit 0\n", encoding="utf-8")
+                binary.chmod(0o700)
+                controller = Controller(Scope(["vflyorions.in", "*.vflyorions.in"]),
+                                       True, native_mode=True, backoff_base=0.01)
+                try:
+                    batch = ["https://ciproject.vflyorions.in/",
+                             "https://demo.vflyorions.in/"]
+                    with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                        jobs = []
+                        for _ in range(3):
+                            submitted = await controller.submit(
+                                "httpx", batch[0], {}, stdin_values=batch)
+                            job = controller.jobs[submitted["id"]]
+                            jobs.append(job)
+                            await job.task
+                    self.assertEqual(controller.failures,
+                                     {("httpx", "demo.vflyorions.in", "network"): 3})
+                    self.assertEqual([job.state for job in jobs],
+                                     ["failed", "failed", "quarantined"])
+                    self.assertEqual(jobs[-1].failed_hosts, {"demo.vflyorions.in"})
+                    self.assertEqual(jobs[-1].view()["failed_hosts"],
+                                     ["demo.vflyorions.in"])
+                    opened = [event["host"] for event in controller.events
+                              if event["kind"] == "circuit_open"]
+                    self.assertEqual(opened, ["demo.vflyorions.in"])
+                    report = health_report(controller)
+                    failed = [row for row in report["failed_jobs"]
+                              if row["state"] == "quarantined"][0]
+                    self.assertEqual(failed["target"], batch[0])
+                    self.assertEqual(failed["targets"], batch)
+                    self.assertEqual(failed["failed_hosts"], ["demo.vflyorions.in"])
+                    with self.assertRaisesRegex(Rejected, "circuit is open for demo.vflyorions.in"):
+                        await controller.submit("httpx", "https://demo.vflyorions.in/", {})
+                finally:
+                    await controller.close()
+
+        asyncio.run(scenario())
+
+    def test_batched_submit_checks_circuit_for_every_target(self):
+        async def scenario():
+            controller = Controller(Scope(["127.0.0.0/24"]), True, native_mode=True)
+            try:
+                controller.failures[("httpx", "127.0.0.2", "network")] = 3
+                with self.assertRaisesRegex(Rejected, "circuit is open for 127.0.0.2"):
+                    await controller.submit(
+                        "httpx", "http://127.0.0.1/", {},
+                        stdin_values=["http://127.0.0.1/", "http://127.0.0.2:8080/"])
+                self.assertEqual(controller.jobs, {})
+            finally:
+                await controller.close()
+
+        asyncio.run(scenario())
+
+    def test_fix_relaunches_quarantined_batch_with_all_original_targets(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / "httpx"
+                binary.write_text(
+                    "#!/bin/sh\n"
+                    "cat >/dev/null\n"
+                    "printf \"[dbg] failed request 'https://demo.vflyorions.in/': "
+                    "context deadline exceeded\\n\" >&2\n"
+                    "exit 0\n", encoding="utf-8")
+                binary.chmod(0o700)
+                controller = Controller(Scope(["vflyorions.in", "*.vflyorions.in"]),
+                                       True, native_mode=True, backoff_base=0.01)
+                try:
+                    batch = ["https://ciproject.vflyorions.in/",
+                             "https://demo.vflyorions.in/"]
+                    with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                        jobs = []
+                        for _ in range(3):
+                            submitted = await controller.submit(
+                                "httpx", batch[0], {}, stdin_values=batch)
+                            job = controller.jobs[submitted["id"]]
+                            jobs.append(job)
+                            await job.task
+                        self.assertEqual(jobs[-1].state, "quarantined")
+                        seen = Path(directory) / "seen.txt"
+                        binary.write_text(
+                            "#!/bin/sh\n"
+                            f"cat > '{seen}'\n", encoding="utf-8")
+                        binary.chmod(0o700)
+                        fixed = await controller.fix(jobs[-1].id)
+                        relaunched = controller.jobs[fixed["id"]]
+                        self.assertEqual(fixed["batch_size"], 2)
+                        self.assertEqual(relaunched.stdin_targets, batch)
+                        await relaunched.task
+                    self.assertEqual(relaunched.state, "succeeded", relaunched.reason)
+                    self.assertEqual(seen.read_text(encoding="utf-8").splitlines(), batch)
+                    self.assertEqual(controller.failures, {})
+                finally:
+                    await controller.close()
+
+        asyncio.run(scenario())
+
+
 class SupervisorTests(unittest.TestCase):
     def test_stall_detection_uses_the_newest_activity(self):
         supervisor = Supervisor(1)
@@ -77,8 +207,12 @@ class SupervisorTests(unittest.TestCase):
         self.assertFalse(supervisor.stalled(None, None))
         self.assertLessEqual(supervisor.interval(), 0.5)
         self.assertEqual(supervisor.next_timeout(), 2.0)
+        unlimited = Supervisor(0)
+        self.assertFalse(unlimited.stalled(now - 5000, now - 5000))
+        self.assertEqual(unlimited.next_timeout(), 0.0)
+        self.assertEqual(unlimited.interval(), 0.5)
         with self.assertRaises(ValueError):
-            Supervisor(0)
+            Supervisor(-1)
 
     def test_sampling_a_live_process_returns_cpu_and_rss(self):
         sample = Supervisor.sample(psutil.Process())

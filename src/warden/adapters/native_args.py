@@ -42,18 +42,20 @@ BASE = {
 }
 PINNED = {
     'nmap': {'-Pn', '-n'}, 'rustscan': {'--greppable', '-g', '--no-config', '-n'},
-    'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-json', '-j', '-duc'},
-    'ffuf': {'-json', '-s'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc'},
+    'subfinder': {'-silent', '-duc'}, 'httpx': {'-silent', '-v', '-json', '-j', '-duc', '-td'},
+    'ffuf': {'-json', '-s', '-noninteractive'}, 'nuclei': {'-jsonl', '-omit-raw', '-ni', '-dr', '-duc', '-stats'},
+    'deep-crawler': {'--no-params'}, 'kiterunner': {'-q'},
+    'httpx-waf': {'-silent', '-v', '-json', '-j', '-duc', '-td', '-title'},
     'katana': {'-jsonl', '-omit-raw', '-omit-body', '-dr', '-duc'},
     'dnsx': {'-silent', '-duc', '-j', '-json'}, 'naabu': {'-j', '-json', '-silent', '-duc', '-no-stdin'},
     'gau': {'--json'}, 'whatweb': {'--no-errors'}, 'amass': {'-norecursive', '-silent'},
     'puredns': {'-q'}, 'shuffledns': {'-silent', '-duc'}, 'asnmap': {'-silent'},
     'alterx': {'-silent'}, 'tlsx': {'-silent', '-json', '-j', '-duc'}, 'urlfinder': {'-silent', '-duc'},
-    'gospider': {'-q', '--no-redirect'}, 'hakrawler': {'-i', '-dr'},
+    'gospider': {'-q', '--no-redirect'}, 'hakrawler': {'-u'},
     'feroxbuster': {'--json', '--silent'}, 'dirsearch': {'--full-url', '--no-color'},
     'gobuster': {'--no-error', '-q'}, 'arjun': {'--disable-redirects'},
     'x8': {'--disable-colors', '--disable-progress-bar', '--disable-custom-parameters'},
-    'dalfox': {'--silence', '--no-spinner'}, 'sqlmap': {'--batch', '--smart', '--flush-session'},
+    'dalfox': {'--silence'}, 'sqlmap': {'--batch', '--smart', '--flush-session'},
     'ghauri': {'--batch'}, 'commix': {'--batch', '--ignore-stdin'}, 'crlfuzz': {'-s'},
     'graphw00f': {'-d'}, 'sslscan': {'--no-colour'}, 'interactsh-client': {'-json'},
     'nomore403': {'--json', '--no-banner', '--unique', '--rate-limit'},
@@ -78,12 +80,28 @@ def tokens(value):
             value = shlex.split(value)
         except ValueError as exc:
             raise Rejected('Native flags contain an unclosed quote') from exc
-    if (not isinstance(value, list) or len(value) > 256 or
+    if (not isinstance(value, list) or
             any(not isinstance(item, str) or not item or len(item) > 4096 or
                 any(ord(char) < 32 or ord(char) == 127 for char in item) for item in value) or
             sum(map(len, value)) > 32768):
-        raise Rejected('Native flags must be a bounded string or list of text arguments')
+        raise Rejected('Native flags must be a list of text arguments')
     return list(value)
+
+
+def pinned_flags(tool, value):
+    """Return Warden-pinned flags present in native flag text or tokens."""
+    pinned = PINNED.get(tool, ())
+    if not pinned:
+        return []
+    found = []
+    for token in tokens(value):
+        if not token.startswith('-'):
+            continue
+        for part in token.split(','):
+            flag = part.partition('=')[0]
+            if flag in pinned and flag not in found:
+                found.append(flag)
+    return found
 
 
 def bindings(tool):
@@ -224,9 +242,15 @@ def expand(tool, options):
         raise Rejected('options must be an object')
     output = dict(options)
     raw = output.pop('native_args', None)
-    if raw is None:
+    prefix = output.pop('prefix_flags', None)
+    raw_tokens = tokens(raw) if raw is not None else []
+    prefix_tokens = tokens(prefix) if prefix is not None else []
+    if raw_tokens and prefix_tokens:
+        raise Rejected('Use Prefix flags or Native flags, not both')
+    args = raw_tokens or prefix_tokens
+    if not args:
         return output
-    args, rules, parsed = tokens(raw), bindings(tool), {}
+    rules, parsed = bindings(tool), {}
     if args and args[0] == tool:
         args.pop(0)
     if args and args[0] == SUBCOMMAND.get(tool):
@@ -245,8 +269,6 @@ def expand(tool, options):
 
     index = 0
     while index < len(args):
-        if len(args) > 256:
-            raise Rejected('Native flags expand to more than 256 arguments')
         token = args[index]
         if token == ',' and index > 0:
             # This position follows a complete option. A comma here is a
@@ -264,8 +286,6 @@ def expand(tool, options):
             if switch and parts[-1] == '':
                 parts[-1] = ','
             if switch and all(part == ',' or _is_flag(tool, part, rules) for part in parts):
-                if len(args) + len(parts) - 1 > 256:
-                    raise Rejected('Native flags expand to more than 256 arguments')
                 args[index:index + 1] = parts
                 token = args[index]
         flag, separator, inline = token.partition('=')
@@ -285,7 +305,12 @@ def expand(tool, options):
         if binding is None:
             if not token.startswith('-'):
                 raise Rejected('Unexpected positional value in Native flags. Put the target in Warden’s target field and keep each flag with its value.')
-            raise Rejected(f'Native flag {flag!r} is not an exposed control for {tool}; inspect flags {tool}. Target, input, output, scope and child commands are managed by Warden.')
+            error = Rejected(
+                f'Native flag {flag!r} is not an exposed control for {tool}; '
+                f'inspect flags {tool}. Target, input, output, scope and child '
+                'commands are managed by Warden.')
+            error.unknown_native_flag = True
+            raise error
         key, rule, constant = binding
         if constant is not _ABSENT:
             if separator:

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from warden.adapters import registry
-from warden.core import Controller, Job, Scope
+from warden.core import Controller, Job, Rejected, Scope
 from warden.custom_tools import CustomAdapter, validate
 
 
@@ -16,6 +16,25 @@ def definition(script, form='jsonl', kind='endpoint', **output):
         'input': {'kind': 'url', 'mode': 'argument'},
         'output': {'format': form, 'kind': kind, 'field': 'url',
                    **({'pattern': r'(?P<value>https?://\S+)'} if form == 'regex' else {}), **output}})
+
+
+def test_custom_tool_prefix_and_native_flags_do_not_discard_each_other(tmp_path):
+    script = tmp_path / 'scanner.py'
+    script.write_text('print("https://lab.invalid/")\n')
+    adapter = CustomAdapter(validate({
+        'name': 'flag-fixture', 'executable': sys.executable,
+        'args': [str(script), '{target}'],
+        'input': {'kind': 'url', 'mode': 'argument'},
+        'output': {'format': 'lines', 'kind': 'endpoint', 'field': ''},
+        'options': {'custom_flag': {'flag': '--custom', 'type': 'int'}}}))
+    with patch.dict(registry.ADAPTERS, {adapter.name: adapter}):
+        with pytest.raises(Rejected, match='Use Prefix flags or Native flags'):
+            adapter.prepare('https://lab.invalid/', {'prefix_flags': '--custom 1',
+                                                     'native_args': '--custom 2'})
+        options, command = adapter.prepare('https://lab.invalid/', {
+            'prefix_flags': '', 'native_args': '--custom 9'})
+    assert options['custom_flag'] == 9
+    assert command[command.index('--custom') + 1] == '9'
 
 
 def test_custom_csv_headers_are_per_job_not_shared_between_concurrent_tools(tmp_path):

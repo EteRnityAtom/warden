@@ -13,6 +13,16 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(public_candidate("https://example.com/path?token=secret#frag"),
                          "https://example.com/path")
         self.assertEqual(public_candidate("api.example.com"), "api.example.com")
+        self.assertEqual(
+            public_candidate("https://user:pass@example.com:8443/path?token=secret#frag"),
+            "https://example.com:8443/path")
+        self.assertEqual(public_candidate("ws://user:pass@example.com/socket?token=secret"),
+                         "ws://example.com/socket")
+        self.assertEqual(public_candidate("api.example.com?token=secret#frag"),
+                         "api.example.com")
+        self.assertEqual(public_candidate("/path?token=secret"), "/path")
+        self.assertEqual(public_candidate("mailto:ops@example.com?subject=secret"),
+                         "mailto:ops@example.com")
 
     def test_disable_keeps_the_last_delivery_counters(self):
         controller = Controller(Scope(["127.0.0.1"]), True)

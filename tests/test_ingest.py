@@ -3,7 +3,7 @@ import json
 import pytest
 
 from warden.core import Controller, Rejected, Scope
-from warden.ingest import load_resource_scope
+from warden.ingest import load_resource_scope, normalize
 
 
 @pytest.mark.parametrize("rule", ["arn:aws:s3:::*", "arn:aws:iam::123456789012:*", "arn::*", "*"])
@@ -95,6 +95,16 @@ def test_ingest_scoutsuite_flagged(tmp_path):
     assert result["added"] == 2
     values = {c["value"] for c in controller.candidates}
     assert values == {"bucket-a", "bucket-b"}
+
+
+def test_ingest_scoutsuite_truncates_and_skips_bad_string_items():
+    long_value = "r" * 5000
+    rows = normalize({"services": {"s3": {"findings": {"check": {
+        "flagged_items": 3,
+        "level": "danger",
+        "items": [long_value, "", {"bucket": "b"}],
+    }}}}}, "scoutsuite")
+    assert [row["value"] for row in rows] == ["r" * 4096, '{"bucket": "b"}']
 
 
 def test_ingest_rejects_unknown_format(tmp_path):

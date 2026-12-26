@@ -19,9 +19,10 @@ def test_dns_tools_consume_selected_resolvers_and_native_limits(tmp_path):
         get("puredns").build_cmd("example.com", {**options, "trusted_only": True}, 5)
     shuffle = get("shuffledns").build_cmd("example.com", options, 5)
     assert shuffle[shuffle.index("-mode") + 1] == "bruteforce"
-    assert shuffle[shuffle.index("-t") + 1] == "1"
-    assert shuffle[shuffle.index("-wt") + 1] == "1"
+    assert "-t" not in shuffle and "-wt" not in shuffle
     assert "-duc" in shuffle
+    tuned = get("shuffledns").build_cmd("example.com", {**options, "threads": 4}, 5)
+    assert tuned[tuned.index("-t") + 1] == "4"
 
 
 def test_dns_trust_selection_is_available_in_cli_and_tui():

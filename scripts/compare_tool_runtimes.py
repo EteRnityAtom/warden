@@ -144,7 +144,7 @@ async def main():
                 if name in SOURCE_TOOLS:
                     source = root / ('source-' + name)
                     source.mkdir()
-                    (source / 'credentials.env').write_text('GITHUB_TOKEN="ghp_' + 'EXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEX' + '"\n')
+                    (source / 'credentials.env').write_text('GITHUB_TOKEN="ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8' + '"\n')
                     snapshot = snapshot_source(str(source), str(source))
                     try:
                         command = source_command(name, snapshot, root / (name + '-report.json'), 45)

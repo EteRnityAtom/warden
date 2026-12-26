@@ -8,7 +8,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Select, Static, TextArea
 
-from .capacity import DEFAULT_LIMITS, MAX_PARALLEL, workspace_limits
+from .capacity import DEFAULT_LIMITS, workspace_limits
 from .core import Scope
 from .tool_options import parse_form
 from .workspaces import NAME
@@ -271,8 +271,9 @@ class NewWorkspaceDialog(ModalScreen[dict | None]):
                 yield Checkbox('Enforce the scope filter above', id='workspace-enforce-scope')
                 yield Checkbox('Check/install required tools at startup', value=True, id='workspace-setup')
                 yield Checkbox('Switch here when ready', value=True, id='workspace-switch')
-                yield Static(f'Per-workspace execution limits (parallel jobs up to {MAX_PARALLEL}; hardware capacity still applies)', markup=False)
-                for key in ('parallel', 'host_parallel', 'rate_cap', 'host_rate_cap'):
+                yield Static('Per-workspace execution limits (0 = no limit for every value; no upper maximum)', markup=False)
+                for key in ('parallel', 'host_parallel', 'rate_cap', 'host_rate_cap',
+                            'max_candidates', 'max_output_lines'):
                     yield Static(key.replace('_', ' ').capitalize(), markup=False)
                     yield Input(value=str(DEFAULT_LIMITS[key]), id='workspace-' + key, type='integer')
             yield Static('', id='workspace-error', markup=False)
@@ -304,11 +305,12 @@ class NewWorkspaceDialog(ModalScreen[dict | None]):
         try:
             if not NAME.fullmatch(name):
                 raise ValueError('Use 1–32 letters, digits, underscores or hyphens for the name')
-            if len(content.encode()) > 32768 or len(content.splitlines()) > 1000:
-                raise ValueError('Scope is limited to 1000 lines / 32 KiB')
+            if len(content.encode()) > 1_000_000:
+                raise ValueError('Scope is limited to 1 MB')
             Scope(content.splitlines(), enforce=enforce_scope)
             limits = workspace_limits({key: int(self.query_one('#workspace-' + key, Input).value)
-                for key in ('parallel', 'host_parallel', 'rate_cap', 'host_rate_cap')})
+                for key in ('parallel', 'host_parallel', 'rate_cap', 'host_rate_cap',
+                            'max_candidates', 'max_output_lines')})
         except ValueError as exc:
             self.query_one('#workspace-error', Static).update(str(exc))
             return

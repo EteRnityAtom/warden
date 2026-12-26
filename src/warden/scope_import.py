@@ -15,8 +15,6 @@ from urllib.parse import urlsplit
 
 from .config.inputs import read_json
 
-MAX_SCOPE_RULES = 10_000
-
 
 def _reject(message: str):
     from .core import Rejected
@@ -50,6 +48,8 @@ def _host_rule(identifier: str) -> str | None:
     else:
         value = value.split("/", 1)[0]
     value = value.lower().rstrip(".")
+    if not value:
+        return None
     if value.startswith("*."):
         name = value[2:]
         if not name or "*" in name:
@@ -113,8 +113,8 @@ def normalize_hackerone(document) -> tuple[list[str], int]:
         raise _reject("HackerOne scope input must be a JSON object or array")
     if not isinstance(rows, list):
         raise _reject("HackerOne scope data must be an array")
-    if len(rows) > MAX_SCOPE_RULES * 4:
-        raise _reject("HackerOne scope input has too many rows")
+    from .core import Rejected, Scope
+
     rules: list[str] = []
     skipped = 0
     for row in rows:
@@ -133,16 +133,13 @@ def normalize_hackerone(document) -> tuple[list[str], int]:
         if rule is None:
             skipped += 1
             continue
-        rules.append(rule)
-        if len(rules) > MAX_SCOPE_RULES:
-            raise _reject("HackerOne scope input has too many supported rules")
-    if not rules:
-        return [], skipped
-    # Scope performs the same DNS/network validation used by the daemon.
-    from .core import Scope
-
-    normalized = Scope(rules)
-    return [str(rule) for rule in normalized.rules], skipped
+        try:
+            normalized = Scope([rule])
+        except Rejected:
+            skipped += 1
+            continue
+        rules.extend(str(entry) for entry in normalized.rules)
+    return list(dict.fromkeys(rules)), skipped
 
 
 def import_hackerone_scope(source: str | Path, destination: str | Path) -> dict:

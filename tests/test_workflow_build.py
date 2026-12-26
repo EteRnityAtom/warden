@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -94,6 +95,9 @@ def test_pacu_reviewed_export_is_candidate_only_scoped_and_redacts_credentials(t
     rows = normalize(payload)
     assert len(rows) == 1 and rows[0]['kind'] == 'finding_candidate'
     assert 'fixture-secret' not in rows[0]['raw']
+    unredacted = json.dumps(payload['findings'][0], ensure_ascii=False, sort_keys=True)
+    assert rows[0]['record_sha256'] == hashlib.sha256(rows[0]['raw'].encode()).hexdigest()
+    assert rows[0]['record_sha256'] != hashlib.sha256(unredacted.encode()).hexdigest()
     report = tmp_path / 'report.json'
     report.write_text(json.dumps(payload))
     scope = tmp_path / 'resources.txt'

@@ -14,7 +14,7 @@ defers to the running daemon: `/api/status` reports the limits in force.
 ## 1. What Warden is
 
 A reconnaissance and enumeration console for **authorized** engagements, running
-only inside Kali Linux on WSL2.
+on Linux. WSL is optional.
 
 - One foreground **daemon** owns scope, jobs, rate/concurrency governors,
   candidates, watches, schedules, checkpoints and evidence.
@@ -31,15 +31,24 @@ turns tool output into verified vulnerabilities.
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
 cd warden
-bash install.sh                # first install on a fresh Kali WSL system
+bash install.sh                # first install on a supported Linux distribution
 bash warden.sh setup --check   # launch this checkout, inspect the tool roster
 ```
 
-`install.sh` refuses to run outside WSL or on a non-Kali distribution. It creates
-`~/.local/share/warden/venv`, installs this checkout and runs `warden setup`.
-A tool with no upstream source is listed as a permanent gap; a tool whose install
-was **attempted and failed** makes the installer exit non-zero instead of
-reporting success.
+`install.sh` requires Linux with a supported package manager: `apt-get`
+(Debian, Ubuntu, Kali), `dnf`/`yum` (Fedora, RHEL, Rocky, AlmaLinux), `pacman`
+(Arch, Manjaro), `zypper` (openSUSE, SUSE), or `apk` (Alpine), in WSL or on a
+normal Linux host. It creates one self-contained folder at `~/warden` (or the
+folder given as the first argument: `bash install.sh /path/to/folder`), installs
+this checkout and runs `warden setup`. The canonical launcher is
+`~/warden/bin/warden`; an external launcher is written only when
+`WARDEN_LAUNCHER_DIR` is set explicitly. Automatic tool installation uses the
+detected package manager for OS prerequisites and translates package names for
+it. Warden's own tools, caches, wordlists, templates, reports, target state
+and database stay inside the folder. Tools without an available distribution
+package use their pinned upstream source. A tool with no upstream source is
+listed as a permanent gap; a tool whose install was **attempted and failed**
+makes the installer exit non-zero instead of reporting success.
 
 Every command goes through the wrapper:
 
@@ -48,9 +57,11 @@ bash warden.sh <command>
 ```
 
 It selects this checkout's source, managed-tool PATH, data directory and socket
-under `~/.local/share/warden`. `XDG_DATA_HOME` keeps installs apart;
-`WARDEN_PYTHON` selects an existing interpreter. An already-running daemon does
-not reload edited Python — save its state, then restart it.
+under `~/warden`. `WARDEN_HOME` keeps installs apart; `XDG_DATA_HOME` selects
+`<XDG_DATA_HOME>/warden` when `WARDEN_HOME` is unset. `WARDEN_PYTHON` selects an
+existing interpreter. The installed launcher is `~/warden/bin/warden`; it finds
+its own folder, so the folder can be moved as one unit. An already-running daemon
+does not reload edited Python — save its state, then restart it.
 
 ### Updating, health and a clean start
 
@@ -63,11 +74,49 @@ bash warden.sh doctor          # optional Windows-kit report (--kit-root PATH)
 
 After an update, save the session, restart the daemon and reopen the TUI; both
 keep the code they started with. All state lives under
-`${XDG_DATA_HOME:-$HOME/.local/share}/warden` — venv, managed tools, candidate
-database, workspaces, presets and sockets. Point `XDG_DATA_HOME` somewhere else
-for a separate install, and move the directory aside when you want to start from
-nothing. Removing a workspace from the selector archives its files under
-`.deleted` instead of erasing them.
+`${WARDEN_HOME:-$HOME/warden}` — source, venv, managed tools, caches, wordlists,
+templates, reports, candidate database, workspaces, persistent target folders,
+presets and sockets. `cache/`, `go/`, `cargo/`, `pipx/`, `tmp/` and `logs/` hold
+toolchain caches and logs; `plugins/`, `custom-tools/`, `presets/`, `resources/`
+and `wordlists/` hold shared configuration and inputs; any system wordlist path
+is accepted as given, with an optional SecLists copy under `wordlists/seclists/`;
+`results/current.sqlite`
+is the live database and `results/archive/` keeps earlier sessions. Give
+`install.sh` another folder or set `WARDEN_HOME` for a separate install, and
+move the directory aside when you want to start from nothing. Removing a
+workspace from the selector archives its files under `.deleted` instead of
+erasing them.
+
+### Persistent target folders
+
+```bash
+bash warden.sh target apple.com --authorized   # create/reopen folder, start deep recon
+bash warden.sh targets                         # list folders, state and stored data
+bash warden.sh targets restore                 # start target daemons interrupted by reboot
+```
+
+`warden target` normalizes a hostname, IP address or `http(s)://host/` URL,
+requires `--authorized`, and uses the recon-only `deep-recon-2026` pipeline.
+Each target gets a private folder at
+`${WARDEN_HOME:-$HOME/warden}/targets/<target>/`. The folder name
+is readable (`apple.com`) unless it must be shortened or hashed for an IP
+address or the 107-byte UNIX socket path limit.
+
+| Path inside the target folder | Contents |
+| --- | --- |
+| `target.json`, `scope.txt` | target metadata, last scan entry and enforced scope |
+| `daemon.log`, `run/warden.sock`, `run/candidates.sqlite` | log, socket and candidate log |
+| `data/warden/results/current.sqlite`, `data/warden/results/archive/` | live and archived result databases |
+| `data/warden/resume/checkpoints.sqlite` | pipeline run checkpoints |
+
+The target daemon runs with `--persistent-session`. A clean restart keeps the
+candidate log and moves the previous result database into `archive/`; an
+unclean shutdown is adopted and archived the same way. Running the TUI or web
+console scans `targets/` on startup, reconciles stale PIDs and restarts target
+daemons interrupted by a system shutdown. A target stopped by the operator stays
+stopped and keeps its retained data. Deleting it moves the folder under
+`targets/.deleted`; no target scan data is stored outside its folder. Shared
+tools, presets and plugins stay in the shared data root.
 
 | Symptom | First thing to run |
 | --- | --- |
@@ -106,7 +155,13 @@ bash warden.sh save /path/to/results.sqlite
 ```
 
 Starting the daemon, the TUI or the web console launches **no scans**. Nothing
-runs until you submit it.
+runs until you submit it. To give one target its own persistent folder and
+start the recon-only full pipeline, run:
+
+```bash
+bash warden.sh target apple.com --authorized
+bash warden.sh targets
+```
 
 ### First run, step by step
 
@@ -114,7 +169,7 @@ Each step says what to run and what you should see. If a step does not look like
 the description, the next command is usually the diagnostic (`status`,
 `readiness`, `why`).
 
-**1 — Install into Kali WSL.**
+**1 — Install on Linux.**
 
 ```bash
 git clone https://github.com/EteRnityAtom/warden.git
@@ -155,7 +210,7 @@ required acknowledgement, and a scope you authorize is enforced: the daemon
 reports `scope_enforced: true`. `--enforce-scope` remains an explicit synonym.
 Starting with `--scope` but without `--authorized` prints a warning that the
 file is loaded but not applied, and `--authorized` without `--scope` is refused.
-The default socket is `~/.local/share/warden/run/warden.sock`.
+The default socket is `~/warden/run/warden.sock` (under `WARDEN_HOME` when set).
 
 **4 — Check the session from terminal 2.**
 
@@ -242,9 +297,9 @@ console with Ctrl-C; stop the daemon last, after saving.
 | Surface | Start | What it can do |
 | --- | --- | --- |
 | Daemon | `bash warden.sh daemon [--scope FILE --authorized]` | Owns everything; foreground process with a private socket |
-| CLI | `bash warden.sh <command>` | 90 subcommands: launch, monitor, results, workflows, export, setup, review |
+| CLI | `bash warden.sh <command>` | 116 subcommands: launch, monitor, results, targets, workflows, export, setup, review |
 | TUI | `bash warden.sh tui` | Tool roster and forms, processes, candidates, coverage, events, watches, workspaces |
-| Web console | `bash warden.sh web --port 8765` | Operator console for the same daemon — launch/stop, workspaces, presets, triage, coverage, evidence, save/export |
+| Web console | `bash warden.sh web --port 8765` | 31-panel operator console for the same daemon — launch/stop, workspaces, presets, guided runs, workflow builder, surface, parameters, JavaScript, screenshots, integrations, reports, coverage, save/export |
 
 The web console is **not read-only**. It binds loopback only, rejects unexpected
 Host/port and cross-origin mutations, loads no external assets, and prints a
@@ -306,7 +361,7 @@ bash warden.sh tui --restore-profiles
 - Deleting asks for confirmation, rejects a stale confirmation, archives the
   files under `.deleted`, and for an external connection removes only the
   shortcut — that daemon keeps running.
-- The registry holds at most 64 workspace records; `/api/workspaces` reports
+- The registry has no fixed record limit; `/api/workspaces` reports
   the ones that exist, and `/api/status` reports the limits in force.
 - Managed workspaces share executables and the plugin folder; state, setup
   metadata and keyring namespaces stay separate.
@@ -315,15 +370,36 @@ Limits are per workspace, set at creation and applied on later starts:
 
 | Setting | Bound | Default |
 | --- | --- | --- |
-| Parallel jobs per workspace | 256 | 3 |
-| Parallel jobs per target host | 256 | 3 |
+| Parallel jobs per workspace | `0` = no limit; no upper maximum | 0 |
+| Parallel jobs per target host | `0` = no limit; no upper maximum | 0 |
+| HTTP rate cap per workspace | `0` = no limit; no upper maximum | 0 |
+| HTTP rate cap per target host | `0` = no limit; no upper maximum | 0 |
+| Candidate log cap per workspace | `0` = no limit; no upper maximum | 0 |
+| Per-job output lines per workspace | `0` = no limit; no upper maximum | 0 |
 | Jobs retained per session | unbounded | unbounded |
-| Retained runs / monitors / schedules | 1,000 / 100 / 100 | same |
-| HTTP rate cap per workspace/host | 100,000 configurable | 5 req/s |
+| Retained runs / monitors / schedules | unbounded | unbounded |
 
-For a running session, `parallel 128 128` in the command bar changes the parallel
-limits; rate caps come from daemon/workspace startup
-(`--parallel`, `--host-parallel`, `--rate-cap`, `--host-rate-cap`).
+Managed workspaces store and pass all six execution limits at startup
+(`--parallel`, `--host-parallel`, `--rate-cap`, `--host-rate-cap`,
+`--max-candidates`, `--max-output-lines`). The TUI new-workspace dialog and
+the Web UI new-workspace dialog expose all six fields. For an unlimited managed
+workspace enter `0` in all six fields. Profiles store the limits, and a later
+start applies them again.
+
+An unlimited standalone daemon is the default; you can also pass the values explicitly:
+
+```bash
+bash warden.sh daemon --scope ~/engagements/acme/scope.txt --authorized \
+  --parallel 0 --host-parallel 0 \
+  --rate-cap 0 --host-rate-cap 0 \
+  --max-candidates 0 --max-output-lines 0 --no-auto-setup
+```
+
+Each `0` removes that limit. Any positive integer is accepted for parallel and
+rate settings; there is no hard maximum. Scope enforcement, authorization and
+the request meter still apply. For a running session, `parallel 0 0` in the
+command bar removes both parallel limits; rate, candidate and output-line
+settings come from daemon/workspace startup.
 
 Auth-header profiles (`profile-add`) are a different thing from workspaces.
 
@@ -331,8 +407,9 @@ Auth-header profiles (`profile-add`) are a different thing from workspaces.
 
 ## 5. Tools
 
-The roster registers 57 target adapters, grouped as asset discovery, enumeration,
-candidate testing, cloud and other. Two source scanners (Gitleaks and TruffleHog)
+The roster registers 66 target adapters, grouped as asset discovery,
+enumeration, candidate testing, cloud and other. Six source scanners
+(`gitleaks`, `trufflehog`, `semgrep`, `opengrep`, `npm-audit` and `yarn-audit`)
 are separate `run-source` jobs rather than target adapters. Each adapter has one
 declarative `ToolSpec`; a single `SpecAdapter` applies argument validation, the
 scope gate, rate reservation, stall detection, retries, parsing and evidence
@@ -356,7 +433,8 @@ execution.
 
 ### Native flags
 
-Use the tool's own spellings after `--`, or in the form's **Native flags** field:
+Use the tool's own spellings after `--`, or in the form's **Prefix flags**
+field (native arguments remain accepted as `native_args` in pipelines):
 
 ```bash
 bash warden.sh run nmap 127.0.0.1 -- -Pn -sV -p22,443 -T3
@@ -401,12 +479,52 @@ text, traversal strings and sensitive-looking words are all allowed. Files must
 be regular files with bounded lines; DNS inputs keep DNS validation. FFUF `-ic`
 and `-D` keep their native comment/extension semantics.
 
+### Passive sources, JavaScript and built-in probes
+
+Warden ships built-in, scope-filtered analyzers that run through the same job
+path and candidate store as external binaries:
+
+- `amass` runs in true passive mode with a temporary private database and
+  retries a sparse apex-only result with a fresh database; `ctfr` tries crt.sh
+  and Cert Spotter first, then HackerTarget and RapidDNS fallbacks. Both feed
+  normal asset candidates.
+- `js-analyze` fetches a page or JavaScript file through the shared HTTP meter,
+  follows inline, external, lazy and source-map scripts, beautifies minified
+  code and stores artifacts under `<data-root>/js-analysis`. It emits endpoint,
+  technology and finding candidates; secret values are never printed or stored
+  in reports — findings carry a digest and source location only. The optional
+  `browser` mode needs Playwright and Chromium.
+- `framework-playbooks` auto-selects from detected technologies or accepts an
+  explicit `framework` (`spring`, `laravel`, `nextjs`, `django`, `symfony`,
+  `fastapi`, `graphql`, `go-pprof`, `jwt`, `ssti`, `deserialization`). It sends
+  bounded, reviewed GET-only path probes through the meter and stores reports
+  under `<data-root>/framework-playbooks`; findings carry metadata and digests,
+  never secret bodies.
+- `git-dumper` and `githack` are built-in `.git` exposure probes through the
+  shared meter. They check metadata such as `HEAD`, `config`, `index`, reflog
+  and packed refs, and emit metadata and digests only — no repository content
+  is stored or printed.
+- `ws-fuzz` opens a bounded, scope-pinned WebSocket and sends reviewed GraphQL
+  handshake messages (`connection_init`, `subscribe`, `ping`). Response records
+  keep digests, not bodies. Custom messages are allowed only with
+  `messages_approved`. WebSocket traffic is not counted by the HTTP meter.
+
 ### Per-tool defaults
 
 `<data-root>/tool_defaults/<tool>.json` holds saved defaults, shared by the TUI
-**Save as default**, the web Launch panel and pipeline stages. Defaults only
-pre-fill: preview and submit revalidate everything. A saved `rate` above the
-daemon's cap is dropped for that launch rather than failing the run.
+**Save as default**, the web Launch panel and pipeline stages. Each tool loads
+researched editable **Prefix flags** in the web form; edit them for one run, or
+click **Save as default** to keep a custom value until it is changed or cleared.
+All reviewed prefix flags are editable in the single field; there are no hidden
+read-only switches. **Clear default** restores the built-in prefix flags.
+Directory brute-force tools (`ffuf`, `feroxbuster`, `dirsearch`, `gobuster`,
+`wfuzz`) require a wordlist path; the web form pre-fills and saves it for that
+tool until it is changed. FFUF uses the saved or supplied wordlist (default
+SecLists `big.txt` when present, else the bundled fallback) and threads; the
+reviewed recon workflows run their `@quick-hits` canary stage before the full
+directory stage. FFUF takes the same scope and rate controls as other tools.
+Defaults only pre-fill: preview and submit revalidate everything. A saved `rate`
+above the daemon's cap is dropped for that launch rather than failing the run.
 
 ### Known limitations
 
@@ -445,20 +563,21 @@ daemon's cap is dropped for that launch rather than failing the run.
   `status_code: NOERROR` answer carrying an `a`, `aaaa`, `cname`, `mx` or `ns`
   value. A 1,000-name permutation set that claimed 783 "resolved" hosts now
   reports the few names that exist.
-- **Permutation stages are bounded at the tool.** alterx's own `-limit` caps
-  each seed's output: the deep-recon archetype uses 100 per seed across 10
-  seeds, and a stored preset with no cap is repaired to the same 10 x 100.
-  Uncapped, 25 seeds emitted ~14,000 names and filled the candidate buffer
-  before the DNS stage could run.
+- **Permutation result limits are explicit opt-ins.** The archetypes set no
+  alterx `result_limit` or waymore `result_limit`, so every generated name and
+  archived URL is kept. A preset can set `result_limit` (alterx `-limit`,
+  waymore `-lr`) when a run needs a cap.
 - **an empty ASN lookup is an empty stage, not a failed one.** asnmap exits 1
   when a lookup finds no mapping rows. A silent exit 1 with no output is now a
   completed, empty job (`empty` stage); a provider error keeps its stderr text
   and remains a failure, as does any other exit code.
-- **asnmap runs unauthenticated by default.** Its adapter passes `-auth=false`;
-  a `PDCP_API_KEY` stored with `key-set` is forwarded in the environment when
-  present, only to lift provider rate limits. Readiness does not demand a key,
-  so a launch is never refused for one. On a network that cannot reach the
-  provider API the job fails with the tool's own error, which `why` reports.
+- **asnmap needs a PDCP key and never prompts.** Its adapter passes
+  `-auth=false` because `-auth` is the interactive credential configurator.
+  That flag only skips the startup prompt: the API still requires
+  `PDCP_API_KEY`, and a rejected lookup makes asnmap open `/dev/tty`, which no
+  headless job can answer. A key stored with `key-set` travels in the
+  environment; without one, readiness reports the missing key and the launch is
+  refused with that reason instead of failing later as a stage error.
 - **dmarc-recon needs your reverse-lookup database, and the repository builds
   it.** Warden installs the binary and its wrapper but never supplies or
   downloads the SQLite index of your own DMARC reports; `readiness
@@ -471,6 +590,30 @@ daemon's cap is dropped for that launch rather than failing the run.
   recorded. A CSV/TSV with `domain` and `rua` columns (or the same as JSON) is
   loaded without DNS. The schema is one table, `domains(domain, rua)`, which is
   all `dmarc-recon` reads; it opens the file read-only and never writes it.
+  The TBHM toolkit's own `dmarc_recon.db`
+  (`dmarc_records(domain, ..., rua, ruf, ...)`, addresses stored as
+  `mailto:`-prefixed lists) is read as supplied: the table is detected when
+  `--table` is not given, addresses are normalised on both sides, and `ruf` is
+  consulted when that column exists.
+- **openintel-subs reads your OpenINTEL snapshot offline.** The TBHM 2026
+  toolkit ships `openintel-subs`: a ~2.5 GB SQLite file of `domains(domain,
+  sub)` rows from five years of Umbrella-toplist forward DNS, plus a small CLI
+  that queries it. Warden drives the data through a bundled stdlib reader, so
+  there is no binary to build and nothing to compile. `readiness
+  openintel-subs` reports `runtime input required: openintel_db` until you name
+  the file: `run openintel-subs example.com --openintel-db
+  ~/openintel-subs/subs.db`, or the same field in the tool form. The file is
+  opened read-only, no query reaches the target or a provider, and each
+  in-scope subdomain becomes an asset candidate in the Surface and
+  `subdomains` views.
+- **httpx-waf adds the WAF behind a 403 page.** Upstream httpx reports
+  `cdn_name` from IP ranges only; the TBHM `httpx-waf` build fingerprints the
+  blocking response and emits `waf_name`. Warden already stores that field as
+  host metadata, so once that build is the `httpx-waf` binary on PATH the
+  label appears in the Surface "WAF / CDN" column and host detail. Warden does
+  not vendor or build Go code: `readiness httpx-waf` names the build command
+  (`cd httpx-waf && go build -o ~/.local/bin/httpx-waf ./cmd/httpx`). The label
+  is display metadata, never a vulnerability claim.
 - **Local source scanners and integrations are not target smokes.**
   `gitleaks` and `trufflehog` scan a local source snapshot (`run-source`),
   `bbot` launches with `launch-bbot`, and `trickest-cli` with `run-trickest`.
@@ -544,8 +687,8 @@ bash warden.sh tool-output JOB_ID --export /new/path/report.bin
 
 ### Plugins (code) — one `ToolSpec` per tool
 
-Plugins live in `$WARDEN_PLUGINS` or `<XDG_DATA_HOME>/warden/plugins`
-(`~/.local/share/warden/plugins`), must be owned by you and not group/world
+Plugins live in `$WARDEN_PLUGINS` or `<data-root>/plugins`
+(`~/warden/plugins`), must be owned by you and not group/world
 writable; symlinked plugin files are rejected and files starting with `_` are
 ignored. Plugins run Python with daemon privileges — validation is not a sandbox.
 
@@ -642,8 +785,12 @@ URL:
 2. **Tools & readiness** → **Run a tool**.
 3. Set **Tool** and **Target**, then **Timeout (s)**, **Monitor interval (s)**
    and **Expected kind**, plus the per-tool form when the tool has one;
-   **Native flags** and **Advanced options JSON** are the escape hatches for
-   anything the form does not model.
+   **Prefix flags** and **Advanced options JSON** are the escape hatches for
+   anything the form does not model. Edit the editable prefix flags before
+   **Prepare** or **Run**, or click **Save as default** to persist them. All
+   reviewed prefix flags are editable; FFUF locks its wordlist and worker count
+   at launch. Directory brute-force tools focus the required wordlist path
+   field and save it when changed.
 4. **Prepare (no launch)** builds and validates argv — readiness is
    `result.valid`, not the HTTP status; the receipt also carries the argv, plan
    hash and readiness reasons.
@@ -673,7 +820,6 @@ version: 1
 name: loopback-crawl-triage
 target: http://127.0.0.1:8099/
 max_targets: 30
-max_jobs: 24
 nodes:
   - id: crawl
     tool: katana
@@ -725,7 +871,9 @@ bash warden.sh pipeline-schedule my-workflow.yaml --interval 86400 --name nightl
    kind, stage cap and options JSON. Local `url-triage` stages send no traffic.
 3. Repeat for each stage. The stage table shows the chain, and an unknown
    upstream is refused as you add the stage (`From stage … must be added
-   first`), before any save.
+   first`), before any save. The row's edit action opens the stage editor to
+   change the tool, dependencies, transform, output kind, cap, options or
+   prefix flags before saving.
 4. **Save workflow** stores it and launches nothing.
 5. **Save + preview** stores it and validates dependencies and per-stage argv
    (`result.valid`, example argv); **Save + run** launches it and opens **Runs**
@@ -740,6 +888,13 @@ bash warden.sh pipeline-schedule my-workflow.yaml --interval 86400 --name nightl
 
 The same page carries reviewed archetypes, capability runs and quick runs
 (recipe or explicit pipeline file); loading any of them launches nothing.
+
+**Start from capabilities** on the same page is the guided run. Pick the
+discovery, crawl, fingerprint, content or validation tools you want, then edit
+each selected tool's **Prefix flags** and, where supported, its **Wordlist**
+(for example FFUF's saved default). Saved tool defaults pre-fill the cards; your
+edits apply to that guided run. Enter the target seed, optional max hosts and
+timeout, then press **Run selected tools**. Nothing launches until that press.
 
 **TUI** — there is no stage editor. `F6` opens the preset library (choose a
 preset, optional target override, **Preview / lint**, **Run preset**; **Save
@@ -818,7 +973,7 @@ bash warden.sh preset-run web-check --target http://127.0.0.1:8000/
 bash warden.sh preset-remove web-check
 ```
 
-Archive stages (`gau`, `waybackurls`, `urlfinder`) are
+Archive stages (`gau`, `urlfinder`) are
 wired to the live `probe` (`httpx`) output, not to the raw seed nodes: archive
 providers only index hosts that answered, and a permutation set is almost
 entirely NXDOMAIN. A preset keeps the graph it was saved with, so one saved
@@ -832,8 +987,8 @@ Presets store configuration only — never results or credentials. A preset may
 omit `target` as a template; it cannot run until a target is supplied. Overwrite
 requires `--replace`. Known typed file options are made absolute relative to the
 imported file; `@named` aliases and raw native argument strings stay literal.
-Library bounds: 256 presets, 100 nodes, 1 MB per file; names 1–64 chars; writes
-are locked and atomic.
+Library bounds: 1 MB per file; names 1–64 chars; writes are locked and atomic.
+There is no preset count or node count limit.
 
 Stages inherit saved tool defaults, and their own `options` win:
 
@@ -849,9 +1004,10 @@ nodes:
     options: {wordlist: '@quick-hits', threads: 40}
 ```
 
-Two escape hatches per stage: `native_args` (translated to adapter controls;
-unknown or Warden-owned switches rejected; a flag replaces the saved default) and
-`exact_args` (complete argv; scope still enforced but Warden cannot parse output).
+Two escape hatches per stage: `native_args` or its `prefix_flags` alias (translated
+to adapter controls; unknown or Warden-owned switches rejected; a flag replaces
+the saved default) and `exact_args` (complete argv; scope still enforced but
+Warden cannot parse output).
 
 ### Schedules and checkpoints
 
@@ -908,19 +1064,34 @@ at `/api/param-catalog`; `/api/param-attacks` adds PortSwigger-derived detection
 and safe-validation notes per class; `/api/tool-compatibility` is an all-pairs
 contract-shape matrix that sends no traffic.
 
-### Four web archetypes
+### Six web archetypes
 
 | Archetype | Shape |
 | --- | --- |
-| **Haddix Deep Recon → Exploit** | asnmap/subfinder/amass/assetfinder/alterx/dnsx/tlsx → naabu/httpx(wide preset + body hash)/whatweb/wafw00f/graphw00f → gau/waybackurls/urlfinder/katana/deep-crawler/subjs/linkfinder/secretfinder → dirsearch(`@quick-hits`)/url-triage/arjun → bucket triage → sqlmap/dalfox/sstimap/commix/crlfuzz |
-| **Haddix Application Deep Dive** | the deep half for one authorized application; deliberately excludes subdomain/ASN/port/TLS-wide discovery |
-| **Quick URLs → Inject** | gau + katana + deep-crawler → whatweb → url-triage → arjun → url-triage(param) → bucket triage → validation |
+| **Haddix Deep Recon** | enumeration-only baseline: asnmap/subfinder/amass/assetfinder/alterx/dnsx/tlsx → naabu/httpx(wide preset + body hash)/whatweb/wafw00f/graphw00f → gau/urlfinder/katana/deep-crawler/subjs/linkfinder/secretfinder → ffuf/url-triage/arjun/x8 → parameter-bucket review queues |
+| **Deep Recon 2026 (Research-Backed)** | extended enumeration-only full-surface chain: CT logs, passive sources, early takeover screening, SAN pivots, tracking IDs, alive gate, ports/TLS/WAF/GraphQL, archives/crawls, canary then full content discovery, two parameter engines and parameter-bucket review queues; see [recon-2026-methodology.md](recon-2026-methodology.md) |
+| **Haddix Application Deep Dive** | enumeration-only deep half for one authorized application; deliberately excludes subdomain/ASN/port/TLS-wide discovery |
+| **Quick URLs Recon** | enumeration-only small chain: gau + katana + deep-crawler → whatweb → url-triage → arjun/x8 → url-triage(param) → parameter-bucket review queues |
 | **Continuous Asset Monitor** | recon only, scheduled; diffs `+added`/`-removed` values and `~changed` same-URL metadata (SHA-256 body hash, ASN, WAF/CDN) |
+| **Exploitation Only** | the separate exploitation workflow: sqlmap/ghauri/sstimap/commix/dalfox/crlfuzz/kxss/xss-chrome/nuclei against one parameterized URL, normally sent from the Web UI endpoint detail or parameter index |
 
-Validation stages are capped and always end in `candidate-verify`. IDOR, SSRF,
-open redirect, generic, traversal and NoSQL buckets are manual-review queues with
-no automatic validator; SSRF/redirect/generic Nuclei playbooks exist in metadata
-but are not prefilled because they need a reviewed local template directory.
+The Deep Recon 2026 archetype is the research-backed full-surface extension. Its
+stage map, rationale and sources are in
+[recon-2026-methodology.md](recon-2026-methodology.md).
+
+Recon archetypes keep full enumeration coverage (no stage target caps, full port
+range, unlimited crawl depth, full directory wordlists) with no wall-clock or
+stall timeout on any stage, generous native rate/thread defaults and no result
+limits. No recon archetype contains an exploitation tool. Use **Exploitation
+Only**, or the endpoint **Send to exploitation** action, for an authorized
+parameterized URL. Exploitation stages use Warden's reviewed native levels and
+thread counts, with no cap on tested paths, parameters or payloads and no
+wall-clock or stall timeout. Results remain candidates until `candidate-verify`.
+WhatWeb defaults to aggression 3 in direct runs and the archetypes: its 0.6.4
+level 4 (heavy) can spin indefinitely on a responsive target; an explicit
+aggression 4 is still accepted on a manually edited node.
+IDOR, SSRF, open redirect, generic, traversal and NoSQL buckets are
+manual-review queues with no automatic validator.
 
 `@quick-hits` is a bundled 419-path canary list, available without a SecLists
 checkout; `@common` and other SecLists names report a missing prerequisite when
@@ -996,22 +1167,23 @@ positive output cap stops the producer and marks the job `output_capped`.
 
 | Bound | Default | Opt-out |
 | --- | --- | --- |
-| Candidate log (`--max-candidates`) | 50,000 rows | `0` keeps everything |
-| Per-job output lines (`--max-output-lines`) | follows candidate cap; 200,000 | `0` = job timeout only |
-| Pipeline `max_jobs` | 1,000 submitted jobs | `0` in the spec |
+| Candidate log (`--max-candidates`) | `0` (unlimited) | positive value = cap |
+| Per-job output lines (`--max-output-lines`) | `0` (unlimited) | positive value = cap |
 | Stage `max_targets` | unset = every upstream row | positive per-node cap |
-
-The archetypes cap only the stages that multiply work: the permutation stage
-expands at most 10 seeds at 100 generated names each, and the DNS stage runs at
-most 1000 names. Every other stage ships uncapped. A stored preset that leaves
-`alterx`/`dnsgen`/`gotator` or `dnsx`/`puredns`/`shuffledns` uncapped gets
-those budgets on the run (`repairs` in the preview and run view) unless it sets
-its own pipeline-wide `max_targets`; a stage that already has a cap is never
-changed. alterx also gets its own `-limit`, because a seed cap alone does not
-bound what each seed expands into.
 | HTTP evidence store | 256 records / 16 MB, 16 KiB body excerpts | — |
 | Evidence pins | `min(64, max_records/4)` | least-recently-selected released |
 | Custom tool reports | 8 MB each, 128 reports, 32 MB | export before eviction |
+
+There is no run-wide job budget: every stage input launches unless the preset
+or builder sets that stage's own `max_targets`. The archetypes ship without
+per-stage caps, alterx or waymore result limits, deep-crawler URL/runtime caps,
+js-analyze file/byte caps, or framework-playbook path caps; an operator can add
+caps in a builder or preset. FFUF wordlist and thread choices are honored.
+Remaining ceilings are tool-native limits (protocol fields, levels, risk,
+tool-native thread ranges) and per-request transport timeouts. Warden adds no
+platform ceiling on threads, HTTP rate, workspace parallel, job timeout or
+workflow `max_targets`; `0` disables the corresponding Warden limit where
+documented.
 
 SQLmap, Ghauri and Commix get private tmpfs home/data/cache/working directories so
 their default session files are cleaned instead of escaping the save flow.
@@ -1021,7 +1193,7 @@ their default session files are cleaned instead of escaping the save flow.
 ## 12. Watches, monitors, diffs and notifications
 
 - `W` on a focused, configured tool creates a **watch** after confirming the
-  interval (1–86400 s, default 86400). The first successful run is the baseline;
+  interval (any positive number of seconds, default 86400). The first successful run is the baseline;
   later runs emit differences; incomplete snapshots are labelled partial.
 - Monitors and scheduled pipelines diff two dimensions: the value set
   (`+added`/`-removed`) and reviewed same-URL metadata (`~changed`: body hash,
@@ -1061,7 +1233,7 @@ templates, which cannot finish inside a job timeout at the default meter, so a
 run without `--templates` uses the subset. Pass a reviewed path to scan more:
 
 ```bash
-bash warden.sh run nuclei https://example.com --templates "$HOME/.local/share/warden/templates/nuclei/http/cves" \
+bash warden.sh run nuclei https://example.com --templates "$HOME/warden/templates/nuclei/http/cves" \
   --templates-approved
 ```
 
@@ -1102,18 +1274,30 @@ bash warden.sh candidate-burp INDEX --approved
 Redacted authentication must be restored manually; truncated or binary requests
 cannot be silently replayed as text.
 
-**Restart history.** A restart rotates the previous results archive aside and
-starts a new one, so `jobs --archived` counts this session only. The rotated
-archive stays on disk; name it to read its jobs or reopen its candidates:
+**JavaScript and screenshots.** `js-analyze` writes private artifacts and a JSON
+report under `<data-root>/js-analysis`; the web **JavaScript & secrets** page
+lists script observations and redacted secret-shaped candidates, and the
+**Screenshots** page groups captures by page URL. Captured images stay under
+`<data-root>/screenshots`; the authenticated screenshot route accepts only
+stored relative paths. Offline reports expose the same JS report summaries.
+
+**Restart history.** The live database is `results/current.sqlite`. A clean
+restart moves it into `results/archive/` and starts a new one, then restores the
+newest archived session into the live daemon automatically, so previous
+candidates and OSINT appear on startup without a manual import. Use
+`daemon --fresh` to start empty; `jobs --archived` still counts this session
+only. Every archive stays on disk; name one to read its jobs or reopen its
+candidates:
 
 ```bash
 bash warden.sh results-sessions                          # names every archive
 bash warden.sh jobs --archived --file archive/warden-20260101-000000-aaaaaa.sqlite
-bash warden.sh import-session /path/to/archive.sqlite    # reopen it in this daemon
+bash warden.sh import-session /path/to/archive.sqlite    # reopen another archive
 ```
 
-`import-session` replaces the live candidate log with the archive's in-scope
-rows and merges its OSINT; it refuses while jobs exist.
+`daemon --fresh` skips automatic restore. `import-session` replaces the live
+candidate log with the archive's in-scope rows and merges its OSINT; it refuses
+while jobs exist.
 
 ---
 
@@ -1148,12 +1332,64 @@ rows and merges its OSINT; it refuses while jobs exist.
 - An optional `daemon --journal PRIVATE_PATH` records bounded events; it is not a
   WAL, not recovery, and not a substitute for `save`.
 
+### Offline archives and passive helpers
+
+These commands work without a running daemon and never contact the target
+unless `--replay` is explicitly passed:
+
+```bash
+bash warden.sh import-traffic capture.har --format auto --output endpoints.jsonl
+bash warden.sh import-traffic capture.corpus --format caido --archive results.sqlite
+bash warden.sh results view --archive results.sqlite --port 8766
+bash warden.sh web --offline --archive results.sqlite --port 8767
+bash warden.sh results export --archive results.sqlite --format sarif --output findings.sarif
+bash warden.sh results report --archive results.sqlite
+bash warden.sh results prune --keep 5 --dry-run
+bash warden.sh mcp --archive results.sqlite
+bash warden.sh skill export --output warden-skill.md --archive results.sqlite
+bash warden.sh external shodan example.com --limit 50
+bash warden.sh screenshots groups --root ~/warden/screenshots --json
+bash warden.sh screenshots diff before.png after.png --output diff.png
+```
+
+- **Traffic import** (`import-traffic`) parses Burp, Caido or HAR captures
+  offline into endpoint JSONL. `--limit` bounds unique rows (0 = no limit), `--output` writes
+  JSONL, and `--archive` appends endpoints to an archive SQLite file. `--replay`
+  sends GET endpoints through the scope-gated HTTP client; list each allowed
+  domain with `--allow-domain`, and set `--rate` (default 1) and `--timeout`
+  (default 5).
+- **Offline results** (`results`): `view` serves an archive read-only on a local
+  web screen (the same viewer can be started with `web --offline --archive
+  FILE`); `export` writes `html`, `markdown`, `csv`, `sarif` or `ndjson` with
+  `--kind`, `--params-only`, `--job`, `--run` and `--force`; `report` writes
+  `manifest.json` and `report.html` sidecars; `prune --keep N` deletes older
+  archives only when you run it (use `--dry-run` to preview, `--workspace NAME`
+  for a managed workspace). `results-sessions [--workspace NAME] [--file NAME]
+  [--offset N --limit N]` lists archives or reads one archive's candidates.
+- **MCP stdio server** (`mcp --archive FILE`) exposes an archive read-only to
+  local agents. Tools: `warden_summary`, `warden_query`, `warden_js_reports`
+  and `warden_js_report`; resources: `warden://archive/summary` and
+  `warden://archive/js-reports`.
+- **Agent skill** (`skill export --output FILE [--archive FILE] [--force]`)
+  writes a Markdown checklist with operating rules, archive summary, findings
+  and endpoints when given, the framework playbooks and a reporting template. It
+  refuses to replace an existing file unless `--force` is passed.
+- **Passive external lookup** (`external SOURCE QUERY [--limit N]`) queries
+  `shodan`, `fofa`, `censys`, `whoxy`, `reverse-whois`, `rdap`, `bgp` or `saas`.
+  It never contacts the target. Provider keys come from the environment and a
+  missing key is reported before any request.
+- **Screenshots CLI** (`screenshots groups [--root DIR] [--json]` and
+  `screenshots diff FIRST SECOND [--output PNG] [--threshold 0..765] [--json]`)
+  groups captured images by visual digest and writes highlighted PNG diffs
+  when the inputs are comparable.
+
 ---
 
 ## 15. Web console and REST API
 
 ```bash
 bash warden.sh web --port 8765
+bash warden.sh web --offline --archive results.sqlite --port 8767  # read-only archive viewer
 ```
 
 - Reads require `X-Warden-Token`, the initial query token, or the console cookie;
@@ -1170,16 +1406,21 @@ bash warden.sh web --port 8765
   sections 7 and 8.
 
 Reads include status/limits/capabilities, workspaces, tools and tool schemas,
-jobs and bounded job output, candidates, surface map, OSINT, IP rotator, runs and
-`/api/resume-plan` (read-only), checkpoint index, monitors and events, coverage,
-evidence, presets and recipes, wordlists, param catalog/attacks, tool
-compatibility, audit log, `/api/db`, `/api/screenshot` and `/api/status.schedules`.
+saved tool defaults and workflow archetypes/bindings, jobs and bounded job
+output, candidates, surface map, grouped `/api/screenshots`, authenticated
+`/api/screenshot`, JavaScript/secret candidates, OSINT, IP rotator, runs and
+`/api/resume-plan` (read-only), checkpoint runs, monitors and events, coverage,
+evidence, presets and recipes, wordlists, param catalog and attack playbooks
+(`/api/param-catalog`, `/api/param-attacks`), tool compatibility, audit log,
+results sessions, `/api/db`, and `/api/status.schedules`.
 
 Actions are grouped: tool execution (`prepare`, `run`, `smoke`), cancellation
 (`stop-job`, `fix`, `stop-run`), runs (`resume-run`, `checkpoint-run-delete`),
 scheduling, OSINT/rotation, workflows, presets, workspaces, data (`save`,
 `export`, `ingest`, `diff`), candidate review, tool definitions, identities and
-settings, alternate inputs, and integrations.
+settings, alternate inputs, and integrations. Local actions cover workspace
+creation/selection/deletion/start, saved tool defaults and wordlists, workflow
+bind/unbind, and preset save/preview/run/remove.
 
 Automation example:
 
@@ -1200,9 +1441,20 @@ A context change returns a new `session_token` that automation must adopt.
 The **surface map** is derived from candidates only: host rows with assets,
 services, endpoints, findings, parameters and technologies; domain and strict
 subdomain rollups (live-only — a child appears when a probe or crawl recorded a
-2xx–5xx status); up to 500 endpoint rows and 1000 technology rows with explicit
-truncation flags. It performs no DNS or traffic, and its priority score is a
+2xx–5xx status); all endpoint and technology rows are returned, and the
+truncation flags stay false. It performs no DNS or traffic, and its priority score is a
 triage hint, not an ROI model.
+
+The console has 31 panels: Mission control, Activity, Scope & readiness,
+Assets & services, Open ports, Domains, Subdomains, Technologies, Screenshots,
+OSINT crawler, Tracking IDs, Endpoints & parameters, Parameters, JavaScript &
+secrets, Content discovery, Workflows, Workflow builder, Runs, Run detail, Jobs
+& output, Schedules & monitors, Integrations, Review queue, Validators,
+Findings & evidence, Reports & exports, Coverage, Tools & readiness, IP rotator,
+Database and Settings. Parameters lists observed names, bucket filters and the
+12 review playbooks; Screenshots groups captures and marks visual changes;
+JavaScript & secrets separates script observations from secret-shaped
+candidates with values hidden.
 
 ### What the pages look like
 
@@ -1251,10 +1503,11 @@ Every candidate is verified through the proxy (a valid global exit IP) before
 joining the pool; dead entries are counted and discarded. Rotation runs through
 mubeng (`setup --profile extended`, pinned v0.23.0) on a loopback gateway; a
 revalidation rewrites the watched file rather than restarting the listener. A job
-opts in with `rotate_ip: true`. Metered `http://` goes through the loopback
-gateway, `https://` through one validated pool proxy for the run (mubeng's TLS
-interception is deliberately not used, so end-to-end verification survives);
-native jobs get a validated proxy only. Scope and rate limits still apply. Public
+opts in with `rotate_ip: true`. Every rotated HTTP and HTTPS request goes
+through the loopback mubeng gateway, which rotates upstream proxies and
+terminates TLS with its exported CA bundle trusted by the meter. Tools that
+cannot use mubeng are rejected or skipped by strict rotation. Scope and rate
+limits still apply. Public
 proxies are untrusted infrastructure — use rotation for authorized,
 low-sensitivity recon.
 
@@ -1271,6 +1524,8 @@ low-sensitivity recon.
 | Windows kit | read-only `harness-job`/`harness-plan`/`harness-run` over a configured kit root (`/mnt/c/PentestTools`) | reviewed scripts; execute bits on DrvFS are irrelevant — run through `bash` |
 | Auth profiles | metered HTTP adapters, injected only at the exact origin | `profile-add`; unavailable for native-protocol providers |
 | Session keys | OS keyring when an approved encrypted backend is reachable, else memory | `key-set`; plaintext keyring backends rejected |
+| Passive sources | `external` for `shodan`, `fofa`, `censys`, `whoxy`, `reverse-whois`, `rdap`, `bgp`, `saas` | provider keys in environment where needed; no target contact |
+| Offline MCP | `mcp --archive FILE` read-only stdio server for an archive | archive path; tools `warden_summary`, `warden_query`, `warden_js_reports`, `warden_js_report` |
 
 Local workflow import (Mode A) is two commands and never evaluates downloaded
 commands:
@@ -1289,10 +1544,11 @@ A changed source hash requires review again; YAML aliases are rejected.
 | Phase | Warden surfaces |
 | --- | --- |
 | ASN / owned network | `asnmap`, `amass`, `dnsx`, `naabu`, `nmap`, `masscan`, `tlsx` |
-| Subdomains | `subfinder`, `assetfinder`, `puredns`, `shuffledns`, `dnsgen`, `alterx` |
-| HTTP map | `httpx` (wide preset, ASN, tech, body hash, screenshots), `whatweb`, `wafw00f`, `graphw00f` |
+| Subdomains | `subfinder`, `amass` (passive), `assetfinder`, `ctfr`, `github-subdomains`, `puredns`, `shuffledns`, `dnsgen`, `alterx` |
+| HTTP map | `httpx` (wide preset, ASN, tech, body hash, screenshots), `whatweb`, `wafw00f`, `graphw00f`, `framework-playbooks` |
+| Built-in probes | `git-dumper`, `githack`, `ws-fuzz`, `tracking-relations`, `cero`, `js-analyze` |
 | Archives / crawl | `gau`, `waybackurls`, `waymore`, `urlfinder`, `katana`, `gospider`, `hakrawler`, `deep-crawler` |
-| JavaScript | `jsluice`, `linkfinder`, `subjs`, `secretfinder` |
+| JavaScript | `jsluice`, `linkfinder`, `subjs`, `secretfinder`, `js-analyze` |
 | Content | `ffuf`, `feroxbuster`, `dirsearch`, `gobuster`, `nomore403` |
 | Parameters | `arjun`, `x8`, `url-triage` buckets |
 | Validation | `dalfox`, `sqlmap`, `ghauri`, `sstimap`, `commix`, reviewed `nuclei` |
@@ -1300,13 +1556,16 @@ A changed source hash requires review again; YAML aliases are rejected.
 | Evidence | candidate verification, HTTP evidence, SARIF/HTML exports |
 | Continuous | watches, monitors, schedules, body-hash/ASN/WAF diffs |
 
-Deliberately absent, and not hidden behind a flag: reverse-WHOIS/Whoxy, DMARC
-databases, acquisition/company-data APIs, OpenINTEL/Umbrella bulk data,
-ad/analytics relationship mining, mobile APK analysis, cert-SAN harvesting over
-arbitrary CIDRs, a definitive WAF-vs-origin-403 classifier, authenticated
-browser-driven deep crawling, and unattended exploitation. Each needs separate
-design, credentials, data licensing or a browser runtime — see
-[the TBHM methodology](tbhm-2026-deep-recon-enum-exploit.md) for the reasoning.
+Some steps are explicit opt-in helpers rather than the default flow: `external`
+queries third-party passive providers and needs their keys; `dmarc-recon` and
+`openintel-subs` read local runtime files; `tracking-relations` reads IDs from
+already-collected pages; `cero` extracts SAN names from live TLS; `js-analyze`
+can use optional headless browser capture when Playwright and Chromium are
+present. Still deliberately absent: acquisition and company-data APIs, mobile
+APK analysis, a definitive WAF-vs-origin-403 classifier, and unattended
+exploitation. Each needs separate design, credentials, licensing or a runtime —
+see [the TBHM methodology](tbhm-2026-deep-recon-enum-exploit.md) and
+[the Deep Recon 2026 methodology](recon-2026-methodology.md) for the reasoning.
 
 ---
 
@@ -1323,6 +1582,19 @@ bash warden.sh --python scripts/verify_adapters.py
 from a source checkout, so `scripts/pytest_gate.py` has its runner. A pip
 install of a release stays runtime-only; add `pip install -e '.[dev]'` to a
 development venv yourself.
+
+Browser tests need Playwright and Chromium. Install them in the development
+venv and run the gate:
+
+```bash
+pip install -e '.[dev,xss]'
+python -m playwright install --with-deps chromium
+WARDEN_REQUIRE_BROWSER=1 python3 scripts/pytest_gate.py
+```
+
+Without the browser the browser tests skip locally. CI installs the `xss`
+extra and Chromium and sets `WARDEN_REQUIRE_BROWSER=1`, so a missing browser
+fails the gate instead of silently skipping those tests.
 
 The screenshot script serves a loopback fixture, starts a throwaway daemon, runs
 five tools plus a pipeline, and captures the console pages through Firefox
@@ -1357,8 +1629,10 @@ Proven by the repository's own runs (recorded in the git history):
 - That a candidate is a finding, that a removed asset is offline, or that a
   priority score is risk.
 
-Recorded totals differ by run (1,257 / 1,272 / 1,429 tests). Treat them as
-historical observations and a fresh `pytest` as the current answer.
+Recorded totals differ by run (1,257 / 1,272 / 1,429 tests; the current
+collection has 2,336 tests). Treat the older totals as historical observations
+and a fresh `pytest` as the current answer. The latest full run with the normal
+Kali WSL PATH passed all 2,336 tests, with 0 skipped and 24 subtests passed.
 
 ---
 
@@ -1367,13 +1641,22 @@ historical observations and a fresh `pytest` as the current answer.
 ```text
 daemon [--scope FILE --authorized] [--no-auto-setup] [--enforce-scope]
        [--meter-http] [--parallel N --host-parallel N --rate-cap N]
+       [--host-rate-cap N --max-candidates N --max-output-lines N]
 tui | web --port 8765 | status | jobs [--archived [--file NAME]] | candidates | why ID | fix ID | kill ID
-results-sessions [--file NAME] | import-session PATH
+results-sessions [--workspace NAME] [--file NAME] | import-session PATH
+import-traffic FILE [--format auto|burp|caido|har] [--limit N] [--output PATH]
+                 [--archive PATH] [--replay [--allow-domain D] [--rate N] [--timeout S]]
+screenshots groups [--root DIR] [--json] | screenshots diff FIRST SECOND [--output PNG] [--threshold N] [--json]
+external SOURCE QUERY [--limit N] | mcp --archive FILE
+skill export --output FILE [--archive FILE] [--force]
+results view --archive FILE [--port N] [--host HOST] [--open]
+results export --archive FILE --format html|markdown|csv|sarif|ndjson --output FILE [filters]
+results report --archive FILE | results prune --keep N [--dry-run] [--workspace NAME]
 
 run TOOL TARGET [--preview] [-- options]      run-recipe url-params TARGET --tools ...
 run-recipe NAME TARGET [--rate N] [--no-wait]   # follows the run and prints its final view
-# --rate is bounded by the daemon's declared --rate-cap; restart it with a higher
-# --rate-cap N to allow more
+# --rate is bounded by the daemon's declared --rate-cap; 0 means no limit and
+# any positive --rate-cap N is accepted without an upper maximum
 run-pipeline FILE | run-progress RUN | run-stop RUN
 run-urls TOOL FILE | run-source TOOL PATH --source-root DIR | attach TOOL PATH TARGET
 smoke TOOL TARGET --expected KIND | readiness TOOL | adapters | plugins
@@ -1403,6 +1686,7 @@ Everything operational is in this file. What remains alongside it:
 | [`docs/playbook.md`](playbook.md) | This page |
 | [`docs/tbhm-2026-deep-recon-enum-exploit.md`](tbhm-2026-deep-recon-enum-exploit.md) | The full recon → enumeration → exploitation methodology, with its non-goals |
 | [`docs/haddix-methodology.md`](haddix-methodology.md) | Which Haddix steps are implemented, adapted, or deliberately absent |
+| [`docs/recon-2026-methodology.md`](recon-2026-methodology.md) | Research-backed full-surface methodology and the `deep-recon-2026` stage map |
 | [`SECURITY.md`](../SECURITY.md) | Threat model and how to report a problem |
 
 The dated change notes that used to sit under `docs/` were folded into this

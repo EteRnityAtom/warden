@@ -1,12 +1,11 @@
 # Explicit discovery -> URL triage -> validation workflow.
-# Preview first; replace the target and caps for the engagement. Nothing here
+# Preview first; replace the target for the engagement. Nothing here
 # confirms a finding: candidate-verify is still a manual step.
 version: 1
 name: lab-recon-validation
 target: lab.example
-max_targets: 500
-max_jobs: 80
-timeout: 3600
+max_targets: 0
+timeout: 0
 nodes:
   - id: subdomains
     tool: subfinder
@@ -32,7 +31,6 @@ nodes:
     output: endpoint
     options:
       disable_unique_filter: true
-      native_args: -d 2
 
   # One request per distinct path for parameter discovery. Local transform.
   - id: triage-endpoints
@@ -41,11 +39,10 @@ nodes:
       from: [passive-urls, crawl]
       kind: endpoint
     output: endpoint
-    max_targets: 30
     options:
       unique: endpoint
 
-  # Active discovery of undocumented parameters on a bounded endpoint set.
+  # Active discovery of undocumented parameters on every triaged endpoint.
   - id: params
     tool: arjun
     input:
@@ -53,7 +50,6 @@ nodes:
       kind: endpoint
     on_upstream_failure: skip
     output: endpoint
-    max_targets: 10
 
   # Local transform only: normalise/dedupe and keep one URL per parameter
   # signature. It sends no traffic and creates no candidate by itself.
@@ -63,7 +59,6 @@ nodes:
       from: [passive-urls, crawl, params]
       kind: endpoint
     output: endpoint
-    max_targets: 50
     options:
       unique: param
       params_only: true
@@ -75,7 +70,6 @@ nodes:
       kind: endpoint
     on_upstream_failure: skip
     output: finding_candidate
-    max_targets: 10
 
   - id: sqli
     tool: sqlmap
@@ -84,4 +78,3 @@ nodes:
       kind: endpoint
     on_upstream_failure: skip
     output: finding_candidate
-    max_targets: 5

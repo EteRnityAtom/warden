@@ -99,6 +99,9 @@ def test_pipeline_handoff_adapts_host_service_and_url_shapes():
     assert adapt_input('dnsx', 'lab.test') == 'lab.test'
     assert adapt_input('katana', 'lab.test:8080') == 'https://lab.test:8080'
     assert adapt_input('url-triage', 'lab.test:8080') == 'lab.test:8080'
+    assert adapt_input('subzy', 'lab.test') == 'lab.test'
+    assert adapt_input('subzy', 'https://app.lab.test/path') == 'app.lab.test'
+    assert adapt_input('subzy', 'lab.test:8080') == 'lab.test'
 
 
 def test_pipeline_validates_extension_filter_before_launch():

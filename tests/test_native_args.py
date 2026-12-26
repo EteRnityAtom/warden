@@ -9,6 +9,7 @@ from warden.adapters.native_args import expand, tokens
 from warden.adapters.registry import ADAPTERS, get
 from warden.cli import expand_native_options, parser
 from warden.core import Controller, Rejected, Scope
+from warden.execution import expand_native
 from warden.tool_options import parse_form, tool_schema
 from warden.tui import WardenApp
 from warden.tui_dialogs import OptionsDialog
@@ -56,6 +57,21 @@ def test_cli_tui_and_form_accept_native_flags_without_renaming():
     assert WardenApp._parse_command('monitor-start subfinder lab.invalid interval=60 -- -timeout 7')['options']['native_timeout'] == 7
 
 
+def test_prefix_flags_alias_expands_and_rejects_dual_input(tmp_path):
+    assert expand('ffuf', {'prefix_flags': '-mc 200 -t 2'}) == {'match_codes': '200', 'threads': 2}
+    assert expand('ffuf', {'native_args': '', 'prefix_flags': '-mc 200'}) == {'match_codes': '200'}
+    assert expand('ffuf', {'native_args': '-t 2', 'prefix_flags': ''}) == {'threads': 2}
+    with pytest.raises(Rejected, match='Use Prefix flags or Native flags'):
+        expand('ffuf', {'native_args': '-t 2', 'prefix_flags': '-t 3'})
+    with pytest.raises(Rejected, match='Use Prefix flags or Native flags'):
+        expand_native('ffuf', {'native_args': '-t 2', 'prefix_flags': '-t 3'})
+    words = tmp_path / 'words.txt'
+    words.write_text('public\n')
+    assert parse_form('ffuf', tool_schema('ffuf'),
+                      {'wordlist': str(words), 'prefix_flags': '-mc 200 -t 2'}) == {
+        'wordlist': str(words), 'match_codes': '200', 'threads': 2}
+
+
 def test_native_wordlist_satisfies_form_required_input_with_quoted_path(tmp_path):
     words = tmp_path / 'words with spaces.txt'
     words.write_text('public\n')
@@ -93,6 +109,11 @@ def test_native_flags_reach_daemon_validation_and_cannot_bypass_rate_caps():
             controller._prepare('httpx', 'http://127.0.0.1', {'native_args': '-rl 500'})
         with pytest.raises(Rejected):
             await controller.submit('nmap', '198.51.100.1', {'native_args': '-sV'})
+        with pytest.raises(Rejected, match='conflicts'):
+            controller._prepare('nmap', '127.0.0.1', {'native_args': '-sV',
+                                                      'service_detection': False})
+        with pytest.raises(Rejected, match='conflicts'):
+            await controller.submit('nmap', '127.0.0.1', {'native_args': '-p22', 'ports': '80'})
         options, command = controller._prepare('nmap', '127.0.0.1', {'native_args': '-Pn -sV -p22'})
         assert options['service_detection'] and 'native_args' not in options and '-sV' in command
         assert not controller.jobs
@@ -118,12 +139,16 @@ def test_native_form_saves_effective_options_and_never_launches_by_itself():
 
 
 def test_native_argument_payload_bounds():
-    for invalid in ([123], ['-sV'] * 257, 'x' * 32769, '"unclosed'):
+    assert tokens(['-sV'] * 257) == ['-sV'] * 257
+    for invalid in ([123], 'x' * 32769, '"unclosed'):
         with pytest.raises(Rejected):
             tokens(invalid)
 
 
 def test_unknown_cli_native_flags_pass_through_and_malformed_quotes_are_actionable():
     assert expand_native_options('nmap', {'native_args': '--script arbitrary'})['native_extra'] == ['--script', 'arbitrary']
+    assert expand_native('nmap', {'prefix_flags': '', 'native_args': '--script arbitrary'})['native_extra'] == ['--script', 'arbitrary']
+    with pytest.raises(Rejected, match='conflicts'):
+        expand_native('nmap', {'native_args': '-sV', 'service_detection': False})
     with pytest.raises(SystemExit, match='Native flags:'):
         expand_native_options('nmap', {'native_args': '"unclosed'})

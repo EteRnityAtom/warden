@@ -3,6 +3,76 @@ from html.parser import HTMLParser
 from importlib.resources import files
 
 
+def test_workspace_reset_restores_checkbox_defaults_and_writes_input_values():
+    html = files('warden').joinpath('data/web-console.html').read_text()
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    reset = script.split('function clearWorkspaceState()', 1)[1].split('\n}', 1)[0]
+    assert "if (item.type === 'checkbox') item.checked = Boolean(item.defaultChecked);" in reset
+    for control in ('d-format-in', 'bbot-rate', 'new-parallel', 'new-host-parallel',
+                    'new-rate-cap', 'new-host-rate-cap', 'new-max-candidates',
+                    'new-max-output-lines'):
+        assert "setValue('" + control + "'" in reset, control
+        assert "setText('" + control + "'" not in reset, control
+    for control in ('bbot-skip-keyless', 'new-setup', 'new-switch',
+                    'target-rotate', 'target-setup', 'target-switch'):
+        assert 'id="' + control + '" type="checkbox" checked' in html, control
+    for tool in ('sqlmap', 'ghauri', 'sstimap', 'commix', 'dalfox'):
+        assert html.count('name="exploit-tool" value="' + tool + '" checked') == 1, tool
+    assert 'input.checked = input.defaultChecked;' in script
+
+
+def test_javascript_page_loads_secret_findings_and_refreshes_them():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    findings = script.split('const loadFindings =', 1)[1].split(';', 1)[0]
+    assert "'javascript'" in findings
+    assert "const loadScripts = page === 'javascript';" in script
+
+
+def test_phase_rail_and_stage_cards_count_partial_and_empty_as_terminal():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    done = script.split('function isDoneStage', 1)[1].split('}', 1)[0]
+    failed = script.split('function isFailedStage', 1)[1].split('}', 1)[0]
+    assert "'empty'" in done
+    assert "'partial'" in failed
+    stats = script.split('function phaseStats(stages)', 1)[1].split('function phaseClass', 1)[0]
+    assert 'isDoneStage(verdict)' in stats and 'isFailedStage(verdict)' in stats
+    card = script.split('function stageCard(stage)', 1)[1].split('function renderRunNotices', 1)[0]
+    assert 'isDoneStage(stage.state)' in card and 'isFailedStage(stage.state)' in card
+
+
+def test_tool_dialog_waits_for_an_exact_known_tool_before_loading_schema():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    assert 'function schemaToolNames()' in script
+    load = script.split('async function loadSchema(', 1)[1].split('function readTypedOptions', 1)[0]
+    assert 'if (tool && !schemaToolNames().has(tool))' in load
+    assert 'loadSchema({ quiet: true })' in script
+
+
+def test_run_job_never_falls_back_to_an_unrelated_job_with_the_same_target():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    body = script.split('function runJob(run)', 1)[1].split('\n}', 1)[0]
+    assert 'job.target === run.target' not in body
+    assert '|| null' in body
+
+
+def test_quarantined_jobs_offer_the_fix_action():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    jobs = script.split('function renderJobs()', 1)[1].split('function renderSchedules()', 1)[0]
+    assert "['failed', 'quarantined'].includes(job.state)" in jobs
+    assert "perform(null, 'fix', { job: job.id })" in jobs
+
+
+def test_builder_and_stage_editor_offer_the_same_transform_options():
+    html = files('warden').joinpath('data/web-console.html').read_text()
+
+    def transforms(select_id):
+        block = html.split('id="' + select_id + '"', 1)[1].split('</select>', 1)[0]
+        options = re.findall(r'<option(?: value="([^"]*)")?>([^<]*)</option>', block)
+        return [value or label for value, label in options]
+
+    assert transforms('wf-transform') == transforms('wf-edit-transform')
+
+
 class ConsoleMarkup(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -47,6 +117,7 @@ def test_workspace_switch_clears_every_counter_the_nav_badges_read():
 def test_console_controls_match_packaged_script_without_inline_execution():
     html = files('warden').joinpath('data/web-console.html').read_text()
     script = files('warden').joinpath('data/web-console.js').read_text()
+    reset = script.split('function clearWorkspaceState()', 1)[1].split('\n}', 1)[0]
     markup = ConsoleMarkup()
     markup.feed(html)
     assert len(markup.ids) == len(set(markup.ids)), 'duplicate element IDs break isolated view updates'
@@ -72,8 +143,19 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'syncClearButtons' in script and 'domain-clear' in script and 'subdomain-clear' in script
     assert 'tech-rows' in markup.ids and 'tech-note' in markup.ids
     assert 'groupTechnologies' in script and 'lookupGroupCell' in script
-    assert 'sizeLabel' in script and "host + '|size:' + Number(size)" in script
-    assert 'unique endpoint(s) per host by response size' in script
+    assert 'sizeLabel' in script and 'function activeEndpoint(endpoint)' in script
+    assert 'status >= 200 && status <= 500' in script
+    assert "host + '|size:'" not in script
+    assert 'Same-size endpoints stay listed' in script
+    assert 'Never substitute another host' in script
+    assert 'const statusOrder = Number(left.status) - Number(right.status);' in script
+    assert "setValue('wf-interval', '86400')" in reset, \
+        'the builder schedule interval default must survive a workspace-state reset'
+    for control in ('target-parallel', 'target-host-parallel', 'target-rate-cap',
+                    'target-host-rate-cap', 'target-max-candidates', 'target-max-output-lines'):
+        assert "setValue('" + control + "', '" in reset, control
+    assert 'optional baseline' not in html, 'diff path is the baseline; --against is the newer snapshot'
+    assert 'Against snapshot (optional newer state)' in html
     for control in ('archetype-cards', 'archetype-note', 'wf-mode', 'wf-interval',
                     'wf-bind', 'wf-bound-load', 'wf-unbind', 'wf-binding-note',
                     'wf-schedule', 'wf-schedules-rows', 'wf-schedule-note', 'wf-msg'):
@@ -81,6 +163,10 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Grey placeholder text is not data' in html
     assert re.search(r'<input id="new-enforce" type="checkbox" checked>', html), \
         'new workspaces must enforce their scope filter by default'
+    for control in ('new-rate-cap', 'new-host-rate-cap', 'new-max-candidates',
+                    'new-max-output-lines'):
+        assert control in markup.ids, control
+    assert "max_output_lines: number('new-max-output-lines')" in script
     assert "bind('ws-new', openWorkspaceDialog)" in script
     assert "$('new-enforce').checked = true" in script, \
         'reopening the workspace dialog must reset the safe enforcement default'
@@ -139,9 +225,10 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Auto-resume off · explicit confirmation required' in script
     assert 'Fresh budget ' in script and 'fits_budget' in script
     assert 'critical_path_seconds' in script and 'estimate_samples' in script
-    assert "'resume-run', { run: plan.run_id || run?.id, fresh_budget: true, max_jobs: Number(budgetInput.value) || 0 }" in script
-    assert 'Max jobs for this resume (0 = unlimited)' in script
-    assert 'stops at the same cap' in script
+    assert "'resume-run', { run: plan.run_id || run?.id, fresh_budget: true }" in script
+    assert 'wf-max-jobs' not in markup.ids and 'wf-max-jobs' not in script
+    assert 'resume-max-jobs' not in script and 'Max jobs' not in script
+    assert 'job budget applies' not in script and 'stops at the same cap' not in script
     assert 'Checkpoint-only run' in script and 'Checkpointing was not enabled for this run' in script
     assert "selectedLive ? get('/api/run-progress" in script
     assert "liveRun\n      ? get('/api/run-progress" in script
@@ -156,6 +243,15 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert "$('run-detail-log').hidden = !Boolean(run && runJob(run)?.report)" in script
     assert '.btn[hidden]{display:none}' in html
     assert 'No options selected; nothing to save as default.' in script
+    assert 'Prefix flags (native tool syntax)' in html
+    assert 'DIRECTORY_BRUTEFORCE_TOOLS' in script and 'tool-wordlist-save' in script
+    assert 'function needsToolOptions(tool)' in script
+    assert "(tool.required_options || []).length" in script
+    assert 'if (needsToolOptions(tool)) {' in script
+    assert 'function readinessLabel(tool)' in script
+    assert 'Enter the wordlist file path for ' in script
+    assert 'prefix-managed' in markup.ids and 'pinned_prefix_flags' in script
+    assert 'Warden-managed flags (not editable): ' in script
     assert 'already exists. Replace it with this builder graph?' in script
     assert "if (page === 'database') await loadDatabase()" in script
     assert 'warden-key-names' in markup.ids and 'list="warden-key-names"' in html
@@ -163,6 +259,34 @@ def test_console_controls_match_packaged_script_without_inline_execution():
     assert 'Owned by you, mode 0600.' in html
     assert 'job.output_capped' in script and 'output truncated' in script
     assert 'capped.reason' in script and "tag('output truncated', 'amber')" in script
+    assert 'pipeline-preview-cards' in markup.ids
+    assert 'renderPipelinePreview' in script and 'skip_reason' in script
+    assert "tag('skipped', 'amber')" in script and 'preview-card' in html
+
+
+def test_endpoint_exploitation_dialog_is_wired_to_parameterized_urls():
+    html = files('warden').joinpath('data/web-console.html').read_text()
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    markup = ConsoleMarkup()
+    markup.feed(html)
+    assert len(markup.ids) == len(set(markup.ids))
+    for control in ('exploit-dialog', 'exploit-url', 'exploit-tools', 'exploit-note',
+                    'exploit-run', 'exploit-cancel', 'exploit-close'):
+        assert control in markup.ids, control
+    for tool in ('sqlmap', 'ghauri', 'sstimap', 'commix', 'dalfox', 'crlfuzz',
+                 'kxss', 'xss-chrome', 'nuclei'):
+        assert f'name="exploit-tool" value="{tool}"' in html, tool
+    assert "action('Send to exploitation'" in script
+    assert "action('Exploit'" in script
+    assert "actions.className = 'actions'" in script
+    assert 'function exploitTarget(url)' in script
+    assert 'function openExploitDialog(url)' in script
+    assert 'async function runExploitDialog()' in script
+    assert "bind('exploit-run', runExploitDialog)" in script
+    assert "'exploit-url'" in script
+    assert "query parameter before sending it to exploitation" in script
+    assert "#exploit-tools input[name=\"exploit-tool\"]:checked" in script
+    assert 'finite per-stage timeouts and caps' in html
 
 
 def test_settings_key_datalist_matches_the_session_key_allowlist():

@@ -1,4 +1,4 @@
-"""Install missing Warden runtime tools into this Kali WSL installation.
+"""Install missing Warden runtime tools into this Linux installation.
 
 Setup never executes the Windows-side kit's broad install scripts. It installs
 only declared runtime dependencies and verifies their CLI contracts afterward.
@@ -14,13 +14,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import package_manager
 from .core import Rejected
 from .doctor import FLAGS, check_tool
 from .environment import (configure_path, data_root, managed_bin, nuclei_templates_dir,
-                          require_kali_wsl)
+                          require_linux, seclists_dir, toolchain_env)
 
 
 @dataclass(frozen=True)
@@ -49,17 +51,20 @@ MVP_REQUIRED = (
 EXTENDED_REQUIRED = MVP_REQUIRED + (
     InstallSpec("assetfinder", "go", "github.com/tomnomnom/assetfinder@v0.1.1"),
     InstallSpec("gau", "go", "github.com/lc/gau/v2/cmd/gau@v2.2.4"),
+    # 8.9 is the release whose stdout/-oU and stderr provider-status contract
+    # the adapter parses; pinned like every other module here.
+    InstallSpec("waymore", "pipx", "waymore==8.9"),
     InstallSpec("waybackurls", "go", "github.com/tomnomnom/waybackurls@v0.1.0"),
     InstallSpec("dnsx", "go", "github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1"),
     InstallSpec("naabu", "go", "github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.7.0"),
-    InstallSpec("whatweb", "apt", "whatweb"),
+    InstallSpec("whatweb", "package", "whatweb"),
     InstallSpec("trickest", "go", "github.com/trickest/trickest-cli@v1.9.4", "trickest-cli"),
     InstallSpec("notify", "go", "github.com/projectdiscovery/notify/cmd/notify@v1.0.7"),
     # Reviewed 2026-11-18; the rotator pins this engine for its loopback proxy.
     InstallSpec("mubeng", "go", "github.com/mubeng/mubeng@v0.23.0"),
     # Kali packages the reviewed 1.4 release under the lowercase binary name the
     # adapter resolves first.
-    InstallSpec("sstimap", "apt", "sstimap"),
+    InstallSpec("sstimap", "package", "sstimap"),
     # Published from the reviewed tree so a Warden download can build it without
     # a local checkout. The tag is pinned for the same reason as every other
     # module here; raise it only together with a review of the new tag.
@@ -144,8 +149,20 @@ BBOT_MODULE_PACKAGES = {
 BBOT_REQUIRED_MODULES = ("asyncpg",)
 
 
+SYSTEM_SECLISTS = Path("/usr/share/seclists")
+SECLISTS_MARKER = Path("Discovery/Web-Content/common.txt")
+
+
+def _wordlists_root() -> Path | None:
+    """Return the SecLists tree in use: managed copy, then system package."""
+    for root in (seclists_dir(), SYSTEM_SECLISTS):
+        if (root / SECLISTS_MARKER).is_file():
+            return root
+    return None
+
+
 def _wordlists_ready() -> bool:
-    return Path("/usr/share/seclists/Discovery/Web-Content/common.txt").is_file()
+    return _wordlists_root() is not None
 
 
 def _private_root() -> Path:
@@ -159,26 +176,68 @@ def _private_root() -> Path:
     if stat.S_IMODE(info.st_mode) & 0o077:
         root.chmod(0o700)
         if stat.S_IMODE(root.stat().st_mode) & 0o077:
-            raise Rejected("Warden data directory must be private; use the WSL filesystem")
+            raise Rejected("Warden data directory must be private; use a filesystem that supports owner-only permissions")
     return root
+
+
+TRANSIENT_SETUP_MARKERS = re.compile(
+    r"connection reset|connection refused|timed out|timeout|temporary failure|"
+    r"network is unreachable|no route to host|tls handshake timeout|unexpected eof|"
+    r"early eof|server closed idle connection|i/o timeout|\beof\b|could not resolve host|"
+    r"failed to connect|try again|temporarily unavailable|remote end hung up unexpectedly|"
+    r"rpc failed|fetch-pack|http 5\d\d|status code 5\d\d|too many requests|status code 429|"
+    r"unexpected http status|proxy connect|name resolution",
+    re.IGNORECASE,
+)
 
 
 def _command(command: list[str], *, env: dict[str, str] | None = None,
              timeout: int = 1800, cwd: Path | None = None) -> None:
-    """Run a fixed argument vector and keep only a bounded error tail."""
+    """Run a fixed argument vector, retrying transient network failures.
+
+    A fresh install used to stop the whole setup when one Go module download,
+    git clone or pipx fetch hit a reset connection. Transient transport errors
+    are retried with a short exponential pause; permanent errors still fail on
+    the first attempt.
+    """
     directory = _private_root()
-    with tempfile.TemporaryFile(mode="w+b", dir=directory) as log:
-        try:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL,
-                                    stdout=log, stderr=subprocess.STDOUT,
-                                    env=env, timeout=timeout, check=False, cwd=cwd)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise Rejected(f"setup command failed: {command[0]}: {exc}") from exc
-        if result.returncode:
+    env = toolchain_env(env)
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        with tempfile.TemporaryFile(mode="w+b", dir=directory) as log:
+            try:
+                result = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT,
+                                        env=env, timeout=timeout, check=False, cwd=cwd)
+            except subprocess.TimeoutExpired as exc:
+                if attempt < attempts:
+                    time.sleep(min(2 ** (attempt - 1), 4))
+                    continue
+                raise Rejected(f"setup command failed: {command[0]} timed out after {timeout} s") from exc
+            except OSError as exc:
+                if attempt < attempts and isinstance(exc, (TimeoutError, ConnectionError)):
+                    time.sleep(min(2 ** (attempt - 1), 4))
+                    continue
+                raise Rejected(f"setup command failed: {command[0]}: {exc}") from exc
+            if not result.returncode:
+                return
             log.seek(0, os.SEEK_END)
-            log.seek(max(0, log.tell() - 2000))
+            log.seek(max(0, log.tell() - 4000))
             tail = log.read().decode("utf-8", "replace").strip()
-            raise Rejected(f"setup command failed: {command[0]} exited {result.returncode}: {tail}")
+        if not tail:
+            # A mocked subprocess in tests may return captured output instead of
+            # writing to the log file; include it for classification too.
+            for field in (getattr(result, "stdout", None), getattr(result, "stderr", None)):
+                if isinstance(field, bytes):
+                    field = field.decode("utf-8", "replace")
+                if isinstance(field, str) and field.strip():
+                    tail = field.strip()[-4000:]
+                    break
+        transient = bool(TRANSIENT_SETUP_MARKERS.search(tail)) or result.returncode in {124, 137}
+        if transient and attempt < attempts:
+            time.sleep(min(2 ** (attempt - 1), 4))
+            continue
+        raise Rejected(f"setup command failed: {command[0]} exited {result.returncode}: {tail}")
 
 
 def _privileged(command: list[str]) -> list[str]:
@@ -194,8 +253,8 @@ def _go_compatible() -> bool:
     if not binary:
         return False
     try:
-        result = subprocess.run([binary, "version"], capture_output=True,
-                                text=True, timeout=10, check=False)
+        result = subprocess.run([binary, "version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return False
     match = re.search(r"\bgo(\d+)\.(\d+)", result.stdout)
@@ -264,8 +323,8 @@ def _uv_binary() -> str | None:
     found = shutil.which("uv")
     if found:
         return found
-    for candidate in (Path.home() / ".local" / "bin" / "uv", Path("/usr/local/bin/uv"),
-                      Path("/usr/bin/uv")):
+    for candidate in (managed_bin() / "uv", Path.home() / ".local" / "bin" / "uv",
+                      Path("/usr/local/bin/uv"), Path("/usr/bin/uv")):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
@@ -286,8 +345,9 @@ def _bbot_module_importable(interpreter: str, module: str) -> bool:
 def _bbot_has_pip(interpreter: str) -> bool:
     try:
         return subprocess.run([interpreter, "-m", "pip", "--version"],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              timeout=30, check=False).returncode == 0
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30,
+                              check=False).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -350,13 +410,21 @@ def _probe(spec: InstallSpec) -> dict:
     binary = shutil.which(spec.built_name or spec.name)
     if not binary:
         return {"state": "missing", "path": None}
+    if spec.name == "waymore":
+        from .waymore_bridge import waymore_version_ready
+
+        if not waymore_version_ready(binary):
+            return {"state": "incompatible", "path": binary,
+                    "detail": "waymore 8.9 is required; older system builds reject the reviewed provider flags"}
+        return {"state": "ready", "path": binary}
     if spec.name in HELP_FLAGS:
         checked = check_tool(spec.name, HELP_FLAGS[spec.name])
         good = checked.get("flags") == "ok" and checked.get("launch") != "broken"
         if spec.name == "bbot" and good:
             try:
-                version = subprocess.run([binary, "--version"], capture_output=True,
-                                         text=True, timeout=10, check=False)
+                version = subprocess.run([binary, "--version"], stdin=subprocess.DEVNULL,
+                                         capture_output=True, text=True, timeout=10,
+                                         check=False)
                 good = (version.returncode == 0 and
                         re.search(r"(?<![\d.])2\.7\.1(?![\d.])",
                                   version.stdout + version.stderr) is not None)
@@ -370,8 +438,11 @@ def _probe(spec: InstallSpec) -> dict:
         return {"state": "ready" if good else "incompatible", "path": binary,
                 "help": checked}
     try:
-        result = subprocess.run([binary, "--help"], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+        # A flagless binary reads stdin, so a closed stdin keeps this probe from
+        # waiting for input until the timeout and reading as incompatible.
+        result = subprocess.run([binary, "--help"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=10, check=False)
         good = result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         good = False
@@ -389,10 +460,10 @@ def _specs(profile: str) -> tuple[InstallSpec, ...]:
 def inspect_required(profile: str = "mvp") -> dict:
     configure_path()
     templates = nuclei_templates_dir()
-    return {"platform": require_kali_wsl(), "profile": profile,
+    return {"platform": require_linux(), "profile": profile,
             "tools": {spec.name: _probe(spec) for spec in _specs(profile)},
             "resources": {"seclists": {"state": "ready" if _wordlists_ready() else "missing",
-                                     "path": "/usr/share/seclists"},
+                                     "path": str(_wordlists_root() or SYSTEM_SECLISTS)},
                           # Nuclei is not launch-ready without a local template set;
                           # report it beside the tools instead of hiding it.
                           "nuclei-templates": {"state": "ready" if (templates / "http").is_dir()
@@ -412,25 +483,38 @@ def _link_managed(name: str, source: Path) -> None:
     destination.symlink_to(source)
 
 
-def _apt(packages: list[str]) -> None:
+def _install_packages(packages: list[str]) -> list[str]:
+    """Install logical packages with the host package manager.
+
+    Returns the logical names that this image did not offer.
+    """
     if not packages:
-        return
-    _command(_privileged(["apt-get", "update"]), timeout=900)
-    _command(_privileged(["apt-get", "install", "-y", "--no-install-recommends", *packages]))
+        return []
+    manager = package_manager.detect()
+    if manager is None:
+        raise Rejected("no supported package manager found "
+                       "(supported: apt, dnf/yum, pacman, zypper, apk)")
+    if manager.update:
+        _command(_privileged(list(manager.update)), timeout=900)
+    selected, skipped = package_manager.select_packages(manager, packages)
+    if selected:
+        _command(_privileged(manager.install_command(selected)))
+    return skipped
 
 
-def _install_one(spec: InstallSpec) -> None:
+def _install_one(spec: InstallSpec) -> list[str]:
     if spec.method == "go":
-        env = os.environ.copy()
+        env = toolchain_env(os.environ)
         env["GOBIN"] = str(managed_bin())
         env["GOTOOLCHAIN"] = "auto"
         _command(["go", "install", spec.source], env=env)
         if spec.built_name:
             _link_managed(spec.name, managed_bin() / spec.built_name)
-    elif spec.method == "apt":
-        _apt([spec.source])
-    elif spec.method == "pipx":
-        env = os.environ.copy()
+        return []
+    if spec.method == "package":
+        return _install_packages([spec.source])
+    if spec.method == "pipx":
+        env = toolchain_env(os.environ)
         env["PIPX_HOME"] = str(data_root() / "pipx")
         env["PIPX_BIN_DIR"] = str(managed_bin())
         # A venv left behind by an interrupted install makes uv refuse to create
@@ -439,13 +523,13 @@ def _install_one(spec: InstallSpec) -> None:
         _command(["pipx", "install", "--force", spec.source], env=env)
         if spec.name == "bbot":
             ensure_bbot_dependencies()
-    else:
-        raise Rejected(f"unknown setup method for {spec.name}")
+        return []
+    raise Rejected(f"unknown setup method for {spec.name}")
 
 
 def install_required(profile: str = "mvp", progress=None) -> dict:
     """Check first, install only absent/incompatible tools, then check again."""
-    platform = require_kali_wsl()
+    platform = require_linux()
     specs = _specs(profile)
     configure_path()
     os.umask(0o077)
@@ -462,31 +546,31 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
                         for spec in specs)
         pipx_needed = any(spec.method == "pipx" and _probe(spec)["state"] != "ready"
                           for spec in specs)
-        apt_prerequisites = []
+        package_prerequisites = []
         if not _wordlists_ready():
-            apt_prerequisites.append("seclists")
+            package_prerequisites.append("seclists")
         if pipx_needed and shutil.which("pipx") is None:
-            apt_prerequisites.append("pipx")
+            package_prerequisites.append("pipx")
         if go_needed:
             if not _go_compatible():
-                apt_prerequisites.append("golang-go")
+                package_prerequisites.append("golang-go")
             if shutil.which("git") is None:
-                apt_prerequisites.append("git")
+                package_prerequisites.append("git")
             if shutil.which("gcc") is None:
-                apt_prerequisites.append("build-essential")
+                package_prerequisites.append("build-essential")
             if not Path("/usr/include/pcap/pcap.h").exists():
-                apt_prerequisites.append("libpcap-dev")
-        if apt_prerequisites:
+                package_prerequisites.append("libpcap-dev")
+        if package_prerequisites:
             if progress:
                 progress("Installing build prerequisites")
-            _apt(apt_prerequisites)
+            _install_packages(package_prerequisites)
         result["resources"]["seclists"] = {
             "state": "ready" if _wordlists_ready() else "missing",
-            "path": "/usr/share/seclists"}
+            "path": str(_wordlists_root() or SYSTEM_SECLISTS)}
         if result["resources"]["seclists"]["state"] != "ready":
             result["ok"] = False
         if go_needed and not _go_compatible():
-            raise Rejected("Go 1.21 or newer is required; the Kali package did not provide it")
+            raise Rejected("Go 1.21 or newer is required; the distribution package did not provide it")
         for spec in specs:
             before = _probe(spec)
             if before["state"] == "ready":
@@ -496,7 +580,12 @@ def install_required(profile: str = "mvp", progress=None) -> dict:
             if progress:
                 progress(f"Installing {spec.name}")
             try:
-                _install_one(spec)
+                skipped = _install_one(spec) or []
+                if skipped:
+                    result["tools"][spec.name] = {
+                        "state": "unavailable", "action": "skipped",
+                        "reason": f"no distribution package for: {', '.join(skipped)}"}
+                    continue
                 after = _probe(spec)
                 if after["state"] != "ready":
                     raise Rejected(f"{spec.name} is still {after['state']} after installation")

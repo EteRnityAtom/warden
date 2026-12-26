@@ -53,8 +53,8 @@ def inspect_workflow(path: str, nodes_path=None) -> dict:
         identities = [row.get('id') or row.get('name') or row.get('alias') for row in value]
     else:
         raise Rejected('workflow nodes must be an object or list of objects')
-    if len(identities) > 1000 or any(not isinstance(identity, str) or not 1 <= len(identity) <= 256 for identity in identities):
-        raise Rejected('workflow node identifiers are invalid or exceed limits')
+    if any(not isinstance(identity, str) or not 1 <= len(identity) <= 256 for identity in identities):
+        raise Rejected('workflow node identifiers are invalid')
     if len(identities) != len(set(identities)):
         raise Rejected('workflow has duplicate node identifiers')
     return {'source_sha256': hashlib.sha256(text.encode()).hexdigest(), 'nodes_path': route,
@@ -72,8 +72,8 @@ def import_workflow(controller, source_path: str, binding_path: str, target: str
     if binding.get('source_sha256') != source['source_sha256']:
         raise Rejected('workflow changed since binding review; inspect and review it again')
     mappings = binding.get('mappings')
-    if not isinstance(mappings, list) or not 1 <= len(mappings) <= 100:
-        raise Rejected('binding needs 1 to 100 explicit node mappings')
+    if not isinstance(mappings, list) or not mappings:
+        raise Rejected('binding needs at least one explicit node mapping')
     nodes, mapped = [], set()
     for row in mappings:
         if not isinstance(row, dict) or 'source_node' not in row:

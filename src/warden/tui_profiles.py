@@ -8,7 +8,6 @@ import stat
 import tempfile
 from pathlib import Path
 
-from .capacity import MAX_WORKSPACES
 from .config.inputs import read_json
 from .core import Rejected
 from .environment import data_root
@@ -65,8 +64,8 @@ def load_profiles(current: Path, config: Path | None = None, *, restore=False, m
     profiles = {}
     if explicit or config.exists():
         data = read_json(config)
-        if not isinstance(data, dict) or not 0 <= len(data) <= MAX_WORKSPACES:
-            raise Rejected(f'TUI profiles require a JSON object with 0 to {MAX_WORKSPACES} named sockets')
+        if not isinstance(data, dict):
+            raise Rejected('TUI profiles require a JSON object of named sockets')
         for name, value in data.items():
             if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,31}', name)
                     or not isinstance(value, str) or not value or any(ord(c) < 32 for c in value)):

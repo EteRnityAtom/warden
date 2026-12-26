@@ -16,6 +16,19 @@ def raw_arguments(value):
     return values
 
 
+def _select_native(raw_prefix, raw_native, fallback=None):
+    """Pick prefix_flags or native_args the same way the native parser does."""
+    from .core import Rejected
+
+    prefix = raw_arguments(raw_prefix) if raw_prefix is not None else []
+    native = raw_arguments(raw_native) if raw_native is not None else []
+    if prefix and native:
+        raise Rejected('Use Prefix flags or Native flags, not both')
+    if prefix or native:
+        return prefix or native
+    return raw_arguments(fallback) if fallback is not None else []
+
+
 def expand_native(tool, options):
     from .adapters.native_args import BASE, expand
     from .core import Rejected
@@ -27,7 +40,11 @@ def expand_native(tool, options):
     adapter = get(tool)
     if hasattr(adapter, 'definition'):
         result = dict(options)
-        extra = raw_arguments(result.pop('native_args', result.get('native_extra', [])))
+        explicit_native = 'prefix_flags' in result or 'native_args' in result
+        raw_prefix = result.pop('prefix_flags', None)
+        raw_native = result.pop('native_args', None)
+        fallback = None if explicit_native else result.get('native_extra', [])
+        extra = _select_native(raw_prefix, raw_native, fallback)
         controls = {option['flag']: (key, option) for key, option in adapter.definition['options'].items()}
         for index, token in enumerate(extra):
             flag, equal, inline = token.partition('=')
@@ -43,13 +60,19 @@ def expand_native(tool, options):
         if extra:
             result['native_extra'] = extra
         return result
+    if 'native_args' in options and 'prefix_flags' in options:
+        if raw_arguments(options['native_args']) and raw_arguments(options['prefix_flags']):
+            raise Rejected('Use Prefix flags or Native flags, not both')
     try:
         return expand(tool, options)
-    except Rejected:
-        if 'native_args' not in options:
+    except Rejected as error:
+        if 'native_args' not in options and 'prefix_flags' not in options:
+            raise
+        if not getattr(error, 'unknown_native_flag', False):
             raise
     result = dict(options)
-    extra = raw_arguments(result.pop('native_args'))
+    extra = _select_native(result.pop('prefix_flags', None),
+                           result.pop('native_args', None))
     result['native_extra'] = extra
     # Keep required file controls usable when an otherwise unfamiliar switch is
     # present. The complete original argv still reaches the native parser.
@@ -70,6 +93,49 @@ def expand_native(tool, options):
 
 
 POSITIONAL = {'assetfinder', 'gau', 'whatweb', 'nmap', 'rustscan', 'sslscan', 'testssl', 'cero'}
+
+
+def strip_absent_prefix_flags(tool, command, raw_tokens):
+    """Remove reviewed default flags omitted from a replacement prefix.
+
+    Only flags named by REVIEWED_PREFIX_FLAGS for this tool are considered.
+    Value-taking defaults (for example ``--wait 10``) remove their value with
+    the flag; inline ``--flag=value`` tokens remove as one token.
+    """
+    from .prefix_flags import PROTECTED_PREFIX_FLAGS, REVIEWED_PREFIX_FLAGS
+
+    default = raw_arguments(REVIEWED_PREFIX_FLAGS.get(tool, ""))
+    protected = PROTECTED_PREFIX_FLAGS.get(tool, frozenset())
+    present = {token.partition('=')[0] for token in raw_tokens if token.startswith('-')}
+    groups = []
+    index = 0
+    while index < len(default):
+        token = default[index]
+        if not token.startswith('-'):
+            index += 1
+            continue
+        flag = token.partition('=')[0]
+        takes_value = ('=' not in token and index + 1 < len(default)
+                      and not default[index + 1].startswith('-'))
+        groups.append((flag, takes_value))
+        index += 2 if takes_value else 1
+    result = list(command)
+    for flag, takes_value in groups:
+        if flag in present or flag in protected:
+            continue
+        output, index = [result[0]], 1
+        while index < len(result):
+            token = result[index]
+            if token.partition('=')[0] == flag:
+                inline = '=' in token
+                index += 1
+                if takes_value and not inline and index < len(result) and not result[index].startswith('-'):
+                    index += 1
+                continue
+            output.append(token)
+            index += 1
+        result = output
+    return result
 
 
 def compose(tool, command, extra, target, keep_rate=True):

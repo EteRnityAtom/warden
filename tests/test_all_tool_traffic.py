@@ -49,10 +49,15 @@ def test_native_units_defaults_and_sensitive_values():
     assert '-sD' not in command and '-sV' not in command and '-nmap-cli' in command
     assert '-sV' in command[command.index('-nmap-cli') + 1]
     assert 'service-probe' in contract('naabu')['note']
+    # No hidden timeout, retry or one-worker cap is injected into these tools;
+    # explicit controls still reach the command when selected.
     for tool in ('cero', 'tlsx'):
         target = 'https://127.0.0.1' if tool == 'tlsx' else '127.0.0.1'
         limits = native_limits(tool, get(tool).build_cmd(target, {}, 5))
-        assert limits['threads'] == '1' and limits['native_timeout'] == '5'
+        assert not limits
+        limits = native_limits(tool, get(tool).build_cmd(
+            target, {'threads': 2, 'native_timeout': 7}, 5))
+        assert limits['threads'] == '2' and limits['native_timeout'] == '7'
     rust = get('rustscan').build_cmd('127.0.0.1', {}, 5)
     assert rust[rust.index('-p') + 1] == '80,443'
     assert 'secret' not in str(native_limits('httpx', ['httpx', '-proxy', 'http://user:secret@127.0.0.1:8080']))
@@ -127,6 +132,42 @@ def test_naabu_hostname_pin_and_ipv6_service_backend():
     asyncio.run(scenario())
 
 
+def test_naabu_resolution_retries_a_timeout_and_names_the_host():
+    # A burst of lookups can time out for hosts that resolve instantly on their
+    # own, and a bare TimeoutError made the ports stage fail with "cannot
+    # resolve naabu target: " -- an empty error that reads like no target.
+    calls = []
+
+    def flaky(host, port, *, type=None):
+        calls.append(host)
+        if len(calls) == 1:
+            raise TimeoutError()
+        return [(None, None, None, None, ('127.0.0.1', 0))]
+
+    async def scenario(resolver):
+        controller = Controller(Scope(['lab.invalid']), True)
+        try:
+            with patch('warden.core.socket.getaddrinfo', resolver):
+                _options, command, addresses = await controller._prepare_target(
+                    'naabu', 'lab.invalid', {'scan_type': 'connect'})
+            return command, addresses
+        finally:
+            await controller.close()
+
+    command, addresses = asyncio.run(scenario(flaky))
+    assert addresses == frozenset({'127.0.0.1'})
+    assert command[command.index('-host') + 1] == '127.0.0.1'
+    assert calls == ['lab.invalid', 'lab.invalid']
+
+    def dead(host, port, *, type=None):
+        raise TimeoutError()
+
+    with pytest.raises(Rejected) as failure:
+        asyncio.run(scenario(dead))
+    assert 'cannot resolve naabu target lab.invalid' in str(failure.value)
+    assert str(failure.value).endswith('no answer within 10 s')
+
+
 def test_shuffledns_rejects_native_trusted_resolver_port_bug_before_launch(tmp_path):
     resolvers = tmp_path / 'resolvers'
     resolvers.write_text('127.0.0.1:5353\n')
@@ -151,3 +192,35 @@ def test_naabu_swallowed_child_error_is_not_a_success(tmp_path):
         await controller._cleanup_job(job)
         await controller.close()
     asyncio.run(scenario())
+
+
+def test_waymore_streams_urls_with_a_usable_archive_timeout():
+    # waymore silently exits 0 without output when stdin is not a TTY and -i is
+    # ignored, so the adapter must feed the target on stdin. Stream mode prints
+    # URLs while pages parse, so a lane timeout keeps partial results. The CDX
+    # API can take 10-30 s and return transient 503s, so the request timeout
+    # stays at 30 s with one retry.
+    from warden import waymore_bridge
+
+    with patch.object(waymore_bridge, "waymore_capabilities",
+                      waymore_bridge._modern_capabilities):
+        adapter = get("waymore")
+        command = adapter.build_cmd("lab.invalid", {}, 5)
+    assert adapter.spec.stdin is True
+    assert "--stream" in command and "-v" in command
+    assert "-oU" not in command and "-ow" not in command
+    assert command[command.index("-mode") + 1] == "U"
+    assert command[command.index("-t") + 1] == "30"
+    assert command[command.index("-r") + 1] == "1"
+    assert command[command.index("-wrlr") + 1] == "0"
+    assert command[command.index("-urlr") + 1] == "0"
+    assert command[command.index("-lr") + 1] == "2"
+
+
+def test_waymore_keeps_urls_and_drops_provider_status_lines():
+    from warden.adapters.recon import waymore_line
+
+    parsed = waymore_line("https://lab.test/pricing?x=1")
+    assert parsed is not None and parsed.value == "https://lab.test/pricing?x=1"
+    assert waymore_line("Wayback - [ ERR ] Connection error for page") is None
+    assert waymore_line("") is None

@@ -184,6 +184,26 @@ async def test_smoke_uses_shared_governor_after_admission():
 
 
 @run_async
+async def test_smoke_inherits_parent_native_mode_and_metering():
+    from warden.adapters.registry import get
+
+    controller = Controller(Scope(["lab.invalid"]), True, native_mode=True)
+    seen = {}
+
+    async def smoke(isolated, _target, _options, expected):
+        seen["native_mode"] = isolated.native_mode
+        seen["meter_http"] = isolated.default_meter_http
+        return {"tool": "httpx", "compatible": False, "state": "failed",
+                "expected_kind": expected, "produced_expected_output": False}
+
+    with patch.object(get("httpx"), "smoke_test", side_effect=smoke), patch(
+            "warden.adapters.registry.record_smoke", return_value={}):
+        await controller.smoke("httpx", "http://lab.invalid/", {}, "endpoint")
+    assert seen == {"native_mode": True, "meter_http": False}
+    await controller.close()
+
+
+@run_async
 async def test_smoke_rejects_bad_options_kind_and_continuous_collectors():
     controller = Controller(Scope(["lab.invalid"]), True)
     for options, expected in (([], "asset"), ({}, "bogus")):

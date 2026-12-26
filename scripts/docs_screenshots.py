@@ -135,7 +135,6 @@ PIPELINE = """version: 1
 name: loopback-crawl-triage
 target: {target}
 max_targets: 30
-max_jobs: 24
 timeout: 900
 nodes:
   - id: crawl

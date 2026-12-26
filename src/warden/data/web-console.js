@@ -8,7 +8,7 @@ if (TOKEN) history.replaceState(null, '', location.pathname + location.hash);
 
 const PAGE_TITLES = {
   mission: 'Mission control', scope: 'Scope & readiness', activity: 'Activity', assets: 'Assets & services',
-  domains: 'Domains', subdomains: 'Subdomains', osint: 'OSINT crawler',
+  'open-ports': 'Open ports', domains: 'Domains', subdomains: 'Subdomains', osint: 'OSINT crawler', tracking: 'Tracking IDs',
   technologies: 'Technologies', screenshots: 'Screenshots', endpoints: 'Endpoints & parameters',
   parameters: 'Parameters', javascript: 'JavaScript & secrets', content: 'Content discovery',
   workflows: 'Workflow library', builder: 'Workflow builder', runs: 'Workflow runs', 'run-detail': 'Run detail',
@@ -21,9 +21,11 @@ const PAGE_INDEX = [
   ['scope', 'Scope & readiness', 'Authorization context, scope rules and execution limits'],
   ['activity', 'Activity', 'Daemon events, action receipts and audit trail'],
   ['assets', 'Assets & services', 'Observed hosts, services, endpoints and relationships'],
+  ['open-ports', 'Open ports', 'Naabu open TCP port observations by host'],
   ['domains', 'Domains', 'Registrable domains with separate child subdomains and technology rollup'],
   ['subdomains', 'Subdomains', 'Strict child hosts grouped under their parent domain'],
   ['osint', 'OSINT crawler', 'Emails, phones, addresses, socials, documents and buckets'],
+  ['tracking', 'Tracking IDs', 'Hosts that share an analytics, tag-manager or pixel ID'],
   ['technologies', 'Technologies', 'Fingerprints and version-aware lookup hints'],
   ['screenshots', 'Screenshots', 'Visual triage of captured pages'],
   ['endpoints', 'Endpoints', 'Split workbench with parameters, provenance and evidence'],
@@ -50,24 +52,39 @@ const GUIDED_GROUPS = [
   { label: 'Host discovery', tools: ['subfinder'] },
   { label: 'Live HTTP probe & technology', tools: ['httpx'] },
   { label: 'URL history / passive discovery', tools: ['gau', 'waybackurls', 'waymore', 'urlfinder'] },
+  { label: 'Directory brute force (FFUF only)', tools: ['ffuf'] },
   { label: 'Crawl and JavaScript recon', tools: ['katana', 'deep-crawler', 'gospider', 'hakrawler'] },
   { label: 'Page technology fingerprint', tools: ['whatweb'] },
   { label: 'Parameter discovery', tools: ['arjun', 'x8'] },
-  { label: 'Validation — parameter URLs only', tools: ['dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap'] }
+  { label: 'Validation — parameter URLs, or any page for XSS', tools: ['xss-chrome', 'dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap'] }
 ];
-const GUIDED_DEFAULTS = new Set(['subfinder', 'httpx', 'gau', 'katana', 'deep-crawler', 'whatweb']);
+const GUIDED_DEFAULTS = new Set(['subfinder', 'httpx', 'gau', 'waybackurls', 'waymore', 'urlfinder',
+  'katana', 'deep-crawler', 'gospider', 'hakrawler', 'whatweb', 'ffuf', 'arjun']);
 const MANUAL_BUCKETS = ['idor', 'traversal', 'xxe', 'nosql', 'ssrf', 'redirect', 'generic'];
 const BUCKET_FALLBACK = {
   idor: 'IDOR / object access', traversal: 'Path traversal', xxe: 'XXE', nosql: 'NoSQL injection',
   ssrf: 'SSRF', redirect: 'Open redirect', generic: 'Generic parameters'
 };
-const VALIDATOR_TOOLS = ['dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap', 'crlfuzz'];
+const VALIDATOR_TOOLS = ['xss-chrome', 'dalfox', 'sqlmap', 'ghauri', 'commix', 'sstimap', 'crlfuzz'];
 const TRIAGE_STATES = ['new', 'triaged', 'retest', 'accepted', 'rejected', 'duplicate'];
 const RECEIPT_ACTIONS = new Set(['prepare', 'pipeline-preview', 'preset-preview', 'export', 'save', 'diff', 'ingest']);
 const CONTENT_TOOLS = ['dirsearch', 'ffuf', 'gobuster', 'feroxbuster', 'ferox', 'kiterunner'];
-const JS_TOOLS = ['subjs', 'linkfinder', 'secretfinder'];
+const JS_TOOLS = ['subjs', 'linkfinder', 'secretfinder', 'js-analyze'];
+const DIRECTORY_BRUTEFORCE_TOOLS = new Set(['ffuf', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz']);
+const GUIDED_OPTION_TOOLS = new Set(['ffuf', 'x8', 'arjun', 'feroxbuster', 'dirsearch', 'gobuster', 'wfuzz']);
+let guidedDrafts = new Map(), guidedSaved = new Map(), editingStage = null, editingPrefixDefault = '';
 function isLaunchable(tool) {
   return Boolean(tool?.ready && tool.launch_command === 'run');
+}
+function needsToolOptions(tool) {
+  return Boolean(tool?.installed && tool.launch_command === 'run'
+    && (tool.required_options || []).length);
+}
+function readinessLabel(tool) {
+  if (!tool) return 'not available';
+  if (tool.ready) return 'ready';
+  if (needsToolOptions(tool)) return 'needs options';
+  return tool.installed ? 'not ready' : 'not installed';
 }
 function findingRows() {
   return state.findings || [];
@@ -117,14 +134,14 @@ const state = {
   schedules: [], surface: null, activeProgress: null, runProgress: null, selectedRunId: null,
   resumePlan: null, resumePlanError: '', checkpointRuns: [],
   coverage: null, coverageLoaded: false, evidence: [], evidenceLoaded: false, readiness: [], deckGroups: [],
-  osint: null, rotator: null, db: null,
+  osint: null, tracking: null, trackingSelected: '', rotator: null, db: null,
   customTools: [], archetypes: [], recipes: [], presets: [], attacks: [], paramCatalog: null,
-  bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointFilter: 'all', endpointTab: 'overview',
+  bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointLookup: null, endpointLookupBusy: false, endpointFilter: 'all', endpointTab: 'overview', endpointLimit: 200,
   reviewBucket: 'all', parameterQuery: '', parameterBucket: '', review: { rows: [], counts: {}, total: 0 },
   lastReceipt: null, failures: 0, mutations: 0
 };
 let viewEpoch = 0, refreshing = false, refreshAgain = false, refreshTimer = null;
-let schemaSerial = 0, selectedTool = '', toolMetadata = {}, outputJob = null, outputNext = 0;
+let schemaSerial = 0, selectedTool = '', toolDefaultPrefix = '', toolPinnedPrefix = '', toolMetadata = {}, outputJob = null, outputNext = 0;
 let workflowNodes = [], workflowPhaseByNode = new Map(), boundWorkflow = null, galleryKey = '', pendingDelete = null;
 const toolDrafts = new Map();
 let toastTimer = null;
@@ -286,7 +303,7 @@ function groupTechnologies(rows) {
     }
     if (item.url && !group.urls.includes(item.url)) group.urls.push(item.url);
     const status = Number(item.status);
-    if (!group.status && Number.isFinite(status) && status >= 100) group.status = status;
+    if (!group.status && liveStatus(status)) group.status = status;
     if (item.source && !group.sources.includes(item.source)) group.sources.push(item.source);
     const key = [text(item.name).toLowerCase(), text(item.version).toLowerCase()].join('\u0000');
     if (!group.seen.has(key)) {
@@ -305,19 +322,6 @@ function techCell(row, items) {
   item.title = techText(items);
   row.appendChild(item);
   return item;
-}
-function lookupCell(row, item, kind) {
-  const td = document.createElement('td');
-  const link = document.createElement('a');
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  const query = [text(item.name), text(item.version)].filter(Boolean).join(' ');
-  link.href = kind === 'cve'
-    ? 'https://nvd.nist.gov/vuln/search/results?query=' + encodeURIComponent(query) + '&search_type=all'
-    : 'https://www.exploit-db.com/search?q=' + encodeURIComponent(query);
-  link.textContent = kind === 'cve' ? 'CVE' : 'Exploit-DB';
-  td.appendChild(link);
-  row.appendChild(td);
 }
 function lookupGroupCell(row, items, kind) {
   const td = document.createElement('td');
@@ -466,6 +470,7 @@ async function perform(then, actionName, payload) {
   try {
     const result = await act(actionName, payload);
     report(result, actionName);
+    if (['pipeline-preview', 'preset-preview'].includes(actionName)) renderPipelinePreview(result);
     if (RECEIPT_ACTIONS.has(actionName) && !document.querySelector('dialog[open]')) setDrawer(true);
     message('done: ' + actionName, true);
     if (then) await then(result);
@@ -509,7 +514,7 @@ async function copyText(value) {
 }
 function workspaceBusy() {
   const busy = state.mutations > 0 || state.remoteWorkspaceBusy;
-  for (const id of ['ws-select', 'ws-new', 'ws-new-inline']) {
+  for (const id of ['ws-select', 'ws-new', 'ws-new-inline', 'target-new', 'target-new-inline']) {
     if ($(id)) $(id).disabled = busy;
   }
   for (const id of ['ws-delete', 'ws-start']) {
@@ -520,6 +525,7 @@ function syncClearButtons() {
   const domain = $('domain-clear'), subdomain = $('subdomain-clear'), result = $('result-clear');
   if (domain) domain.disabled = !(text($('domain-search')?.value).trim() || text($('domain-tech')?.value).trim());
   if (subdomain) subdomain.disabled = !(text($('subdomain-search')?.value).trim() || text($('subdomain-tech')?.value).trim() || text($('subdomain-status')?.value).trim());
+  if ($('open-ports-clear')) $('open-ports-clear').disabled = !text($('open-ports-search')?.value).trim();
   if (result) result.disabled = !state.lastReceipt;
 }
 function setPipelineNotice(value, tone) {
@@ -544,34 +550,36 @@ function pipelinePath(verb) {
 }
 function clearWorkspaceState() {
   for (const item of document.querySelectorAll('main input, main textarea, dialog input, dialog textarea')) {
-    if (item.type === 'checkbox') item.checked = false;
+    if (item.type === 'checkbox') item.checked = Boolean(item.defaultChecked);
     else item.value = '';
   }
   setValue('a-options', '{}');
-  setValue('a-timeout', '3600');
+  setValue('a-timeout', '0');
   setValue('a-interval', '3600');
   setValue('guided-max', '0');
-  setValue('guided-timeout', '3600');
-  setValue('new-parallel', '3');
-  setValue('new-host-parallel', '3');
-  setValue('scope-parallel', '3');
-  setValue('scope-host-parallel', '3');
+  setValue('guided-timeout', '0');
+  setValue('new-parallel', '0');
+  setValue('new-host-parallel', '0');
+  setValue('new-rate-cap', '0');
+  setValue('new-host-rate-cap', '0');
+  setValue('new-max-candidates', '0');
+  setValue('new-max-output-lines', '0');
+  setValue('scope-parallel', '0');
+  setValue('scope-host-parallel', '0');
   setValue('schedule-interval', '86400');
   setValue('bbot-rate', '1');
   setValue('d-format-in', 'auto');
   setValue('w-max', '0');
-  setValue('w-timeout', '3600');
+  setValue('w-timeout', '0');
   setValue('wf-max-targets', '0');
-  setValue('wf-max-jobs', '1000');
   setValue('wf-timeout', '0');
-  if ($('new-setup')) $('new-setup').checked = true;
-  if ($('new-switch')) $('new-switch').checked = true;
-  setText('d-format-in', 'auto');
-  setText('bbot-rate', '1');
-  setText('new-parallel', '3');
-  setText('new-host-parallel', '3');
-  if ($('new-setup')) $('new-setup').checked = true;
-  if ($('new-switch')) $('new-switch').checked = true;
+  setValue('wf-interval', '86400');
+  setValue('target-parallel', '0');
+  setValue('target-host-parallel', '0');
+  setValue('target-rate-cap', '0');
+  setValue('target-host-rate-cap', '0');
+  setValue('target-max-candidates', '0');
+  setValue('target-max-output-lines', '0');
   clear('t-custom');
   clear('preset-select');
   clear('schedule-preset');
@@ -590,6 +598,8 @@ function clearWorkspaceState() {
   state.surface = null;
   state.readiness = [];
   state.osint = null;
+  state.tracking = null;
+  state.trackingSelected = '';
   state.rotator = null;
   state.activeProgress = null;
   state.runProgress = null;
@@ -599,12 +609,19 @@ function clearWorkspaceState() {
   state.selectedRunId = null;
   state.selectedEndpoint = null;
   state.requestedEndpoint = null;
+  state.endpointLookup = null;
+  state.endpointLookupBusy = false;
   state.endpointFilter = 'all';
   state.endpointTab = 'overview';
   state.reviewBucket = 'all';
   state.parameterQuery = '';
   state.parameterBucket = '';
   clear('guided-groups');
+  const guidedOptionsRoot = $('guided-options');
+  if (guidedOptionsRoot) {
+    guidedOptionsRoot.replaceChildren();
+    delete guidedOptionsRoot.dataset.signature;
+  }
   state.coverage = null;
   state.coverageLoaded = false;
   state.evidence = [];
@@ -616,8 +633,14 @@ function clearWorkspaceState() {
   boundWorkflow = null;
   workflowNodes = [];
   workflowPhaseByNode = new Map();
+  guidedDrafts.clear();
+  guidedSaved.clear();
+  editingStage = null;
   galleryKey = '';
   selectedTool = '';
+  toolDefaultPrefix = '';
+  toolPinnedPrefix = '';
+  setPinnedPrefixNote();
   toolMetadata = {};
   toolDrafts.clear();
   schemaSerial += 1;
@@ -625,7 +648,7 @@ function clearWorkspaceState() {
   outputNext = 0;
   pendingDelete = null;
   for (const id of ['jobs', 'runs', 'monitors', 'events', 'audit', 'coverage-rows', 'evidence-rows', 't-ready',
-    'surface-rows', 'surface-endpoints', 'tech-rows', 'domain-rows', 'subdomain-rows',
+    'surface-rows', 'surface-endpoints', 'tech-rows', 'open-ports-rows', 'domain-rows', 'subdomain-rows',
     'osint-records', 'osint-hosts', 'osint-status', 'rotator-sources', 'rotator-pool',
     'domain-tech-options', 'subdomain-tech-options', 'wf-schedules-rows', 'validator-candidates']) {
     clear(id);
@@ -636,7 +659,7 @@ function clearWorkspaceState() {
   setText('schema-note', 'Choose a tool to load this workspace’s controls.');
   setText('out-meta', 'select Output on a job');
   if ($('out-next')) $('out-next').disabled = true;
-  for (const id of ['workspace-new-dialog', 'workspace-delete-dialog', 'output-dialog', 'tool-launch-dialog']) closeDialog(id);
+  for (const id of ['workspace-new-dialog', 'workspace-delete-dialog', 'output-dialog', 'tool-launch-dialog', 'stage-edit-dialog', 'exploit-dialog']) closeDialog(id);
   setDrawer(false);
   // Repaint from the cleared state, exactly as a completed refresh would. Nav
   // badges and counters read these fields, so without this the previous
@@ -814,7 +837,7 @@ function reviewRows() {
   const counts = {};
   for (const bucket of MANUAL_BUCKETS) counts[bucket] = 0;
   const categories = state.paramCatalog?.categories || {};
-  const endpoints = state.surface?.endpoints || [];
+  const endpoints = endpointList();
   for (const endpoint of endpoints) {
     const params = (endpoint.params || []).map(value => text(value).toLowerCase());
     if (!params.length) continue;
@@ -911,16 +934,20 @@ function renderShell() {
   if ($('btn-pause')) $('btn-pause').disabled = !status || Boolean(status.paused);
   if ($('btn-resume')) $('btn-resume').disabled = !status || !status.paused;
   const nav = {
-    'nav-endpoints': state.surface?.endpoints?.length || 0,
-    'nav-parameters': parameterRows().length,
+    'nav-endpoints': state.surface?.endpoints_active ?? endpointList().length,
+    'nav-parameters': state.surface?.parameters_total ?? parameterRows().length,
+    'nav-open-ports': state.surface?.open_ports_total || 0,
     'nav-domains': state.surface?.domains_total || 0,
     'nav-subdomains': state.surface?.subdomains_total || 0,
     'nav-osint': state.osint?.records_total || 0,
+    'nav-tracking': state.tracking?.shared || 0,
     'nav-rotator': state.rotator?.pool_size || 0,
     'nav-runs': state.runs.length,
-    'nav-jobs': state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length,
+    'nav-jobs': Number.isFinite(Number(state.status?.running_jobs))
+      ? Number(state.status.running_jobs) + Number(state.status?.queued_jobs || 0)
+      : state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length,
     'nav-review': currentReview().total,
-    'nav-tools': state.readiness.filter(tool => !tool.ready).length
+    'nav-tools': state.readiness.filter(tool => !tool.ready && !tool.optional).length
   };
   for (const [id, value] of Object.entries(nav)) {
     const item = $(id);
@@ -955,6 +982,11 @@ function renderRotatorControl() {
   }
   setText('rotator-toggle-label', running ? 'Stop' : 'Start');
 }
+async function loadPageJobs() {
+  const filter = text($('jobs-state-filter')?.value);
+  return get('/api/jobs?limit=200&active_first=1'
+    + (filter ? '&state=' + encodeURIComponent(filter) : ''));
+}
 async function refresh() {
   if (refreshing) { refreshAgain = true; return; }
   if (!TOKEN) {
@@ -963,31 +995,47 @@ async function refresh() {
   }
   refreshing = true;
   const epoch = viewEpoch;
-  // A deep link (#/runs/<id>) has no run list yet on the first refresh, so ask
-  // for the snapshot of any selected id; the endpoint answers for unknown ids.
-  const selectedLive = state.page === 'run-detail' && Boolean(state.selectedRunId);
   try {
     await loadWorkspaces();
-    const osintKind = state.page === 'osint' ? text($('osint-kind')?.value) : '';
-    const osintQuery = state.page === 'osint' ? text($('osint-search')?.value).trim() : '';
-    const subdomainQuery = state.page === 'subdomains' ? text($('subdomain-search')?.value).trim() : '';
+    // Snapshot the route after the workspace wait. A navigation can happen
+    // while workspaces load, and the old run id must not be paired with a new
+    // page (or null) when the parallel requests start.
+    const page = state.page;
+    const selectedRunId = state.selectedRunId;
+    const selectedLive = page === 'run-detail' && Boolean(selectedRunId);
+    const osintKind = page === 'osint' ? text($('osint-kind')?.value) : '';
+    const osintQuery = page === 'osint' ? text($('osint-search')?.value).trim() : '';
+    const subdomainQuery = page === 'subdomains' ? text($('subdomain-search')?.value).trim() : '';
+    const endpointQuery = page === 'endpoints' ? text($('endpoint-search')?.value).trim() : '';
+    const requestedEndpoint = page === 'endpoints' && state.endpointLookup
+      ? state.endpointLookup.slice(0, 256) : '';
+    const endpointSearch = endpointQuery || requestedEndpoint;
+    const endpointLimit = page === 'endpoints'
+      ? Math.max(200, Math.min(10000, Number(state.endpointLimit) || 200)) : 200;
     const surfacePath = '/api/surface?limit=1000'
-      + (subdomainQuery ? '&search=' + encodeURIComponent(subdomainQuery) : '');
+      + '&endpoint_limit=' + endpointLimit + '&endpoint_offset=0'
+      + (subdomainQuery ? '&search=' + encodeURIComponent(subdomainQuery) : '')
+      + (endpointSearch ? '&endpoint_search=' + encodeURIComponent(endpointSearch) : '');
+    const trackingShared = page === 'tracking' && Boolean($('tracking-shared')?.checked);
+    const trackingPath = '/api/tracking?limit=200' + (trackingShared ? '&shared_only=1' : '');
     const osintPath = '/api/osint?limit=500'
       + (osintKind ? '&kind=' + encodeURIComponent(osintKind) : '')
       + (osintQuery ? '&search=' + encodeURIComponent(osintQuery) : '');
-    // Candidate lists scan the durable log; only pages that render them fetch
-    // them, so an idle console cannot queue heavy scans every few seconds.
+    // Candidate lists scan the durable log; only the pages that render each
+    // list fetch it. The scripts filter scans every stored candidate and must
+    // not block Jobs, Endpoints, or navigation on other pages.
     const needsCandidates = ['mission', 'assets', 'screenshots', 'endpoints', 'parameters',
-      'javascript', 'content', 'review', 'validators', 'findings', 'reports'].includes(state.page);
-    const loadCandidates = needsCandidates || !state.candidatesLoaded;
+      'javascript', 'content', 'review', 'validators', 'findings', 'reports'].includes(page);
+    const loadCandidates = needsCandidates;
+    const loadFindings = ['mission', 'validators', 'findings', 'javascript'].includes(page);
+    const loadScripts = page === 'javascript';
     const optional = promise => promise.catch(() => null);
-    const [status, jobs, candidates, findings, scripts, surface, runs, monitors, events, audit, schedules, osint, rotator, progress, db] = await Promise.all([
+    const [status, jobs, candidates, findings, scripts, surface, runs, monitors, events, audit, schedules, osint, rotator, progress, db, tracking] = await Promise.all([
       get('/api/status'),
-      optional(get('/api/jobs?limit=200')),
+      optional(page === 'jobs' ? loadPageJobs() : get('/api/jobs?limit=200&active_first=1')),
       loadCandidates ? optional(get('/api/candidates?limit=200')) : Promise.resolve(null),
-      loadCandidates ? optional(get('/api/candidates?limit=200&kind=finding_candidate')) : Promise.resolve(null),
-      loadCandidates ? optional(get('/api/candidates?limit=200&scripts=1')) : Promise.resolve(null),
+      loadFindings ? optional(get('/api/candidates?limit=200&kind=finding_candidate')) : Promise.resolve(null),
+      loadScripts ? optional(get('/api/candidates?limit=200&scripts=1')) : Promise.resolve(null),
       optional(get(surfacePath)),
       optional(get('/api/runs')),
       optional(get('/api/monitors')),
@@ -996,30 +1044,34 @@ async function refresh() {
       optional(get('/api/pipeline-schedules')),
       optional(get(osintPath)),
       optional(get('/api/iprotator?limit=200')),
-      selectedLive ? get('/api/run-progress?run=' + encodeURIComponent(state.selectedRunId)).catch(() => null) : Promise.resolve(null),
-      state.page === 'database' ? optional(get('/api/db')) : Promise.resolve(null)
+      selectedLive ? get('/api/run-progress?run=' + encodeURIComponent(selectedRunId)).catch(() => null) : Promise.resolve(null),
+      page === 'database' ? optional(get('/api/db')) : Promise.resolve(null),
+      page === 'tracking' ? optional(get(trackingPath)) : Promise.resolve(null)
     ]);
-    if (epoch !== viewEpoch) return;
+    if (epoch !== viewEpoch || state.page !== page || state.selectedRunId !== selectedRunId) return;
     state.status = status;
     if (jobs) state.jobs = asRows(jobs);
     if (candidates) { state.candidates = asRows(candidates); state.candidatesLoaded = true; }
     if (findings) state.findings = asRows(findings);
     if (scripts) state.scripts = asRows(scripts);
-    if (surface) state.surface = surface;
+    if (surface) { state.surface = surface; state.endpointLookupBusy = false; }
     if (runs) state.runs = asRows(runs);
     if (monitors) state.monitors = asRows(monitors);
     if (events) state.events = Array.isArray(events) ? events : (events.events || []);
     if (audit) state.audit = Array.isArray(audit) ? audit : [];
     if (schedules) state.schedules = asRows(schedules);
     if (osint) state.osint = osint;
+    if (tracking) state.tracking = tracking;
     if (rotator) state.rotator = rotator;
     if (db) state.db = db;
-    if (state.selectedRunId && progress) state.runProgress = progress;
-    if (state.page === 'run-detail' && state.selectedRunId) {
-      await refreshResumePlan(state.runs.find(item => item.id === state.selectedRunId));
+    if (selectedRunId && progress) state.runProgress = progress;
+    if (state.page === 'run-detail' && selectedRunId) {
+      await refreshResumePlan(state.runs.find(item => item.id === selectedRunId));
     }
+    if (epoch !== viewEpoch || state.page !== page || state.selectedRunId !== selectedRunId) return;
     buildCandidateIndex();
     await loadActiveProgress();
+    if (epoch !== viewEpoch || state.page !== page) return;
     setText('stamp', new Date().toLocaleTimeString());
     state.failures = 0;
     renderShell();
@@ -1061,9 +1113,11 @@ function renderPage() {
     case 'scope': renderScope(); break;
     case 'activity': renderActivity(); break;
     case 'assets': renderSurface(); break;
+    case 'open-ports': renderOpenPorts(); break;
     case 'domains': renderDomains(); break;
     case 'subdomains': renderSubdomains(); break;
     case 'osint': renderOsint(); break;
+    case 'tracking': renderTracking(); break;
     case 'technologies': renderTechnologies(); break;
     case 'screenshots': renderGallery(state.candidates); break;
     case 'endpoints': renderEndpoints(); break;
@@ -1108,7 +1162,7 @@ function renderDeck() {
       card.className = 'tool-card ' + (launchable ? 'ready' : '');
       const sourceOnly = tool.launch_command === 'run-source';
       const integration = tool.ready && ['launch-bbot', 'run-trickest'].includes(tool.launch_command);
-      const stateLabel = launchable ? 'ready' : sourceOnly ? 'source only' : integration ? 'integration' : tool.installed ? 'needs options' : 'not installed';
+      const stateLabel = launchable ? 'ready' : sourceOnly ? 'source only' : integration ? 'integration' : readinessLabel(tool);
       card.title = (tool.reasons || []).join('; ') || (sourceOnly ? 'Use the source-job command; this is not a target scanner' : integration ? 'Use the dedicated integration flow' : 'Ready');
       const top = node('span', 'tool-top');
       add(top, node('span', 'name', tool.tool), node('span', 'state', stateLabel));
@@ -1118,6 +1172,10 @@ function renderDeck() {
           if (sourceOnly) { message(tool.tool + ' is a source job; use the source-job CLI instead of the target launcher.', false); return; }
           if (integration) { message(tool.tool + ' uses a dedicated integration flow; open the integration controls.', false); return; }
           const reason = (tool.reasons || []).join('; ') || 'unknown blocker';
+          if (needsToolOptions(tool)) {
+            openToolDialog(tool.tool);
+            return;
+          }
           const attach = confirm(tool.tool + ' is not ready here (' + reason + ').\n\n'
             + 'Run it outside Warden and attach its output file instead? '
             + 'Each line is parsed with the same ' + tool.tool + ' parser Warden\'s own run would use, '
@@ -1140,19 +1198,26 @@ function renderDeck() {
   if (!total) empty(root, 'No tools match', 'Clear the filter or reload readiness from the daemon.');
   setText('deck-note', total + ' tool(s) shown. Selecting a card only loads its controls; it launches nothing.');
 }
+function renderReadinessRow(row, tool) {
+  cell(row, tool.tool);
+  cell(row, tool.binary, 'muted mono');
+  cell(row, tool.installed ? 'installed' : 'absent', tool.installed ? 'ok' : 'bad');
+  const access = tool.ready ? (tool.launch_command === 'run' ? 'yes' : tool.launch_command === 'run-source' ? 'source' : 'integration') : 'no';
+  cell(row, access, tool.ready ? 'ok' : 'warn');
+  cell(row, tool.execution || 'unverified', tool.execution === 'verified' ? 'ok' : 'muted');
+  cell(row, (tool.reasons || []).join('; '), 'muted');
+}
 function renderReadiness() {
   const filter = $('t-ready-filter')?.value || '';
-  const rows = state.readiness.filter(tool => !filter || (filter === 'ready' ? tool.ready : !tool.ready));
-  fill('t-ready', rows, (row, tool) => {
-    cell(row, tool.tool);
-    cell(row, tool.binary, 'muted mono');
-    cell(row, tool.installed ? 'installed' : 'absent', tool.installed ? 'ok' : 'bad');
-    const access = tool.ready ? (tool.launch_command === 'run' ? 'yes' : tool.launch_command === 'run-source' ? 'source' : 'integration') : 'no';
-    cell(row, access, tool.ready ? 'ok' : 'warn');
-    cell(row, (tool.reasons || []).join('; '), 'muted');
-  }, 'No readiness rows.');
+  const rows = state.readiness.filter(tool => !tool.optional && (!filter || (filter === 'ready' ? tool.ready : !tool.ready)));
+  fill('t-ready', rows, renderReadinessRow, 'No readiness rows.');
+  fill('t-ready-optional', state.readiness.filter(tool => tool.optional), renderReadinessRow, 'No optional tools.');
+  const verified = state.readiness.filter(tool => tool.execution === 'verified').length;
+  setText('readiness-note', state.readiness.length
+    ? verified + ' of ' + state.readiness.length + ' tools have a smoke card for this build.'
+    : 'Exact reasons are shown before launch.');
   setText('validator-note', state.readiness.length
-    ? state.readiness.filter(tool => VALIDATOR_TOOLS.includes(tool.tool) && tool.ready).length + ' of ' + VALIDATOR_TOOLS.length + ' validation adapters ready.'
+    ? state.readiness.filter(tool => VALIDATOR_TOOLS.includes(tool.tool) && tool.ready).length + ' of ' + VALIDATOR_TOOLS.length + ' validation adapters ready; xss-chrome proves a popup, it does not guess from a reflection.'
     : 'Readiness has not loaded.');
 }
 function renderGuidedTools() {
@@ -1176,22 +1241,123 @@ function renderGuidedTools() {
       input.disabled = !installed;
       input.checked = installed && (hadSelection ? previous.has(name) : GUIDED_DEFAULTS.has(name));
       input.addEventListener('change', updateGuidedNote);
-      add(label, input, node('span', '', name), node('span', 'state', tool ? (tool.ready ? 'ready' : tool.installed ? 'needs options' : 'not installed') : 'not available'));
+      add(label, input, node('span', '', name), node('span', 'state', readinessLabel(tool)));
       wrap.appendChild(label);
     }
     root.appendChild(wrap);
   }
   updateGuidedNote();
 }
+function guidedReadiness(name) {
+  return state.readiness.find(tool => tool.tool === name) || {};
+}
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value || {}, key);
+}
+function rememberGuidedInput(tool, key, value) {
+  const draft = guidedDrafts.get(tool) || {};
+  draft[key] = value;
+  guidedDrafts.set(tool, draft);
+}
+function renderGuidedOptions() {
+  const root = $('guided-options');
+  if (!root) return;
+  const chosen = [...document.querySelectorAll('#guided-groups input[type=checkbox]:checked')].map(input => input.value);
+  const signature = state.readiness.length + '|' + chosen.join(',');
+  if (root.dataset.signature === signature) return;
+  root.dataset.signature = signature;
+  root.replaceChildren();
+  for (const name of chosen) {
+    const tool = guidedReadiness(name);
+    const saved = guidedSaved.get(name) || {};
+    const draft = guidedDrafts.get(name) || {};
+    const card = node('div', 'guided-option');
+    card.dataset.tool = name;
+    const head = node('div', 'head');
+    add(head, node('b', '', name), node('span', 'state ' + (tool.ready ? 'ok' : ''), readinessLabel(tool)));
+    card.appendChild(head);
+    const fields = node('div', 'fields');
+    const prefixLabel = node('label', 'field', 'Prefix flags');
+    const prefixInput = document.createElement('input');
+    prefixInput.autocomplete = 'off';
+    prefixInput.spellcheck = false;
+    prefixInput.maxLength = 8192;
+    prefixInput.dataset.option = 'prefix';
+    const savedPrefix = hasOwn(saved, 'prefix_flags') ? saved.prefix_flags : saved.native_args;
+    const prefixDefault = String(tool.default_prefix_flags ?? '');
+    const prefixBaseline = savedPrefix !== undefined && savedPrefix !== null ? String(savedPrefix) : prefixDefault;
+    const prefixValue = draft.prefix !== undefined ? draft.prefix : prefixBaseline;
+    prefixInput.value = prefixValue;
+    prefixInput.dataset.baseline = prefixBaseline;
+    prefixInput.dataset.dirty = draft.prefix !== undefined && draft.prefix !== prefixBaseline ? '1' : '';
+    prefixInput.placeholder = prefixDefault || 'additional flags';
+    prefixInput.addEventListener('input', () => {
+      prefixInput.dataset.dirty = prefixInput.value !== prefixInput.dataset.baseline ? '1' : '';
+      rememberGuidedInput(name, 'prefix', prefixInput.value);
+    });
+    prefixLabel.appendChild(prefixInput);
+    fields.appendChild(prefixLabel);
+    const wantsWordlist = GUIDED_OPTION_TOOLS.has(name) || tool.default_inputs?.wordlist;
+    let wordlistInput = null;
+    if (wantsWordlist) {
+      const wordLabel = node('label', 'field', 'Wordlist');
+      wordlistInput = document.createElement('input');
+      wordlistInput.autocomplete = 'off';
+      wordlistInput.dataset.option = 'wordlist';
+      const savedWordlist = saved.wordlist !== undefined && saved.wordlist !== null ? String(saved.wordlist) : '';
+      const wordlistDefault = String(tool.default_inputs?.wordlist ?? '');
+      const wordlistBaseline = savedWordlist || wordlistDefault;
+      const wordlistValue = draft.wordlist !== undefined ? draft.wordlist : wordlistBaseline;
+      wordlistInput.value = wordlistValue;
+      wordlistInput.dataset.baseline = wordlistBaseline;
+      wordlistInput.dataset.dirty = draft.wordlist !== undefined && draft.wordlist !== wordlistBaseline ? '1' : '';
+      wordlistInput.placeholder = wordlistDefault || 'wordlist path';
+      wordlistInput.addEventListener('input', () => {
+        wordlistInput.dataset.dirty = wordlistInput.value !== wordlistInput.dataset.baseline ? '1' : '';
+        rememberGuidedInput(name, 'wordlist', wordlistInput.value);
+      });
+      wordLabel.appendChild(wordlistInput);
+      fields.appendChild(wordLabel);
+    }
+    card.appendChild(fields);
+    root.appendChild(card);
+    if (!guidedSaved.has(name)) {
+      guidedSaved.set(name, {});
+      get('/api/tool-defaults?tool=' + encodeURIComponent(name)).then(data => {
+        const options = data.options || {};
+        guidedSaved.set(name, options);
+        // Re-rendering the tool selection replaces cards, so apply the saved
+        // defaults to whichever card is live now, not to the closed-over one.
+        const live = $('guided-options')?.querySelector('.guided-option[data-tool="' + name + '"]');
+        if (!live) return;
+        const livePrefix = live.querySelector('input[data-option="prefix"]');
+        const liveWordlist = live.querySelector('input[data-option="wordlist"]');
+        const savedPrefix = hasOwn(options, 'prefix_flags') ? options.prefix_flags : options.native_args;
+        if (livePrefix && savedPrefix !== undefined && savedPrefix !== null && livePrefix.dataset.dirty !== '1') {
+          livePrefix.value = String(savedPrefix);
+          livePrefix.dataset.baseline = livePrefix.value;
+        }
+        if (liveWordlist && options.wordlist && liveWordlist.dataset.dirty !== '1') {
+          liveWordlist.value = String(options.wordlist);
+          liveWordlist.dataset.baseline = liveWordlist.value;
+        }
+      }).catch(() => {});
+    }
+  }
+  if (!chosen.length) root.appendChild(node('p', 'muted tiny', 'Select tools to edit their prefix flags and wordlists before running.'));
+}
 function updateGuidedNote() {
   const chosen = [...document.querySelectorAll('#guided-groups input[type=checkbox]:checked')].map(input => input.value);
   const validation = chosen.filter(name => VALIDATOR_TOOLS.includes(name));
   const tech = chosen.filter(name => ['httpx', 'whatweb'].includes(name));
+  const blocked = chosen.filter(name => { const tool = guidedReadiness(name); return tool.launch_command === 'run' && !tool.ready; });
   setText('guided-note', chosen.length
     ? chosen.length + ' selected: ' + chosen.join(', ') +
       (tech.length ? ' — technology fingerprints will appear in Technologies.' : ' — add httpx or whatweb for fingerprints.') +
-      (validation.length ? ' Validation receives only parameter URLs.' : '')
+      (validation.length ? ' Validation receives parameter URLs; xss-chrome also tests POST forms on any page URL.' : '') +
+      (blocked.length ? ' — blocked or missing inputs: ' + blocked.join(', ') + ' (edit their fields below).' : '')
     : 'Select a discovery, crawl, technology or parameter tool. Nothing launches until you press Run.');
+  renderGuidedOptions();
 }
 function renderValidatorTools() {
   const root = clear('validator-tools');
@@ -1241,6 +1407,12 @@ function phaseKeyForStage(stage) {
   if (JS_TOOLS.includes(tool) || ['katana', 'gospider', 'hakrawler', 'deep-crawler', 'gau', 'waybackurls', 'waymore', 'urlfinder', 'amass', 'subfinder', 'dnsx', 'naabu', 'bbot'].includes(tool)) return 'discover';
   return 'map';
 }
+function isDoneStage(value) {
+  return ['completed', 'complete', 'succeeded', 'done', 'skipped', 'empty'].includes(text(value).toLowerCase());
+}
+function isFailedStage(value) {
+  return ['failed', 'blocked', 'error', 'killed', 'partial', 'quarantined', 'interrupted'].includes(text(value).toLowerCase());
+}
 function phaseStats(stages) {
   const review = currentReview().total;
   const stats = PHASES.map(phase => ({ ...phase, total: 0, done: 0, running: 0, failed: 0, queued: 0, manual: 0 }));
@@ -1249,9 +1421,9 @@ function phaseStats(stages) {
     const info = stats.find(item => item.key === key) || stats[1];
     const verdict = text(stage.state).toLowerCase();
     info.total += 1;
-    if (['completed', 'complete', 'succeeded', 'done', 'skipped'].includes(verdict)) info.done += 1;
+    if (isDoneStage(verdict)) info.done += 1;
     else if (verdict === 'running') info.running += 1;
-    else if (['failed', 'blocked', 'error', 'killed'].includes(verdict)) info.failed += 1;
+    else if (isFailedStage(verdict)) info.failed += 1;
     else info.queued += 1;
   }
   stats.find(item => item.key === 'scope').manual = (state.status?.scope_rules || []).length;
@@ -1316,7 +1488,7 @@ function renderMission() {
   setText('c-assets-foot', (response.hosts || []).length + ' hosts in view');
   setText('c-endpoints', state.status?.endpoints ?? response.endpoints_total ?? endpoints.length);
   setText('c-endpoints-foot', endpoints.length + ' normalized in this view');
-  setText('c-params', params.length);
+  setText('c-params', state.surface?.parameters_total ?? params.length);
   setText('c-params-foot', 'distinct names observed');
   setText('c-candidates', state.status?.candidates ?? state.candidates.length);
   setText('c-candidates-foot', unverified + ' finding candidates');
@@ -1496,24 +1668,33 @@ function renderScope() {
   setText('scope-note', status?.scope_enforced
     ? 'Scope is read from the selected daemon. The browser cannot add, remove or bypass scope rules.'
     : 'This daemon does not report enforcement. Confirm scope before launching anything.');
-  const list = clear('workspace-list');
-  if (list) {
-    if (!state.workspaces.length) {
-      empty(list, 'No workspaces', 'Create a workspace to give this console its own scope and socket.');
-    } else {
-      for (const profile of state.workspaces) {
-        const card = node('div', 'preset-card');
-        const name = node('div', 'name', profile.name);
-        const meta = node('div', 'meta');
-        add(meta, tag(profile.state || 'unknown', statusTone(profile.state)), profile.selected ? tag('selected', 'green') : '');
-        const actions = node('div', 'actions');
-        const use = action(profile.selected ? 'Current' : 'Use', () => switchWorkspace(profile.name), { className: 'sm', disabled: profile.selected || profile.state === 'busy' });
-        add(actions, use);
-        add(card, name, meta, actions);
-        list.appendChild(card);
+  fill('workspace-list', state.workspaces, (row, profile) => {
+    const storage = profile.storage || null;
+    const last = storage?.last_scan || null;
+    cell(row, profile.name + (profile.kind === 'target' ? '  [target]' : ''), 'mono');
+    const stateCell = document.createElement('td');
+    stateCell.appendChild(tag(profile.state || 'unknown', statusTone(profile.state)));
+    if (profile.selected) stateCell.appendChild(tag('selected', 'green'));
+    row.appendChild(stateCell);
+    cell(row, profile.workflow || last?.workflow || '—', 'muted');
+    cell(row, profile.jobs ?? storage?.jobs ?? '—', 'muted');
+    cell(row, profile.candidates ?? storage?.candidates ?? '—', 'muted');
+    const dbCell = cell(row, '', 'mono tiny');
+    if (storage) {
+      dbCell.appendChild(node('div', '', storage.candidates_db || '—'));
+      dbCell.appendChild(node('div', 'muted', storage.results_db || '—'));
+      if (last) {
+        dbCell.appendChild(node('div', 'muted', 'last: ' + (last.workflow || 'scan') + ' ' + (last.state || '') + ' ' + timeValue(last.submitted_at)));
       }
+      dbCell.title = storage.directory || '';
+    } else {
+      dbCell.textContent = '—';
     }
-  }
+    const actions = document.createElement('td');
+    actions.className = 'actions';
+    actions.appendChild(action(profile.selected ? 'Current' : 'Use', () => switchWorkspace(profile.name), { className: 'sm', disabled: profile.selected || profile.state === 'busy' }));
+    row.appendChild(actions);
+  }, 'No targets or workspaces yet. Create a target to scan into its own folder.');
   const limits = clear('scope-limits');
   if (limits) {
     const values = status?.limits || {
@@ -1557,7 +1738,7 @@ function renderActivity() {
     cell(row, JSON.stringify(detail).slice(0, 600), 'muted mono');
     cell(row, timeValue(event.time), 'muted nowrap');
   }, 'No events yet.');
-  setText('activity-events-note', state.events.length + ' event(s), newest first. Events are bounded and redacted by the daemon.');
+  setText('activity-events-note', state.events.length + ' event(s), newest first. Output lines keep a rolling tail; lifecycle and drop events are retained; values are redacted by the daemon.');
   fill('audit', state.audit.slice().reverse(), (row, item) => {
     cell(row, timeValue(item.time), 'muted nowrap');
     cell(row, item.action || item.kind || 'action');
@@ -1620,7 +1801,7 @@ function renderSurface() {
   fill('tech-rows', groupTechnologies(technologies), (row, item) => {
     cell(row, item.host, 'mono');
     const techStatus = Number(item.status);
-    if (Number.isFinite(techStatus) && techStatus >= 100) {
+    if (liveStatus(techStatus)) {
       const statusCell = cell(row, '');
       statusCell.appendChild(statusTag(techStatus));
     } else cell(row, '—', 'muted');
@@ -1690,6 +1871,37 @@ function openDomains(domain, technology) {
   if (technology) params.set('tech', technology);
   go('domains' + (params.toString() ? '?' + params.toString() : ''));
 }
+function renderOpenPorts() {
+  const data = state.surface || {};
+  const all = Array.isArray(data.open_ports) ? data.open_ports : [];
+  const query = text($('open-ports-search')?.value).trim().toLowerCase();
+  const rows = all.filter(item => {
+    if (!query) return true;
+    return [item.host, item.ip, item.port, item.protocol, item.state, item.service, item.version]
+      .map(text).join(' ').toLowerCase().includes(query);
+  });
+  const summary = clear('open-ports-summary');
+  if (summary) {
+    metric(summary, 'Open ports', data.open_ports_total ?? all.length, 'Naabu');
+    metric(summary, 'Hosts', new Set(all.map(item => text(item.host))).size, 'with open ports');
+    metric(summary, 'Services', all.filter(item => text(item.service).trim()).length, 'named');
+  }
+  fill('open-ports-rows', rows, (row, item) => {
+    cell(row, item.host, 'mono');
+    cell(row, item.port, 'mono');
+    cell(row, item.protocol || 'tcp', 'muted');
+    cell(row, item.state || 'open', 'muted');
+    cell(row, item.service || '—', 'muted');
+    cell(row, item.version || '—', 'muted');
+    cell(row, timeValue(item.first_seen), 'muted nowrap');
+    cell(row, timeValue(item.last_seen), 'muted nowrap');
+  }, query ? 'No open ports match this filter.' : 'No Naabu open-port observations yet.');
+  setTag('open-ports-tag', data.open_ports_truncated ? 'TRUNCATED VIEW' : 'NAABU OBSERVATIONS', data.open_ports_truncated ? 'amber' : '');
+  setText('open-ports-note', rows.length + ' of ' + (data.open_ports_total ?? all.length) + ' open port row(s)'
+    + (query ? ' · filter “' + $('open-ports-search').value.trim() + '”' : '')
+    + (data.open_ports_truncated ? ' · truncated by the daemon' : ''));
+  syncClearButtons();
+}
 function renderDomains() {
   const data = state.surface || {};
   const all = Array.isArray(data.domains) ? data.domains : [];
@@ -1734,7 +1946,7 @@ function renderSubdomains() {
   const technology = text($('subdomain-tech')?.value).trim().toLowerCase();
   const statusFilter = text($('subdomain-status')?.value).trim().toLowerCase();
   fillTechnologyOptions('subdomain-tech-options', all);
-  const isLive = item => item.live === true || (Number.isFinite(Number(item.status)) && Number(item.status) >= 100);
+  const isLive = item => item.live === true || liveStatus(item.status);
   const matchesStatus = item => {
     if (!statusFilter) return true;
     if (!isLive(item)) return false;
@@ -1760,7 +1972,7 @@ function renderSubdomains() {
     cell(row, item.host, 'mono');
     cell(row, item.domain, 'muted mono');
     const code = Number(item.status);
-    if (Number.isFinite(code) && code >= 100) {
+    if (liveStatus(code)) {
       const statusCell = cell(row, '');
       statusCell.appendChild(statusTag(code));
     } else if (item.live) {
@@ -1779,7 +1991,7 @@ function renderSubdomains() {
     const actions = cell(row, '');
     actions.appendChild(action('Parent domain', () => openDomains(item.domain, technology), { className: 'sm' }));
   }, all.length ? 'No subdomains match this filter.'
-    : data.subdomains_hidden ? 'No live subdomains. ' + data.subdomains_hidden + ' dead host(s) are stored and hidden; purge them from Database.'
+    : data.subdomains_hidden ? 'No live subdomains (HTTP 200-500). ' + data.subdomains_hidden + ' dead host(s) are stored and hidden; purge them from Database.'
     : data.building ? 'Building the surface inventory…'
       : 'No strict child hosts observed. The apex domain belongs in Domains.');
   setTag('subdomain-tag', data.subdomains_truncated ? 'TRUNCATED VIEW' : 'OBSERVED SUBDOMAINS', data.subdomains_truncated ? 'amber' : '');
@@ -1970,6 +2182,61 @@ function renderOsint() {
   }, 'No host-level details yet.');
   if (data?.warning && $('osint-footnote-text')) setText('osint-footnote-text', data.warning);
 }
+let trackingRowsKey = '';
+function renderTracking() {
+  const data = state.tracking;
+  const groups = Array.isArray(data?.groups) ? data.groups : [];
+  const query = text($('tracking-search')?.value).trim().toLowerCase();
+  const rows = groups.filter(row => !query || text(row.id).toLowerCase().includes(query)
+    || (row.hosts || []).some(host => text(host).toLowerCase().includes(query)));
+  metrics('tracking-summary', [
+    { label: 'Tracking IDs', value: data?.total ?? 0, foot: 'matching this view' },
+    { label: 'Shared IDs', value: data?.shared ?? 0, foot: 'on more than one host' },
+    { label: 'Hosts', value: data?.hosts ?? 0, foot: 'with a known ID' }
+  ]);
+  setText('tracking-note', data
+    ? (data.truncated ? 'Showing the first 200 IDs.' : 'Grouped from local candidate records.')
+    : 'Load the workspace to read tracking IDs.');
+  const emptyText = data
+    ? (groups.length ? 'No tracking ID matches this filter.' : 'No page has a known tracking ID yet. Run tracking-relations on discovered pages.')
+    : 'Tracking IDs have not loaded.';
+  // The view refreshes on a timer. Rebuild only when the rows change, so a
+  // row stays in place under the pointer and keeps its selection.
+  const key = JSON.stringify([rows, emptyText]);
+  if (key !== trackingRowsKey) {
+    trackingRowsKey = key;
+    fill('tracking-rows', rows, (row, item) => {
+      row.classList.add('pickable');
+      row.dataset.id = item.id;
+      cell(row, item.id, 'mono wrap');
+      cell(row, (item.hosts || []).join(' · ') || '—', 'muted');
+      cell(row, item.page_count || 0);
+      button(row, 'Copy', () => copyText(item.id));
+    }, emptyText);
+  }
+  for (const row of $('tracking-rows').children) {
+    row.classList.toggle('picked', row.dataset.id === state.trackingSelected);
+  }
+  renderTrackingDetail(rows);
+}
+function renderTrackingDetail(rows) {
+  const selected = rows.find(row => row.id === state.trackingSelected);
+  if (!selected) {
+    state.trackingSelected = '';
+    setText('tracking-detail-note', 'Select a row above to see its pages.');
+    fill('tracking-pages', [], null, 'No ID selected.');
+    return;
+  }
+  const listed = (selected.pages || []).length;
+  setText('tracking-detail-note', selected.id + ' · ' + (selected.page_count || 0)
+    + ' page(s) on ' + (selected.host_count || 0) + ' host(s)'
+    + (listed < (selected.page_count || 0) ? ' · first ' + listed + ' listed' : ''));
+  fill('tracking-pages', selected.pages || [], (row, item) => {
+    cell(row, item.url, 'wrap mono');
+    cell(row, item.host || '—', 'muted');
+    button(row, 'Copy', () => copyText(item.url));
+  }, 'No page recorded for this ID.');
+}
 async function startRotator() {
   const result = await perform(null, 'iprotator-start');
   if (result?.state === 'failed') {
@@ -2019,7 +2286,7 @@ function renderRotator() {
       kvRow(gatewayBox, 'Last exit IP', gateway.exit_ip || '—');
       kvRow(gatewayBox, 'Process', gateway.pid ? 'pid ' + gateway.pid : 'stopped');
       kvRow(gatewayBox, 'Restarts', gateway.restarts || 0);
-      kvRow(gatewayBox, 'HTTPS egress', gateway.https_egress || 'validated proxy per job');
+      kvRow(gatewayBox, 'HTTPS egress', gateway.https_egress || 'mubeng gateway (CONNECT)');
       kvRow(gatewayBox, 'Jobs through gateway', (gateway.jobs_ok || 0) + ' ok / ' + (gateway.jobs_failed || 0) + ' failed');
       kvRow(gatewayBox, 'Binary', gateway.binary || 'not found');
       kvRow(gatewayBox, 'Log', gateway.log || '—');
@@ -2087,7 +2354,43 @@ function renderGallery(rows) {
     const placeholder = node('div', 'empty');
     add(placeholder, node('b', '', 'No visual captures'), 'HTTPX screenshots are opt-in and require a local browser runtime.');
     box.appendChild(placeholder);
+    return;
   }
+  // The daemon groups captures by normalized page URL and compares image
+  // digests server-side. Fall back to the flat candidate gallery on failure.
+  get('/api/screenshots').then(data => {
+    if (state.page !== 'screenshots' || !box.isConnected) return;
+    const groups = Array.isArray(data && data.groups) ? data.groups : [];
+    if (!groups.length) return;
+    box.replaceChildren();
+    setText('gallery-note', data.group_count + ' page group(s), ' + data.capture_count
+      + ' capture(s), ' + (data.changed_groups || 0)
+      + ' changed. Grouped by page URL; open an image for the full frame.');
+    for (const group of groups.slice(0, 40)) {
+      const captures = group.captures || [];
+      const latest = group.latest || captures[captures.length - 1];
+      if (!latest || !latest.screenshot) continue;
+      const figure = document.createElement('figure');
+      const link = document.createElement('a');
+      const image = document.createElement('img');
+      const caption = document.createElement('figcaption');
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.href = '/api/screenshot?path=' + encodeURIComponent(latest.screenshot);
+      image.src = link.href;
+      image.loading = 'lazy';
+      image.alt = 'Screenshot of ' + (group.page || latest.url || latest.screenshot);
+      caption.textContent = (group.page || latest.url || latest.screenshot)
+        + ' · ' + captures.length + ' capture(s)' + (group.latest_changed ? ' · CHANGED' : '');
+      if (group.diff && group.diff.comparable) {
+        caption.title = 'changed pixels ' + group.diff.changed_pixels
+          + ' (' + Math.round((group.diff.changed_ratio || 0) * 100) + '%)';
+      }
+      add(link, image);
+      add(figure, link, caption);
+      box.appendChild(figure);
+    }
+  }).catch(() => {});
 }
 function sizeLabel(value) {
   const bytes = Number(value);
@@ -2100,22 +2403,39 @@ function statusTag(code) {
   const tone = code >= 500 ? 'red' : code >= 400 ? 'amber' : code >= 300 ? 'blue' : 'green';
   return tag(String(code), tone);
 }
+function liveStatus(value) {
+  const status = Number(value);
+  return Number.isFinite(status) && status >= 200 && status <= 500;
+}
+function activeEndpoint(endpoint) {
+  return liveStatus(endpoint.status);
+}
+let endpointCache = { source: null, rows: [] };
 function endpointList() {
+  const source = state.surface?.endpoints || [];
+  if (endpointCache.source === source) return endpointCache.rows;
   const seen = new Set();
-  const unique = [];
-  for (const endpoint of state.surface?.endpoints || []) {
-    const size = endpoint.size;
-    const host = text(endpoint.host || hostOf(endpoint.url)).toLowerCase();
-    const key = size !== null && size !== undefined && size !== '' && Number.isFinite(Number(size))
-      ? host + '|size:' + Number(size)
-      : 'url:' + endpoint.url;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(endpoint);
+  const rows = [];
+  for (const endpoint of source) {
+    if (!activeEndpoint(endpoint)) continue;
+    if (seen.has(endpoint.url)) continue;
+    seen.add(endpoint.url);
+    rows.push(endpoint);
   }
-  return unique.sort((left, right) => text(left.host).localeCompare(text(right.host)) || text(left.url).localeCompare(text(right.url)));
+  rows.sort((left, right) => {
+    const host = text(left.host || hostOf(left.url)).localeCompare(text(right.host || hostOf(right.url)));
+    if (host) return host;
+    const statusOrder = Number(left.status) - Number(right.status);
+    if (statusOrder) return statusOrder;
+    return text(left.url).localeCompare(text(right.url));
+  });
+  endpointCache = { source, rows };
+  return rows;
 }
 function endpointMatches(endpoint, filter, query) {
+  if (filter === 'live') {
+    if (!activeEndpoint(endpoint)) return false;
+  }
   if (filter === 'params' && !(endpoint.params || []).length) return false;
   if (filter.startsWith('bucket-')) {
     const bucket = filter.slice(7);
@@ -2125,9 +2445,18 @@ function endpointMatches(endpoint, filter, query) {
   return [endpoint.url, endpoint.host, ...(endpoint.params || [])].join(' ').toLowerCase().includes(query);
 }
 function setEndpointSelection(url, updateHash = true) {
-  if (state.selectedEndpoint === url) return;
+  if (state.selectedEndpoint === url) {
+    if (updateHash && url) {
+      const params = new URLSearchParams(location.hash.split('?')[1] || '');
+      params.set('url', url);
+      history.replaceState(null, '', '#/endpoints?' + params.toString());
+    }
+    return;
+  }
   state.selectedEndpoint = url;
   state.requestedEndpoint = url;
+  state.endpointLookup = null;
+  state.endpointLookupBusy = false;
   state.endpointTab = 'overview';
   if (updateHash && url) {
     const params = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -2141,20 +2470,22 @@ function renderEndpoints() {
   const filter = state.endpointFilter || 'all';
   const query = text($('endpoint-search')?.value).trim().toLowerCase();
   const rows = all.filter(endpoint => endpointMatches(endpoint, filter, query));
-  setText('endpoint-count', rows.length + (rows.length === all.length ? '' : ' / ' + all.length));
+  const activeTotal = state.surface?.endpoints_active ?? all.length;
+  setText('endpoint-count', filter === 'all' && !query && rows.length === activeTotal
+    ? String(rows.length) : rows.length + ' / ' + activeTotal);
   const filters = clear('endpoint-filter');
   if (filters) {
     const review = currentReview();
     const chips = [
-      ['all', 'All', all.length],
-      ['params', 'With parameters', all.filter(item => (item.params || []).length).length]
+      ['all', 'Active 200-500', activeTotal],
+      ['params', 'With parameters', state.surface?.endpoints_active_with_params ?? all.filter(item => (item.params || []).length).length]
     ].concat(MANUAL_BUCKETS.map(bucket => ['bucket-' + bucket, state.paramCatalog?.categories?.[bucket]?.label || BUCKET_FALLBACK[bucket], review.counts[bucket] || 0]).filter(item => item[2]));
     for (const [value, label, count] of chips) {
       const chip = document.createElement('button');
       chip.type = 'button';
       chip.className = 'chip ' + (filter === value ? 'active' : '');
       add(chip, label, ' ', node('b', '', count));
-      chip.addEventListener('click', safely(() => { state.endpointFilter = value; state.requestedEndpoint = null; renderEndpoints(); }));
+      chip.addEventListener('click', safely(() => { state.endpointFilter = value; state.requestedEndpoint = null; state.endpointLookup = null; renderEndpoints(); }));
       filters.appendChild(chip);
     }
   }
@@ -2179,7 +2510,7 @@ function renderEndpoints() {
       const size = sizeLabel(endpoint.size);
       if (size) top.appendChild(node('span', 'tag', size));
       const status = Number(endpoint.status);
-      if (Number.isFinite(status) && status >= 100) top.appendChild(statusTag(status));
+      if (activeEndpoint(endpoint)) top.appendChild(statusTag(status));
       const meta = node('div', 'meta');
       if (params.length) add(meta, node('span', 'param', params.slice(0, 4).join(' · ')));
       else add(meta, node('span', '', technicalSample(endpoint)));
@@ -2187,11 +2518,20 @@ function renderEndpoints() {
       row.addEventListener('click', safely(() => setEndpointSelection(endpoint.url)));
       list.appendChild(row);
     }
+    if (state.surface?.endpoints_truncated) {
+      const more = action('Load more endpoints', () => {
+        state.endpointLimit = Math.min(10000, (Number(state.endpointLimit) || 200) + 200);
+        refresh();
+      }, { className: 'sm' });
+      more.classList.add('load-more');
+      list.appendChild(more);
+    }
   }
   if (!rows.some(item => item.url === state.selectedEndpoint)) {
-    if (state.requestedEndpoint && rows.some(item => item.url === state.requestedEndpoint)) {
+    if (state.requestedEndpoint) {
+      // Never substitute another host's endpoint for the one in the URL.
       state.selectedEndpoint = state.requestedEndpoint;
-    } else if (all.length) {
+    } else {
       state.selectedEndpoint = rows[0]?.url || null;
       state.endpointTab = 'overview';
       if (state.selectedEndpoint) {
@@ -2202,11 +2542,42 @@ function renderEndpoints() {
     }
   }
   renderEndpointDetail();
-  const total = (state.surface?.endpoints || []).length;
-  setText('endpoint-note', all.length + ' unique endpoint(s) per host by response size; ' + total + ' normalized record(s) archived. Parameters and review prompts are routing hints, not vulnerability claims. Scope and readiness stay daemon-enforced.');
+  const total = state.surface?.endpoints_total ?? (state.surface?.endpoints || []).length;
+  setText('endpoint-note', 'Showing ' + all.length + ' of ' + activeTotal + ' active endpoint(s) answering HTTP 200-500 · ' + total + ' normalized record(s) archived.' + (state.surface?.endpoints_truncated ? ' Use search or Load more to reach the rest.' : '') + ' Same-size endpoints stay listed. Parameters and review prompts are routing hints, not vulnerability claims. Scope and readiness stay daemon-enforced.');
 }
 function technicalSample(endpoint) {
   return (endpoint.technologies || []).map(item => text(item.name)).slice(0, 3).join(' · ') || (endpoint.methods || []).join(' · ') || 'no parameter names observed';
+}
+function exploitTarget(url) {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && [...parsed.searchParams.keys()].length > 0;
+  } catch (error) { return false; }
+}
+function openExploitDialog(url) {
+  if (!exploitTarget(url)) {
+    message('Choose a URL with at least one query parameter before sending it to exploitation.', false);
+    return;
+  }
+  const field = $('exploit-url');
+  if (field) field.value = url;
+  for (const input of document.querySelectorAll('#exploit-tools input[name="exploit-tool"]')) {
+    input.checked = input.defaultChecked;
+  }
+  openDialog('exploit-dialog');
+}
+async function runExploitDialog() {
+  const url = $('exploit-url')?.value.trim();
+  if (!url) throw new Error('Select a parameterized URL first');
+  const tools = [...document.querySelectorAll('#exploit-tools input[name="exploit-tool"]:checked')]
+    .map(input => input.value);
+  if (!tools.length) throw new Error('Select at least one exploitation tool');
+  const result = await perform(null, 'exploit-url', { url, tools });
+  closeDialog('exploit-dialog');
+  message('Exploitation run started for ' + tools.join(', ') + '.', true);
+  go('runs');
+  return result;
 }
 function renderEndpointDetail() {
   const root = $('endpoint-detail');
@@ -2214,7 +2585,12 @@ function renderEndpointDetail() {
   if (!root) return;
   const endpoint = (state.surface?.endpoints || []).find(item => item.url === state.selectedEndpoint);
   if (!endpoint) {
-    empty(root, 'Select an endpoint', 'Choose a normalized URL from the list to see parameters, provenance and evidence.');
+    const pending = state.endpointLookupBusy && state.page === 'endpoints';
+    empty(root, pending ? 'Loading endpoint' : state.requestedEndpoint ? 'Endpoint not found' : 'Select an endpoint',
+      pending ? 'Filtering the surface for the selected URL.'
+        : state.requestedEndpoint
+          ? 'No archived endpoint matches ' + state.requestedEndpoint + '.'
+          : 'Choose an active normalized URL from the list to see parameters, provenance and evidence.');
     if (inspector) {
       inspector.replaceChildren();
       const block = node('div', 'inspector-block');
@@ -2223,6 +2599,7 @@ function renderEndpointDetail() {
     }
     return;
   }
+  const live = activeEndpoint(endpoint);
   const candidate = findCandidate(endpoint.url);
   const index = candidate && Number.isInteger(candidate.index) ? candidate.index : null;
   const host = (state.surface?.hosts || []).find(item => item.host === (endpoint.host || hostOf(endpoint.url)));
@@ -2238,7 +2615,10 @@ function renderEndpointDetail() {
   add(crumbs, icon('crosshair', 'icon-sm'), node('span', '', 'Surface'), node('span', 'dim', '/'), node('span', '', endpoint.host || hostOf(endpoint.url)));
   const title = node('div', 'detail-title');
   add(title, node('h2', '', pathOf(endpoint.url)));
-  add(title, tag(params.length ? params.length + ' parameters' : 'no parameters', params.length ? 'amber' : ''), ...(candidate ? [tag(candidate.tool || 'candidate', 'blue')] : []));
+  add(title, tag(params.length ? params.length + ' parameters' : 'no parameters', params.length ? 'amber' : ''),
+    ...(live ? [statusTag(Number(endpoint.status))]
+      : [tag(endpoint.status == null ? 'not probed' : 'not live 200-500', 'amber')]),
+    ...(candidate ? [tag(candidate.tool || 'candidate', 'blue')] : []));
   const urlLine = node('div', 'detail-url', endpoint.url);
   urlLine.title = endpoint.url;
   const actions = node('div', 'detail-actions');
@@ -2256,6 +2636,9 @@ function renderEndpointDetail() {
       }, { className: 'sm', icon: 'check' }));
     }
   }
+  if (exploitTarget(endpoint.url)) {
+    add(actions, action('Send to exploitation', () => openExploitDialog(endpoint.url), { className: 'sm', icon: 'terminal' }));
+  }
   if (buckets.length) add(actions, action('Open review queue', () => go('review?bucket=' + buckets[0]), { className: 'sm', icon: 'flag' }));
   const tabs = node('div', 'detail-tabs');
   for (const [key, label, count] of [['overview', 'Overview', params.length], ['requests', 'Requests', (candidate?.evidence?.http || []).length], ['evidence', 'Evidence', candidate ? 1 : 0]]) {
@@ -2271,6 +2654,11 @@ function renderEndpointDetail() {
   root.appendChild(head);
   const body = node('div', 'entity-detail-body');
   root.appendChild(body);
+  if (!live) {
+    body.appendChild(node('div', 'notice amber section', endpoint.status == null
+      ? 'This archived URL has no HTTP status yet. It stays outside the live 200-500 list until a probe answers.'
+      : 'HTTP status ' + endpoint.status + ' is outside the live 200-500 window. The URL stays archived only.'));
+  }
   if (state.endpointTab === 'overview') {
     const section = node('div', 'detail-section');
     add(section, node('h3', '', 'Observed parameters'));
@@ -2373,7 +2761,8 @@ function renderEndpointDetail() {
     for (const [label, value] of [
       ['Source', candidate?.tool || 'surface'], ['Kind', candidate?.kind || 'endpoint'],
       ['Candidate', index !== null ? '#' + index : 'none'], ['Host', endpoint.host || hostOf(endpoint.url)],
-      ['Parameters', params.length], ['Tech', (endpoint.technologies || []).length]
+      ['Parameters', params.length], ['Tech', (endpoint.technologies || []).length],
+      ['First seen', timeValue(endpoint.first_seen)], ['Last seen', timeValue(endpoint.last_seen)]
     ]) {
       const row = node('div');
       add(row, node('span', '', label), node('b', '', value));
@@ -2397,8 +2786,27 @@ function renderEndpointDetail() {
   }
 }
 function parameterRows() {
+  const summary = Array.isArray(state.surface?.parameters) ? state.surface.parameters : null;
+  if (summary) {
+    const index = new Map();
+    for (const row of summary) {
+      const name = text(row?.name);
+      if (!name) continue;
+      const hosts = Array.isArray(row.hosts) ? row.hosts : [];
+      const examples = Array.isArray(row.examples) ? row.examples : [];
+      const buckets = new Set();
+      const bucket = bucketForParameter(name);
+      if (bucket) buckets.add(bucket);
+      index.set(name, {
+        name, endpoints: { size: Number(row.endpoints) || 0 },
+        hosts: new Set(hosts.map(text)), examples: new Set(examples.map(text)), buckets
+      });
+    }
+    return [...index.values()].sort((left, right) => left.name.localeCompare(right.name));
+  }
   const index = new Map();
-  for (const endpoint of state.surface?.endpoints || []) {
+  const endpoints = state.surface?.endpoints || endpointList();
+  for (const endpoint of endpoints) {
     for (const name of endpoint.params || []) {
       let item = index.get(name);
       if (!item) {
@@ -2424,7 +2832,10 @@ function renderParameters() {
     if (!search) return true;
     return [item.name, ...item.hosts].join(' ').toLowerCase().includes(search);
   });
-  setText('parameter-summary', parameterRows().length + ' distinct name(s) · ' + (state.surface?.endpoints || []).length + ' endpoints · ' + state.attacks.length + ' playbook(s)');
+  const parameterTotal = state.surface?.parameters_total ?? parameterRows().length;
+  const activeTotal = state.surface?.endpoints_active_with_params
+    ?? endpointList().filter(endpoint => (endpoint.params || []).length).length;
+  setText('parameter-summary', parameterTotal + ' distinct name(s) · ' + activeTotal + ' active endpoint(s) with parameters · ' + state.attacks.length + ' playbook(s)');
   fill('parameter-rows', rows, (row, item) => {
     cell(row, item.name, 'mono');
     cell(row, item.endpoints.size);
@@ -2433,9 +2844,15 @@ function renderParameters() {
     if (!item.buckets.size) bucketCell.textContent = '—';
     else for (const name of item.buckets) bucketCell.appendChild(tag(state.paramCatalog?.categories?.[name]?.label || BUCKET_FALLBACK[name], 'amber'));
     cell(row, [...item.examples].slice(0, 2).join('  '), 'muted mono');
-    button(row, 'Open', () => openEndpoint([...item.examples][0]));
+    const actions = document.createElement('td');
+    actions.className = 'actions';
+    actions.appendChild(action('Open', () => openEndpoint([...item.examples][0]), { className: 'ghost sm' }));
+    if (exploitTarget([...item.examples][0])) {
+      actions.appendChild(action('Exploit', () => openExploitDialog([...item.examples][0]), { className: 'sm' }));
+    }
+    row.appendChild(actions);
   }, 'No observed parameters.');
-  setText('parameter-note', 'Parameter names are observations. A matching bucket routes the endpoint to a manual playbook; it does not prove a vulnerability.');
+  setText('parameter-note', 'Parameter names come from every stored URL: archive results, JavaScript and deep-crawl discoveries, arjun/x8 findings and URL query strings. A matching bucket routes the endpoint to a manual playbook; it does not prove a vulnerability.' + (state.surface?.parameters_truncated ? ' Showing the top ' + parameterRows().length + ' of ' + parameterTotal + ' names.' : ''));
   renderPlaybooks();
 }
 function renderPlaybooks() {
@@ -2480,8 +2897,8 @@ function renderJavaScript() {
     cell(row, candidate.tool || '—', 'muted');
     button(row, 'Open', () => openCandidate(candidate));
   }, 'No secret-shaped candidates.');
-  setText('js-note', rows.length + ' script endpoint(s) and observation(s). SecretFinder output is a candidate, not a verified credential.');
-  setText('js-secret-note', secrets.length + ' secret-shaped candidate(s) from JavaScript-capable tools. Values are not shown; verify manually in Findings.');
+  setText('js-note', rows.length + ' script endpoint(s) and observation(s) from script-discovery and js-analyze stages. Stored JS reports and beautified copies are under the Warden data root js-analysis folder.');
+  setText('js-secret-note', secrets.length + ' secret-shaped or JavaScript-analysis candidate(s) from JavaScript-capable tools. Values are not shown; verify manually in Findings.');
 }
 function renderContent() {
   const query = text($('content-search')?.value).trim().toLowerCase();
@@ -2500,6 +2917,9 @@ function openEndpoint(url) {
   if (!url) return;
   state.endpointFilter = 'all';
   state.endpointTab = 'overview';
+  state.endpointLookup = url;
+  state.endpointLookupBusy = true;
+  state.requestedEndpoint = url;
   if ($('endpoint-search')) $('endpoint-search').value = '';
   go('endpoints?url=' + encodeURIComponent(url));
 }
@@ -2517,11 +2937,13 @@ function renderWorkflows() {
   const deep = state.archetypes.find(item => item.id === 'haddix-deep-recon');
   const app = state.archetypes.find(item => item.id === 'haddix-app-deep-dive');
   const quick = state.archetypes.find(item => item.id === 'quick-urls-inject');
+  const exploit = state.archetypes.find(item => item.id === 'exploitation-only');
   setText('archetype-note', count + ' curated archetype(s). ' +
-    (deep ? 'Deep recon covers ASN, DNS, ports, TLS, archive/crawl, JavaScript, technology, WAF/GraphQL hints, directories and parameters. ' : '') +
-    (app ? 'Application Deep Dive stays on one app and maps its JavaScript, content and hidden parameters before bounded validation. ' : '') +
+    (deep ? 'Recon archetypes are enumeration-only and use explicit per-stage caps and finite timeouts: deep recon covers ASN, DNS, ports, TLS, archive/crawl, JavaScript, technology, WAF/GraphQL hints, directories and parameters. ' : '') +
+    (app ? 'Application Deep Dive stays on one app and maps its JavaScript, content and hidden parameters before manual review. ' : '') +
     (quick ? 'Quick URLs skips broad discovery and starts from gau/katana/JavaScript. ' : '') +
-    'SSRF, open-redirect and generic-parameter review queues are manual; automatic stages require reviewed Nuclei templates and are not prefilled.');
+    (exploit ? 'Exploitation Only contains only exploitation tools and takes one parameterized URL; send one from an endpoint detail or the parameter index. ' : '') +
+    'Recon review queues are manual; no exploitation tool runs in a recon archetype.');
   setText('preset-note', state.presets.length
     ? state.presets.length + ' saved preset(s). Loading one changes the builder only; it launches nothing.'
     : 'No saved presets. Save a workflow in the builder to make it available here.');
@@ -2552,7 +2974,6 @@ function applyArchetype(archetype) {
   if ($('wf-mode')) $('wf-mode').value = archetype.mode || 'oneshot';
   if ($('wf-interval')) $('wf-interval').value = archetype.interval ?? 86400;
   if ($('wf-max-targets')) $('wf-max-targets').value = archetype.pipeline?.max_targets ?? 0;
-  if ($('wf-max-jobs')) $('wf-max-jobs').value = archetype.pipeline?.max_jobs ?? 1000;
   if ($('wf-timeout')) $('wf-timeout').value = archetype.pipeline?.timeout ?? 0;
   workflowPhaseByNode = new Map();
   for (const phase of archetype.phases || []) {
@@ -2566,7 +2987,8 @@ function applyArchetype(archetype) {
 function workflowStage(id, tool, from, output, extra = {}) {
   return Object.assign({
     id, tool, from: Array.isArray(from) ? from : [], kind: '', transform: '', output,
-    max_targets: null, params_only: false, options: {}, phase: 'custom'
+    max_targets: null, params_only: false, on_upstream_failure: 'continue',
+    options: {}, phase: 'custom'
   }, extra);
 }
 function workflowStageFromNode(source) {
@@ -2574,11 +2996,80 @@ function workflowStageFromNode(source) {
   const params = Boolean(input.params_only || (source.tool === 'url-triage' && source.options?.params_only));
   return workflowStage(source.id, source.tool, input.from || [], source.output || '', {
     kind: input.kind || '', transform: input.transform || '', max_targets: source.max_targets ?? null,
-    params_only: params, options: source.options || {}, phase: workflowPhaseByNode.get(source.id) || 'custom'
+    params_only: params,
+    on_upstream_failure: source.on_upstream_failure === 'skip' ? 'skip' : 'continue',
+    options: source.options || {}, phase: workflowPhaseByNode.get(source.id) || 'custom'
   });
 }
 function phaseFor(item) {
   return item.phase || workflowPhaseByNode.get(item.id) || 'custom';
+}
+function defaultPrefixForTool(tool) {
+  const row = state.readiness.find(item => item.tool === tool);
+  return String(row?.default_prefix_flags ?? '');
+}
+function removeWorkflowStage(item) {
+  const index = workflowNodes.indexOf(item);
+  if (index < 0) return;
+  workflowNodes.splice(index, 1);
+  // Removing a stage must not leave dangling FROM references in downstream
+  // stages; they become target stages when no dependency remains.
+  for (const stage of workflowNodes) {
+    stage.from = (stage.from || []).filter(reference => reference !== item.id);
+  }
+  if (editingStage === item) editingStage = null;
+  renderWorkflow();
+  message('Removed stage ' + item.id + '. Downstream FROM references were updated.', true);
+}
+function openStageEditor(item) {
+  editingStage = item;
+  setText('stage-edit-title', 'Edit stage ' + item.id);
+  $('wf-edit-id').value = item.id;
+  $('wf-edit-tool').value = item.tool;
+  $('wf-edit-from').value = (item.from || []).join(',');
+  $('wf-edit-kind').value = item.kind || '';
+  $('wf-edit-transform').value = item.transform || '';
+  $('wf-edit-output').value = item.output || '';
+  $('wf-edit-max').value = item.max_targets ?? '';
+  $('wf-edit-params').checked = Boolean(item.params_only);
+  const options = { ...(item.options || {}) };
+  const savedPrefix = hasOwn(options, 'prefix_flags') ? options.prefix_flags : options.native_args;
+  delete options.prefix_flags;
+  delete options.native_args;
+  editingPrefixDefault = defaultPrefixForTool(item.tool);
+  $('wf-edit-prefix').value = savedPrefix !== undefined && savedPrefix !== null ? String(savedPrefix) : editingPrefixDefault;
+  $('wf-edit-options').value = JSON.stringify(options, null, 2);
+  openDialog('stage-edit-dialog');
+}
+function saveStageEditor() {
+  if (!editingStage) return;
+  const tool = $('wf-edit-tool').value.trim();
+  if (!tool) throw new Error('Tool is required');
+  const from = $('wf-edit-from').value.split(',').map(value => value.trim()).filter(Boolean);
+  for (const reference of from) {
+    if (reference === editingStage.id) throw new Error('A stage cannot read its own output');
+    if (!workflowNodes.some(item => item.id === reference && item !== editingStage)) {
+      throw new Error('From stage ' + reference + ' must be added first');
+    }
+  }
+  const options = jsonObject($('wf-edit-options').value, 'Stage options');
+  delete options.prefix_flags;
+  delete options.native_args;
+  const newDefault = defaultPrefixForTool(tool);
+  let prefix = $('wf-edit-prefix').value.trim();
+  if (tool !== editingStage.tool && (prefix === editingPrefixDefault.trim() || !prefix)) prefix = newDefault.trim();
+  if (prefix && prefix !== newDefault.trim()) options.prefix_flags = prefix;
+  const paramsOnly = $('wf-edit-params').checked;
+  if (tool === 'url-triage' && paramsOnly && options.params_only === undefined) options.params_only = true;
+  const maximum = $('wf-edit-max').value.trim() ? number('wf-edit-max') : null;
+  Object.assign(editingStage, {
+    tool, from, kind: $('wf-edit-kind').value, transform: $('wf-edit-transform').value,
+    output: $('wf-edit-output').value, max_targets: maximum, params_only: paramsOnly, options
+  });
+  editingStage = null;
+  closeDialog('stage-edit-dialog');
+  renderWorkflow();
+  message('Stage updated. Nothing has been launched.', true);
 }
 function renderWorkflow() {
   fill('wf-rows', workflowNodes, (row, item) => {
@@ -2590,11 +3081,11 @@ function renderWorkflow() {
     cell(row, item.max_targets ?? 'unlimited', 'muted');
     cell(row, item.params_only ? 'yes' : 'no', item.params_only ? 'warn' : 'muted');
     cell(row, JSON.stringify(item.options || {}), 'muted mono');
-    button(row, 'Remove', () => {
-      const index = workflowNodes.indexOf(item);
-      if (index >= 0) workflowNodes.splice(index, 1);
-      renderWorkflow();
-    }, 'danger');
+    const actions = cell(row, '');
+    actions.style.whiteSpace = 'nowrap';
+    actions.appendChild(action('Edit', () => openStageEditor(item), { className: 'sm' }));
+    actions.appendChild(document.createTextNode(' '));
+    actions.appendChild(action('Remove', () => removeWorkflowStage(item), { className: 'sm danger' }));
   }, 'No stages yet. Load an archetype or add one below.');
   const graph = clear('wf-graph');
   if (graph) {
@@ -2604,7 +3095,7 @@ function renderWorkflow() {
       workflowNodes.forEach((item, index) => {
         if (index) graph.appendChild(node('span', 'graph-arrow', '→'));
         const box = node('span', 'graph-node');
-        add(box, node('b', '', item.id), node('span', 'phase', phaseFor(item)));
+        add(box, node('b', '', item.id), node('span', 'tool', item.tool), node('span', 'phase', phaseFor(item)));
         box.title = item.tool + ' · ' + (item.from.length ? 'from ' + item.from.join(', ') : 'from target');
         graph.appendChild(box);
       });
@@ -2612,6 +3103,32 @@ function renderWorkflow() {
   }
   setText('wf-note', workflowNodes.length + ' stage(s). FROM target means the stage reads the workflow target; type upstream stage IDs in FROM to chain stages. Local triage stages send no traffic; every other stage still needs its tool installed and an in-scope target.');
   setText('builder-title', workflowNodes.length ? 'Builder · ' + ($('wf-name')?.value.trim() || 'untitled') : 'Builder');
+}
+function renderPipelinePreview(preview) {
+  const root = clear('pipeline-preview-cards');
+  if (!root || !preview || !Array.isArray(preview.nodes)) return;
+  if (!preview.nodes.length) {
+    root.appendChild(node('span', 'muted tiny', 'No stages to preview.'));
+    return;
+  }
+  for (const row of preview.nodes) {
+    const plan = row.example_plan || {};
+    const card = node('div', 'preview-card' + (row.skipped ? ' skipped' : ''));
+    const head = node('div', 'preview-card-head');
+    const verdict = row.skipped ? tag('skipped', 'amber')
+      : plan.valid === false ? tag('invalid', 'red') : tag('ready', 'green');
+    add(head, node('b', '', row.id + ' · ' + row.tool), verdict);
+    card.appendChild(head);
+    if (row.skipped) {
+      card.appendChild(node('div', 'preview-reason',
+        plan.skip_reason || 'This stage will be skipped.'));
+    } else if (Array.isArray(plan.argv) && plan.argv.length) {
+      card.appendChild(node('div', 'preview-args mono', plan.argv.join(' ')));
+    } else if (plan.note) {
+      card.appendChild(node('div', 'preview-reason', plan.note));
+    }
+    root.appendChild(card);
+  }
 }
 function renderPresetOptions() {
   for (const id of ['preset-select', 'schedule-preset']) {
@@ -2684,7 +3201,6 @@ function applyWorkflowSpec(spec, name) {
   $('wf-name').value = name;
   $('wf-target').value = spec.target || '';
   $('wf-max-targets').value = spec.max_targets ?? 0;
-  $('wf-max-jobs').value = spec.max_jobs ?? 1000;
   $('wf-timeout').value = spec.timeout ?? 0;
   workflowPhaseByNode = new Map();
   workflowNodes = spec.nodes.map(workflowStageFromNode);
@@ -2812,6 +3328,7 @@ function renderRunDetail() {
   }
   const board = clear('run-detail-board');
   if (!board) return;
+  if (run && progress) renderRunNotices(board, progress);
   if (!run && !plan) {
     empty(board, 'Run not found', 'The selected run is not in the current workspace history or durable checkpoint store. Return to Runs and choose another.');
     setText('run-detail-board-note', 'No run selected.');
@@ -2837,7 +3354,7 @@ function renderRunDetail() {
       if (!stages.length) continue;
       const group = node('div', 'stage-group');
       const head = node('div', 'stage-group-head');
-      add(head, icon(phase.icon), node('b', '', phase.label), node('span', '', stages.filter(stage => ['completed', 'complete', 'succeeded', 'skipped'].includes(stage.state)).length + '/' + stages.length));
+      add(head, icon(phase.icon), node('b', '', phase.label), node('span', '', stages.filter(stage => isDoneStage(stage.state)).length + '/' + stages.length));
       const grid = node('div', 'stage-grid');
       for (const stage of stages) grid.appendChild(stageCard(stage));
       add(group, head, grid);
@@ -2854,7 +3371,7 @@ function renderRunDetail() {
   renderResumePlan(run, plan);
 }
 function stageCard(stage) {
-  const card = node('div', 'stage-card ' + (stage.state === 'completed' ? 'done' : stage.state === 'running' ? 'running' : ['failed', 'blocked', 'partial'].includes(stage.state) ? 'failed' : 'queued'));
+  const card = node('div', 'stage-card ' + (isDoneStage(stage.state) ? 'done' : stage.state === 'running' ? 'running' : isFailedStage(stage.state) ? 'failed' : 'queued'));
   const top = node('div', 'sc-top');
   add(top, icon(phaseKeyForStage(stage) === 'validate' ? 'check-circle' : phaseKeyForStage(stage) === 'review' ? 'flag' : 'play'), node('span', 'sc-tool', stage.tool || stage.id));
   card.appendChild(top);
@@ -2863,24 +3380,41 @@ function stageCard(stage) {
   const counts = stage.job_states || {};
   const meta = node('div', 'sc-meta');
   add(meta, node('span', '', (stage.input_count ?? 0) + ' in'), node('span', '', (stage.output_count ?? 0) + ' out'), node('span', '', elapsed(stage.elapsed_seconds)));
+  if (stage.max_targets) meta.appendChild(node('span', '', 'cap ' + stage.max_targets));
+  if (stage.limited) meta.appendChild(tag('limited: kept ' + (stage.kept_count ?? 0) + ' of ' + (stage.available_count ?? 0), 'amber'));
+  if (stage.lines_read !== undefined) {
+    const accounting = [];
+    if (stage.lines_observations) accounting.push(stage.lines_observations + ' repeat');
+    if (stage.lines_generated) accounting.push(stage.lines_generated + ' generated');
+    if (stage.lines_unaccounted) accounting.push(stage.lines_unaccounted + ' unaccounted');
+    const lines = node('span', '', (stage.lines_read ?? 0) + ' lines · ' + (stage.lines_kept ?? 0) + ' kept · ' + (stage.parse_failed ?? 0) + ' parse failed' + (stage.lines_ignored ? ' · ' + stage.lines_ignored + ' ignored' : '') + (accounting.length ? ' · ' + accounting.join(' · ') : ''));
+    if ((stage.unparsed_samples || []).length) lines.title = 'Unparsed samples: ' + stage.unparsed_samples.join(' | ');
+    meta.appendChild(lines);
+  }
   if (stage.dropped) {
     const reasons = Object.entries(stage.dropped_reasons || {}).map(([kind, count]) => String(kind).replace(/_/g, ' ') + ' ' + count).join(' · ');
     const dropped = node('span', '', stage.dropped + ' dropped');
     dropped.title = reasons ? 'Dropped records: ' + reasons : 'Records dropped before they became candidates.';
     meta.appendChild(dropped);
+    for (const item of (stage.drop_details || []).slice(0, 4)) {
+      const badge = tag(item.category + ' ' + item.count, { parse_failed: 'red', out_of_scope: 'blue', limit_full: 'amber', duplicate: '' }[item.category] || '');
+      badge.title = item.reason + ' — ' + item.cause + '. Fix: ' + item.remediation;
+      meta.appendChild(badge);
+    }
   }
   add(card, meta);
   const bar = node('div', 'sc-bar');
   const fillBar = document.createElement('i');
   const total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
   const done = (counts.succeeded || 0) + (counts.failed || 0) + (counts.killed || 0);
-  let percent = stage.state === 'completed' ? 100 : stage.state === 'running' ? (total ? Math.round(done * 100 / total) : 45) : 0;
+  let percent = isDoneStage(stage.state) || isFailedStage(stage.state) ? 100 : stage.state === 'running' ? (total ? Math.round(done * 100 / total) : 45) : 0;
   if (stage.state === 'failed') percent = 100;
   fillBar.style.width = percent + '%';
   bar.appendChild(fillBar);
   card.appendChild(bar);
   const foot = node('div', 'sc-foot');
   const stateLabel = node('span', '', stage.state + (stage.reason ? ' · ' + stage.reason : ''));
+  if ((stage.unparsed_samples || []).length) stateLabel.title = 'Unparsed samples: ' + stage.unparsed_samples.join(' | ');
   foot.appendChild(stateLabel);
   const job = (stage.jobs || []).map(id => state.jobs.find(item => item.id === id)).find(Boolean);
   if (job?.report) {
@@ -2894,6 +3428,49 @@ function stageCard(stage) {
   }
   card.appendChild(foot);
   return card;
+}
+function renderRunNotices(root, progress) {
+  const repairs = progress.repairs || [];
+  if (repairs.length) {
+    const notice = node('div', 'notice amber section');
+    notice.appendChild(node('b', '', repairs.length + ' stage(s) changed by Warden'));
+    const list = node('ul', '');
+    for (const repair of repairs) {
+      const before = repair.before === undefined ? 'original' : repair.before;
+      const after = repair.max_targets !== undefined ? 'max_targets ' + repair.max_targets : (repair.passive || 'repaired');
+      const row = node('li', '', (repair.node || repair.tool || 'stage') + ' (' + (repair.tool || '') + '): ' + before + ' -> ' + after + ' — ' + (repair.reason || '') + (repair.requires_confirmation ? ' [attack tool: confirm]' : ''));
+      list.appendChild(row);
+    }
+    notice.appendChild(list);
+    root.appendChild(notice);
+  }
+  if ((progress.warnings || []).length) {
+    const notice = node('div', 'notice amber section');
+    notice.appendChild(node('b', '', progress.warnings.length + ' warning(s)'));
+    notice.appendChild(node('div', '', progress.warnings.map(item => (item.node || '') + ': ' + (item.reason || '')).join(' · ')));
+    root.appendChild(notice);
+  }
+  const capacity = progress.candidate_capacity;
+  if (capacity && capacity.percent !== null && capacity.percent >= 80) {
+    const notice = node('div', 'notice amber section');
+    add(notice, node('b', '', 'Candidate store ' + capacity.percent + '% full'),
+      node('span', '', ' (' + capacity.used + ' of ' + capacity.limit + '). Export or prune before the next run.'));
+    notice.appendChild(action('Open reports', () => go('reports'), { className: 'sm' }));
+    root.appendChild(notice);
+  }
+  const osint = progress.osint;
+  if (osint) {
+    const notice = node('div', 'notice section');
+    const line = 'Background OSINT: ' + (osint.running ? 'running' : osint.state) + ', ' + (osint.queued || 0) + ' queued';
+    const hostLimit = osint.limits?.max_hosts ? osint.limits.max_hosts : 'unlimited';
+    const timeLimit = osint.limits?.max_seconds ? osint.limits.max_seconds + ' s' : 'unlimited';
+    add(notice, node('b', '', line),
+      node('span', '', ' · ' + (osint.hosts || 0) + ' host(s), ' + (osint.pages || 0) + ' page(s), limits ' + hostLimit + ' hosts / ' + timeLimit));
+    if (osint.running || osint.auto) {
+      notice.appendChild(action('Stop OSINT', () => perform(null, 'osint-stop'), { className: 'sm danger' }));
+    }
+    root.appendChild(notice);
+  }
 }
 function renderRunSummary(run, progress) {
   const root = clear('run-detail-summary');
@@ -2914,6 +3491,13 @@ function renderRunSummary(run, progress) {
     ['Stages', (progress.stages_completed ?? 0) + '/' + (progress.stages_total ?? 0)],
     ['Jobs', progress.jobs_total ?? 0],
     ['Candidates', progress.candidates ?? 0],
+    ['Lines read', progress.lines_read ?? 0],
+    ['Kept', progress.lines_kept ?? 0],
+    ['Repeat sightings', progress.lines_observations ?? 0],
+    ['Generated names', progress.lines_generated ?? 0],
+    ['Unaccounted lines', progress.lines_unaccounted ?? 0],
+    ['Parse failed', progress.parse_failed ?? 0],
+    ['Ignored expected lines', progress.lines_ignored ?? 0],
     ['Elapsed', elapsed(progress.elapsed_seconds)]
   ]) {
     const box = node('div');
@@ -2928,6 +3512,10 @@ function renderRunSummary(run, progress) {
     root.appendChild(node('p', 'muted tiny section', 'Dropped records: ' + (drops.length
       ? drops.map(([kind, count]) => String(kind).replace(/_/g, ' ') + ' ' + count).join(' · ')
       : String(progress.dropped))));
+  }
+  for (const item of (progress.drop_details || []).slice(0, 8)) {
+    root.appendChild(node('p', 'muted tiny section',
+      'Drop [' + item.category + '] ' + item.reason + ' × ' + item.count + ' — ' + item.cause + '. Fix: ' + item.remediation));
   }
   const states = node('div', 'kv section');
   for (const [state, count] of Object.entries(progress.job_states || {})) {
@@ -3008,8 +3596,7 @@ function renderResumePlan(run, plan) {
   for (const [label, value] of [
     ['Resumable', plan.resumable ? 'yes' : 'no'],
     ['Restarts', plan.launch_count ?? 0],
-    ['Blocked', plan.blocked_count ?? 0],
-    ['Max jobs', plan.max_jobs === 0 || plan.max_jobs == null ? 'unlimited' : plan.max_jobs]
+    ['Blocked', plan.blocked_count ?? 0]
   ]) {
     const box = node('div');
     add(box, node('span', '', label), node('b', '', value));
@@ -3031,22 +3618,11 @@ function renderResumePlan(run, plan) {
       + (missing ? '; ' + missing + ' stage(s) without history' : '') + '.'));
   }
   if (plan.resumable && plan.kind === 'pipeline') {
-    const overBudget = Boolean(plan.max_jobs) && plan.launch_count > plan.max_jobs;
-    root.appendChild(node('p', overBudget ? 'warn tiny section' : 'muted tiny section',
-      overBudget
-        ? 'This plan restarts ' + plan.launch_count + ' input(s) but the job budget allows ' + plan.max_jobs + '; set Max jobs to 0 (unlimited) or the resumed run stops at the same cap.'
-        : 'The job budget applies to the resumed run; 0 means unlimited.'));
-    const budgetField = node('label', 'field section', 'Max jobs for this resume (0 = unlimited)');
-    const budgetInput = document.createElement('input');
-    budgetInput.type = 'number';
-    budgetInput.id = 'resume-max-jobs';
-    budgetInput.min = '0';
-    budgetInput.value = String(plan.max_jobs ?? 0);
-    budgetField.appendChild(budgetInput);
-    root.appendChild(budgetField);
+    root.appendChild(node('p', 'muted tiny section',
+      'Every pending stage input launches; there is no run-wide job budget.'));
     root.appendChild(action('Resume with fresh budget', () => perform(result => {
       if (result && result.id) go('runs/' + result.id);
-    }, 'resume-run', { run: plan.run_id || run?.id, fresh_budget: true, max_jobs: Number(budgetInput.value) || 0 }), { className: 'primary sm section' }));
+    }, 'resume-run', { run: plan.run_id || run?.id, fresh_budget: true }), { className: 'primary sm section' }));
   }
   if (plan.scope_changed) root.appendChild(node('p', 'bad tiny', 'Scope fingerprint changed since this run was checkpointed.'));
   if (plan.deadline_expired) root.appendChild(node('p', 'warn tiny', 'Original deadline expired; the resume action starts a fresh budget.'));
@@ -3101,26 +3677,34 @@ function renderResumePlan(run, plan) {
 }
 function renderJobs() {
   const summary = clear('job-summary');
+  const running = state.status?.running_jobs ?? state.jobs.filter(job => job.state === 'running').length;
+  const queued = state.status?.queued_jobs ?? state.jobs.filter(job => job.state === 'queued').length;
   if (summary) {
-    metric(summary, 'Jobs', state.jobs.length, 'loaded');
-    metric(summary, 'Active', state.jobs.filter(job => ['running', 'queued'].includes(job.state)).length, 'running or queued');
-    metric(summary, 'Failed', state.jobs.filter(job => job.state === 'failed').length, 'needs attention');
-    metric(summary, 'Candidates', state.jobs.reduce((count, job) => count + Number(job.candidates || 0), 0), 'observations');
+    metric(summary, 'Jobs', state.jobs.length, 'in view');
+    metric(summary, 'Active', Number(running) + Number(queued), running + ' running · ' + queued + ' queued');
+    metric(summary, 'Failed', state.jobs.filter(job => job.state === 'failed').length, 'in view');
+    metric(summary, 'Candidates', state.jobs.reduce((count, job) => count + Number(job.candidates || 0), 0), 'in view');
   }
-  fill('jobs', state.jobs, (tr, job) => {
+  const dropFilter = $('jobs-drop-filter')?.value || '';
+  const shownJobs = state.jobs.filter(job => !dropFilter || Object.prototype.hasOwnProperty.call(job.drop_categories || {}, dropFilter));
+  fill('jobs', shownJobs, (tr, job) => {
     cell(tr, job.id, 'mono'); cell(tr, job.pid || job.last_pid || '—'); cell(tr, job.tool); cell(tr, job.target, 'mono');
-    const stateText = job.output_capped ? (job.state || 'unknown') + ' · output truncated' : (job.state || 'unknown');
+    const stateText = (job.output_capped ? (job.state || 'unknown') + ' · output truncated' : (job.state || 'unknown'))
+      + (job.lines !== undefined ? ' · ' + job.lines + ' lines' : '') + (job.parse_failed ? ' · ' + job.parse_failed + ' parse failed' : '');
     const stateCell = cell(tr, stateText, job.output_capped ? 'warn' : job.state === 'succeeded' ? 'ok' : ['failed', 'killed'].includes(job.state) ? 'bad' : '');
     if (job.output_capped) stateCell.title = job.reason || 'Output reached the total line cap.';
+    const details = job.drop_details || [];
+    const dropCell = cell(tr, details.length ? details.map(item => item.category + ' ' + item.count).join(' · ') : (job.dropped ? job.dropped + ' dropped' : '—'), details.some(item => item.category === 'parse_failed') ? 'bad' : '');
+    if (details.length) dropCell.title = details.map(item => '[' + item.category + '] ' + item.reason + ' × ' + item.count + ' — ' + item.cause + '. Fix: ' + item.remediation).join('\n');
     cell(tr, job.candidates); cell(tr, job.requests_sent);
     if(job.report)button(tr,'Output',()=>showOutput(job));
     else if(job.raw_output)button(tr,'Raw NDJSON',()=>message('Raw NDJSON: ' + job.raw_output, true));
     else cell(tr,'—');
     if (['running', 'queued'].includes(job.state)) button(tr, 'Stop', () => perform(null, 'stop-job', { job: job.id }), 'danger');
-    else if (job.state === 'failed') button(tr, 'Fix', () => perform(null, 'fix', { job: job.id }));
+    else if (['failed', 'quarantined'].includes(job.state)) button(tr, 'Fix', () => perform(null, 'fix', { job: job.id }));
     else cell(tr, '');
   }, 'No jobs yet.');
-  setText('jobs-note', state.jobs.length + ' recent job(s). Output is truncated at the daemon caps; a captured report is the tool’s own bytes and can contain secrets. Raw NDJSON is shown only when the launch asked to keep it.');
+  setText('jobs-note', state.jobs.length + ' job(s) in view; running jobs are shown first. Use the state filter to narrow queued or finished work. Output is the full captured tool report and can contain secrets; large reports are paged. Raw NDJSON is shown only when the launch asked to keep it.');
 }
 function renderSchedules() {
   fill('wf-schedules-rows', state.schedules, (row, schedule) => {
@@ -3414,8 +3998,8 @@ function showOutput(job, offset = 0) {
     outputJob = job;
     outputNext = data.next_offset ?? offset;
     setText('output-title', (job.tool || 'Job') + ' · ' + job.id);
-    setText('out-meta', job.id + ' · offset ' + offset + (data.has_more ? ' · more available' : ' · complete'));
-    setText('out', data.text || '(no captured output)');
+    setText('out-meta', job.id + ' · offset ' + offset + ' · ' + Number(data.total_bytes ?? data.bytes ?? 0) + ' bytes' + (data.has_more ? ' · more available' : ' · complete'));
+    setText('out', String(data.text || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '') || ((job.state === 'succeeded' && Number(data.bytes || data.total_bytes || 0) === 0) ? 'Tool finished with exit code ' + (job.returncode ?? 0) + ' and wrote no output.' : '(no captured output)'));
     if ($('out-next')) $('out-next').disabled = !data.has_more;
     openDialog('output-dialog');
   });
@@ -3429,12 +4013,69 @@ function rememberTool() {
   }
   toolDrafts.set(selectedTool, { values, native: $('a-native').value, advanced: $('a-options').value });
 }
-async function loadSchema() {
+function applyToolDefaults(savedOptions) {
+  const saved = { ...(savedOptions || {}) };
+  for (const [name, meta] of Object.entries(toolMetadata)) {
+    const item = $('tool-option-' + name);
+    if (!item) continue;
+    if (Object.prototype.hasOwnProperty.call(saved, name)) {
+      item.value = meta.kind === 'bool' ? String(saved[name] === true) : String(saved[name]);
+      delete saved[name];
+    } else {
+      item.value = '';
+    }
+  }
+  let prefix = null;
+  if (Object.prototype.hasOwnProperty.call(saved, 'prefix_flags')) prefix = saved.prefix_flags;
+  else if (Object.prototype.hasOwnProperty.call(saved, 'native_args')) prefix = saved.native_args;
+  delete saved.prefix_flags;
+  delete saved.native_args;
+  $('a-native').value = String(prefix === null ? toolDefaultPrefix : (prefix ?? ''));
+  $('a-options').value = JSON.stringify(saved, null, 2);
+}
+function wordlistField() {
+  return $('tool-option-' + 'wordlist');
+}
+function setPinnedPrefixNote() {
+  const note = $('prefix-managed');
+  if (!note) return;
+  const fixed = toolPinnedPrefix.trim();
+  note.hidden = !fixed;
+  note.textContent = fixed ? 'Warden-managed flags (not editable): ' + fixed : '';
+}
+function setWordlistPrompt(tool) {
+  const field = wordlistField();
+  if (!DIRECTORY_BRUTEFORCE_TOOLS.has(tool) || !field) return false;
+  field.placeholder = 'Full path to wordlist (required; saved for this tool)';
+  if (!field.value.trim()) {
+    setText('schema-note', 'Enter the wordlist file path for ' + tool + '. Warden saves it for this tool until you change it.');
+    if ($('tool-launch-dialog')?.open) field.focus();
+    return true;
+  }
+  setText('schema-note', 'Structured controls for ' + tool + '. Wordlist: ' + field.value.trim() + ' (editable; change saves it for this tool).');
+  return false;
+}
+function schemaToolNames() {
+  return new Set((state.readiness || [])
+    .filter(row => row && row.launch_command === 'run')
+    .map(row => text(row.tool)));
+}
+async function loadSchema(options = {}) {
   const tool = $('a-tool').value.trim();
+  if (tool && !schemaToolNames().has(tool)) {
+    if (options.quiet) {
+      setText('schema-note', 'Choose a tool from the daemon list to load this workspace’s controls.');
+      return;
+    }
+    throw new Error('Unknown tool: ' + tool);
+  }
   const serial = ++schemaSerial;
   if (tool === selectedTool && Object.keys(toolMetadata).length) return;
   rememberTool();
   selectedTool = tool;
+  toolDefaultPrefix = '';
+  toolPinnedPrefix = '';
+  setPinnedPrefixNote();
   toolMetadata = {};
   $('tool-form').replaceChildren();
   const draft = toolDrafts.get(tool);
@@ -3445,10 +4086,16 @@ async function loadSchema() {
     return;
   }
   setText('schema-note', 'Loading controls for ' + tool + '…');
-  const data = await get('/api/tool-schema?tool=' + encodeURIComponent(tool));
+  const [data, savedData] = await Promise.all([
+    get('/api/tool-schema?tool=' + encodeURIComponent(tool)),
+    get('/api/tool-defaults?tool=' + encodeURIComponent(tool)).catch(() => ({ options: {} }))
+  ]);
   if (serial !== schemaSerial || tool !== $('a-tool').value.trim()) return;
   const metadata = data.options || data.schema || {};
   const defaults = data.defaults || {};
+  toolDefaultPrefix = String(data.default_prefix_flags ?? savedData.default_prefix_flags ?? '');
+  toolPinnedPrefix = String(data.pinned_prefix_flags ?? savedData.pinned_prefix_flags ?? '');
+  setPinnedPrefixNote();
   toolMetadata = metadata;
   for (const [name, meta] of Object.entries(metadata)) {
     if (['native_args', 'timeout'].includes(name)) continue;
@@ -3493,7 +4140,14 @@ async function loadSchema() {
     }
     $('tool-form').appendChild(label);
   }
-  setText('schema-note', 'Structured controls for ' + tool + '. Blank uses daemon defaults. Native and exact arguments remain available.');
+  if (!draft) applyToolDefaults(savedData.options || {});
+  const defaultInputs = data.default_inputs || data.runtime_inputs || {};
+  for (const [name, value] of Object.entries(defaultInputs)) {
+    const field = $('tool-option-' + name);
+    if (field && !field.value.trim()) field.value = value;
+  }
+  if (DIRECTORY_BRUTEFORCE_TOOLS.has(tool) && wordlistField()) setWordlistPrompt(tool);
+  else setText('schema-note', 'Structured controls for ' + tool + '. Blank uses daemon defaults. Prefix flags are editable before running.');
 }
 function readTypedOptions() {
   const values = {};
@@ -3516,13 +4170,18 @@ function options() {
     }
     advanced[key] = value;
   }
-  if ($('a-native').value.trim() && advanced.native_args) throw new Error('Use Native flags or Advanced native_args, not both');
+  if ($('a-native').value.trim() && advanced.native_args) throw new Error('Use Prefix flags or Advanced native_args, not both');
   if (advanced.timeout !== undefined && advanced.timeout !== number('a-timeout')) throw new Error('Set timeout in the Job timeout field');
   return advanced;
 }
 function launchPayload() {
-  if ($('a-tool').value.trim() !== selectedTool) throw new Error('Wait for the selected tool’s controls to load');
-  const payload = { tool: $('a-tool').value.trim(), target: $('a-target').value.trim(), native: $('a-native').value, options: options(), timeout: number('a-timeout') };
+  const tool = $('a-tool').value.trim();
+  if (tool !== selectedTool) throw new Error('Wait for the selected tool’s controls to load');
+  if (DIRECTORY_BRUTEFORCE_TOOLS.has(tool)) {
+    const field = wordlistField();
+    if (!field || !field.value.trim()) throw new Error('Enter the wordlist file path for ' + tool + '. Warden saves it for later runs.');
+  }
+  const payload = { tool, target: $('a-target').value.trim(), native: $('a-native').value, options: options(), timeout: number('a-timeout') };
   if ($('a-rotate')?.checked) payload.options.rotate_ip = true;
   return payload;
 }
@@ -3530,7 +4189,11 @@ function openToolDialog(name) {
   if (name) $('a-tool').value = name;
   openDialog('tool-launch-dialog');
   if (name) {
-    loadSchema().then(() => $('a-target').focus()).catch(error => message(error.message, false));
+    loadSchema().then(() => {
+      const field = wordlistField();
+      if (DIRECTORY_BRUTEFORCE_TOOLS.has(name) && field && !field.value.trim()) field.focus();
+      else $('a-target').focus();
+    }).catch(error => message(error.message, false));
   }
 }
 async function loadToolDefault() {
@@ -3538,22 +4201,12 @@ async function loadToolDefault() {
   if (!tool) throw new Error('Choose a tool first');
   await loadSchema();
   const data = await get('/api/tool-defaults?tool=' + encodeURIComponent(tool));
-  const saved = { ...(data.options || {}) };
-  if (!Object.keys(saved).length) throw new Error('No saved defaults for ' + tool);
-  for (const [name, meta] of Object.entries(toolMetadata)) {
-    const item = $('tool-option-' + name);
-    if (!item) continue;
-    if (name in saved) {
-      item.value = meta.kind === 'bool' ? String(saved[name] === true) : String(saved[name]);
-      delete saved[name];
-    } else if (item.tagName === 'SELECT') item.value = '';
-    else item.value = '';
-  }
-  if ('native_args' in saved) {
-    $('a-native').value = String(saved.native_args || '');
-    delete saved.native_args;
-  }
-  $('a-options').value = JSON.stringify(saved, null, 2);
+  if (data.default_prefix_flags !== undefined) toolDefaultPrefix = String(data.default_prefix_flags);
+  if (data.pinned_prefix_flags !== undefined) toolPinnedPrefix = String(data.pinned_prefix_flags);
+  setPinnedPrefixNote();
+  if (!Object.keys(data.options || {}).length) throw new Error('No saved defaults for ' + tool);
+  applyToolDefaults(data.options);
+  setWordlistPrompt(tool);
   message('Loaded saved defaults for ' + tool + '.', true);
 }
 function updateGuidedNoteFromTargets() {
@@ -3563,11 +4216,29 @@ function updateGuidedNoteFromTargets() {
   if (!target) throw new Error('Enter a target seed for the selected tools');
   return { tools, target };
 }
+function guidedOptions() {
+  const options = {};
+  for (const card of document.querySelectorAll('#guided-options .guided-option')) {
+    const tool = card.dataset.tool;
+    const chosen = {};
+    for (const input of card.querySelectorAll('input[data-option]')) {
+      if (input.dataset.dirty !== '1') continue;
+      const value = input.value.trim();
+      if (input.dataset.option === 'prefix') {
+        if (value) chosen.prefix_flags = value;
+      } else if (value) {
+        chosen[input.dataset.option] = value;
+      }
+    }
+    if (Object.keys(chosen).length) options[tool] = chosen;
+  }
+  return options;
+}
 async function runGuidedTools() {
   const { tools, target } = updateGuidedNoteFromTargets();
   await perform(null, 'run-recipe', {
     name: 'url-params', target, tools,
-    max_hosts: number('guided-max'), timeout: number('guided-timeout'), options: {}
+    max_hosts: number('guided-max'), timeout: number('guided-timeout'), options: guidedOptions()
   });
   go('runs');
 }
@@ -3613,6 +4284,13 @@ function workflowSpec() {
   const name = $('wf-name').value.trim();
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) throw new Error('Workflow name must be 1..64 letters, digits, underscores or hyphens');
   if (!workflowNodes.length) throw new Error('Add at least one stage');
+  const nodeIds = new Set(workflowNodes.map(stage => stage.id));
+  for (const stage of workflowNodes) {
+    for (const reference of stage.from || []) {
+      if (reference === stage.id) throw new Error('A stage cannot read its own output');
+      if (!nodeIds.has(reference)) throw new Error('Stage ' + stage.id + ' references an unknown node: ' + reference);
+    }
+  }
   const spec = {
     version: 1, name, nodes: workflowNodes.map(stage => {
       const item = { id: stage.id, tool: stage.tool };
@@ -3625,6 +4303,7 @@ function workflowSpec() {
       } else item.input = 'target';
       if (stage.output) item.output = stage.output;
       if (stage.max_targets) item.max_targets = stage.max_targets;
+      if (stage.on_upstream_failure === 'skip') item.on_upstream_failure = 'skip';
       const stageOptions = { ...stage.options };
       if (stage.tool === 'url-triage' && stage.params_only && stageOptions.params_only === undefined) stageOptions.params_only = true;
       if (Object.keys(stageOptions).length) item.options = stageOptions;
@@ -3632,7 +4311,6 @@ function workflowSpec() {
     })
   };
   spec.max_targets = number('wf-max-targets');
-  spec.max_jobs = number('wf-max-jobs');
   spec.timeout = number('wf-timeout');
   const target = workflowTarget();
   if (target) spec.target = target;
@@ -3653,11 +4331,59 @@ async function saveWorkflow() {
   }
   return spec;
 }
+async function confirmAttackRepairs(preview) {
+  const rows = (preview?.repairs || []).filter(row => row.requires_confirmation);
+  if (!rows.length) return false;
+  const lines = rows.map(row => {
+    const before = row.before === undefined ? 'original' : row.before;
+    const after = row.max_targets !== undefined ? 'max_targets ' + row.max_targets : 'repaired';
+    return (row.node || row.tool || 'stage') + ' (' + (row.tool || '') + '): ' + before + ' -> ' + after;
+  });
+  if (!confirm('Warden will lower attack-tool limits for this run:\n' + lines.join('\n') + '\n\nConfirm these limits?')) {
+    throw new Error('Run cancelled: attack-tool repairs not confirmed');
+  }
+  return true;
+}
+function workflowPreviewErrors(errors) {
+  return (errors || []).map(item => {
+    if (typeof item === 'string') return item;
+    if (item && typeof item === 'object') {
+      const detail = Array.isArray(item.errors) ? item.errors.join('; ')
+        : (item.message || JSON.stringify(item));
+      return (item.node ? item.node + ': ' : '') + detail;
+    }
+    return String(item);
+  }).join('; ');
+}
 async function runWorkflow(kind) {
   const target = workflowTarget();
   const spec = await saveWorkflow();
-  await perform(null, 'preset-' + kind, { name: spec.name, target: target || spec.target || undefined });
-  if (kind === 'run') go('runs');
+  const payload = { name: spec.name, target: target || spec.target || undefined };
+  if (kind === 'preview') {
+    await perform(null, 'preset-preview', payload);
+    return;
+  }
+  const preview = await act('preset-preview', payload);
+  if (preview && preview.valid === false) throw new Error('Not launched: ' + workflowPreviewErrors(preview.errors));
+  const confirmed = await confirmAttackRepairs(preview);
+  await perform(null, 'preset-run', confirmed ? { ...payload, confirm_attack_repairs: true } : payload);
+  go('runs');
+}
+async function runSavedPreset() {
+  const payload = { name: $('preset-select').value, target: $('preset-target').value.trim() || undefined };
+  if (!payload.name) throw new Error('Select a saved preset first');
+  const preview = await act('preset-preview', payload);
+  if (preview && preview.valid === false) throw new Error('Not launched: ' + workflowPreviewErrors(preview.errors));
+  const confirmed = await confirmAttackRepairs(preview);
+  await perform(null, 'preset-run', confirmed ? { ...payload, confirm_attack_repairs: true } : payload);
+}
+async function runPipelineFromPath() {
+  const path = pipelinePath('running');
+  if (!path) return;
+  const preview = await act('pipeline-preview', { path });
+  if (preview && preview.valid === false) throw new Error('Not launched: ' + workflowPreviewErrors(preview.errors));
+  const confirmed = await confirmAttackRepairs(preview);
+  await perform(null, 'run-pipeline', confirmed ? { path, confirm_attack_repairs: true } : { path });
 }
 async function loadWorkflowPreset() {
   const name = $('preset-select').value;
@@ -3692,6 +4418,9 @@ async function unbindWorkflow() {
 }
 async function scheduleWorkflow() {
   const spec = await saveWorkflow();
+  const preview = await act('pipeline-preview', { spec });
+  if (preview && preview.valid === false) throw new Error('Not scheduled: ' + workflowPreviewErrors(preview.errors));
+  if (await confirmAttackRepairs(preview)) spec.confirm_attack_repairs = true;
   await perform(loadSchedules, 'pipeline-schedule', {
     spec, interval: number('wf-interval'), name: spec.name
   });
@@ -3706,6 +4435,9 @@ async function scheduleSavedPreset() {
     if (!target || !target.trim()) throw new Error('A schedule needs a target');
     spec.target = target.trim();
   }
+  const preview = await act('pipeline-preview', { spec });
+  if (preview && preview.valid === false) throw new Error('Not scheduled: ' + workflowPreviewErrors(preview.errors));
+  if (await confirmAttackRepairs(preview)) spec.confirm_attack_repairs = true;
   await perform(loadSchedules, 'pipeline-schedule', { spec, interval: number('schedule-interval'), name });
 }
 function workflowTemplate(kind) {
@@ -3717,7 +4449,7 @@ function workflowTemplate(kind) {
       workflowStage('subdomains', 'subfinder', [], 'asset'),
       workflowStage('probe', 'httpx', ['subdomains'], 'endpoint', { kind: 'asset' }),
       workflowStage('crawl', 'katana', ['probe'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
-      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1000, max_runtime: 5 } }),
+      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 0, max_runtime: 0, no_params: true } }),
       workflowStage('tech', 'whatweb', ['crawl', 'deepjs'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
       workflowStage('triage', 'url-triage', ['crawl', 'deepjs', 'tech'], 'endpoint', { params_only: false, options: { unique: 'url' } })
     ];
@@ -3726,7 +4458,7 @@ function workflowTemplate(kind) {
       workflowStage('subdomains', 'subfinder', [], 'asset'),
       workflowStage('passive-urls', 'gau', ['subdomains'], 'endpoint', { kind: 'asset', transform: 'host' }),
       workflowStage('crawl', 'katana', ['subdomains'], 'endpoint', { kind: 'asset', transform: 'url' }),
-      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 1500, max_runtime: 5 } }),
+      workflowStage('deepjs', 'deep-crawler', [], 'endpoint', { options: { max_urls: 0, max_runtime: 0, no_params: true } }),
       workflowStage('tech', 'whatweb', ['passive-urls', 'crawl', 'deepjs'], 'endpoint', { kind: 'endpoint', transform: 'url' }),
       workflowStage('triage-endpoints', 'url-triage', ['passive-urls', 'crawl', 'deepjs', 'tech'], 'endpoint', { options: { unique: 'endpoint' } }),
       workflowStage('params', 'arjun', ['triage-endpoints'], 'endpoint', { kind: 'endpoint' }),
@@ -3782,8 +4514,60 @@ function runJob(run) {
   const ids = [];
   if (Array.isArray(run.job_ids)) ids.push(...run.job_ids);
   for (const stage of state.runProgress?.stages || []) ids.push(...(stage.jobs || []));
-  return ids.map(id => state.jobs.find(job => job.id === id)).find(Boolean) ||
-    state.jobs.find(job => job.target === run.target) || null;
+  return ids.map(id => state.jobs.find(job => job.id === id)).find(Boolean) || null;
+}
+function targetWorkflowChoices() {
+  return (state.archetypes || []).filter(item => item.id && item.id !== 'exploitation-only');
+}
+function refreshTargetWorkflowNote() {
+  const select = $('target-workflow');
+  const note = $('target-workflow-note');
+  if (!select || !note) return;
+  const item = targetWorkflowChoices().find(entry => entry.id === select.value);
+  note.textContent = item ? (item.description || '') + ' (' + (item.pipeline?.nodes || []).length + ' stages)' : 'Choose a workflow.';
+}
+async function openTargetDialog() {
+  if (!state.archetypes.length) await loadArchetypes();
+  const select = $('target-workflow');
+  if (select) {
+    select.replaceChildren();
+    for (const item of targetWorkflowChoices()) {
+      const option = document.createElement('option');
+      option.value = item.id;
+      option.textContent = item.name || item.id;
+      select.appendChild(option);
+    }
+    const preferred = targetWorkflowChoices().find(item => item.id === 'deep-recon-2026');
+    select.value = preferred ? preferred.id : (targetWorkflowChoices()[0]?.id || '');
+    refreshTargetWorkflowNote();
+  }
+  if ($('target-rotate')) $('target-rotate').checked = true;
+  if ($('target-setup')) $('target-setup').checked = true;
+  if ($('target-switch')) $('target-switch').checked = true;
+  if ($('target-rescan')) $('target-rescan').checked = false;
+  openDialog('target-new-dialog');
+  $('target-name')?.focus();
+}
+async function createTarget() {
+  const payload = {
+    target: $('target-name').value.trim(),
+    workflow: $('target-workflow').value,
+    auto_setup: $('target-setup').checked,
+    rotate_ip: $('target-rotate').checked,
+    switch: $('target-switch').checked,
+    rescan: $('target-rescan').checked,
+    limits: {
+      parallel: number('target-parallel'),
+      host_parallel: number('target-host-parallel'),
+      rate_cap: number('target-rate-cap'),
+      host_rate_cap: number('target-host-rate-cap'),
+      max_candidates: number('target-max-candidates'),
+      max_output_lines: number('target-max-output-lines')
+    }
+  };
+  if (!payload.target) throw new Error('Enter a target host or domain');
+  await perform(reloadWorkspaceClients, 'target-new', payload);
+  closeDialog('target-new-dialog');
 }
 function openWorkspaceDialog() {
   if ($('new-enforce')) $('new-enforce').checked = true;
@@ -3797,7 +4581,14 @@ async function createWorkspace() {
     auto_setup: $('new-setup').checked,
     enforce_scope: $('new-enforce').checked,
     switch: $('new-switch').checked,
-    limits: { parallel: number('new-parallel'), host_parallel: number('new-host-parallel') }
+    limits: {
+      parallel: number('new-parallel'),
+      host_parallel: number('new-host-parallel'),
+      rate_cap: number('new-rate-cap'),
+      host_rate_cap: number('new-host-rate-cap'),
+      max_candidates: number('new-max-candidates'),
+      max_output_lines: number('new-max-output-lines')
+    }
   };
   await perform(reloadWorkspaceClients, 'workspace-new', payload);
   closeDialog('workspace-new-dialog');
@@ -3858,12 +4649,18 @@ function updateNav(page) {
 async function applyRoute() {
   const previous = state.page;
   const route = parseRoute();
+  if (previous !== route.page) viewEpoch += 1;
   state.page = route.page;
   state.query = route.query;
   state.selectedRunId = route.runId;
   if (route.page === 'endpoints' && route.query.get('url')) {
     state.selectedEndpoint = route.query.get('url');
     state.requestedEndpoint = route.query.get('url');
+    state.endpointLookup = route.query.get('url');
+    state.endpointLookupBusy = true;
+  } else if (route.page === 'endpoints') {
+    state.endpointLookup = null;
+    state.endpointLookupBusy = false;
   }
   if (route.page === 'domains') {
     if ($('domain-search')) $('domain-search').value = route.query.get('domain') || '';
@@ -3885,6 +4682,7 @@ async function applyRoute() {
   document.title = 'Warden · ' + (PAGE_TITLES[state.page] || 'Console');
   renderPage();
   await onPageEnter(state.page);
+  if (previous !== state.page) refresh();
 }
 async function onPageEnter(page) {
   if (page === 'database') await loadDatabase().catch(() => {});
@@ -3920,7 +4718,7 @@ function renderSearch() {
   for (const [page, label, detail] of PAGE_INDEX) {
     if ((label + ' ' + detail).toLowerCase().includes(query)) results.push({ label, detail, action: () => go(page), icon: 'grid' });
   }
-  for (const endpoint of (state.surface?.endpoints || []).filter(item => item.url.toLowerCase().includes(query)).slice(0, 6)) {
+  for (const endpoint of endpointList().filter(item => item.url.toLowerCase().includes(query)).slice(0, 6)) {
     results.push({ label: pathOf(endpoint.url), detail: endpoint.host + ' · endpoint', action: () => openEndpoint(endpoint.url), icon: 'crosshair' });
   }
   const searchable = new Map();
@@ -4007,11 +4805,17 @@ function bindStaticEvents() {
   }, 'change');
   bind('ws-new', openWorkspaceDialog);
   bind('ws-new-inline', openWorkspaceDialog);
+  bind('target-new', openTargetDialog);
+  bind('target-new-inline', openTargetDialog);
+  bind('target-close', () => closeDialog('target-new-dialog'));
+  bind('target-cancel', () => closeDialog('target-new-dialog'));
+  bind('target-create', createTarget);
+  bind('target-workflow', refreshTargetWorkflowNote, 'change');
   bind('new-close', () => closeDialog('workspace-new-dialog'));
   bind('new-cancel', () => closeDialog('workspace-new-dialog'));
   bind('new-create', createWorkspace);
   bind('ws-start', () => perform(reloadWorkspaceClients, 'workspace-start', { name: state.selectedWorkspace || $('ws-select').value }));
-  bind('sessions-select', () => loadSessionDetail().catch(() => {}));
+  bind('sessions-select', () => loadSessionDetail().catch(() => {}), 'change');
   bind('ws-delete', inspectDelete);
   bind('delete-close', () => { closeDialog('workspace-delete-dialog'); pendingDelete = null; });
   bind('delete-cancel', () => { closeDialog('workspace-delete-dialog'); pendingDelete = null; });
@@ -4036,6 +4840,8 @@ function bindStaticEvents() {
     if (!window.confirm('Delete every candidate and OSINT record in this workspace database, including the last automatic prune record? This cannot be undone. It is refused while jobs are queued or running: stop them first.')) return;
     return perform(null, 'db-clear', {});
   });
+  bind('jobs-drop-filter', renderJobs, 'change');
+  bind('jobs-state-filter', () => refresh(), 'change');
   bind('osint-start', () => perform(null, 'osint-start'));
   bind('osint-stop', () => perform(null, 'osint-stop'));
   bind('osint-refresh', async () => { await refresh(); message('OSINT details refreshed.', true); });
@@ -4051,6 +4857,17 @@ function bindStaticEvents() {
     }
   });
   bind('osint-search', renderOsint, 'input');
+  bind('tracking-search', renderTracking, 'input');
+  // The table is rebuilt on every refresh, so listen on the body: a click on a
+  // replaced row still reaches the handler with the row that is on screen.
+  bind('tracking-rows', event => {
+    const row = event.target.closest('tr[data-id]');
+    if (!row || event.target.closest('button')) return;
+    state.trackingSelected = state.trackingSelected === row.dataset.id ? '' : row.dataset.id;
+    renderTracking();
+  }, 'click');
+  bind('tracking-shared', () => { renderTracking(); return refresh(); }, 'change');
+  bind('tracking-refresh', refresh);
   // The daemon returns a bounded page, so filters must reach it to see rows
   // beyond the first page (for example the email samples).
   bind('osint-search', () => refresh(), 'change');
@@ -4067,6 +4884,12 @@ function bindStaticEvents() {
   bind('activity-refresh', async () => { await refresh(); message('Activity refreshed.', true); });
   bind('activity-open-drawer', () => setDrawer(true));
   bind('surface-refresh', reloadSurface);
+  bind('open-ports-refresh', reloadSurface);
+  bind('open-ports-search', renderOpenPorts, 'input');
+  bind('open-ports-clear', () => {
+    if ($('open-ports-search')) $('open-ports-search').value = '';
+    renderOpenPorts();
+  });
   bind('domain-refresh', reloadSurface);
   bind('subdomain-refresh', reloadSurface);
   bind('domain-search', renderDomains, 'input');
@@ -4144,30 +4967,76 @@ function bindStaticEvents() {
     await loadEvidence();
     message('Evidence loaded.', true);
   });
-  bind('endpoint-search', renderEndpoints, 'input');
+  let endpointSearchTimer = null;
+  bind('endpoint-search', () => {
+    state.endpointLookup = null;
+    state.requestedEndpoint = null;
+    renderEndpoints();
+    clearTimeout(endpointSearchTimer);
+    endpointSearchTimer = setTimeout(() => refresh(), 300);
+  }, 'input');
   bind('parameter-search', renderParameters, 'input');
   bind('parameter-bucket', renderParameters, 'change');
   bind('js-search', renderJavaScript, 'input');
   bind('content-search', renderContent, 'input');
   bind('tool-launch-open', () => openToolDialog($('a-tool').value || ''));
   bind('tool-launch-close', () => closeDialog('tool-launch-dialog'));
+  bind('exploit-close', () => closeDialog('exploit-dialog'));
+  bind('exploit-cancel', () => closeDialog('exploit-dialog'));
+  bind('exploit-run', runExploitDialog);
   bind('a-tool', loadSchema, 'change');
   let schemaTimer = null;
-  bind('a-tool', () => { clearTimeout(schemaTimer); schemaTimer = setTimeout(() => loadSchema().catch(error => message(error.message, false)), 250); }, 'input');
+  bind('a-tool', () => { clearTimeout(schemaTimer); schemaTimer = setTimeout(() => loadSchema({ quiet: true }).catch(error => message(error.message, false)), 250); }, 'input');
   bind('tool-default-load', loadToolDefault);
-  bind('tool-default-save', () => {
+  bind('tool-form', async event => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || target.dataset.option !== 'wordlist') return;
+    const tool = $('a-tool').value.trim();
+    if (!DIRECTORY_BRUTEFORCE_TOOLS.has(tool)) return;
+    const wordlist = target.value.trim();
+    if (!wordlist) return;
+    const result = await act('tool-wordlist-save', { tool, wordlist });
+    if (result?.options?.wordlist) target.value = result.options.wordlist;
+    rememberTool();
+    setWordlistPrompt(tool);
+    message('Wordlist saved for ' + tool + '. It stays saved until you change it.', true);
+  }, 'change');
+  bind('tool-default-save', async () => {
     const tool = $('a-tool').value.trim();
     if (!tool) throw new Error('Choose a tool first');
     const chosen = options();
-    // Saving nothing used to succeed and immediately report "no saved
-    // defaults" on load; say so before writing an empty file.
+    const prefix = $('a-native').value.trim();
+    if (prefix !== toolDefaultPrefix.trim()) chosen.prefix_flags = prefix;
+    if (!Object.keys(chosen).length && prefix === toolDefaultPrefix.trim()) {
+      const data = await get('/api/tool-defaults?tool=' + encodeURIComponent(tool));
+      const saved = { ...(data.options || {}) };
+      if ('prefix_flags' in saved || 'native_args' in saved) {
+        delete saved.prefix_flags;
+        delete saved.native_args;
+        toolDrafts.delete(tool);
+        if (!Object.keys(saved).length) return perform(null, 'tool-default-remove', { tool });
+        return perform(null, 'tool-default-save', { tool, options: saved });
+      }
+      if (prefix) return message('Prefix flags are already the built-in defaults; change them to save a custom value.', true);
+      // Saving nothing used to succeed and immediately report "no saved
+      // defaults" on load; say so before writing an empty file.
+      return message('No options selected; nothing to save as default.', false);
+    }
     if (!Object.keys(chosen).length) return message('No options selected; nothing to save as default.', false);
+    toolDrafts.delete(tool);
     return perform(null, 'tool-default-save', { tool, options: chosen });
   });
   bind('tool-default-clear', () => {
     const tool = $('a-tool').value.trim();
     if (tool && confirm('Clear saved defaults for ' + tool + '? Existing jobs are unchanged.')) {
-      return perform(null, 'tool-default-remove', { tool });
+      toolDrafts.delete(tool);
+      return perform(async () => {
+        if ($('a-tool').value.trim() === tool) {
+          selectedTool = '';
+          toolMetadata = {};
+          await loadSchema();
+        }
+      }, 'tool-default-remove', { tool });
     }
   });
   bind('btn-prepare', () => perform(null, 'prepare', launchPayload()));
@@ -4215,10 +5084,7 @@ function bindStaticEvents() {
     const path = pipelinePath('previewing');
     if (path) return perform(null, 'pipeline-preview', { path });
   });
-  bind('btn-pipeline', () => {
-    const path = pipelinePath('running');
-    if (path) return perform(null, 'run-pipeline', { path });
-  });
+  bind('btn-pipeline', runPipelineFromPath);
   bind('w-path', () => { if ($('w-path').value.trim()) setPipelineNotice(''); }, 'input');
   bind('preset-refresh', loadPresets);
   bind('preset-select', () => { $('preset-name').value = $('preset-select').value; }, 'change');
@@ -4231,8 +5097,17 @@ function bindStaticEvents() {
     if (name && confirm('Remove preset ' + name + '? Existing scan results remain.')) return perform(loadPresets, 'preset-remove', { name });
   });
   bind('preset-preview', () => perform(null, 'preset-preview', { name: $('preset-select').value, target: $('preset-target').value.trim() || undefined }));
-  bind('preset-run', () => perform(null, 'preset-run', { name: $('preset-select').value, target: $('preset-target').value.trim() || undefined }));
+  bind('preset-run', runSavedPreset);
   bind('wf-add', addWorkflowStage);
+  bind('stage-edit-save', saveStageEditor);
+  bind('stage-edit-cancel', () => { editingStage = null; closeDialog('stage-edit-dialog'); });
+  bind('stage-edit-close', () => { editingStage = null; closeDialog('stage-edit-dialog'); });
+  bind('wf-edit-tool', () => {
+    const next = defaultPrefixForTool($('wf-edit-tool').value.trim());
+    const field = $('wf-edit-prefix');
+    if (field && (!field.value.trim() || field.value.trim() === editingPrefixDefault.trim())) field.value = next;
+    editingPrefixDefault = next;
+  }, 'change');
   bind('wf-save', saveWorkflow);
   bind('wf-template-recon', () => workflowTemplate('recon'));
   bind('wf-template-validation', () => workflowTemplate('validation'));

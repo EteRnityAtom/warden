@@ -42,8 +42,12 @@ class SecretStore:
         from .environment import data_root
 
         root = data_root().resolve()
-        default = (Path.home() / ".local/share/warden").resolve()
-        self.service = SERVICE if root == default else SERVICE + ":" + hashlib.sha256(str(root).encode()).hexdigest()[:16]
+        # The legacy default root keeps the same keyring namespace after the
+        # installer moves it to ~/warden.
+        defaults = {(Path.home() / "warden").resolve(),
+                    (Path.home() / ".local/share/warden").resolve()}
+        self.service = (SERVICE if root in defaults else
+                        SERVICE + ":" + hashlib.sha256(str(root).encode()).hexdigest()[:16])
         self._values: dict[str, str] = {}
         self._storage: dict[str, str] = {}
         backend = _keyring()
@@ -122,12 +126,15 @@ class SecretStore:
     def tool_config(self, tool: str) -> dict:
         if tool != 'waymore':
             return {}
-        config = {key: '' for key in ('FILTER_CODE', 'FILTER_MIME', 'FILTER_URL', 'FILTER_KEYWORDS',
-            'WEBHOOK_DISCORD', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'DEFAULT_OUTPUT_DIR', 'SOURCE_IP')}
-        config['CONTINUE_RESPONSES_IF_PIPED'] = True
-        config.update({key: self._values.get(key, '') for key in
-                       ('URLSCAN_API_KEY', 'VIRUSTOTAL_API_KEY', 'INTELX_API_KEY')})
-        return config
+        # Only a real provider key justifies replacing waymore's config file.
+        # An empty FILTER_URL/FILTER_MIME/FILTER_CODE is not "no filter":
+        # waymore splits the empty string, the empty token matches every URL,
+        # and it then discarded every result while still exiting 0 (a deep
+        # recon archive stage of 98 jobs collected zero URLs that way). A
+        # missing key falls back to the tool's own default filter instead.
+        return {key: self._values[key] for key in
+                ('URLSCAN_API_KEY', 'VIRUSTOTAL_API_KEY', 'INTELX_API_KEY')
+                if self._values.get(key)}
 
     def redact(self, text: str) -> str:
         for secret in sorted(set(self._values.values()), key=len, reverse=True):

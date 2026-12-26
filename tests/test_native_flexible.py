@@ -71,18 +71,22 @@ def test_whatweb_form_native_concurrency_and_shared_rate_agree_with_controller()
         controller = Controller(Scope(['example.com']), True, rate_cap=5)
         effective, command = controller._prepare('whatweb', 'https://example.com', values)
     assert effective['rate'] == 2
-    assert '--max-threads=11' in command
+    assert '--max-threads=11' in command and '--aggression=3' in command
+    # A page that cannot be opened must stay distinguishable from a page with no
+    # fingerprints; --no-errors erases the only line that says which happened.
+    assert '--no-errors' not in command
     with pytest.raises(Rejected):
         parse_form('whatweb', tool_schema('whatweb', rate_cap=5), {'rate': '6'})
 
 
-def test_masscan_wait_is_bounded_native_and_replaces_the_default():
+def test_masscan_wait_is_native_and_replaces_the_default():
     default = get('masscan').build_cmd('127.0.0.1', {}, 5)
     assert default[default.index('--wait') + 1] == '10'
     command = get('masscan').build_cmd('127.0.0.1', {'native_args': '--rate 5, --wait 2,'}, 5)
     assert command.count('--wait') == 1
     assert command[command.index('--wait') + 1] == '2'
-    for value in ('forever', '-1', '301'):
+    assert expand('masscan', {'native_args': ['--wait', '301']})
+    for value in ('forever', '-1'):
         with pytest.raises(Rejected):
             expand('masscan', {'native_args': ['--wait', value]})
 
@@ -191,10 +195,14 @@ def test_malformed_values_and_unmanaged_flags_still_fail(text):
 
 
 @pytest.mark.parametrize('options', [{'request_delay': '2-1'}, {'request_delay': '61'},
-                                    {'request_delay': '-1'}, {'match_time': '10'}, {'filter_time': '>3000001'}])
+                                    {'request_delay': '-1'}, {'match_time': '10'}])
 def test_new_ffuf_numeric_controls_are_bounded(options):
     with pytest.raises(Rejected):
         validate('ffuf', options)
+
+
+def test_ffuf_time_filter_has_no_upper_cap():
+    validate('ffuf', {'filter_time': '>3000001'})
 
 
 def test_editor_keeps_native_draft_and_allows_editing_existing_native_values(tmp_path):

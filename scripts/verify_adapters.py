@@ -12,7 +12,12 @@ never on "it has an adapter".
 
 No third-party host is ever contacted by the built-in plan: the only servers are
 a plain-HTTP and a self-signed-HTTPS fixture this process starts on 127.0.0.1 and
-tears down afterwards, scoped to ``127.0.0.1/32`` with the gate affirmed.
+tears down afterwards, scoped to ``127.0.0.1/32`` with the gate affirmed. The
+permutation generators (dnsgen, alterx) only read a seed host on stdin, so their
+fixture is a private name and no server or resolver is needed. One page answers
+403 with Cloudflare headers, so httpx-waf and wafw00f have a WAF to fingerprint;
+another page changes shape for a known parameter, so arjun and x8 find one; a
+third reflects an injected ``Set-Cookie`` line, so crlfuzz confirms a CRLF hit.
 
 Tools that need a target a loopback fixture cannot be (a real DNS domain with
 subdomains, a dangling CNAME, an archive-indexed host, a genuinely 403-protected
@@ -48,7 +53,8 @@ from warden.environment import configure_path, data_root
 
 # Loopback plan: tool -> (where, options, expected_kind). "where" picks the
 # fixture target. Everything not listed here needs a real authorized target.
-HTTP, HTTPS, JS, PORT = "http", "https", "js", "port"
+HTTP, HTTPS, JS, PORT, NAME, WAF = "http", "https", "js", "port", "name", "waf"
+PARAM, CRLF = "param", "crlf"
 PLAN: dict[str, tuple[str, dict, str]] = {
     "httpx": (HTTP, {}, "endpoint"),
     "katana": (HTTP, {}, "endpoint"),
@@ -58,7 +64,20 @@ PLAN: dict[str, tuple[str, dict, str]] = {
     "dirsearch": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "gobuster": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
     "wfuzz": (HTTP, {"wordlist": True, "threads": 1}, "endpoint"),
+    # Parameter discovery needs a page that changes only for a real parameter.
+    "arjun": (PARAM, {"wordlist": True}, "endpoint"),
+    "x8": (PARAM, {"wordlist": True, "threads": 1}, "endpoint"),
+    # A page that echoes an injected Set-Cookie line confirms a CRLF hit.
+    "crlfuzz": (CRLF, {}, "finding_candidate"),
+    "wafw00f": (WAF, {}, "endpoint"),
     "gospider": (HTTP, {"threads": 1}, "endpoint"),
+    "deep-crawler": (HTTP, {}, "endpoint"),
+    # Generators print permutations of the seed host; they contact nothing.
+    "dnsgen": (NAME, {}, "asset"),
+    "alterx": (NAME, {}, "asset"),
+    # A 403 page with Cloudflare headers is what httpx-waf fingerprints.
+    "httpx-waf": (WAF, {}, "endpoint"),
+    "tracking-relations": (HTTP, {}, "endpoint"),
     "hakrawler": (HTTP, {}, "endpoint"),
     "subjs": (HTTP, {}, "endpoint"),
     "linkfinder": (JS, {}, "endpoint"),
@@ -82,10 +101,8 @@ NEEDS_TARGET_REASON = {
     "dnsx": "DNS resolution; needs a resolvable domain",
     "puredns": "DNS brute force; needs a real domain and resolvers",
     "shuffledns": "DNS brute force; needs a real domain and resolvers",
-    "dnsgen": "permutation generator; needs a seed domain",
-    "alterx": "permutation generator; needs a seed domain",
     "asnmap": "ASN lookup; needs a real domain or ASN",
-    "gau": "archive query; needs an archive-indexed host",
+    "gau": "archive query; the loopback archive in scripts/smoke_gau_loopback.py records its card",
     "waybackurls": "archive query; needs an archive-indexed host",
     "waymore": "archive query; needs an archive-indexed host",
     "urlfinder": "archive query; needs an archive-indexed host",
@@ -95,12 +112,8 @@ NEEDS_TARGET_REASON = {
     "ghauri": "injection; needs an injectable lab parameter",
     "commix": "command injection; needs an injectable lab parameter",
     "dalfox": "reflected XSS; needs a reflecting lab parameter",
-    "crlfuzz": "CRLF injection; needs a vulnerable lab endpoint",
-    "arjun": "parameter discovery; needs a param-bearing endpoint",
-    "x8": "parameter discovery; needs a param-bearing endpoint",
     "paramspider": "archive param mining; needs an indexed host",
     "graphw00f": "GraphQL fingerprint; needs a GraphQL endpoint",
-    "wafw00f": "WAF fingerprint; needs a WAF-fronted host",
     "kiterunner": "API route brute; needs a .kite wordlist and API host",
     "interactsh-client": "OOB collector; registers a callback, nothing to assert on loopback",
     "nomore403": "403 bypass; needs a genuinely 403-protected lab path (a 200 fixture yields no bypass)",
@@ -115,6 +128,16 @@ NEEDS_TARGET_REASON = {
 class _Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/waf":
+            self._blocked()
+            return
+        if path.startswith("/crlf"):
+            # crlfuzz appends its payload to the path, so this is a prefix match.
+            self._crlf()
+            return
+        if path == "/param":
+            self._param()
+            return
         if path not in {"/", "/public", "/search", "/app.js"}:
             self.send_error(404)
             return
@@ -122,16 +145,48 @@ class _Fixture(http.server.BaseHTTPRequestHandler):
             body = (b'const google_api="AIzaSyA0000000000000000000000000000000000";'
                     b'const endpoint="/public";')
             ctype = "application/javascript"
-        else:
+        elif path == "/":
+            # Keep the root body distinct from /public and /search so dirsearch
+            # does not treat those pages as wildcard copies of the root.
+            # The tracking IDs give tracking-relations real values to extract.
             body = (b'<html><body><a href="/public">ok</a>'
                     b'<script src="/app.js"></script>'
+                    b'<script>var ua="UA-123456-1",gtm="GTM-LAB123";'
+                    b"fbq('init','123456789012345');</script>"
                     b'<form action="/search"></form></body></html>')
             ctype = "text/html"
-        self.send_response(200)
+        else:
+            body = (b'<html><body><a href="/public">ok</a>'
+                    b'<form action="/search"></form></body></html>')
+            ctype = "text/html"
+        self._reply(body, ctype=ctype)
+
+    def _reply(self, body: bytes, status: int = 200, ctype: str = "text/html",
+               headers: tuple[tuple[str, str], ...] = ()) -> None:
+        self.send_response(status)
+        for key, value in headers:
+            self.send_header(key, value)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _param(self):
+        """Change shape for a real parameter only, as arjun and x8 expect."""
+        names = {part.split("=", 1)[0] for part in self.path.partition("?")[2].split("&")}
+        body = (b"<html><body>" + b"<p>accepted parameter block</p>" * 80 + b"</body></html>"
+                if names & {"public", "search"} else b"<html><body>plain page</body></html>")
+        self._reply(body)
+
+    def _crlf(self):
+        """Echo an injected Set-Cookie line, so crlfuzz sees a confirmed hit."""
+        echoed = (("Set-Cookie", "param=crlfuzz"),) if "set-cookie:param=crlfuzz" in self.path.lower() else ()
+        self._reply(b"<html>crlf</html>", headers=echoed)
+
+    def _blocked(self):
+        """A 403 page shaped like a Cloudflare block, for the WAF probes."""
+        self._reply(b"<html><head><title>Blocked</title></head><body>denied</body></html>",
+                    status=403, headers=(("Server", "cloudflare"), ("cf-ray", "8a1b2c3d4e5f6a7b-LHR")))
 
     def log_message(self, *args):
         pass
@@ -193,6 +248,17 @@ def _options(tool: str, extra: dict, lab: Path, slow: bool) -> dict:
         options["wordlist"] = str(lab / "words.txt")
     if tool == "nuclei":
         options.update(templates=str(lab / "templates"), templates_approved=True)
+    if tool == "deep-crawler":
+        # The bridge stays silent until the crawler exits, so the job budget
+        # must exceed the one-minute crawl. The stall default follows
+        # max_runtime (core.py), so it needs no override. Skip the crawler's
+        # 146-name parameter phase: it is bounded only by rate, not max_runtime.
+        options.update(timeout=240, max_runtime=1, max_urls=200,
+                       no_passive=True, no_subdomains=True, no_params=True, threads=1)
+    if tool == "whatweb":
+        # Heavy aggression 4 adds many requests; at the smoke sweep's 1 req/s
+        # meter, stealthy aggression 1 with one worker fits the loopback budget.
+        options.update(aggression="1", threads=1)
     return options
 
 
@@ -223,9 +289,13 @@ async def run(record: bool, targets: dict, external_scope: Scope | None = None, 
         tls = _start(_Fixture, pem) if pem is not None else (None, None)
         tls_server, tls_port = tls
         base = {HTTP: f"http://127.0.0.1:{http_port}",
+                PARAM: f"http://127.0.0.1:{http_port}/param",
+                CRLF: f"http://127.0.0.1:{http_port}/crlf",
                 JS: f"http://127.0.0.1:{http_port}/app.js",
                 HTTPS: f"https://127.0.0.1:{tls_port}" if tls_port else None,
-                PORT: "127.0.0.1"}
+                PORT: "127.0.0.1",
+                NAME: "lab.test",
+                WAF: f"http://127.0.0.1:{http_port}/waf"}
         try:
             for name in registry.names():
                 adapter = registry.get(name)
@@ -255,7 +325,12 @@ async def run(record: bool, targets: dict, external_scope: Scope | None = None, 
                         options["ports"] = str(http_port)
                 if supplied is not None and external_scope is None:
                     raise ValueError("external smoke targets require explicit scope and authorization")
-                scope = Scope(["127.0.0.1/32"]) if supplied is None else external_scope
+                rules = ["127.0.0.1/32"]
+                if supplied is None and where == NAME:
+                    # The generators write permutations of the seed, so the
+                    # wildcard keeps their subdomains in scope. No lookup runs.
+                    rules = ["lab.test", "*.lab.test"]
+                scope = Scope(rules) if supplied is None else external_scope
                 controller = Controller(scope, True, parallel=1, rate_cap=5, host_parallel=1, native_mode=native_mode)
                 try:
                     result = await adapter.smoke_test(controller, target, options, expected)

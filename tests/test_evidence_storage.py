@@ -44,3 +44,16 @@ def test_warden_and_other_data_roots_use_separate_keyring_namespaces(tmp_path, m
         monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "one"))
         assert SecretStore().get("TRICKEST_TOKEN") == "fixture-token"
         assert first.service != second.service
+
+
+def test_home_warden_keeps_the_legacy_keyring_namespace(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("WARDEN_HOME", raising=False)
+    with patch("warden.secrets._keyring", return_value=None):
+        assert SecretStore().service == "warden"
+        monkeypatch.setenv("WARDEN_HOME", str(home / ".local/share/warden"))
+        assert SecretStore().service == "warden"
+        monkeypatch.setenv("WARDEN_HOME", str(home / "other"))
+        assert SecretStore().service != "warden"

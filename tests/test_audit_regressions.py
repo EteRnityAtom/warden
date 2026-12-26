@@ -75,7 +75,7 @@ class AuditRegressions(unittest.TestCase):
         command = registry.get("nomore403").build_cmd("http://127.0.0.1/", {
             "rate": 2, "proxy": "http://127.0.0.1:8888"}, 5)
         self.assertEqual(command[command.index("--delay") + 1], "500")
-        self.assertEqual(command[command.index("--max-goroutines") + 1], "1")
+        self.assertEqual(command[command.index("--max-goroutines") + 1], "100")
         self.assertEqual(command[command.index("--proxy") + 1], "http://127.0.0.1:8888")
 
     def test_active_injection_tools_are_not_automatically_retried(self):
@@ -91,10 +91,13 @@ class AuditRegressions(unittest.TestCase):
 
 
 class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
-    async def test_graphw00f_negative_exit_is_accepted_only_with_exact_completion_and_no_errors(self):
+    async def test_graphw00f_clean_negative_requires_exact_line_and_empty_stderr(self):
+        # Upstream exits 1 after its exact no-GraphQL verdict. Only that line
+        # with empty stderr is a clean negative; other exit-1 cases stay failed.
         cases = [('[x] Could not find GraphQL anywhere.', '', 'succeeded'),
                  ('[x] Could not find GraphQL anywhere.', 'unexpected runtime failure', 'failed'),
-                 ('unrelated output', '', 'failed')]
+                 ('unrelated output', '', 'failed'),
+                 ('prefix [x] Could not find GraphQL anywhere.', '', 'failed')]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             binary = root / 'graphw00f'
@@ -194,7 +197,8 @@ class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
             threads.append(threading.get_ident())
             return [(2, 1, 6, "", ("192.0.2.10", 0))]
 
-        with patch("warden.core.socket.getaddrinfo", side_effect=resolve):
+        with (patch("warden.core.socket.getaddrinfo", side_effect=resolve),
+              patch("warden.planning._raw_socket_available", return_value=True)):
             options, command, addresses = await controller._prepare_target("masscan", "example.com", {})
         self.assertNotEqual(threads[0], threading.get_ident())
         self.assertEqual(command[1], "192.0.2.10")
@@ -314,7 +318,8 @@ class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
         controller.jobs[second.id] = second
         controller._candidate(first, record)
         controller._candidate(second, record)
-        self.assertEqual(second.candidates, 1)
+        self.assertEqual(second.candidates, 0)
+        self.assertEqual(second.observations, 1)
         view = controller.candidates_view(job=second.id)
         self.assertEqual(view["total"], 1)
         self.assertEqual(view["rows"][0]["observations"][0]["job"], second.id)
@@ -356,7 +361,8 @@ class RoutedJobTests(unittest.IsolatedAsyncioTestCase):
             source_jobs.ingest_record(controller, first, record, snapshot)
             source_jobs.ingest_record(controller, second, record, snapshot)
             self.assertEqual(len(controller.candidates), 1)
-            self.assertEqual(second.candidates, 1)
+            self.assertEqual(second.candidates, 0)
+            self.assertEqual(second.observations, 1)
             self.assertEqual(controller.candidates_view(job=second.id)["total"], 1)
             self.assertEqual(controller.candidates[0]["observations"][0]["job"], second.id)
 
