@@ -5,6 +5,8 @@ import json
 import os
 import sys
 
+import pytest
+
 from warden.adapters.attack import graphw00f_line, wafw00f_line
 from warden.adapters.enum import (arjun_line, arjun_records, linkfinder_external,
                                   linkfinder_ignored, linkfinder_line, secretfinder_line,
@@ -148,6 +150,67 @@ def test_arjun_wrapper_fallback_does_not_leak_the_json_flag_or_temp_file(tmp_pat
     assert calls["executable"] == "/fake/arjun"
     assert calls["argv"] == ["/fake/arjun", "-u", "https://lab.invalid/"]
     assert not temp.exists()
+
+
+def test_arjun_probe_records_http_error_status_and_continues_scanning(capsys):
+    from types import SimpleNamespace
+
+    from warden.adapters import arjun_compat
+
+    class Response:
+        status_code = 503
+
+    def requester(request, payload=None):
+        return Response()
+
+    module = SimpleNamespace(requester=requester)
+
+    def initialize(request, wordlist, single_url=False):
+        response_1 = module.requester(request, {})
+        healthy = response_1.status_code not in (400, 413, 418, 429, 503)
+        if not healthy:
+            print('Target returned HTTP %i, this may cause problems.' % request.status_code)
+        return ['debug']
+
+    module.initialize = initialize
+    arjun_compat._patch_probe(module)
+    assert module.initialize({'url': 'https://lab.invalid/'}, {'debug'}) == ['debug']
+    assert 'Target returned HTTP 503, this may cause problems.' in capsys.readouterr().out
+
+
+def test_arjun_probe_marks_a_transport_error_string_as_skipped():
+    from types import SimpleNamespace
+
+    from warden.adapters import arjun_compat
+
+    def requester(request, payload=None):
+        return 'HTTPSConnectionPool: Read timed out.'
+
+    module = SimpleNamespace(requester=requester)
+
+    def initialize(request, wordlist, single_url=False):
+        response_1 = module.requester(request, {})
+        if response_1.status_code not in (400, 413, 418, 429, 503):
+            return ['debug']
+        return []
+
+    module.initialize = initialize
+    arjun_compat._patch_probe(module)
+    assert module.initialize({'url': 'https://lab.invalid/'}, {'debug'}) == 'skipped'
+
+
+def test_arjun_probe_does_not_hide_an_unrelated_attribute_error():
+    from types import SimpleNamespace
+
+    from warden.adapters import arjun_compat
+
+    def initialize(request, wordlist, single_url=False):
+        raise AttributeError('unrelated probe bug')
+
+    module = SimpleNamespace(initialize=initialize, requester=lambda request, payload=None: None)
+    arjun_compat._patch_probe(module)
+    with pytest.raises(AttributeError, match='unrelated probe bug'):
+        module.initialize({'url': 'https://lab.invalid/'}, {'debug'})
 
 
 def test_linkfinder_usage_and_traceback_frames_are_ignored():
