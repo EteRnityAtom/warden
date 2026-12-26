@@ -1307,18 +1307,21 @@ class OfflineViewer:
 
             def _host_ok(self) -> bool:
                 host = self.headers.get("Host", "")
+                if not host or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                                   for character in host):
+                    return False
                 try:
                     parts = urlsplit("//" + host)
-                    name, port = parts.hostname, parts.port
+                    port = parts.port
                 except ValueError:
                     return False
-                return (name in LOOPBACK_HOSTS and port == self.server.server_address[1]
+                return (bool(parts.hostname) and (port is None or 1 <= port <= 65535)
                         and not parts.username and not parts.password and not parts.path
                         and not parts.query and not parts.fragment)
 
             def do_GET(self):
                 if not self._host_ok():
-                    self._json(403, {"error": "forbidden: loopback Host header required"})
+                    self._json(403, {"error": "forbidden: invalid Host header"})
                     return
                 if not self._authorized():
                     self._json(403, {"error": "forbidden: valid viewer token required"})
@@ -1366,7 +1369,7 @@ class OfflineViewer:
 
             def _read_only(self):
                 if not self._host_ok():
-                    self._json(403, {"error": "forbidden: loopback Host header required"})
+                    self._json(403, {"error": "forbidden: invalid Host header"})
                     return
                 self._json(405, {"error": "offline viewer is read-only"})
 

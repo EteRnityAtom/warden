@@ -550,7 +550,7 @@ function pipelinePath(verb) {
 }
 function clearWorkspaceState() {
   for (const item of document.querySelectorAll('main input, main textarea, dialog input, dialog textarea')) {
-    if (item.type === 'checkbox') item.checked = false;
+    if (item.type === 'checkbox') item.checked = Boolean(item.defaultChecked);
     else item.value = '';
   }
   setValue('a-options', '{}');
@@ -580,18 +580,6 @@ function clearWorkspaceState() {
   setValue('target-host-rate-cap', '0');
   setValue('target-max-candidates', '0');
   setValue('target-max-output-lines', '0');
-  if ($('new-setup')) $('new-setup').checked = true;
-  if ($('new-switch')) $('new-switch').checked = true;
-  setText('d-format-in', 'auto');
-  setText('bbot-rate', '1');
-  setText('new-parallel', '0');
-  setText('new-host-parallel', '0');
-  setText('new-rate-cap', '0');
-  setText('new-host-rate-cap', '0');
-  setText('new-max-candidates', '0');
-  setText('new-max-output-lines', '0');
-  if ($('new-setup')) $('new-setup').checked = true;
-  if ($('new-switch')) $('new-switch').checked = true;
   clear('t-custom');
   clear('preset-select');
   clear('schedule-preset');
@@ -1039,7 +1027,7 @@ async function refresh() {
     const needsCandidates = ['mission', 'assets', 'screenshots', 'endpoints', 'parameters',
       'javascript', 'content', 'review', 'validators', 'findings', 'reports'].includes(page);
     const loadCandidates = needsCandidates;
-    const loadFindings = ['mission', 'validators', 'findings'].includes(page);
+    const loadFindings = ['mission', 'validators', 'findings', 'javascript'].includes(page);
     const loadScripts = page === 'javascript';
     const optional = promise => promise.catch(() => null);
     const [status, jobs, candidates, findings, scripts, surface, runs, monitors, events, audit, schedules, osint, rotator, progress, db, tracking] = await Promise.all([
@@ -1419,6 +1407,12 @@ function phaseKeyForStage(stage) {
   if (JS_TOOLS.includes(tool) || ['katana', 'gospider', 'hakrawler', 'deep-crawler', 'gau', 'waybackurls', 'waymore', 'urlfinder', 'amass', 'subfinder', 'dnsx', 'naabu', 'bbot'].includes(tool)) return 'discover';
   return 'map';
 }
+function isDoneStage(value) {
+  return ['completed', 'complete', 'succeeded', 'done', 'skipped', 'empty'].includes(text(value).toLowerCase());
+}
+function isFailedStage(value) {
+  return ['failed', 'blocked', 'error', 'killed', 'partial', 'quarantined', 'interrupted'].includes(text(value).toLowerCase());
+}
 function phaseStats(stages) {
   const review = currentReview().total;
   const stats = PHASES.map(phase => ({ ...phase, total: 0, done: 0, running: 0, failed: 0, queued: 0, manual: 0 }));
@@ -1427,9 +1421,9 @@ function phaseStats(stages) {
     const info = stats.find(item => item.key === key) || stats[1];
     const verdict = text(stage.state).toLowerCase();
     info.total += 1;
-    if (['completed', 'complete', 'succeeded', 'done', 'skipped'].includes(verdict)) info.done += 1;
+    if (isDoneStage(verdict)) info.done += 1;
     else if (verdict === 'running') info.running += 1;
-    else if (['failed', 'blocked', 'error', 'killed'].includes(verdict)) info.failed += 1;
+    else if (isFailedStage(verdict)) info.failed += 1;
     else info.queued += 1;
   }
   stats.find(item => item.key === 'scope').manual = (state.status?.scope_rules || []).length;
@@ -2568,6 +2562,9 @@ function openExploitDialog(url) {
   }
   const field = $('exploit-url');
   if (field) field.value = url;
+  for (const input of document.querySelectorAll('#exploit-tools input[name="exploit-tool"]')) {
+    input.checked = input.defaultChecked;
+  }
   openDialog('exploit-dialog');
 }
 async function runExploitDialog() {
@@ -3357,7 +3354,7 @@ function renderRunDetail() {
       if (!stages.length) continue;
       const group = node('div', 'stage-group');
       const head = node('div', 'stage-group-head');
-      add(head, icon(phase.icon), node('b', '', phase.label), node('span', '', stages.filter(stage => ['completed', 'complete', 'succeeded', 'skipped'].includes(stage.state)).length + '/' + stages.length));
+      add(head, icon(phase.icon), node('b', '', phase.label), node('span', '', stages.filter(stage => isDoneStage(stage.state)).length + '/' + stages.length));
       const grid = node('div', 'stage-grid');
       for (const stage of stages) grid.appendChild(stageCard(stage));
       add(group, head, grid);
@@ -3374,7 +3371,7 @@ function renderRunDetail() {
   renderResumePlan(run, plan);
 }
 function stageCard(stage) {
-  const card = node('div', 'stage-card ' + (stage.state === 'completed' ? 'done' : stage.state === 'running' ? 'running' : ['failed', 'blocked', 'partial'].includes(stage.state) ? 'failed' : 'queued'));
+  const card = node('div', 'stage-card ' + (isDoneStage(stage.state) ? 'done' : stage.state === 'running' ? 'running' : isFailedStage(stage.state) ? 'failed' : 'queued'));
   const top = node('div', 'sc-top');
   add(top, icon(phaseKeyForStage(stage) === 'validate' ? 'check-circle' : phaseKeyForStage(stage) === 'review' ? 'flag' : 'play'), node('span', 'sc-tool', stage.tool || stage.id));
   card.appendChild(top);
@@ -3410,7 +3407,7 @@ function stageCard(stage) {
   const fillBar = document.createElement('i');
   const total = Object.values(counts).reduce((sum, value) => sum + Number(value || 0), 0);
   const done = (counts.succeeded || 0) + (counts.failed || 0) + (counts.killed || 0);
-  let percent = stage.state === 'completed' ? 100 : stage.state === 'running' ? (total ? Math.round(done * 100 / total) : 45) : 0;
+  let percent = isDoneStage(stage.state) || isFailedStage(stage.state) ? 100 : stage.state === 'running' ? (total ? Math.round(done * 100 / total) : 45) : 0;
   if (stage.state === 'failed') percent = 100;
   fillBar.style.width = percent + '%';
   bar.appendChild(fillBar);
@@ -4058,8 +4055,20 @@ function setWordlistPrompt(tool) {
   setText('schema-note', 'Structured controls for ' + tool + '. Wordlist: ' + field.value.trim() + ' (editable; change saves it for this tool).');
   return false;
 }
-async function loadSchema() {
+function schemaToolNames() {
+  return new Set((state.readiness || [])
+    .filter(row => row && row.launch_command === 'run')
+    .map(row => text(row.tool)));
+}
+async function loadSchema(options = {}) {
   const tool = $('a-tool').value.trim();
+  if (tool && !schemaToolNames().has(tool)) {
+    if (options.quiet) {
+      setText('schema-note', 'Choose a tool from the daemon list to load this workspace’s controls.');
+      return;
+    }
+    throw new Error('Unknown tool: ' + tool);
+  }
   const serial = ++schemaSerial;
   if (tool === selectedTool && Object.keys(toolMetadata).length) return;
   rememberTool();
@@ -4505,8 +4514,7 @@ function runJob(run) {
   const ids = [];
   if (Array.isArray(run.job_ids)) ids.push(...run.job_ids);
   for (const stage of state.runProgress?.stages || []) ids.push(...(stage.jobs || []));
-  return ids.map(id => state.jobs.find(job => job.id === id)).find(Boolean) ||
-    state.jobs.find(job => job.target === run.target) || null;
+  return ids.map(id => state.jobs.find(job => job.id === id)).find(Boolean) || null;
 }
 function targetWorkflowChoices() {
   return (state.archetypes || []).filter(item => item.id && item.id !== 'exploitation-only');
@@ -4978,7 +4986,7 @@ function bindStaticEvents() {
   bind('exploit-run', runExploitDialog);
   bind('a-tool', loadSchema, 'change');
   let schemaTimer = null;
-  bind('a-tool', () => { clearTimeout(schemaTimer); schemaTimer = setTimeout(() => loadSchema().catch(error => message(error.message, false)), 250); }, 'input');
+  bind('a-tool', () => { clearTimeout(schemaTimer); schemaTimer = setTimeout(() => loadSchema({ quiet: true }).catch(error => message(error.message, false)), 250); }, 'input');
   bind('tool-default-load', loadToolDefault);
   bind('tool-form', async event => {
     const target = event.target;

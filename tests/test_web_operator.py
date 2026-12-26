@@ -16,6 +16,7 @@ from warden.daemon import request, serve
 from warden.planning import readiness
 from warden.presets import PresetStore
 from warden.web import Dashboard, Handler
+from warden.web_sessions import WebSessions
 from warden.workspaces import WorkspaceManager
 
 
@@ -34,19 +35,37 @@ def isolated_dashboard(tmp_path, **kwargs):
                      profiles={'external': tmp_path / 'external.sock'}, preset_store=PresetStore(tmp_path / 'presets'), **kwargs).start()
 
 
-def test_browser_assets_are_authenticated_and_origin_is_exact(tmp_path):
+def test_browser_assets_are_authenticated_and_origin_matches_host(tmp_path):
     dashboard = isolated_dashboard(tmp_path)
     try:
         status, _, _ = _get(dashboard, '/console.js')
         assert status == 401
         status, _, body = _get(dashboard, '/console.js', token=dashboard.token)
         assert status == 200 and b'workspace-switch' in body
-        for origin in ('http://127.0.0.1:1', f'https://127.0.0.1:{dashboard.port}',
+        for origin in ('http://127.0.0.1:1', 'https://127.0.0.1:1',
                        f'http://localhost:{dashboard.port}', 'null'):
             status, _ = _post(dashboard, {'action': 'pause'}, origin=origin)
             assert status == 403, origin
-        status, _, _ = _get(dashboard, '/api/status', token=dashboard.token, host='127.0.0.1:1')
+        # A TLS-terminating proxy sends an https Origin for the same host.
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin=f'https://127.0.0.1:{dashboard.port}')
+        assert status in {200, 503}
+        # A proxy may rewrite Host; the browser still marks the request same-origin.
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin='https://warden.tunnel.example', fetch_site='same-origin')
+        assert status in {200, 503}
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin='https://attacker.example', fetch_site='cross-site')
         assert status == 403
+        status, _ = _post(dashboard, {'action': 'pause'},
+                          origin='https://warden.tunnel.example', fetch_site='same-site')
+        assert status == 403
+        # A port-forward, tunnel or proxy can rewrite Host; the token still governs reads.
+        for host in ('127.0.0.1:1', '127.0.0.1', 'warden.tunnel.example'):
+            status, _, _ = _get(dashboard, '/api/status', token=dashboard.token, host=host)
+            assert status in {200, 503}, host
+        status, _, _ = _get(dashboard, '/api/status', host='warden.tunnel.example')
+        assert status == 401
         status, _, _ = _get(dashboard, '/api/status', token='\xff')
         assert status == 401
         connection = http.client.HTTPConnection('127.0.0.1', dashboard.port)
@@ -57,6 +76,33 @@ def test_browser_assets_are_authenticated_and_origin_is_exact(tmp_path):
         connection.close()
     finally:
         dashboard.stop()
+
+
+def test_shortcut_delete_keeps_profile_when_preference_save_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    socket = tmp_path / 'external.sock'
+    sessions = WebSessions(socket, manager=WorkspaceManager(tmp_path / 'managed'),
+                           profiles={'external': socket})
+    inspected = asyncio.run(sessions.inspect_delete('external'))
+    calls = []
+
+    def fail_hide(target, hide=True):
+        calls.append((Path(target), hide))
+        raise OSError('read-only preference directory')
+
+    monkeypatch.setattr('warden.web_sessions.hide_profile', fail_hide)
+    with pytest.raises(OSError, match='read-only'):
+        asyncio.run(sessions.delete('external', inspected['revision']))
+    assert 'external' in sessions.profiles
+    assert calls == [(socket, True)]
+
+    saved = []
+    monkeypatch.setattr('warden.web_sessions.hide_profile',
+                        lambda target, hide=True: saved.append((Path(target), hide)))
+    result = asyncio.run(sessions.delete('external', inspected['revision']))
+    assert result == {'removed_shortcut': 'external', 'daemon_retained': True}
+    assert 'external' not in sessions.profiles
+    assert saved == [(socket, True)]
 
 
 def test_workspace_token_rotation_binds_queued_actions_and_old_reads(tmp_path):

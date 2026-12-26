@@ -182,18 +182,25 @@ class WebSessions:
             raise ValueError('workspace changed since confirmation; inspect it again')
         socket = self.socket_for(name)
         managed = self.managed_name(name)
+        if not managed and (discard or save_path):
+            raise ValueError('external connections do not accept save/discard lifecycle operations')
+        # Save the hidden-profile preference first. If it fails, the shortcut
+        # stays in memory and on disk; a success reply always means the
+        # shortcut will not return after a restart.
+        await asyncio.to_thread(hide_profile, socket)
         result = {'removed_shortcut': name, 'daemon_retained': True}
         if managed:
-            # The confirmation token above ignores process-state churn; the
-            # registry check inside delete still wants the record's own hash.
-            record = self.manager.records().get(managed) or {}
-            result = await self.manager.delete(managed, expected_revision=self.manager.revision(record),
-                                               discard=discard, save_path=save_path)
-        elif discard or save_path:
-            raise ValueError('external connections do not accept save/discard lifecycle operations')
-        try:
-            await asyncio.to_thread(hide_profile, socket)
-        except (OSError, ValueError) as error:
-            result['preference_warning'] = str(error)
-        self.profiles.pop(name)
+            try:
+                # The confirmation token above ignores process-state churn; the
+                # registry check inside delete still wants the record's own hash.
+                record = self.manager.records().get(managed) or {}
+                result = await self.manager.delete(managed, expected_revision=self.manager.revision(record),
+                                                   discard=discard, save_path=save_path)
+            except BaseException:
+                try:
+                    await asyncio.to_thread(hide_profile, socket, False)
+                except (OSError, ValueError):
+                    pass
+                raise
+        self.profiles.pop(name, None)
         return result

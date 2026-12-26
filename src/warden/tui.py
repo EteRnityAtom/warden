@@ -1131,14 +1131,18 @@ class WardenApp(App):
 
         try:
             result = {'removed_shortcut': True, 'daemon_retained': True}
-            if managed:
-                save, discard = choice
-                result = await self.workspace_manager.delete(managed, expected_revision=revision,
-                    save_path=save, discard=discard)
+            await asyncio.to_thread(hide_profile, socket)
             try:
-                await asyncio.to_thread(hide_profile, socket)
-            except (OSError, ValueError) as error:
-                self._log(f'Profile removed; preference persistence failed: {error}', show=True)
+                if managed:
+                    save, discard = choice
+                    result = await self.workspace_manager.delete(managed, expected_revision=revision,
+                        save_path=save, discard=discard)
+            except BaseException:
+                try:
+                    await asyncio.to_thread(hide_profile, socket, False)
+                except (OSError, ValueError):
+                    pass
+                raise
             if self.profiles.get(profile) == socket:
                 self.profiles.pop(profile)
                 if self.profile == profile:

@@ -9,7 +9,7 @@ policy stay in one place.
 
 Safety properties:
 
-* loopback bind and loopback Host/Origin checks (DNS rebinding)
+* loopback bind; well-formed Host and same-origin Origin/Sec-Fetch-Site checks
 * per-process bearer token, required in the ``X-Warden-Token`` header for every
   mutation (a cookie alone is never sufficient, so cross-site POSTs fail)
 * JSON content type, 1 MiB body limit and a closed action allowlist
@@ -43,6 +43,7 @@ COVERAGE_STATUS = ("attempted", "candidate", "tested-clean", "not-applicable",
 RECIPES = ("subdomain-web", "subdomain-nuclei", "url-params")
 MAX_BODY = 1_048_576
 MAX_DRAIN = MAX_BODY + 65_536
+TARGET_RESTORE_WAIT = 125
 UNSET = object()
 
 INDEX = files('warden').joinpath('data/web-console.html').read_text(encoding='utf-8')
@@ -101,9 +102,13 @@ class Dashboard:
         self.target_restore_error = ''
         restore_targets = getattr(self.sessions.manager, 'restore_targets', None)
         if restore_targets is not None:
+            future = asyncio.run_coroutine_threadsafe(restore_targets(120), self.loop)
             try:
-                self.target_restore = asyncio.run_coroutine_threadsafe(
-                    restore_targets(120), self.loop).result() or []
+                self.target_restore = future.result(timeout=TARGET_RESTORE_WAIT) or []
+            except TimeoutError:
+                self.target_restore_error = (
+                    f'target restore did not finish within {TARGET_RESTORE_WAIT:g} seconds; '
+                    'it continues in the background')
             except Exception as exc:  # noqa: BLE001 - keep the console available if restore fails
                 self.target_restore_error = str(exc)[:300]
 
@@ -538,18 +543,19 @@ class Handler(BaseHTTPRequestHandler):
         Scoped deliberately to the GET/read path: ``_dispatch`` is the only
         caller, and it is never reached from a mutation (``do_POST`` goes
         through ``_post`` -> ``_locked_action`` -> ``_action`` directly). A
-        connection-refused/missing-socket error is the signature of a daemon
-        between unbind and rebind during a restart; a few hundred
-        milliseconds usually outlasts that gap, which turns what would be a
-        console full of individual 503s into one slightly slower request.
-        A reply timeout is a different thing -- the daemon is up but slow --
-        and is deliberately not retried here, since doing so would just double
-        an already-exhausted wait.
+        connection-refused, connection-reset, broken-pipe, or missing-socket
+        error is the signature of a daemon between unbind and rebind during a
+        restart; a few hundred milliseconds usually outlasts that gap, which
+        turns what would be a console full of individual 503s into one slightly
+        slower request. A reply timeout is a different thing -- the daemon is
+        up but slow -- and is deliberately not retried here, since doing so
+        would just double an already-exhausted wait.
         """
         for delay in (0.15, 0.4, None):
             try:
                 return self._api(path, query)
-            except (ConnectionRefusedError, FileNotFoundError):
+            except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError,
+                    ConnectionAbortedError, FileNotFoundError):
                 if delay is None:
                     raise
                 time.sleep(delay)
@@ -1424,12 +1430,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _host_ok(self) -> bool:
         host = self.headers.get("Host", "")
+        if not host or any(character.isspace() or ord(character) < 32 or ord(character) == 127
+                           for character in host):
+            return False
         try:
             parts = urlsplit('//' + host)
             name, port = parts.hostname, parts.port
         except ValueError:
             return False
-        return name in LOOPBACK_HOSTS and port == self.dashboard.port and not parts.username and not parts.password and not parts.path
+        if not name or (port is not None and not 1 <= port <= 65535):
+            return False
+        return not (parts.username or parts.password or parts.path or parts.query or parts.fragment)
 
     def _same_origin(self) -> bool:
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
@@ -1440,10 +1451,30 @@ class Handler(BaseHTTPRequestHandler):
             return True
         try:
             parsed = urlsplit(origin)
-            return (parsed.scheme == 'http' and parsed.netloc.casefold() == self.headers.get('Host', '').casefold()
-                    and not parsed.path and not parsed.query and not parsed.fragment and not parsed.username and not parsed.password)
         except ValueError:
             return False
+        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
+            return False
+        # The browser verified the request is same-origin. A tunnel or proxy
+        # may still rewrite Host, so do not compare that rewritten value.
+        if fetch_site in {"same-origin", "none"}:
+            return True
+        host_header = self.headers.get('Host', '')
+        try:
+            host = urlsplit('//' + host_header)
+            origin_port, host_port = parsed.port, host.port
+        except ValueError:
+            return False
+        if (not host.hostname or host.username or host.password or host.path
+                or host.query or host.fragment):
+            return False
+        default_port = 443 if parsed.scheme == 'https' else 80
+        if origin_port is None:
+            origin_port = default_port
+        if host_port is None:
+            host_port = default_port
+        return parsed.hostname.casefold() == host.hostname.casefold() and origin_port == host_port
 
     def _send(self, status: int, payload, *, body: bytes | None = None, cookie_token=None):
         if body is None:
@@ -1608,7 +1639,9 @@ def _int_field(payload: dict, name: str, default: int, low: int, high: int | Non
 
 
 def _bool_field(payload: dict, name: str, default: bool = False) -> bool:
-    value = payload.get(name, default)
+    value = payload.get(name)
+    if value is None:
+        return default
     if type(value) is not bool:
         raise ValueError(f"{name} must be true or false")
     return value

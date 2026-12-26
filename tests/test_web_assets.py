@@ -3,6 +3,69 @@ from html.parser import HTMLParser
 from importlib.resources import files
 
 
+def test_workspace_reset_restores_checkbox_defaults_and_writes_input_values():
+    html = files('warden').joinpath('data/web-console.html').read_text()
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    reset = script.split('function clearWorkspaceState()', 1)[1].split('\n}', 1)[0]
+    assert "if (item.type === 'checkbox') item.checked = Boolean(item.defaultChecked);" in reset
+    for control in ('d-format-in', 'bbot-rate', 'new-parallel', 'new-host-parallel',
+                    'new-rate-cap', 'new-host-rate-cap', 'new-max-candidates',
+                    'new-max-output-lines'):
+        assert "setValue('" + control + "'" in reset, control
+        assert "setText('" + control + "'" not in reset, control
+    for control in ('bbot-skip-keyless', 'new-setup', 'new-switch',
+                    'target-rotate', 'target-setup', 'target-switch'):
+        assert 'id="' + control + '" type="checkbox" checked' in html, control
+    for tool in ('sqlmap', 'ghauri', 'sstimap', 'commix', 'dalfox'):
+        assert html.count('name="exploit-tool" value="' + tool + '" checked') == 1, tool
+    assert 'input.checked = input.defaultChecked;' in script
+
+
+def test_javascript_page_loads_secret_findings_and_refreshes_them():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    findings = script.split('const loadFindings =', 1)[1].split(';', 1)[0]
+    assert "'javascript'" in findings
+    assert "const loadScripts = page === 'javascript';" in script
+
+
+def test_phase_rail_and_stage_cards_count_partial_and_empty_as_terminal():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    done = script.split('function isDoneStage', 1)[1].split('}', 1)[0]
+    failed = script.split('function isFailedStage', 1)[1].split('}', 1)[0]
+    assert "'empty'" in done
+    assert "'partial'" in failed
+    stats = script.split('function phaseStats(stages)', 1)[1].split('function phaseClass', 1)[0]
+    assert 'isDoneStage(verdict)' in stats and 'isFailedStage(verdict)' in stats
+    card = script.split('function stageCard(stage)', 1)[1].split('function renderRunNotices', 1)[0]
+    assert 'isDoneStage(stage.state)' in card and 'isFailedStage(stage.state)' in card
+
+
+def test_tool_dialog_waits_for_an_exact_known_tool_before_loading_schema():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    assert 'function schemaToolNames()' in script
+    load = script.split('async function loadSchema(', 1)[1].split('function readTypedOptions', 1)[0]
+    assert 'if (tool && !schemaToolNames().has(tool))' in load
+    assert 'loadSchema({ quiet: true })' in script
+
+
+def test_run_job_never_falls_back_to_an_unrelated_job_with_the_same_target():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    body = script.split('function runJob(run)', 1)[1].split('\n}', 1)[0]
+    assert 'job.target === run.target' not in body
+    assert '|| null' in body
+
+
+def test_builder_and_stage_editor_offer_the_same_transform_options():
+    html = files('warden').joinpath('data/web-console.html').read_text()
+
+    def transforms(select_id):
+        block = html.split('id="' + select_id + '"', 1)[1].split('</select>', 1)[0]
+        options = re.findall(r'<option(?: value="([^"]*)")?>([^<]*)</option>', block)
+        return [value or label for value, label in options]
+
+    assert transforms('wf-transform') == transforms('wf-edit-transform')
+
+
 class ConsoleMarkup(HTMLParser):
     def __init__(self):
         super().__init__()

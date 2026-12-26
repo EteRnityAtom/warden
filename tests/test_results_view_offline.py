@@ -246,16 +246,19 @@ def test_offline_server_serves_full_screen_and_artifacts_read_only(tmp_path):
             finally:
                 connection.close()
 
-        status, body = raw_host_status("attacker.invalid")
-        assert status == 403 and b"loopback Host" in body
+        # A tunnel or TLS proxy can rewrite Host; the token still governs access.
+        status, _ = raw_host_status("attacker.invalid")
+        assert status == 200
         status, body = raw_host_status("attacker.invalid", method="POST")
-        assert status == 403 and b"loopback Host" in body
+        assert status == 405 and b"read-only" in body
         status, _ = raw_host_status("127.0.0.1:1")
-        assert status == 403
+        assert status == 200
         status, _ = raw_host_status(f"localhost:{viewer.port}")
         assert status == 200
         status, _ = raw_host_status(f"[::1]:{viewer.port}")
         assert status == 200
+        status, body = raw_host_status("user@127.0.0.1")
+        assert status == 403 and b"invalid Host" in body
 
         status, page = get("/")
         assert status == 200 and "JS reports" in page and "Candidates" in page
