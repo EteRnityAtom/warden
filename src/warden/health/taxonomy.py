@@ -68,6 +68,17 @@ REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
         r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
         r"timed out|no route to host|network is unreachable|temporary failure|"
         r"no servers could be reached|failed to resolve", re.IGNORECASE),
+    # arjun 2.2.7 exits 0 after its chunk requests hit HTTP 400/413 (bad
+    # request), rate limits or transport errors and prints a skip line. Those
+    # terminal lines mean the target was not scanned, not a clean negative.
+    # The per-request bad-request warnings are left out: the wrapper retries
+    # with smaller chunks and a completed retry can legitimately find nothing.
+    "arjun": re.compile(
+        r"skipped\s+.*\s+due to errors|"
+        r"target has a rate limit in place|target might have a rate limit in place|"
+        r"target is unable to process requests|"
+        r"connection timed out, unable to increase timeout|"
+        r"encountered an error:", re.IGNORECASE),
 }
 
 # Per-tool signatures. Generic words are ambiguous across tools - "invalid" is
@@ -84,6 +95,11 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
     **{tool: ((pattern, "network"),) for tool, pattern in REQUEST_FAILURE_PATTERNS.items()},
     "httpx-waf": ((REQUEST_FAILURE_PATTERNS["httpx"], "network"),),
+    "arjun": ((re.compile(r"server received a bad request", re.IGNORECASE), "bad_input"),
+              (re.compile(r"target has a rate limit in place|hit rate limit|"
+                          r"target might have a rate limit in place", re.IGNORECASE),
+               "rate_limit"),
+              (REQUEST_FAILURE_PATTERNS["arjun"], "network")),
 }
 
 # A crash whose circumstances are known: the cause stays "crash" so the job is

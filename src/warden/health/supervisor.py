@@ -51,7 +51,10 @@ def health_report(controller) -> dict:
     jobs = []
     for job in controller.jobs.values():
         if job.state in {"failed", "quarantined", "killed"}:
-            jobs.append({"job": job.id, "tool": job.tool, "state": job.state,
+            jobs.append({"job": job.id, "tool": job.tool, "target": job.target,
+                         "targets": list(job.stdin_targets) if job.stdin_targets else [job.target],
+                         "failed_hosts": sorted(job.failed_hosts),
+                         "state": job.state,
                          "cause": job.cause, "reason": job.reason,
                          "remediation": job.remediation, "attempts": job.attempts})
     return {

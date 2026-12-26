@@ -82,6 +82,58 @@ class NativeCircuitTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_batched_httpx_failure_quarantines_the_failing_host_not_first_url(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        async def scenario():
+            with tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / "httpx"
+                binary.write_text(
+                    "#!/bin/sh\n"
+                    "cat >/dev/null\n"
+                    "printf \"[dbg] failed request 'https://demo.vflyorions.in/': "
+                    "context deadline exceeded\\n\" >&2\n"
+                    "exit 0\n", encoding="utf-8")
+                binary.chmod(0o700)
+                controller = Controller(Scope(["vflyorions.in", "*.vflyorions.in"]),
+                                       True, native_mode=True, backoff_base=0.01)
+                try:
+                    batch = ["https://ciproject.vflyorions.in/",
+                             "https://demo.vflyorions.in/"]
+                    with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                        jobs = []
+                        for _ in range(3):
+                            submitted = await controller.submit(
+                                "httpx", batch[0], {}, stdin_values=batch)
+                            job = controller.jobs[submitted["id"]]
+                            jobs.append(job)
+                            await job.task
+                    self.assertEqual(controller.failures,
+                                     {("httpx", "demo.vflyorions.in", "network"): 3})
+                    self.assertEqual([job.state for job in jobs],
+                                     ["failed", "failed", "quarantined"])
+                    self.assertEqual(jobs[-1].failed_hosts, {"demo.vflyorions.in"})
+                    self.assertEqual(jobs[-1].view()["failed_hosts"],
+                                     ["demo.vflyorions.in"])
+                    opened = [event["host"] for event in controller.events
+                              if event["kind"] == "circuit_open"]
+                    self.assertEqual(opened, ["demo.vflyorions.in"])
+                    report = health_report(controller)
+                    failed = [row for row in report["failed_jobs"]
+                              if row["state"] == "quarantined"][0]
+                    self.assertEqual(failed["target"], batch[0])
+                    self.assertEqual(failed["targets"], batch)
+                    self.assertEqual(failed["failed_hosts"], ["demo.vflyorions.in"])
+                    with self.assertRaisesRegex(Rejected, "circuit is open for demo.vflyorions.in"):
+                        await controller.submit("httpx", "https://demo.vflyorions.in/", {})
+                finally:
+                    await controller.close()
+
+        asyncio.run(scenario())
+
 
 class SupervisorTests(unittest.TestCase):
     def test_stall_detection_uses_the_newest_activity(self):

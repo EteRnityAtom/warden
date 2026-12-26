@@ -421,6 +421,7 @@ def test_empty_stage_reasons_name_clean_negative_tools_and_unlimited_dns_width()
     assert "no open ports" in empty_stage_reason("naabu", 1)
     assert "ASN or CIDR" in empty_stage_reason("asnmap", 1)
     assert "GraphQL" in empty_stage_reason("graphw00f", 1)
+    assert "no parameters" in empty_stage_reason("arjun", 9)
     assert "exited without usable output" in empty_stage_reason("unknown-tool", 2)
 
     class Config:

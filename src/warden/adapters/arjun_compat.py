@@ -18,6 +18,12 @@ arjun 2.2.7 has two bugs in ``initialize``:
   The wrapper gives the request mapping a real ``status_code`` taken from the
   response, so the warning matches upstream and parameter discovery still runs.
 
+The wrapper also retries a target with a smaller chunk size when arjun 2.2.7
+aborts after twenty HTTP 400/413 responses.  Arjun treats those answers as a
+bad request and asks the operator to pass ``-c``; the wrapper halves
+``mem.var['chunks']`` and probes the same target again instead of returning a
+silent empty result.
+
 The wrapper keeps arjun's own output, argument handling and exit code.  It
 runs under the interpreter named in arjun's shebang, because that is where the
 arjun package is installed; the daemon's virtualenv cannot import it.
@@ -58,8 +64,53 @@ class _ProbeRequest(dict):
     """Arjun request mapping that also carries the last response status."""
 
 
+def _patch_narrower(arjun_main) -> None:
+    """Close arjun's worker pool when a bad-request kill returns early.
+
+    Arjun 2.2.7 creates a ThreadPoolExecutor inside ``narrower`` and returns on
+    ``kill`` without shutting it down.  Those workers keep sending the old
+    oversized chunks and mutate ``bad_req_count`` while the retry starts, so
+    the retry can be killed by the previous attempt's threads.  Waiting for the
+    in-flight workers and cancelling queued ones keeps each retry isolated.
+    """
+    narrower = getattr(arjun_main, "narrower", None)
+    bruter = getattr(arjun_main, "bruter", None)
+    slicer = getattr(arjun_main, "slicer", None)
+    pool = getattr(arjun_main, "ThreadPoolExecutor", None)
+    completed = getattr(arjun_main, "as_completed", None)
+    mem = getattr(arjun_main, "mem", None)
+    if not (callable(narrower) and callable(bruter) and callable(slicer)
+            and pool is not None and callable(completed) and mem is not None
+            and isinstance(getattr(mem, "var", None), dict)):
+        return
+    info = getattr(arjun_main, "info", "")
+
+    def narrow(request, factors, param_groups):
+        anomalous = []
+        executor = pool(max_workers=mem.var["threads"])
+        try:
+            futures = [executor.submit(bruter, request, factors, params)
+                       for params in param_groups]
+            for index, future in enumerate(completed(futures)):
+                result = future.result()
+                if result:
+                    anomalous.extend(slicer(result))
+                if mem.var["kill"]:
+                    break
+                print("%s Processing chunks: %i/%-6i" %
+                      (info, index + 1, len(param_groups)), end="\r", flush=True)
+        finally:
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=True)
+        return anomalous
+
+    arjun_main.narrower = narrow
+
+
 def _patch_probe(arjun_main) -> None:
-    """Apply the two upstream probe fixes to the imported arjun module."""
+    """Apply the upstream compatibility fixes to the imported arjun module."""
     probe = arjun_main.initialize
     requester = getattr(arjun_main, "requester", None)
     if requester is not None:
@@ -74,18 +125,35 @@ def _patch_probe(arjun_main) -> None:
             return response
 
         arjun_main.requester = tracked_requester
+    _patch_narrower(arjun_main)
 
     def initialize(request, wordlist, single_url=False):
         wrapped = request if isinstance(request, _ProbeRequest) else _ProbeRequest(request)
-        try:
-            return probe(wrapped, wordlist, single_url=single_url)
-        except AttributeError as error:
-            # Arjun 2.2.7 calls response_1.status_code before its string check.
-            # A transport error string means the target was skipped, like
-            # upstream master.  Other AttributeError bugs must stay visible.
-            if getattr(error, "name", None) == "status_code" or "status_code" in str(error):
-                return "skipped"
-            raise
+        retries = 0
+        while True:
+            try:
+                result = probe(wrapped, wordlist, single_url=single_url)
+            except AttributeError as error:
+                # Arjun 2.2.7 calls response_1.status_code before its string check.
+                # A transport error string means the target was skipped, like
+                # upstream master.  Other AttributeError bugs must stay visible.
+                if getattr(error, "name", None) == "status_code" or "status_code" in str(error):
+                    return "skipped"
+                raise
+            mem = getattr(arjun_main, "mem", None)
+            var = getattr(mem, "var", None)
+            chunks = var.get("chunks") if isinstance(var, dict) else None
+            empty = result == "skipped" or (isinstance(result, list) and not result)
+            if (not empty or not isinstance(var, dict) or not var.get("kill")
+                    or int(var.get("bad_req_count") or 0) <= 20
+                    or not isinstance(chunks, int) or chunks <= 1 or retries >= 4):
+                return result
+            chunks = max(1, chunks // 2)
+            var["chunks"] = chunks
+            var["kill"] = False
+            var["bad_req_count"] = 0
+            retries += 1
+            print(f"[!] Retrying with chunk size {chunks} after a bad HTTP response", flush=True)
 
     arjun_main.initialize = initialize
 

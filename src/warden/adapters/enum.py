@@ -340,6 +340,14 @@ def arjun_command(target: str, options: dict, cap: int) -> list[str]:
                "--disable-redirects", "--rate-limit", str(rate(options, cap, cap))]
     if options.get("wordlist"):
         command.extend(["-w", wordlist(options, "arjun")])
+    if options.get("chunk_size") is None:
+        # Arjun 2.2.7 defaults to 250 parameters per GET chunk (~3 KB of URL),
+        # which servers with a 2 KB request-line limit reject with HTTP 400 or
+        # 413 until Arjun aborts after 20 bad requests. A 100-parameter default
+        # stays under the common limit; the compatibility wrapper halves it
+        # again when a stricter server still rejects the chunks. An explicit
+        # chunk_size is applied by native_options instead.
+        command.extend(["-c", "100"])
     return command
 
 

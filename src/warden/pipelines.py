@@ -142,6 +142,7 @@ EMPTY_STAGE_REASONS = {
     "httpx": "httpx probed the inputs but found no live HTTP service",
     "nuclei": "nuclei ran without matching any template on the target",
     "ffuf": "ffuf completed without matching any path on the target",
+    "arjun": "arjun found no parameters on the target",
     "waymore": "waymore returned no archived URLs",
 }
 

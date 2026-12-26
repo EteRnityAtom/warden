@@ -283,6 +283,32 @@ def test_progress_lines_are_ignored_not_parse_failures(tmp_path):
     asyncio.run(scenario())
 
 
+def test_arjun_bad_request_abort_is_a_failed_scan_not_a_clean_empty(tmp_path):
+    binary = tmp_path / "arjun"
+    binary.write_text(
+        "#!/bin/sh\n"
+        "printf '[!] Server received a bad request. Try decreasing the chunk size with -c option\\n'\n"
+        "printf '[-] Skipped https://app.coderabbit.ai/ due to errors\\n'\n"
+        "exit 0\n", encoding="utf-8")
+    binary.chmod(0o700)
+
+    async def scenario():
+        controller = Controller(Scope(["app.coderabbit.ai"]), True, native_mode=True)
+        try:
+            with patch("warden.adapters.enum.arjun_launch", return_value=[str(binary)]):
+                submitted = await controller.submit(
+                    "arjun", "https://app.coderabbit.ai/", {})
+                job = controller.jobs[submitted["id"]]
+                await job.task
+            assert job.state == "failed" and job.cause == "bad_input"
+            assert job.request_failures == 1
+            assert "invalid input" in job.reason
+        finally:
+            await controller.close()
+
+    asyncio.run(scenario())
+
+
 def test_naabu_packet_rate_is_separate_and_reserves_one_slot():
     controller = Controller(Scope(["127.0.0.1"]), True, parallel=2, rate_cap=10)
     options, command = controller._prepare("naabu", "127.0.0.1", {})

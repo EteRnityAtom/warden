@@ -405,6 +405,48 @@ def request_failure_line(tool: str, line: str) -> bool:
     return False
 
 
+def batch_failure_hosts(line: str, targets) -> set[str]:
+    """Hosts in a batched target list named by one request-failure line."""
+    targets = list(targets or ())
+    if len(targets) < 2:
+        return set()
+    batch_hosts = set()
+    for target in targets:
+        try:
+            batch_hosts.add(host_of(str(target)))
+        except Rejected:
+            continue
+    if not batch_hosts:
+        return set()
+    text = ANSI_ESCAPE.sub("", str(line))
+    candidates = []
+    try:
+        record = json.loads(text)
+    except (TypeError, ValueError):
+        record = None
+    if isinstance(record, dict):
+        for key in ("url", "input", "host", "hostname", "target"):
+            value = record.get(key)
+            if isinstance(value, str):
+                candidates.append(value)
+    candidates.extend(re.findall(r"https?://[^\s'\"<>`]+", text))
+    found = set()
+    for candidate in candidates:
+        candidate = candidate.strip().rstrip(",.;:)]}")
+        try:
+            host = host_of(candidate)
+        except Rejected:
+            continue
+        if host in batch_hosts:
+            found.add(host)
+    if not found:
+        lowered = text.lower()
+        for host in batch_hosts:
+            if re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w.-])", lowered):
+                found.add(host)
+    return found
+
+
 def _dnsx_partial_success(job: "Job") -> bool:
     """True when a dnsx batch produced useful DNS work despite resolver errors.
 
@@ -1203,6 +1245,9 @@ class Job:
     progress_total: int = 0
     rate_limit_hits: int = 0
     request_failures: int = 0
+    # Hosts named by request-failure lines in a batched job. Circuit and
+    # quarantine counters use these hosts instead of the batch's first URL.
+    failed_hosts: set[str] = field(default_factory=set, repr=False)
     valid_records: int = 0
     dnsx_answered: int = 0
     dnsx_failed: int = 0
@@ -1260,6 +1305,8 @@ class Job:
         result = {k: getattr(self, k) for k in ("id", "tool", "target", "profile", "state", "started", "ended", "last_output", "returncode", "lines", "output_capped", "candidates", "dropped", "attempts", "rss_bytes", "cpu_seconds", "reason", "cause", "remediation", "raw_output")}
         result["parse_failed"] = self.parse_failed
         result["lines_ignored"] = self.ignored
+        result["failed_hosts"] = sorted(self.failed_hosts)
+        result["batch_size"] = len(self.stdin_targets) if self.stdin_targets else 1
         result["observations"] = self.observations
         result["generated"] = self.generated
         result["generated_count"] = self.generated_count
@@ -2487,13 +2534,32 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             host = ('input:' + hashlib.sha256(job.target.encode()).hexdigest()[:24] if local_input else host_of(job.target))
 
             def record_failure(cause: str) -> None:
-                key = (job.tool, host, cause)
-                self.failures[key] = self.failures.get(key, 0) + 1
-                if self.failures[key] >= 3:
-                    job.state = "quarantined"
-                    self.event("circuit_open", job=job.id, tool=job.tool, host=host, cause=cause)
+                if job.stdin_targets and len(job.stdin_targets) > 1:
+                    failed_hosts = set(job.failed_hosts)
+                    if not failed_hosts:
+                        for line in job.stderr:
+                            if request_failure_line(job.tool, line):
+                                failed_hosts.update(batch_failure_hosts(line, job.stdin_targets))
+                    if not failed_hosts:
+                        # A batch with no identifiable failing host is a failed
+                        # job, but it must not open a circuit on its first URL.
+                        job.state = "failed"
+                        self.event("batch_failure_unattributed", job=job.id,
+                                   tool=job.tool, cause=cause,
+                                   targets=len(job.stdin_targets))
+                        return
+                    hosts = sorted(failed_hosts)
                 else:
-                    job.state = "failed"
+                    hosts = [host]
+                quarantined = False
+                for failed_host in hosts:
+                    key = (job.tool, failed_host, cause)
+                    self.failures[key] = self.failures.get(key, 0) + 1
+                    if self.failures[key] >= 3:
+                        quarantined = True
+                        self.event("circuit_open", job=job.id, tool=job.tool,
+                                   host=failed_host, cause=cause)
+                job.state = "quarantined" if quarantined else "failed"
 
             for attempt in range(1, 4):
                 if exhausted():
@@ -2824,6 +2890,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         job.failure_stopped = False
         job.rate_limit_hits = 0
         job.request_failures = 0
+        job.failed_hosts.clear()
         job.valid_records = 0
         job.dnsx_answered = 0
         job.dnsx_failed = 0
@@ -3557,9 +3624,18 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
 
     def _cleared(self, job: Job, host: str) -> None:
         """Book a success on this host and forget the tool's failure streak."""
+        cleared = {host}
+        if job.stdin_targets and len(job.stdin_targets) > 1:
+            cleared = set()
+            for target in job.stdin_targets:
+                try:
+                    cleared.add(host_of(target))
+                except Rejected:
+                    continue
+            cleared -= job.failed_hosts
         self._learn(job, host, 1)
         for key in list(self.failures):
-            if key[:2] == (job.tool, host):
+            if key[0] == job.tool and key[1] in cleared:
                 self.failures.pop(key)
 
     def _learn(self, job: Job, host: str, direction: int) -> None:
@@ -3715,6 +3791,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if not request_failure_line(job.tool, value):
             return
         job.request_failures += 1
+        if job.stdin_targets and len(job.stdin_targets) > 1:
+            job.failed_hosts.update(batch_failure_hosts(value, job.stdin_targets))
         if (job.tool == "ffuf" and job.candidates == 0
                 and job.request_failures >= 25 and not job.failure_stopped
                 and job.process is not None and job.process.returncode is None):
@@ -4719,8 +4797,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             if installation.get("degraded"):
                 raise Rejected(f"tool repair failed: {installation.get('tools', {}).get(job.tool)}")
             self.event("tool_repaired", job=job.id, tool=job.tool)
+        cleared_hosts = set(job.failed_hosts)
+        for target in job.stdin_targets or [job.target]:
+            try:
+                cleared_hosts.add(host_of(target))
+            except Rejected:
+                continue
         for key in list(self.failures):
-            if key[:2] == (job.tool, host_of(job.target)):
+            if key[:2] in {(job.tool, failed_host) for failed_host in cleared_hosts}:
                 self.failures.pop(key)
         self.event("manual_fix", job=job.id, action="relaunch requested")
         if job.tool == "bbot":

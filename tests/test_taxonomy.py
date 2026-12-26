@@ -208,6 +208,28 @@ class FieldRunTaxonomyTests(unittest.TestCase):
         self.assertIn("network failure", reason)
         self.assertIn("context deadline exceeded", reason)
 
+    def test_arjun_bad_request_abort_is_invalid_input_not_a_clean_negative(self):
+        line = "[!] Server received a bad request. Try decreasing the chunk size with -c option"
+        self.assertEqual(classify(0, [line], "arjun"), "bad_input")
+        reason = diagnose(0, [line], "arjun")
+        self.assertIn("invalid input", reason)
+        self.assertIn("chunk size", reason)
+
+    def test_arjun_rate_limit_and_skip_lines_are_failures(self):
+        from warden.core import request_failure_line
+
+        rate = "[!] Target has a rate limit in place, try --stable switch"
+        self.assertEqual(classify(0, [rate], "arjun"), "rate_limit")
+        self.assertIn("rate limited", diagnose(0, [rate], "arjun"))
+        self.assertTrue(request_failure_line("arjun", rate))
+        skipped = "[!] Skipped https://vflyorions.in/ due to errors"
+        self.assertEqual(classify(0, [skipped], "arjun"), "network")
+        self.assertIn("network failure", diagnose(0, [skipped], "arjun"))
+        self.assertTrue(request_failure_line("arjun", skipped))
+        # Per-chunk bad-request warnings can occur before a successful retry.
+        bad_request = "[!] Server received a bad request. Try decreasing the chunk size with -c option"
+        self.assertFalse(request_failure_line("arjun", bad_request))
+
 
 if __name__ == "__main__":
     unittest.main()

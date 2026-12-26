@@ -213,6 +213,84 @@ def test_arjun_probe_does_not_hide_an_unrelated_attribute_error():
         module.initialize({'url': 'https://lab.invalid/'}, {'debug'})
 
 
+def test_arjun_probe_retries_with_smaller_chunks_after_bad_request_abort():
+    from types import SimpleNamespace
+
+    from warden.adapters import arjun_compat
+
+    mem = SimpleNamespace(var={'chunks': 250, 'kill': True, 'bad_req_count': 21})
+    calls = []
+
+    def initialize(request, wordlist, single_url=False):
+        calls.append(mem.var['chunks'])
+        if len(calls) == 1:
+            mem.var['kill'] = True
+            mem.var['bad_req_count'] = 21
+            return 'skipped'
+        return ['debug']
+
+    module = SimpleNamespace(initialize=initialize, mem=mem,
+                             requester=lambda request, payload=None: None)
+    arjun_compat._patch_probe(module)
+    assert module.initialize({'url': 'https://lab.invalid/'}, {'debug'}) == ['debug']
+    assert calls == [250, 125]
+    assert mem.var['chunks'] == 125
+    assert mem.var['kill'] is False and mem.var['bad_req_count'] == 0
+
+
+def test_arjun_probe_keeps_a_clean_no_parameter_scan_once():
+    from types import SimpleNamespace
+
+    from warden.adapters import arjun_compat
+
+    mem = SimpleNamespace(var={'chunks': 100, 'kill': False, 'bad_req_count': 0})
+    calls = []
+
+    def initialize(request, wordlist, single_url=False):
+        calls.append(mem.var['chunks'])
+        return []
+
+    module = SimpleNamespace(initialize=initialize, mem=mem,
+                             requester=lambda request, payload=None: None)
+    arjun_compat._patch_probe(module)
+    assert module.initialize({'url': 'https://lab.invalid/'}, {'debug'}) == []
+    assert calls == [100]
+    assert mem.var['chunks'] == 100
+
+
+def test_arjun_narrower_waits_for_old_workers_before_retry():
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from types import SimpleNamespace
+
+    from warden.adapters import arjun_compat
+
+    mem = SimpleNamespace(var={'threads': 2, 'kill': False})
+    marker = []
+    slow_started = threading.Event()
+
+    def bruter(request, factors, params):
+        if params == {'kill': '1'}:
+            slow_started.wait(1)
+            mem.var['kill'] = True
+            return []
+        if params == {'slow': '1'}:
+            slow_started.set()
+            time.sleep(0.1)
+            marker.append('slow-finished')
+            return []
+        return []
+
+    module = SimpleNamespace(
+        narrower=lambda request, factors, groups: [], bruter=bruter,
+        slicer=lambda result: result, ThreadPoolExecutor=ThreadPoolExecutor,
+        as_completed=as_completed, mem=mem, info='')
+    arjun_compat._patch_narrower(module)
+    assert module.narrower({}, {}, [{'kill': '1'}, {'slow': '1'}]) == []
+    assert marker == ['slow-finished']
+
+
 def test_linkfinder_usage_and_traceback_frames_are_ignored():
     lines = (
         "Usage: python /home/user/.local/share/warden/third-party/LinkFinder/"

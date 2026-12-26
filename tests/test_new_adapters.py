@@ -263,6 +263,18 @@ class ArjunLaunchTests(unittest.TestCase):
         self.assertEqual(command[:len(prefix)], prefix)
         self.assertEqual(command[len(prefix):len(prefix) + 4], ["-T", "25", "-u", "https://lab.invalid/"])
 
+    def test_arjun_uses_smaller_default_chunk_size_and_keeps_operator_choice(self):
+        from unittest.mock import patch
+
+        with patch("warden.adapters.enum.arjun_launch", return_value=["arjun"]):
+            default = ADAPTERS["arjun"].build_cmd("https://lab.invalid/", {}, 100000)
+            explicit = ADAPTERS["arjun"].build_cmd(
+                "https://lab.invalid/", {"chunk_size": 40}, 100000)
+        self.assertEqual(default.count("-c"), 1)
+        self.assertEqual(default[default.index("-c") + 1], "100")
+        self.assertEqual(explicit.count("-c"), 1)
+        self.assertEqual(explicit[explicit.index("-c") + 1], "40")
+
 
 class PythonLaunchTests(unittest.TestCase):
     """A Python tool without -u can hide its progress until it exits."""
