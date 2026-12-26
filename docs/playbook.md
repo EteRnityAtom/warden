@@ -1583,7 +1583,7 @@ from a source checkout, so `scripts/pytest_gate.py` has its runner. A pip
 install of a release stays runtime-only; add `pip install -e '.[dev]'` to a
 development venv yourself.
 
-Browser tests (13) need Playwright and Chromium. Install them in the development
+Browser tests need Playwright and Chromium. Install them in the development
 venv and run the gate:
 
 ```bash
@@ -1592,7 +1592,7 @@ python -m playwright install --with-deps chromium
 WARDEN_REQUIRE_BROWSER=1 python3 scripts/pytest_gate.py
 ```
 
-Without the browser the 13 browser tests skip locally. CI installs the `xss`
+Without the browser the browser tests skip locally. CI installs the `xss`
 extra and Chromium and sets `WARDEN_REQUIRE_BROWSER=1`, so a missing browser
 fails the gate instead of silently skipping those tests.
 
