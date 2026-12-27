@@ -81,7 +81,70 @@ def waymore_line(line: str) -> ParsedLine | None:
     value = line.strip()
     if not value.startswith(("http://", "https://")):
         return None
-    return url_line(value)
+    if any(character.isspace() for character in value):
+        return None
+    try:
+        parts = urlsplit(value)
+        parts.port
+    except ValueError:
+        return None
+    if not parts.hostname:
+        return None
+    return ParsedLine(value)
+
+
+def waymore_ignored(line: str) -> bool:
+    """Provider/status prose is informational; malformed URLs stay parse gaps."""
+    text = line.strip()
+    if not text:
+        return True
+    return not text.startswith(("http://", "https://"))
+
+
+def dns_name_line(line: str) -> ParsedLine | None:
+    """Accept only normalized, syntactically valid DNS names.
+
+    dnsgen/alterx can emit empty labels (``org..example.com``), wildcards or
+    stray tokens. Those must never reach a resolver batch. A malformed
+    non-empty name remains an unparsed line rather than masquerading as a
+    valid candidate.
+    """
+    from warden.core import valid_dns_name
+
+    value = line.strip().rstrip(".").lower()
+    return ParsedLine(value) if valid_dns_name(value) else None
+
+
+HAKRAWLER_UNSUPPORTED_SCHEMES = (
+    "tel:", "mailto:", "javascript:", "data:", "ftp:", "ws:", "wss:",
+    "sms:", "about:", "blob:",
+)
+
+
+def hakrawler_ignored(line: str) -> bool:
+    """Non-HTTP links and tool banners are expected crawler output."""
+    text = line.strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    if lowered.startswith(HAKRAWLER_UNSUPPORTED_SCHEMES):
+        return True
+    if lowered.startswith(("[inf]", "[wrn]", "[err]", "[dbg]", "[info]",
+                           "[warn]", "[error]", "[debug]")):
+        return True
+    if lowered.startswith(("http://", "https://")):
+        return False
+    # A status/banner sentence without a URL scheme is narration; arbitrary
+    # malformed HTTP-looking records still reach the parser and count as errors.
+    return "://" not in text and not text.startswith(("//", "/"))
+
+
+def hakrawler_line(line: str) -> ParsedLine | None:
+    """Accept only standalone HTTP(S) URLs, never URLs quoted in banners."""
+    text = line.strip()
+    if not text.startswith(("http://", "https://")):
+        return None
+    return url_line(text)
 
 
 def tlsx_line(line: str, target: str | None = None) -> ParsedLine | None:
@@ -394,14 +457,14 @@ SPECS = (
              options=frozenset({"wordlist", "resolvers", "trusted_resolvers", "threads"}),
              notes="explicit bruteforce mode; native concurrency (10000 resolves, 250 wildcard checks) unless the operator sets threads"),
     ToolSpec("dnsgen", "dnsgen",
-             lambda t, o, r: ["dnsgen", "-"], plain_line,
+             lambda t, o, r: ["dnsgen", "-"], dns_name_line,
              options=frozenset(), stdin=True,
-             notes="reads the seed host on stdin"),
+             notes="reads the seed host on stdin; generated names are validated and normalized before DNS resolution"),
     ToolSpec("alterx", "alterx",
              lambda t, o, r: ["alterx", "-silent"],
-             plain_line,
+             dns_name_line,
              options=frozenset(), stdin=True,
-             notes="reads the seed host on stdin; no implicit limit unless result_limit is set"),
+             notes="reads the seed host on stdin; generated names are validated before DNS resolution; no implicit limit unless result_limit is set"),
     ToolSpec("asnmap", "asnmap",
              lambda t, o, r: ["asnmap", "-d", bare_host(t, "asnmap"), '-auth=false', '-duc', "-silent"],
              plain_line,
@@ -436,6 +499,7 @@ SPECS = (
     ToolSpec("waymore", "waymore",
              waymore_command,
              waymore_line,
+             ignored_line=waymore_ignored,
              options=frozenset(),
              stdin=True,
              preflight=waymore_preflight,
@@ -459,7 +523,8 @@ SPECS = (
     # source display is -s, so -u (unique URLs only) replaces them.
     ToolSpec("hakrawler", "hakrawler",
              lambda t, o, r: ["hakrawler", "-d", str(o.get("depth", 0)),
-                              "-t", str(threads(o, default=100)), "-u"], url_line,
+                              "-t", str(threads(o, default=100)), "-u"], hakrawler_line,
+             ignored_line=hakrawler_ignored,
              options=frozenset(), stdin=True, stdin_kind="url", http=True, proxy_flag="-proxy",
              notes="unlimited depth (0) and 100 workers by default; stdin takes full URLs"),
     # masscan understands socket addresses only: a hostname is resolved once here

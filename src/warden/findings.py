@@ -19,6 +19,17 @@ from .triage import TRACKING_KEYS, normalize
 TRIAGE_STATES = ("new", "triaged", "retest", "accepted", "rejected", "duplicate")
 TRIAGE_NOTE_REQUIRED = frozenset({"accepted", "rejected", "duplicate"})
 SEVERITIES = ("critical", "high", "medium", "low", "info", "unknown")
+CONFIDENCE_LEVELS = ("high", "medium", "low", "unknown")
+CONFIDENCE_SCORES = {"high": 3, "medium": 2, "low": 1, "unknown": 0}
+# Tools whose positive output is a direct vulnerability/secret confirmation
+# signal. Their records still remain candidates, but rank above generic hints.
+STRONG_EVIDENCE_TOOLS = frozenset({
+    "nuclei", "dalfox", "sqlmap", "ghauri", "commix", "sstimap", "xss-chrome",
+    "crlfuzz", "subzy", "nomore403", "trufflehog", "gitleaks", "smuggler",
+})
+WEAK_EVIDENCE_TOOLS = frozenset({
+    "secretfinder", "githack", "git-dumper", "js-analyze", "linkfinder",
+})
 
 # Keep this list in step with the semantic fields scanners actually use.  It is
 # deliberately broader than the display signature so two records with the same
@@ -93,6 +104,42 @@ def finding_severity(record=None, evidence=None) -> str:
                 value = value.strip().casefold()
                 return value if value in SEVERITIES else "unknown"
     return "unknown"
+
+
+def finding_confidence(record=None, evidence=None, tool: str = "") -> tuple[str, int]:
+    """Evidence-based confidence label and score for prioritising review.
+
+    Confidence is never verification. It only ranks candidates for the
+    operator: captured request/response evidence or a direct scanner match is
+    stronger than a signature returned without supporting evidence.
+    """
+    evidence = evidence if isinstance(evidence, dict) else {}
+    explicit = None
+    for source in (record, evidence):
+        if isinstance(source, dict):
+            value = source.get("confidence")
+            if isinstance(value, str) and value.strip().casefold() in CONFIDENCE_SCORES:
+                explicit = value.strip().casefold()
+                break
+    if explicit:
+        return explicit, CONFIDENCE_SCORES[explicit]
+    has_http = isinstance(evidence.get("http"), dict) and bool(evidence["http"])
+    has_match = any(isinstance(evidence.get(key), str) and evidence.get(key)
+                    for key in ("match_sha256", "scanner_fingerprint_sha256", "record_sha256"))
+    structured = False
+    for _prefix, nested in _nested(record):
+        if any(nested.get(key) not in (None, "", [], {}) for key in
+               ("proof", "request", "response", "matched-at", "trace", "evidence")):
+            structured = True
+            break
+    name = str(tool or "").casefold()
+    if name in STRONG_EVIDENCE_TOOLS and (has_http or structured):
+        return "high", CONFIDENCE_SCORES["high"]
+    if name in STRONG_EVIDENCE_TOOLS or has_http or has_match or structured:
+        return "medium", CONFIDENCE_SCORES["medium"]
+    if name in WEAK_EVIDENCE_TOOLS or finding_signature(record, evidence):
+        return "low", CONFIDENCE_SCORES["low"]
+    return "unknown", CONFIDENCE_SCORES["unknown"]
 
 
 def _resource_key(value: str) -> str:
@@ -177,7 +224,8 @@ def normalize_triage(value) -> dict:
     }
 
 
-__all__ = ["FINDING_IDENTITY_KEYS", "SEVERITIES", "TRIAGE_NOTE_REQUIRED",
-           "TRIAGE_STATES", "canonical_finding_id", "default_triage",
+__all__ = ["CONFIDENCE_LEVELS", "CONFIDENCE_SCORES", "FINDING_IDENTITY_KEYS",
+           "SEVERITIES", "TRIAGE_NOTE_REQUIRED", "TRIAGE_STATES",
+           "canonical_finding_id", "default_triage", "finding_confidence",
            "finding_severity", "finding_signature", "normalize_triage",
            "semantic_finding_identity"]

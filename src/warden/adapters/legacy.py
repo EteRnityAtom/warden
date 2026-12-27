@@ -23,11 +23,43 @@ class LegacyAdapter(MvpAdapter):
         self.stdin = name in {"dnsx", "naabu", "waybackurls"}
 
     def parse_line(self, line):
-        if self.name in {"assetfinder", "waybackurls"}:
+        if self.name == "assetfinder":
             value = line.strip()
-            if self.name == "assetfinder" and value.startswith("*."):
+            if value.startswith("*."):
                 return None
             return ParsedLine(value) if value else None
+        if self.name == "waybackurls":
+            # waybackurls emits one archived URL per line; blank lines are
+            # valid empty output, while non-empty non-URL text is malformed.
+            # A plain host line is also accepted for pipelines that seed a
+            # host inventory from waybackurls output.
+            import ipaddress
+            from urllib.parse import urlsplit
+
+            from warden.core import Rejected, host_of, valid_dns_name
+
+            value = line.strip()
+            if not value or any(character.isspace() for character in value):
+                return None
+            if value.startswith(("http://", "https://")):
+                try:
+                    parts = urlsplit(value)
+                    parts.port
+                except ValueError:
+                    return None
+                if not parts.hostname:
+                    return None
+                return ParsedLine(value)
+            try:
+                bare = host_of(value)
+            except Rejected:
+                return None
+            try:
+                ipaddress.ip_address(bare)
+            except ValueError:
+                if not valid_dns_name(bare):
+                    return None
+            return ParsedLine(bare)
         if self.name == "whatweb":
             text = line.strip()
             if text.startswith("{"):
@@ -74,6 +106,8 @@ class LegacyAdapter(MvpAdapter):
     def ignored_line(self, line):
         """Expected negative DNS answers and wildcard notices are not parse gaps."""
         value = line.strip()
+        if not value:
+            return True
         if self.name == "assetfinder":
             return value.startswith("*.")
         if self.name == "dnsx":

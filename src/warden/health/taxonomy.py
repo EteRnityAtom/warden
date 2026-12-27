@@ -73,7 +73,7 @@ REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
         r"\brefused\b|\bservfail\b|\bformerr\b|\bnotimp\b|i/o timeout|"
         r"connection timed out|timed out|no route to host|"
         r"network is unreachable|temporary failure|no servers could be reached|"
-        r"failed\s+to\s+resolve\s+[A-Za-z0-9_.*-]", re.IGNORECASE),
+        r"failed\s+to\s+resolve\s+[A-Za-z0-9_.*-]|request failure", re.IGNORECASE),
     # arjun 2.2.7 exits 0 after its chunk requests hit HTTP 400/413 (bad
     # request), rate limits or transport errors and prints a skip line. Those
     # terminal lines mean the target was not scanned, not a clean negative.
@@ -102,9 +102,15 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     **{tool: ((pattern, "network"),) for tool, pattern in REQUEST_FAILURE_PATTERNS.items()},
     "httpx-waf": ((REQUEST_FAILURE_PATTERNS["httpx"], "network"),),
     "arjun": ((re.compile(r"server received a bad request", re.IGNORECASE), "bad_input"),
-              (re.compile(r"target has a rate limit in place|hit rate limit|"
-                          r"target might have a rate limit in place", re.IGNORECASE),
-               "rate_limit"),
+              # Only an explicit rate-limit report is a confirmed rate limit.
+              # "Target might have a rate limit in place, try --stable switch"
+              # is Arjun's timeout hint after repeated connection timeouts, not
+              # an HTTP 429 or a verified limiter response.
+              (re.compile(r"\b(?:429|418)\b|target has a rate limit in place|"
+                          r"hit rate limit|rate limit exceeded|too many requests",
+                          re.IGNORECASE), "rate_limit"),
+              (re.compile(r"target might have a rate limit in place", re.IGNORECASE),
+               "network"),
               (REQUEST_FAILURE_PATTERNS["arjun"], "network")),
 }
 

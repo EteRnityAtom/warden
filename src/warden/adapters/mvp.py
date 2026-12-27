@@ -102,6 +102,29 @@ class MvpAdapter(Adapter):
         value = Controller._extract_value(record)
         return ParsedLine(value, record, str(record.get("type", "")).upper()) if value else None
 
+    def ignored_line(self, line: str) -> bool:
+        """Expected non-result lines from crawlers and HTTP probes.
+
+        Katana emits one JSON record per failed request with the same shape as
+        a result plus an ``error`` field; httpx emits unresolved-error records
+        for dead hosts. Those are expected outcomes, not parser gaps. Blank
+        whitespace is handled centrally for every adapter.
+        """
+        text = line.strip()
+        if not text:
+            return True
+        if self.name not in {"katana", "httpx"} or not text.startswith("{"):
+            return False
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(record, dict):
+            return False
+        if record.get("error") or record.get("failed") is True:
+            return True
+        return self.name == "httpx" and unresolved_error(record)
+
     def progress(self, line: str) -> Progress | None:
         if self.name != "ffuf":
             return None

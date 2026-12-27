@@ -38,7 +38,8 @@ from .adapters.registry import stdin_tools as _adapter_stdin_tools
 from .anomalies import SSWLR
 from .capacity import MAX_RATE_CAP
 from .errors import Rejected
-from .findings import TRIAGE_NOTE_REQUIRED, TRIAGE_STATES, normalize_triage
+from .findings import (CONFIDENCE_SCORES, TRIAGE_NOTE_REQUIRED, TRIAGE_STATES,
+                       normalize_triage)
 from .health import remediate
 from .health.supervisor import Supervisor
 from .health.taxonomy import (REMEDIATIONS, REQUEST_FAILURE_PATTERNS, STALL_MARKER,
@@ -73,6 +74,21 @@ GAU_PROVIDER_TIMEOUT = 0
 ALL_WAYMORE_PROVIDERS = ("wayback", "commoncrawl", "otx", "urlscan",
                          "virustotal", "intelx", "ghostarchive")
 WAYMORE_PROVIDER_TIMEOUT = 0
+
+# Conservative connection-rate defaults for network-heavy scanners. They are
+# defaults, not hard caps: an explicit operator rate/thread count still wins.
+# Removing the 100k-rate/100-thread archetype defaults is not enough by itself,
+# because direct submissions and saved nodes without rate options would still
+# hit the shared native ceiling.
+SAFE_RATE_DEFAULTS = {"dnsx": 25, "katana": 25, "arjun": 20}
+SAFE_THREAD_DEFAULTS = {"dnsx": 5, "katana": 10, "arjun": 5}
+# Safety ceilings apply even to saved older recipes that still carry the old
+# 100000-rate/100-thread values. An explicit lower operator value always wins.
+NETWORK_RATE_CEILINGS = {"dnsx": 200, "katana": 150, "arjun": 100}
+NETWORK_THREAD_CEILINGS = {"dnsx": 20, "katana": 30, "arjun": 20}
+NETWORK_ADAPTIVE_TOOLS = frozenset({"dnsx", "katana", "arjun"})
+FINDING_SEVERITY_WEIGHT = {"critical": 5, "high": 4, "medium": 3, "low": 2,
+                           "info": 1, "unknown": 0}
 
 
 class StallError(TimeoutError):
@@ -976,15 +992,26 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     for name in {'recursion', 'recursion_depth', 'recursion_strategy', 'depth', 'js_crawl', 'severity', 'tags', 'fuzz_url', 'request_body', 'headers'} & opts.keys():
         OPTION_META[name].validate(opts[name])
     fixed_slot = tool in {"assetfinder", "gau", "waybackurls", "whatweb"}
-    default_threads = 1 if tool in {"assetfinder", "waybackurls"} else 100
+    default_threads = (1 if tool in {"assetfinder", "waybackurls"}
+                       else SAFE_THREAD_DEFAULTS.get(tool, 100))
     threads = positive_int(opts.get("threads", default_threads), "threads")
     if tool == "naabu":
         # Naabu's -rate is packets/second, not HTTP requests/second. It has
         # its own band and does not inherit the small HTTP rate ceiling.
         rate = positive_int(opts.get("rate", 100_000), "packet rate")
     else:
-        default_rate = 1 if fixed_slot else (rate_cap if rate_cap and rate_cap > 0 else MAX_RATE_CAP)
+        if tool in SAFE_RATE_DEFAULTS:
+            safe_rate = SAFE_RATE_DEFAULTS[tool]
+            default_rate = (1 if fixed_slot else
+                            min(safe_rate, rate_cap) if rate_cap and rate_cap > 0
+                            else safe_rate)
+        else:
+            default_rate = 1 if fixed_slot else (rate_cap if rate_cap and rate_cap > 0 else MAX_RATE_CAP)
         rate = rate_int(opts.get("rate", default_rate), rate_cap)
+        if tool in NETWORK_RATE_CEILINGS:
+            rate = min(rate, NETWORK_RATE_CEILINGS[tool])
+    if tool in NETWORK_THREAD_CEILINGS:
+        threads = min(threads, NETWORK_THREAD_CEILINGS[tool])
     proxy = validated_proxy(opts.get("proxy")) if "proxy" in TOOL_OPTIONS[tool] else None
     host = host_of(target)
     if "://" in target:
@@ -1220,7 +1247,11 @@ def _command_for_base(tool: str, target: str, opts: dict, rate_cap: int) -> list
     if 'depth' in opts:
         depth = opts['depth']
         # Katana has no unlimited-depth sentinel: -d 0 stops after the seed.
+        # An explicit operator depth=0 stays unlimited through the sentinel.
         command.extend(['-d', '2147483647' if depth == 0 else str(depth)])
+    else:
+        # The recipe default is a bounded crawl, not unbounded expansion.
+        command.extend(['-d', '3'])
     if opts.get('js_crawl'):
         command.append('-jc')
     return [*command, "-proxy", proxy] if proxy else command
@@ -1539,6 +1570,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         self.dropped = 0
         self.candidate_evictions = 0
         self.failures: dict[tuple[str, str, str], int] = {}
+        # Wall-clock monotonic timestamp when a tool/host/cause circuit opened.
+        # After circuit_cooldown the circuit is half-open and a later job is
+        # allowed through to verify recovery; success clears the failure streak.
+        self.circuit_opened: dict[tuple[str, str, str], float] = {}
+        self.circuit_cooldown = remediate.CIRCUIT_COOLDOWN
         self.journal_path = Path(journal).expanduser() if journal else None
         self.journal = None
         self.results_db_path: Path | None = None
@@ -2056,7 +2092,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 raise Rejected("URL fragments are not valid scan targets")
         elif not is_bare_host(target, host):
             raise Rejected("target must be a bare host or HTTP(S) URL")
-        if remediate.circuit_open(self.failures, tool, host):
+        if remediate.circuit_open(self.failures, tool, host,
+                                  opened=self.circuit_opened, cooldown=self.circuit_cooldown):
             raise Rejected(f"{tool} circuit is open for {host}; inspect why and use fix after remediation")
         options = dict(options)
         if tool in {"deep-crawler", "js-analyze", "framework-playbooks", "git-dumper",
@@ -2146,11 +2183,18 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if self._metered(tool, options):
             fixed_rate = False
         supplied_rate = "rate" in options
-        # The native default is a generous working rate, not a hard ceiling:
-        # an explicit operator rate is never rejected by an artificial maximum.
-        options.setdefault("rate", 1 if fixed_rate
-                           else MAX_RATE_CAP if unlimited_rate
-                           else max(1, base_cap // max(1, self.parallel)))
+        # Network-heavy tools keep conservative defaults even in native or
+        # unlimited-cap mode. An explicit operator rate is limited only by the
+        # network safety ceiling; other tools keep the generous working rate.
+        if tool in SAFE_RATE_DEFAULTS and not supplied_rate:
+            safe_rate = SAFE_RATE_DEFAULTS[tool]
+            if not unlimited_rate and base_cap > 0:
+                safe_rate = min(safe_rate, base_cap)
+            default_rate = 1 if fixed_rate else safe_rate
+        else:
+            default_rate = (1 if fixed_rate else MAX_RATE_CAP if unlimited_rate
+                            else max(1, base_cap // max(1, self.parallel)))
+        options.setdefault("rate", default_rate)
         # Packet-rate tools are not HTTP request streams: naabu and masscan
         # send packets/sec, and the HTTP rate cap would make a port scan
         # unusable. They keep their own band (default 1000 packets/sec) and
@@ -2184,6 +2228,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     cap = max(cap, options["rate"])
                 else:
                     options["rate"] = max(1, min(learned, cap))
+        rate_ceiling = NETWORK_RATE_CEILINGS.get(tool)
+        if rate_ceiling and options["rate"] > rate_ceiling:
+            self.event("option_clamped", tool=tool, option="rate",
+                       requested=options["rate"], applied=rate_ceiling)
+            options["rate"] = rate_ceiling
         if tool in {"assetfinder", "waybackurls"}:
             options.setdefault("threads", 1)
         elif tool == "whatweb":
@@ -2197,6 +2246,24 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             # default goes through the bounded per-provider bridge.
             options.setdefault("threads", 100)
             options.setdefault("providers", ",".join(ALL_GAU_PROVIDERS))
+        elif tool in SAFE_THREAD_DEFAULTS:
+            # Arjun's --stable mode and delay option require a single worker;
+            # keep that invariant when filling defaults after native expansion.
+            if tool == "arjun" and (options.get("stable_mode")
+                                    or options.get("delay_seconds")):
+                options.setdefault("threads", 1)
+            else:
+                options.setdefault("threads", SAFE_THREAD_DEFAULTS[tool])
+        thread_ceiling = NETWORK_THREAD_CEILINGS.get(tool)
+        if thread_ceiling is not None:
+            try:
+                requested_threads = int(options.get("threads", 0))
+            except (TypeError, ValueError):
+                requested_threads = 0
+            if requested_threads > thread_ceiling:
+                self.event("option_clamped", tool=tool, option="threads",
+                           requested=requested_threads, applied=thread_ceiling)
+                options["threads"] = thread_ceiling
         total_timeout = limit_int(options.get("timeout", 0), "timeout")
         stall_default = 0
         if tool == "deep-crawler":
@@ -2441,7 +2508,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     batch_host = host_of(line)
                 else:
                     line = batch_host = host_of(value)
-                if remediate.circuit_open(self.failures, tool, batch_host):
+                if tool == "dnsx":
+                    if not valid_dns_name(batch_host):
+                        raise Rejected(f"dnsx requires valid DNS names; rejected {batch_host!r}")
+                if remediate.circuit_open(self.failures, tool, batch_host,
+                                          opened=self.circuit_opened,
+                                          cooldown=self.circuit_cooldown):
                     raise Rejected(f"{tool} circuit is open for {batch_host}; "
                                    "inspect why and use fix after remediation")
                 lines.append(line)
@@ -2644,10 +2716,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 for failed_host in hosts:
                     key = (job.tool, failed_host, cause)
                     self.failures[key] = self.failures.get(key, 0) + 1
-                    if self.failures[key] >= 3:
+                    if self.failures[key] >= remediate.CIRCUIT_THRESHOLD:
                         quarantined = True
+                        self.circuit_opened[key] = time.monotonic()
                         self.event("circuit_open", job=job.id, tool=job.tool,
-                                   host=failed_host, cause=cause)
+                                   host=failed_host, cause=cause,
+                                   cooldown=self.circuit_cooldown)
                 job.state = "quarantined" if quarantined else "failed"
 
             for attempt in range(1, self.max_attempts + 1):
@@ -2843,11 +2917,43 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     # success clears the streak on this host.
                     record_failure(cause)
                     break
+                previous_rate = None
                 if cause in {"rate_limit", "waf"} and self._rate_controlled(job.tool):
+                    previous_rate = job.rate
                     job.rate = max(1, job.rate // 2)
                     job.options["rate"] = job.rate
                     job.command = self._prepare(job.tool, job.target, job.options)[1]
-                    self._learn(job, host, -1)
+                    self._learn(job, host, -1, base=previous_rate)
+                if cause == "network" and job.tool in NETWORK_ADAPTIVE_TOOLS:
+                    # A resolver/target that timed out under load must not be
+                    # retried with the identical aggressive configuration.
+                    changed = False
+                    if self._rate_controlled(job.tool):
+                        previous_rate = job.rate
+                        job.rate = remediate.halve_rate(job.rate)
+                        job.options["rate"] = job.rate
+                        changed = True
+                    try:
+                        current_threads = int(job.options.get("threads", 0))
+                    except (TypeError, ValueError):
+                        current_threads = 0
+                    if current_threads > 1:
+                        job.options["threads"] = max(1, current_threads // 2)
+                        changed = True
+                    if job.tool == "arjun":
+                        # Arjun's own stable switch forces one worker and a
+                        # randomized delay; it addresses timeout-driven false
+                        # rate-limit hints without bypassing target controls.
+                        job.options["stable_mode"] = True
+                        job.options["threads"] = 1
+                        job.options.pop("delay_seconds", None)
+                        changed = True
+                    if changed:
+                        job.options.pop("native_extra", None)
+                        job.command = self._prepare(job.tool, job.target, job.options)[1]
+                        if self._rate_controlled(job.tool):
+                            self._learn(job, host, -1,
+                                       base=previous_rate if previous_rate is not None else job.rate)
                 if cause == "stall":
                     job.options["stall_timeout"] = job.options.get("stall_timeout", 0) * 2
                 if cause == "resource" and self.parallel > 0:
@@ -2869,8 +2975,10 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     record_failure("timeout")
                     break
                 self.event("retry", job=job.id, cause=cause, delay=delay,
-                           next_rate=job.rate, attempt=attempt,
-                           max_attempts=self.max_attempts)
+                           next_rate=job.rate,
+                           next_threads=job.options.get("threads"),
+                           stable_mode=bool(job.options.get("stable_mode")),
+                           attempt=attempt, max_attempts=self.max_attempts)
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
             job.state, job.reason = "killed", "cancelled by user"
@@ -3434,7 +3542,6 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 job.clean_negative = True
             if job.tool == "httpx":
                 self._settle_httpx_failures(job)
-            network_sensitive = job.tool in {"sslscan", "wafw00f", "graphw00f"}
             if job.tool == "dnsx" and (job.request_failures or job.dnsx_failed
                                       or job.dropped_domains):
                 if _dnsx_partial_success(job):
@@ -3453,13 +3560,22 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                             f"{job.dropped_domains} dropped")
             elif job.request_failures and ((job.candidates == 0 and job.observations == 0
                                             and not job.httpx_responded_hosts)
-                                           or network_sensitive or job.failure_stopped):
+                                           or job.failure_stopped):
                 if job.returncode == 0 or job.clean_negative or job.failure_stopped:
                     job.returncode = 1
                 if not any(request_failure_line(job.tool, line) for line in job.stderr):
                     job.stderr.append(
                         f"{job.tool} request failure: {job.request_failures} "
                         "request(s) failed with no results")
+            # A timeout on one probe must not discard valid records from the
+            # same job (wafw00f CSV hit, sslscan protocol rows, partial crawl).
+            # The job stays successful and the partial failure is reported as
+            # a separate event for the run report.
+            if (job.tool != "dnsx" and job.request_failures
+                    and (job.candidates or job.observations)):
+                self.event("job_partial_failures", job=job.id, tool=job.tool,
+                           failures=job.request_failures,
+                           candidates=job.candidates, observations=job.observations)
             if job.returncode == 0 and job.malformed_output:
                 # A tool that exits 0 while printing only unparseable lines did
                 # not complete a clean negative scan: its output contract broke.
@@ -3745,12 +3861,16 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 except Rejected:
                     continue
             cleared -= job.failed_hosts
-        self._learn(job, host, 1)
+        # A job that only succeeded after a throttled retry is not a clean run:
+        # keep the learned backoff instead of immediately increasing it again.
+        if job.attempts <= 1:
+            self._learn(job, host, 1)
         for key in list(self.failures):
             if key[0] == job.tool and key[1] in cleared:
                 self.failures.pop(key)
+                self.circuit_opened.pop(key, None)
 
-    def _learn(self, job: Job, host: str, direction: int) -> None:
+    def _learn(self, job: Job, host: str, direction: int, *, base: int | None = None) -> None:
         """Additive increase on clean runs, multiplicative decrease on pushback.
 
         The learned value only seeds the default for the next job on that host; an
@@ -3764,7 +3884,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if spec is not None and ("rate" not in spec.options or spec.rate_unit != "requests"):
             return
         key = (job.tool, host)
-        current = self.adaptive.get(key, job.rate)
+        current = self.adaptive.get(key, job.rate if base is None else base)
         if direction < 0:
             self.adaptive[key] = max(1, current // 2)
         else:
@@ -4227,20 +4347,50 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         candidate = self._candidate_at(index)
         if candidate["kind"] != "finding_candidate":
             raise Rejected("only finding candidates can be marked verified")
+        value = candidate.get("value", "")
+        if isinstance(value, str) and "://" in value and not self.scope.allows(value):
+            raise Rejected("candidate is no longer in scope for verification")
         self._prepare_finding(candidate)
-        candidate["verified"] = True
-        candidate["proof"] = proof.strip()
-        proof_text = candidate["proof"]
+        proof_text = proof.strip()
+        recorded_at = time.time()
+        verification = {
+            "state": "verified",
+            "proof": proof_text,
+            "method": "operator_manual",
+            "recorded_at": recorded_at,
+            "scope_authorized": True,
+            "captured_http_evidence": False,
+        }
+        evidence = candidate.get("evidence")
+        if isinstance(evidence, dict):
+            http = evidence.get("http")
+            if isinstance(http, dict):
+                verification["evidence_id"] = http.get("id")
+                verification["evidence_url"] = http.get("url")
+                verification["captured_http_evidence"] = bool(http.get("id"))
 
         def mark(row):
             row["verified"] = True
             row["proof"] = proof_text
+            row["verified_at"] = recorded_at
+            row["verification"] = dict(verification)
+            row["verification_state"] = "verified"
+            row["manual_verification_required"] = False
+            row_evidence = row.get("evidence")
+            if isinstance(row_evidence, dict):
+                row_evidence["verification"] = dict(verification)
             return True
 
         self.candidates.update_finding_group(candidate.get("finding_id"), mark)
         self.event("candidate_verified", index=index, job=candidate["job"],
-                   proof_attached=True)
-        return {"index": index, "verified": True, "proof": proof_text}
+                   proof_attached=True, verification_state="verified",
+                   confidence=candidate.get("confidence", "unknown"),
+                   evidence_id=verification.get("evidence_id"))
+        return {"index": index, "verified": True, "proof": proof_text,
+                "verification_state": "verified",
+                "manual_verification_required": False,
+                "confidence": candidate.get("confidence", "unknown"),
+                "verification": verification}
 
     def candidate_triage(self, index: int, state: str, note: str = "",
                          reviewer: str = "operator") -> dict:
@@ -4276,7 +4426,24 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                    reviewer=triage["reviewer"], verified=candidate["verified"])
         return {"index": index, "finding_id": candidate["finding_id"], "triage": triage,
                 "verified": bool(candidate["verified"]),
-                "manual_verification_required": not bool(candidate["verified"])}
+                "verification_state": ("verified" if candidate["verified"]
+                                       else candidate.get("verification_state", "unverified")),
+                "manual_verification_required": not bool(candidate["verified"]),
+                "confidence": candidate.get("confidence", "unknown")}
+
+    @staticmethod
+    def _finalize_finding_group(group: dict) -> dict:
+        if group["verified"] and group["verified"] == group["candidates"]:
+            group["verification_state"] = "verified"
+        elif group["verified"]:
+            group["verification_state"] = "partially_verified"
+        else:
+            group["verification_state"] = "unverified"
+        group["manual_review_required"] = group["verified"] < group["candidates"]
+        group["priority"] = (FINDING_SEVERITY_WEIGHT.get(group["severity"], 0) * 10
+                             + group["confidence_score"] * 2
+                             + (1 if group["verified"] else 0))
+        return group
 
     def _finding_group_summaries(self):
         """Stream one bounded summary at a time from the candidate log."""
@@ -4288,14 +4455,23 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 continue
             if finding_id != current_id:
                 if group is not None:
-                    yield group
+                    yield self._finalize_finding_group(group)
                 triage = normalize_triage(candidate.get("triage"))
+                confidence = candidate.get("confidence", "unknown")
+                if confidence not in CONFIDENCE_SCORES:
+                    confidence = "unknown"
+                confidence_score = candidate.get("confidence_score",
+                                                 CONFIDENCE_SCORES[confidence])
+                if not isinstance(confidence_score, int):
+                    confidence_score = CONFIDENCE_SCORES[confidence]
                 group = {
                     "finding_id": finding_id,
                     "signature": candidate.get("signature", ""),
                     "severity": candidate.get("severity", "unknown"),
                     "value": candidate.get("value", ""),
                     "triage": triage,
+                    "confidence": confidence,
+                    "confidence_score": confidence_score,
                     "candidates": 0,
                     "sightings": 0,
                     "tools": set(),
@@ -4305,6 +4481,12 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 current_id = finding_id
             group["candidates"] += 1
             group["sightings"] += 1
+            if candidate.get("confidence") in CONFIDENCE_SCORES:
+                score = candidate.get("confidence_score",
+                                      CONFIDENCE_SCORES[candidate["confidence"]])
+                if isinstance(score, int) and score > group["confidence_score"]:
+                    group["confidence"] = candidate["confidence"]
+                    group["confidence_score"] = score
             tool = candidate.get("tool")
             if tool:
                 group["tools"].add(str(tool))
@@ -4324,7 +4506,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 group["triage"] = triage
                 group["updated"] = triage["updated"]
         if group is not None:
-            yield group
+            yield self._finalize_finding_group(group)
 
     def finding_groups_view(self, state: str | None = None, limit: int = 200) -> dict:
         """Read canonical finding groups from the durable candidate log."""
@@ -4347,9 +4529,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 group["tools"] = sorted(group["tools"])
                 yield group
 
-        rank = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "unknown": 5}
         groups = heapq.nsmallest(limit, selected(), key=lambda row: (
-            rank.get(row["severity"], 5), -row["updated"],
+            -FINDING_SEVERITY_WEIGHT.get(row["severity"], 0),
+            -row.get("priority", 0), -row["updated"],
             str(row["signature"]).casefold(), row["finding_id"]))
         return {"total": total, "matched": matched, "states": counts,
                 "groups": groups, "truncated": matched > len(groups)}

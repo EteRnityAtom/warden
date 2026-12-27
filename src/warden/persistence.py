@@ -49,6 +49,7 @@ def capture(controller):
     snapshot.tool_coverage = {key: dict(value)
                               for key, value in controller.tool_coverage.items()}
     snapshot.failures = dict(controller.failures)
+    snapshot.circuit_opened = dict(getattr(controller, "circuit_opened", {}))
     surface_max = getattr(snapshot._candidate_source, "_max_id", None)
     for name in ("assets", "endpoints", "parameters", "services"):
         surface = getattr(controller, name)

@@ -27,6 +27,9 @@ LOGGER = logging.getLogger(__name__)
 # graph from silently handing them non-parameter URLs in the first place.
 PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstimap",
                                  "xss-chrome"})
+# Tools that require a TLS endpoint. Filtering here prevents an HTTP port 80
+# endpoint from being launched and then reported as a TLS configuration scan.
+TLS_ONLY_STAGE_TOOLS = frozenset({"sslscan"})
 # HTTP-facing stages must still see the operator's seed when a passive upstream
 # (for example subfinder on an exact-host scope) returns nothing. Otherwise a
 # single-host engagement silently starts probe, crawl and tech with zero inputs.
@@ -115,7 +118,9 @@ def stage_deadline(run, spec, node):
 # run, so a stage hands several names to one job unless the operator sets
 # batch_size. subjs is smaller because every URL in a batch is first fetched
 # through the job's meter to build its local document.
-BATCH_STDIN_TOOLS = {"dnsx": 1000, "httpx": 100, "subjs": 10, "naabu": 25}
+# dnsx batches stay modest so one batch failure/dropped-name report cannot
+# wipe out a thousand generated names at once and resolver fan-out stays bounded.
+BATCH_STDIN_TOOLS = {"dnsx": 200, "httpx": 100, "subjs": 10, "naabu": 25}
 # Options that configure a stage rather than one job. They are removed before
 # an adapter validates a launch, so they never reach prepare() or submit().
 STAGE_ONLY_OPTIONS = frozenset({"batch_size", "rank_params"})
@@ -651,7 +656,8 @@ GENERATED_STAGE_TOOLS = frozenset({"alterx", "dnsgen", "gotator"})
 # collapsing duplicate paths first, a site with thousands of discovered pages
 # queued thousands of identical jobs.
 ORIGIN_STAGE_TOOLS = frozenset({"whatweb", "wafw00f", "graphw00f", "tlsx",
-                                "katana", "deep-crawler", "dirsearch", "ffuf"})
+                                "sslscan", "katana", "deep-crawler", "dirsearch",
+                                "ffuf"})
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
@@ -1039,7 +1045,7 @@ def adapt_input(tool: str, value: str) -> str:
 
 
 async def execute(controller, run, spec, *, resume=None):
-    from .core import Rejected, host_of, network_of
+    from .core import Rejected, host_of, network_of, valid_dns_name
 
     outputs = {}
     tasks = {}
@@ -1125,6 +1131,8 @@ async def execute(controller, run, spec, *, resume=None):
                              if (source.get("kind") is None or kind == source["kind"])}
         generated = set()
         transformed = set()
+        tls_filtered = 0
+        invalid_dns = 0
         for value in inputs:
             reported = value
             if not controller.scope.allows(value):
@@ -1157,6 +1165,40 @@ async def execute(controller, run, spec, *, resume=None):
             transformed.add(value)
             if reported in generated_raw:
                 generated.add(value)
+        if tool in TLS_ONLY_STAGE_TOOLS and transformed:
+            kept = set()
+            for value in transformed:
+                try:
+                    parts = urlsplit(value)
+                    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+                except ValueError:
+                    tls_filtered += 1
+                    continue
+                if parts.scheme.lower() == "https" and parts.hostname and port != 80:
+                    kept.add(value)
+                else:
+                    tls_filtered += 1
+            if tls_filtered:
+                controller.event("pipeline_tls_inputs_filtered", run=run["id"],
+                                 node=identity, tool=tool, dropped=tls_filtered,
+                                 kept=len(kept))
+            transformed = kept
+        if tool == "dnsx" and transformed:
+            kept_dns = set()
+            for value in transformed:
+                try:
+                    name = host_of(value).rstrip(".").lower()
+                except Rejected:
+                    invalid_dns += 1
+                    continue
+                if valid_dns_name(name):
+                    kept_dns.add(name)
+                else:
+                    invalid_dns += 1
+            if invalid_dns:
+                controller.event("pipeline_invalid_dns_inputs", run=run["id"],
+                                 node=identity, dropped=invalid_dns, kept=len(kept_dns))
+            transformed = kept_dns
         if (tool == 'url-triage' and isinstance(source, dict)
                 and node.get('options', {}).get('archive_fallback')):
             # Archive providers rate-limit or go offline, and a partial provider
@@ -1277,6 +1319,12 @@ async def execute(controller, run, spec, *, resume=None):
                 blocked_stage = True
             elif triage_summary is not None:
                 view['reason'] = 'no URLs matched the triage filters'
+            elif tool in TLS_ONLY_STAGE_TOOLS and tls_filtered:
+                view['reason'] = ('no HTTPS/TLS endpoints from upstream; '
+                                  f'{tls_filtered} plain HTTP endpoint(s) excluded from TLS scanning')
+            elif tool == 'dnsx' and invalid_dns:
+                view['reason'] = (f'no valid DNS names from upstream; {invalid_dns} malformed '
+                                  'generated name(s) were filtered before resolution')
             elif transformed:
                 view['reason'] = 'all stage inputs were dropped by the stage filters'
             elif isinstance(source, dict) and source.get('from'):
@@ -1488,6 +1536,12 @@ async def execute(controller, run, spec, *, resume=None):
             if archive_errors:
                 controller.event("archive_provider_errors", run=run["id"], node=identity,
                                  errors=archive_errors, output_count=len(collected))
+                if collected:
+                    # Keep usable URLs from healthy providers, but make the
+                    # provider outage visible on the stage instead of hiding it
+                    # behind an unqualified success.
+                    warning = "archive provider warnings: " + "; ".join(archive_errors)
+                    view["reason"] = "; ".join(filter(None, [view.get("reason"), warning]))
         if view["state"] == "succeeded" and not collected:
             # The tool exited cleanly but produced nothing usable (an empty
             # subfinder on a host seed, or every result dropped by policy).

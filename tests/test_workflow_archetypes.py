@@ -374,7 +374,8 @@ def test_research_recon_archetype_adds_the_2026_methodology_stages():
     assert nodes["waybackurls"]["options"]["include_subdomains"] is True
     assert nodes["dirs"]["options"]["wordlist"].endswith("combined_directories.txt")
     assert "exposures" not in nodes
-    for identity in ("crawl", "gospider", "hakrawler"):
+    assert nodes["crawl"]["options"]["depth"] == 3  # katana keeps a bounded default depth
+    for identity in ("gospider", "hakrawler"):
         assert nodes[identity]["options"]["depth"] == 0, identity
     assert nodes["gospider"]["options"]["delay_seconds"] == 0
     phase_ids = {node_id for phase in archetype["phases"] for node_id in phase["nodes"]}
@@ -400,16 +401,27 @@ def test_every_archetype_removes_hidden_rate_and_thread_throttles(tmp_path):
                 assert options["rate"] == MAX_RATE_CAP, node["id"]
             if node["tool"] in _UNLIMITED_THREADS_TOOLS:
                 assert options["threads"] == 100, node["id"]
+            if node["tool"] == "dnsx":
+                assert options["rate"] == 25 and options["threads"] == 5, node["id"]
+            if node["tool"] == "katana":
+                assert options["rate"] == 25 and options["threads"] == 10, node["id"]
+                assert options["depth"] == 3, node["id"]
+            if node["tool"] == "arjun":
+                assert options["rate"] == 20 and options["threads"] == 5, node["id"]
 
     deep = next(item for item in list_archetypes() if item["id"] == "deep-recon-2026")
     nodes = {node["id"]: node for node in _validated(deep)["nodes"]}
-    # Every heavy tool uses the configured ceiling, not a smaller safe limit.
+    # Heavy stages keep the configured ceiling; resolver/crawler/parameter
+    # stages keep conservative connection defaults so one stage cannot
+    # saturate the target or resolver.
     assert nodes["quickdirs"]["options"]["rate"] == MAX_RATE_CAP
     assert nodes["quickdirs"]["options"]["threads"] == 100
-    assert nodes["params"]["options"]["rate"] == MAX_RATE_CAP
-    assert nodes["params"]["options"]["threads"] == 100
+    assert nodes["params"]["options"]["rate"] == 20
+    assert nodes["params"]["options"]["threads"] == 5
     assert nodes["probe"]["options"]["rate"] == MAX_RATE_CAP
     assert nodes["probe"]["options"]["threads"] == 100
+    assert nodes["dns"]["options"]["rate"] == 25
+    assert nodes["dns"]["options"]["threads"] == 5
 
     words = tmp_path / "words.txt"
     words.write_text("admin\n")
@@ -432,8 +444,9 @@ def test_every_archetype_removes_hidden_rate_and_thread_throttles(tmp_path):
         assert command[command.index("--max-runtime") + 1] == "0"
         _options, command = controller._prepare("katana", "https://lab.invalid/",
                                                 launch_options(dict(nodes["crawl"]["options"])))
-        assert command[command.index("-rl") + 1] == str(MAX_RATE_CAP)
-        assert command[command.index("-c") + 1] == "100"
+        assert command[command.index("-rl") + 1] == "25"
+        assert command[command.index("-c") + 1] == "10"
+        assert command[command.index("-d") + 1] == "3"
     finally:
         asyncio.run(controller.close())
 
@@ -455,15 +468,20 @@ def test_adapter_defaults_have_no_hidden_rate_thread_or_timeout_throttles(tmp_pa
     def flag(command, name):
         return command[command.index(name) + 1]
 
-    # Core builders: native defaults are the configured ceiling, not 1 or 5.
+    # Core builders: ordinary tools use the configured ceiling, while
+    # resolver/crawler tools keep conservative defaults unless overridden.
     ffuf = command_for("ffuf", "https://lab.invalid/", {"wordlist": str(words)}, MAX_RATE_CAP)
     assert flag(ffuf, "-rate") == cap and flag(ffuf, "-t") == "100"
     httpx = command_for("httpx", "https://lab.invalid/", {}, MAX_RATE_CAP)
     assert flag(httpx, "-rl") == cap and flag(httpx, "-t") == "100"
     dnsx = command_for("dnsx", "lab.invalid", {}, MAX_RATE_CAP)
-    assert flag(dnsx, "-rl") == cap and flag(dnsx, "-t") == "100"
+    assert flag(dnsx, "-rl") == "25" and flag(dnsx, "-t") == "5"
     katana = command_for("katana", "https://lab.invalid/", {}, MAX_RATE_CAP)
-    assert flag(katana, "-rl") == cap and flag(katana, "-c") == "100"
+    assert flag(katana, "-rl") == "25" and flag(katana, "-c") == "10"
+    assert flag(katana, "-d") == "3"
+    # Explicit operator values still reach the command unchanged.
+    dnsx_fast = command_for("dnsx", "lab.invalid", {"rate": 80, "threads": 12}, MAX_RATE_CAP)
+    assert flag(dnsx_fast, "-rl") == "80" and flag(dnsx_fast, "-t") == "12"
     nuclei = command_for("nuclei", "https://lab.invalid/", {"templates": str(template)}, MAX_RATE_CAP)
     assert flag(nuclei, "-rl") == cap and flag(nuclei, "-c") == "100"
     naabu = command_for("naabu", "lab.invalid", {}, MAX_RATE_CAP)
@@ -480,7 +498,7 @@ def test_adapter_defaults_have_no_hidden_rate_thread_or_timeout_throttles(tmp_pa
     # Adapter defaults: no injected 1/5-worker, rate-1 or timeout cap.
     cases = [
         ("deep-crawler", "https://lab.invalid/", {}, "--rate-limit", cap, "--concurrency", "100"),
-        ("arjun", "https://lab.invalid/", {}, "--rate-limit", cap, "-t", "100"),
+        ("arjun", "https://lab.invalid/", {}, "--rate-limit", "20", "-t", "5"),
         ("puredns", "lab.invalid", {"wordlist": str(words), "resolvers": str(resolvers)},
          "--rate-limit", cap, "--threads", "100"),
         ("dirsearch", "https://lab.invalid/", {"wordlist": str(words)}, "--max-rate", cap, "-t", "100"),
@@ -700,7 +718,9 @@ def test_recon_archetypes_keep_full_coverage_without_tool_limits():
         for node in nodes:
             if node["tool"] == "naabu":
                 assert node["options"]["top_ports"] == 0
-            if node["tool"] in {"katana", "gospider", "hakrawler"}:
+            if node["tool"] == "katana":
+                assert node["options"]["depth"] == 3
+            if node["tool"] in {"gospider", "hakrawler"}:
                 assert node["options"]["depth"] == 0
             if node["tool"] in {"alterx", "waymore"}:
                 assert "result_limit" not in node["options"]

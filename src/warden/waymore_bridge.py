@@ -320,16 +320,74 @@ def _kill_group(process: subprocess.Popen) -> None:
         pass
 
 
+_RATE_LIMIT_STATUS = re.compile(
+    r"\[\s*(?:429|418)\s*\]|\b(?:429|418)\b|rate limit|too many requests", re.IGNORECASE)
+_TRANSIENT_STATUS = re.compile(
+    r"\[\s*(?:5\d\d|err)\s*\]|connection error|timed out|timeout|ssl error|"
+    r"service unavailable|bad gateway|gateway timeout|connection reset", re.IGNORECASE)
+# Wayback and URLScan enforce longer cooldowns than the smaller providers; a
+# retry waits longer there instead of hammering an explicit 429 response.
+_RETRY_FACTORS = {"wayback": 2.0, "urlscan": 1.5, "commoncrawl": 1.0}
+
+
+def _retryable_status(lines: list[str]) -> str:
+    text = "\n".join(str(line) for line in lines)
+    if _RATE_LIMIT_STATUS.search(text):
+        return "rate_limit"
+    if _TRANSIENT_STATUS.search(text):
+        return "transient"
+    return ""
+
+
 def _run_provider(provider: str, target: str, base: list[str], timeout: int,
-                  output_lock: threading.Lock,
-                  note_lock: threading.Lock,
-                  capabilities: dict) -> tuple[bool, bool]:
+                  output_lock: threading.Lock, note_lock: threading.Lock,
+                  capabilities: dict, retries: int = 2,
+                  retry_backoff: float = 1.0) -> tuple[bool, bool]:
+    """Run one provider with bounded retries for rate limits/transient errors.
+
+    A provider that already produced useful URLs is never re-run: partial output
+    is preserved and other provider lanes are isolated from its failure. Retry
+    waits grow exponentially and never bypass a provider's rate limit.
+    """
+    total_attempts = 1 + max(0, int(retries))
+    last = (False, False, 0, [], False, None)
+    for attempt in range(1, total_attempts + 1):
+        last = _run_provider_attempt(provider, target, base, timeout, output_lock,
+                                     note_lock, capabilities)
+        started, succeeded, useful_lines, stderr_lines, timed_out, returncode = last
+        if not started:
+            return False, False
+        if succeeded or useful_lines > 0 or timed_out:
+            return started, succeeded
+        status_error = _retryable_status(stderr_lines)
+        if not status_error or attempt >= total_attempts:
+            if status_error:
+                with note_lock:
+                    print(f"waymore provider {provider}: {status_error} after attempt "
+                          f"{attempt}/{total_attempts}; no useful output",
+                          file=sys.stderr, flush=True)
+            return started, succeeded
+        delay = (max(0.0, float(retry_backoff))
+                 * _RETRY_FACTORS.get(provider, 1.0) * (2 ** (attempt - 1)))
+        with note_lock:
+            print(f"waymore provider {provider}: {status_error} (exit {returncode}); "
+                  f"retry {attempt}/{total_attempts - 1} in {delay:.1f}s",
+                  file=sys.stderr, flush=True)
+        if delay > 0:
+            time.sleep(delay)
+    return last[0], last[1]
+
+
+def _run_provider_attempt(provider: str, target: str, base: list[str], timeout: int,
+                          output_lock: threading.Lock,
+                          note_lock: threading.Lock,
+                          capabilities: dict) -> tuple[bool, bool, int, list[str], bool, int | None]:
     provider_args = provider_arguments(provider, capabilities)
     if provider_args is None:
         with note_lock:
             print(f"waymore provider {provider}: not supported by this build; skipped",
                   file=sys.stderr, flush=True)
-        return False, False
+        return False, False, 0, [], False, None
     temporary = None
     output_path = None
     command = [*base, *provider_args]
@@ -364,7 +422,7 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
                   file=sys.stderr, flush=True)
         if temporary:
             shutil.rmtree(temporary, ignore_errors=True)
-        return False, False
+        return False, False, 0, [detail], False, None
 
     stderr_lines: list[str] = []
     useful_lines = 0
@@ -427,8 +485,11 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
             if useful_lines:
                 sys.stdout.flush()
     elapsed = time.monotonic() - started_at
-    succeeded = ((not timed_out and process.returncode == 0)
-                 or (timed_out and useful_lines > 0))
+    status_error = _retryable_status(stderr_lines)
+    # A provider that exits 0 while reporting HTTP 429 / an ERR row and emits
+    # no URLs has failed; previously the bridge counted that as success.
+    succeeded = (useful_lines > 0 or
+                 (not timed_out and process.returncode == 0 and not status_error))
 
     with note_lock:
         for line in stderr_lines:
@@ -443,7 +504,7 @@ def _run_provider(provider: str, target: str, base: list[str], timeout: int,
         print(note, file=sys.stderr, flush=True)
     if temporary:
         shutil.rmtree(temporary, ignore_errors=True)
-    return True, succeeded
+    return True, succeeded, useful_lines, stderr_lines, timed_out, process.returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -453,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--concurrency", type=_positive, default=7)
     parser.add_argument("--provider-timeout", type=_non_negative, default=0,
                         help="seconds per provider; 0 = no time limit")
+    parser.add_argument("--provider-retries", type=_non_negative, default=2,
+                        help="bounded retries for a provider that reported 429/5xx/ERR with no URLs")
+    parser.add_argument("--retry-backoff", type=float, default=1.0,
+                        help="base seconds for exponential provider retry backoff")
     parser.add_argument("--command-json", required=True)
     args = parser.parse_args(argv)
 
@@ -487,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         futures = [
             pool.submit(_run_provider, provider, args.target, base,
                         args.provider_timeout, output_lock, note_lock,
-                        capabilities)
+                        capabilities, args.provider_retries, args.retry_backoff)
             for provider in providers
         ]
         for future in futures:

@@ -25,9 +25,12 @@ The six shapes match the operator workflow this project is built around:
   Web UI after recon discovers query parameters.
 
 Recon archetypes keep full enumeration coverage with no stage target caps,
-full port range, unlimited crawl depth, unlimited job time and result budgets,
-and full wordlists. Each stage runs until the tool ends; a saved preset can add
-caps when an engagement needs a time budget.
+full port range, unlimited job time and result budgets, and full wordlists.
+Network-heavy scanners (dnsx, katana, arjun) keep conservative built-in
+concurrency/rate defaults and a bounded crawl depth so one stage cannot
+overload the resolver or target; an operator can still tune them explicitly
+within the safety ceilings. Each stage runs until the tool ends; a saved
+preset can add caps when an engagement needs a time budget.
 
 Directory and ASN discovery use Warden's existing local adapters. FFUF is the
 single directory brute-force stage; each archetype names its reviewed SecLists
@@ -163,24 +166,32 @@ def _exploitation_nodes():
 # Enumeration tools whose reviewed adapter has a native rate/thread control.
 # The unlimited pass sets the configured ceiling explicitly so discovery is
 # not silently throttled by the controller's small default rate.
+# Network-sensitive scanners that stay on bounded defaults even in an
+# "unlimited" archetype. Unlimited job time/coverage stays; connection volume
+# is not turned into a denial-of-service against the resolver or target.
+_SAFE_NETWORK_DEFAULTS = {
+    "dnsx": {"rate": 25, "threads": 5},
+    "katana": {"rate": 25, "threads": 10},
+    "arjun": {"rate": 20, "threads": 5},
+}
 _UNLIMITED_RATE_TOOLS = frozenset({
-    "subfinder", "dnsx", "httpx", "ffuf", "katana", "nuclei", "naabu",
-    "urlfinder", "arjun", "deep-crawler", "puredns", "dirsearch", "feroxbuster",
+    "subfinder", "httpx", "ffuf", "nuclei", "naabu",
+    "urlfinder", "deep-crawler", "puredns", "dirsearch", "feroxbuster",
 })
 _UNLIMITED_THREADS_TOOLS = frozenset({
-    "asnmap", "dnsx", "httpx", "ffuf", "katana", "nuclei", "naabu", "tlsx",
-    "cero", "subzy", "arjun", "deep-crawler", "whatweb", "gospider",
+    "asnmap", "httpx", "ffuf", "nuclei", "naabu", "tlsx",
+    "cero", "subzy", "deep-crawler", "whatweb", "gospider",
     "hakrawler", "subjs", "x8", "dalfox", "crlfuzz", "puredns",
     "dirsearch", "feroxbuster", "gobuster", "wfuzz", "httpx-waf",
 })
 
 
 def _unlimited(nodes):
-    """Remove every stage cap, rate throttle and time limit from a graph.
+    """Remove stage caps, result limits and time limits from a graph.
 
     No stage target caps, no result limits, no wall-clock or stall timeout on
-    any job, no port or crawl-depth cap, no implicit rate/thread default, and
-    explicit approval for the sensitive paths Warden's scanners may reach.
+    any job, full port coverage, explicit approval for sensitive paths, and
+    conservative rate/thread/depth defaults for network-heavy scanners.
     Local url-triage filters take no job options and stay untouched.
     """
     from .capacity import MAX_RATE_CAP
@@ -206,8 +217,12 @@ def _unlimited(nodes):
                 options["max_paths"] = 0
             if tool == "naabu":
                 options["top_ports"] = 0
-            if tool in {"katana", "gospider", "hakrawler"}:
+            if tool in {"gospider", "hakrawler"}:
                 options["depth"] = 0
+            if tool == "katana":
+                # Explicit operator depth=0 still means unlimited in the
+                # adapter; the default recipe keeps a bounded crawl depth.
+                options["depth"] = 3
             if tool == "gospider":
                 options["delay_seconds"] = 0
             if tool == "waybackurls":
@@ -240,6 +255,9 @@ def _unlimited(nodes):
                 options["rate"] = MAX_RATE_CAP
             if tool in _UNLIMITED_THREADS_TOOLS:
                 options["threads"] = 100
+            if tool in _SAFE_NETWORK_DEFAULTS:
+                for key, value in _SAFE_NETWORK_DEFAULTS[tool].items():
+                    options.setdefault(key, value)
             clean["options"] = options
         result.append(clean)
     return result

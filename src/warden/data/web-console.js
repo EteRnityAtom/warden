@@ -1730,12 +1730,21 @@ function renderScope() {
 function renderActivity() {
   fill('events', state.events.slice().reverse(), (row, event) => {
     cell(row, event.seq ?? '—', 'muted');
-    cell(row, event.kind || 'event');
+    const kind = event.kind || 'event';
+    const meterNotice = kind === 'request_meter_error' || kind === 'request_meter_client_error';
+    cell(row, meterNotice ? (event.category || kind) : kind);
     const detail = { ...event };
     delete detail.seq;
     delete detail.time;
     delete detail.kind;
-    cell(row, JSON.stringify(detail).slice(0, 600), 'muted mono');
+    if (meterNotice) {
+      const summary = (event.error || event.category || 'request error')
+        + (event.detail ? ': ' + event.detail : '')
+        + (event.stage ? ' [' + event.stage + ']' : '');
+      cell(row, summary.slice(0, 600), 'muted mono');
+    } else {
+      cell(row, JSON.stringify(detail).slice(0, 600), 'muted mono');
+    }
     cell(row, timeValue(event.time), 'muted nowrap');
   }, 'No events yet.');
   setText('activity-events-note', state.events.length + ' event(s), newest first. Output lines keep a rolling tail; lifecycle and drop events are retained; values are redacted by the daemon.');
@@ -3810,7 +3819,11 @@ function renderValidators() {
     findingColumns(row, candidate);
     cell(row, candidate.tool || '—');
     const stateCell = cell(row, '', '');
-    stateCell.appendChild(tag(candidate.verified ? 'verified' : (candidate.triage?.state || 'new'), candidate.verified ? 'green' : 'amber'));
+    const verification = candidate.verified || candidate.proof ? 'verified' : (candidate.verification_state || 'unverified');
+    stateCell.appendChild(tag(verification, candidate.verified ? 'green' : 'amber'));
+    if (candidate.confidence) stateCell.appendChild(tag('confidence: ' + candidate.confidence, candidate.confidence === 'high' ? 'green' : 'muted'));
+    if (candidate.manual_verification_required) stateCell.appendChild(tag('manual review', 'amber'));
+    if (candidate.triage?.state && candidate.triage.state !== 'new') stateCell.appendChild(tag(candidate.triage.state, 'amber'));
     if (candidate.provenance?.origin === 'restored') stateCell.appendChild(tag('restored', 'blue'));
     cell(row, candidate.proof || '—', 'muted');
     cell(row, '', '');
@@ -3853,6 +3866,8 @@ function renderFindings() {
     findingColumns(row, candidate);
     const source = cell(row, candidate.tool || '—', 'muted');
     if (candidate.triage?.state) source.appendChild(tag(candidate.triage.state, 'amber'));
+    if (candidate.confidence) source.appendChild(tag('confidence: ' + candidate.confidence, candidate.confidence === 'high' ? 'green' : 'muted'));
+    if (candidate.manual_verification_required) source.appendChild(tag('manual review', 'amber'));
     if (candidate.provenance?.origin === 'restored') source.appendChild(tag('restored', 'blue'));
   }, 'No unreviewed finding candidates.');
   fill('verified-rows', verified, (row, candidate) => {

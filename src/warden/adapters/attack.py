@@ -289,9 +289,23 @@ HOST_PORT = re.compile(r"(?<![A-Za-z0-9_.:-])(\[[0-9A-Fa-f:.]+\]|(?:\d{1,3}\.){3
 
 
 def sslscan_argv(target: str, options: dict, _rate: int) -> list[str]:
-    """Bound every TLS connection so one stalled handshake cannot hang the job."""
+    """Bound every TLS connection so one stalled handshake cannot hang the job.
+
+    A plain HTTP endpoint is not a TLS target: sslscan would connect and then
+    report every protocol disabled, which looked like a TLS finding. Reject
+    the protocol mismatch before launch instead of retrying it.
+    """
+    from urllib.parse import urlsplit
+
+    from warden.core import Rejected
+
+    url = http_url(target, "sslscan")
+    parts = urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if parts.scheme != "https" or port == 80:
+        raise Rejected("sslscan requires an HTTPS/TLS endpoint; plain HTTP port 80 is not a valid TLS target")
     return ["sslscan", "--no-colour", "--timeout=5", "--connect-timeout=5",
-            host_port(target, "sslscan")]
+            host_port(url, "sslscan")]
 
 
 def sslscan_line(line: str) -> ParsedLine | None:

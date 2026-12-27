@@ -697,7 +697,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                {"sensitive_approved": True}, 5)
         self.assertNotIn('-cs', approved)
         self.assertNotIn("-cos", approved)
-        self.assertNotIn("-d", approved)
+        self.assertEqual(approved[approved.index("-d") + 1], "3")
 
     async def test_nested_trickest_report_records(self):
         report = {"name": "report", "results": {"domains": [

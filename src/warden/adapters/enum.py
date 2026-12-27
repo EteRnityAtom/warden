@@ -143,9 +143,19 @@ def secretfinder_line(line: str, target: str):
 
 
 def secretfinder_ignored(line: str) -> bool:
-    """SecretFinder's ``[ + ] URL: ...`` status line is not a parse gap."""
+    """SecretFinder status, banner and progress lines are not parse gaps."""
     text = line.strip()
-    return bool(re.match(r"^\[\s*\+\s*\]\s*URL:", text, re.IGNORECASE))
+    if not text:
+        return True
+    if re.match(r"^\[\s*\+\s*\]\s*URL:", text, re.IGNORECASE):
+        return True
+    # Other bracketed status rows (not the ``name -> secret`` shape, which is
+    # handled by secretfinder_line before this fallback) are tool narration.
+    if re.match(r"^\[\s*[*+!-]\s*\]", text):
+        return True
+    return bool(re.match(
+        r"^(?:fetching|processing|checking|scanning|started|finished|loading)\b",
+        text, re.IGNORECASE))
 
 
 _URL_IN_LINE = re.compile(r"(?:https?://|//)[^\s\"'<>\\]+")
@@ -275,6 +285,10 @@ def x8_ignored(line: str) -> bool:
     # YAML list rows from the printed configuration (urls/methods) are noise.
     if text.startswith("- "):
         return True
+    if text.startswith(("[+]", "[*]", "[!]", "[-]", "[debug]", "[warn]",
+                        "[warning]", "[error]", "[info]", "Error:", "error:",
+                        "Warning:", "warning:", "WARN:", "warn:")):
+        return True
     # x8 echoes the bare target (sometimes as a YAML list item) when no
     # parameter was found.
     bare = text.lstrip("- ").strip()
@@ -336,8 +350,14 @@ def arjun_launch() -> list[str]:
 
 
 def arjun_command(target: str, options: dict, cap: int) -> list[str]:
-    command = [*arjun_launch(), "-u", http_url(target, "arjun"), "-t", str(threads(options, default=100)),
-               "--disable-redirects", "--rate-limit", str(rate(options, cap, cap))]
+    # Conservative defaults: Arjun at 100 workers and an unlimited rate fills
+    # the target's connection queue and then reports the resulting timeouts as
+    # a rate limit. An explicit operator rate/thread count still wins.
+    default_threads = 1 if options.get("stable_mode") or options.get("delay_seconds") else 5
+    default_rate = min(cap, 20) if isinstance(cap, int) and cap > 0 else 20
+    command = [*arjun_launch(), "-u", http_url(target, "arjun"),
+               "-t", str(threads(options, default=default_threads)),
+               "--disable-redirects", "--rate-limit", str(rate(options, cap, default_rate))]
     if options.get("wordlist"):
         command.extend(["-w", wordlist(options, "arjun")])
     if options.get("chunk_size") is None:

@@ -20,8 +20,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from .errors import Rejected
-from .findings import (canonical_finding_id, finding_severity, finding_signature,
-                       normalize_triage, semantic_finding_identity)
+from .findings import (canonical_finding_id, finding_confidence, finding_severity,
+                       finding_signature, normalize_triage, semantic_finding_identity)
 from .triage import DEFAULT_PORTS
 
 LOGGER = logging.getLogger(__name__)
@@ -288,12 +288,20 @@ class CandidateIngestionMixin:
         signature = finding_signature(record, evidence)
         severity = finding_severity(record, evidence)
         triage = normalize_triage(candidate.get("triage") or evidence.get("triage"))
+        confidence, confidence_score = finding_confidence(
+            record, evidence, candidate.get("tool", ""))
         candidate["finding_id"] = finding_id
         candidate["signature"] = signature or evidence.get("signature", "")
         candidate["severity"] = severity
+        candidate["confidence"] = confidence
+        candidate["confidence_score"] = confidence_score
+        candidate["verification_state"] = (
+            "verified" if candidate.get("verified") else "unverified")
+        candidate["manual_verification_required"] = not bool(candidate.get("verified"))
         candidate["triage"] = triage
         evidence["finding_id"] = finding_id
         evidence["triage"] = dict(triage)
+        evidence.setdefault("confidence", confidence)
         if signature:
             evidence.setdefault("signature", signature)
         if not evidence.get("severity"):
@@ -489,6 +497,12 @@ class CandidateIngestionMixin:
                            URL_SCHEMES, host_of, is_bare_host, network_of)
 
         line = ANSI_ESCAPE.sub("", line)
+        # Blank padding is not a malformed record. Some tools print a trailing
+        # newline or whitespace-only progress line; counting those as parse
+        # failures turned clean empty results (waybackurls) into failed jobs.
+        if not line.strip() and extracted_override is None:
+            job.ignored += 1
+            return
         if len(line) > 100_000:
             self._drop(job, "candidate record exceeds 100 KB", line)
             return

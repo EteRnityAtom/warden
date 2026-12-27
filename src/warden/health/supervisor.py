@@ -43,11 +43,17 @@ class Supervisor:
 
 def health_report(controller) -> dict:
     """Aggregate self-heal state for the ``health`` command and the TUI."""
-    from .remediate import CIRCUIT_THRESHOLD
+    from .remediate import CIRCUIT_COOLDOWN, CIRCUIT_THRESHOLD, circuit_open
 
-    circuits = [{"tool": tool, "host": host, "cause": cause, "failures": count,
-                 "circuit_open": count >= CIRCUIT_THRESHOLD}
-                for (tool, host, cause), count in sorted(controller.failures.items())]
+    opened = getattr(controller, "circuit_opened", {})
+    cooldown = getattr(controller, "circuit_cooldown", CIRCUIT_COOLDOWN)
+    circuits = []
+    for (tool, host, cause), count in sorted(controller.failures.items()):
+        is_open = circuit_open(controller.failures, tool, host,
+                               opened=opened, cooldown=cooldown)
+        circuits.append({"tool": tool, "host": host, "cause": cause,
+                         "failures": count, "circuit_open": is_open,
+                         "half_open": count >= CIRCUIT_THRESHOLD and not is_open})
     jobs = []
     for job in controller.jobs.values():
         if job.state in {"failed", "quarantined", "killed"}:

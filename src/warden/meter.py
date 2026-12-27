@@ -465,8 +465,11 @@ class RequestMeter:
                     raise ValueError("one Host header required")
                 supplied = urlsplit(parts.scheme + "://" + hosts[0])
                 expected_port = parts.port or (443 if parts.scheme == "https" else 80)
+                supplied_port_explicit = supplied.port is not None
                 supplied_port = supplied.port or (443 if parts.scheme == "https" else 80)
-                virtual = supplied.hostname != parts.hostname or supplied_port != expected_port
+                expected_host = (parts.hostname or "").rstrip(".").lower()
+                supplied_host = (supplied.hostname or "").rstrip(".").lower()
+                virtual = supplied_host != expected_host or supplied_port != expected_port
                 if self.virtual_hosts and virtual:
                     from .ffuf import valid_virtual_host
 
@@ -474,8 +477,9 @@ class RequestMeter:
                         self.held(url, reason='virtual Host is outside scope or malformed')
                         await self.error(writer, 403)
                         return
-                elif (virtual or
-                        supplied.username or supplied.password or supplied.path or supplied.query or supplied.fragment
+                elif (supplied_host != expected_host
+                        or (supplied_port_explicit and supplied_port != expected_port)
+                        or supplied.username or supplied.password or supplied.path or supplied.query or supplied.fragment
                         or any(character.isspace() for character in hosts[0])):
                     raise ValueError("Host differs from scoped request destination")
                 if any(key == b"expect" for key, _value in headers):
@@ -564,11 +568,36 @@ class RequestMeter:
             raise
         except (ValueError, OSError, UnicodeError, TimeoutError, asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError, httpx.HTTPError, httpx.StreamError) as exc:
-            self.event("request_meter_error", error=type(exc).__name__, stage=stage)
-            if not sent_headers:
-                self.rejected(error_url)
+            # Keep failure telemetry actionable without dumping request data:
+            # the error type, bounded sanitized detail, stage, host and admitted
+            # count distinguish a dead upstream from a malformed client request.
+            detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+            event_host = ""
+            if error_url:
                 try:
-                    await self.error(writer, 502 if isinstance(exc, httpx.HTTPError) else 400)
+                    event_host = urlsplit(error_url).hostname or ""
+                except ValueError:
+                    event_host = ""
+            client_error = isinstance(exc, ValueError)
+            if client_error:
+                category = "client_request"
+            elif isinstance(exc, httpx.HTTPError):
+                category = "upstream_unavailable"
+            elif stage == "client-write":
+                category = "client_disconnect"
+            elif stage.startswith("upstream"):
+                category = "upstream_error"
+            else:
+                category = "client_error"
+            kind = "request_meter_client_error" if client_error else "request_meter_error"
+            self.event(kind, error=type(exc).__name__, stage=stage,
+                       category=category, host=event_host,
+                       requests=self.requests, detail=detail)
+            if not sent_headers:
+                self.rejected(error_url, reason=f"{category}: {detail}")
+                try:
+                    status = 502 if category == "upstream_unavailable" or category == "upstream_error" else 400
+                    await self.error(writer, status)
                 except (OSError, RuntimeError):
                     pass
         finally:

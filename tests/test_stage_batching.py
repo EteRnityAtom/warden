@@ -86,7 +86,7 @@ async def _run(tmp_path, **overrides):
 
 
 def test_batch_size_is_a_stage_knob_not_a_tool_option():
-    assert stage_batch_size("dnsx", {}) == 1000
+    assert stage_batch_size("dnsx", {}) == 200
     assert stage_batch_size("dnsx", {"batch_size": 40}) == 40
     # A JavaScript stage fetched one page per job; batching keeps its job count
     # and its metered page fetches per batch small.
