@@ -243,6 +243,10 @@ def parser():
                    help='candidate log cap (0 = unlimited; default 0)')
     d.add_argument("--max-output-lines", type=int, default=None,
                    help='total stdout/stderr line cap per native job (0 = unlimited; default 0)')
+    d.add_argument("--max-attempts", type=int, default=3,
+                   help='retry limit per job for transient failures (default 3)')
+    d.add_argument("--backoff-base", type=float, default=1.0,
+                   help='base seconds for exponential retry backoff (default 1.0)')
     d.add_argument("--checklist-index", type=Path, default=checklist_index())
     d.add_argument("--kit-root", type=Path, default=kit_root())
     d.add_argument("--no-auto-setup", action="store_true",
@@ -922,7 +926,9 @@ def main():
                               results_db=results_db, checkpoints=checkpoints,
                               max_output_lines=args.max_output_lines, resume_import=not args.fresh,
                               reset_candidates=args.reset_candidates, auto_prune_dead=True,
-                              persistent_session=args.persistent_session))
+                              persistent_session=args.persistent_session,
+                              max_attempts=args.max_attempts,
+                              backoff_base=args.backoff_base))
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
         return

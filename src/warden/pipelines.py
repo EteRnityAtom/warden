@@ -1050,7 +1050,7 @@ async def execute(controller, run, spec, *, resume=None):
     preserved = resume or {}
     unready = run.get('unready') or {}
 
-    async def stage(node):
+    async def run_stage(node):
         identity, tool, source = node["id"], node["tool"], node["input"]
         view = run["nodes"][identity]
         entry = preserved.get(identity)
@@ -1077,11 +1077,18 @@ async def execute(controller, run, spec, *, resume=None):
             controller._checkpoint_node_finished(run['id'], identity, 'skipped',
                                                  reason=view['reason'])
             return
+        upstream_failed: list[str] = []
         if source == "target":
             inputs = {spec["target"]}
         else:
             await asyncio.gather(*(tasks[ref] for ref in source["from"]))
             failed = [ref for ref in source['from'] if run['nodes'][ref]['state'] not in {'succeeded', 'empty'}]
+            upstream_failed = [
+                f"{ref}={run['nodes'][ref]['state']}"
+                for ref in source['from']
+                if run['nodes'][ref]['state']
+                in {'failed', 'partial', 'killed', 'blocked', 'skipped', 'quarantined'}
+            ]
             if failed and node.get('on_upstream_failure') == 'skip':
                 view.update(state='skipped', reason='upstream did not succeed: ' + ', '.join(failed), ended=time.time())
                 outputs[identity] = set()
@@ -1261,8 +1268,14 @@ async def execute(controller, run, spec, *, resume=None):
             ordered = ordered[:limit]
         view["kept_count"] = len(ordered)
         input_ids = await controller._checkpoint_inputs_async(run['id'], identity, ordered)
+        blocked_stage = False
         if not ordered:
-            if triage_summary is not None:
+            if (not inputs and upstream_failed
+                    and not (isinstance(source, dict) and source.get('include_target'))):
+                view['reason'] = ('prerequisite stage(s) did not complete: '
+                                  + ', '.join(upstream_failed))
+                blocked_stage = True
+            elif triage_summary is not None:
                 view['reason'] = 'no URLs matched the triage filters'
             elif transformed:
                 view['reason'] = 'all stage inputs were dropped by the stage filters'
@@ -1273,8 +1286,23 @@ async def execute(controller, run, spec, *, resume=None):
                 view['reason'] = f'no inputs from upstream stage(s): {upstream}'
             else:
                 view['reason'] = 'no inputs were available for this stage'
+        input_count = triage_summary['input'] if triage_summary else len(ordered)
+        if blocked_stage:
+            outputs[identity] = set()
+            now = time.time()
+            view.update(state="blocked", input_count=input_count, output_count=0,
+                        started=now, ended=now)
+            stage_failures.append(f"{tool}: {view['reason']}")
+            controller._checkpoint_node_finished(run['id'], identity, 'blocked',
+                                                 reason=view['reason'])
+            controller.event('pipeline_stage_blocked', run=run['id'], node=identity,
+                             tool=tool, reason=view['reason'], upstream=upstream_failed)
+            controller.event('pipeline_stage', run=run['id'], node=identity,
+                             state='blocked', output_count=0,
+                             input_count=input_count)
+            return
         view.update(state="running" if ordered else "empty",
-                    input_count=triage_summary['input'] if triage_summary else len(ordered),
+                    input_count=input_count,
                     # A running stage has produced nothing yet; the final
                     # output_count is written once its jobs have been read.
                     output_count=0, started=time.time())
@@ -1395,7 +1423,8 @@ async def execute(controller, run, spec, *, resume=None):
             reason = "; ".join(errors)[:1000]
             limited = (boundary is not None and spec["_deadline_at"] is not None
                        and boundary < spec["_deadline_at"])
-            if limited and any("timeout" in error.lower() for error in errors):
+            if limited and any("timeout" in error.lower() or "deadline" in error.lower()
+                                for error in errors):
                 # The jobs were stopped by this stage's slice of the run deadline
                 # rather than by their own option: name the limit that did it.
                 reason = ("stage deadline share exhausted; reserved time kept for later "
@@ -1516,6 +1545,33 @@ async def execute(controller, run, spec, *, resume=None):
             producer_job=view['jobs'][0] if view['jobs'] else 'stage',
             reason=view.get('reason', ''))
         controller.event('pipeline_stage', run=run['id'], node=identity, state=view['state'], output_count=view['output_count'])
+
+    async def stage(node):
+        """Isolate any stage-wide failure so sibling stages still finish."""
+        identity = node["id"]
+        try:
+            await run_stage(node)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate one optional stage
+            LOGGER.exception("pipeline stage %s failed", identity)
+            view = run["nodes"][identity]
+            reason = f"{node['tool']}: stage failed: {type(exc).__name__}: {exc}"[:1000]
+            if view.get("ended") is None:
+                view.update(state="partial" if view.get("jobs") else "failed",
+                            reason=reason, ended=time.time())
+            elif not view.get("reason"):
+                view["reason"] = reason
+            outputs.setdefault(identity, set())
+            stage_failures.append(reason)
+            controller.event("pipeline_stage_failed", run=run["id"], node=identity,
+                             tool=node.get("tool"), reason=reason)
+            try:
+                controller._checkpoint_node_finished(run["id"], identity,
+                                                     view.get("state", "failed"),
+                                                     reason=reason)
+            except Exception:  # noqa: BLE001 - checkpointing must not stop the run
+                LOGGER.exception("could not checkpoint failed stage %s", identity)
 
     try:
         async with (asyncio.timeout(max(0, spec['_deadline_at'] - time.monotonic()))

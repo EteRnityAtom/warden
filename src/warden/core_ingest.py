@@ -857,9 +857,10 @@ class CandidateIngestionMixin:
                     record["status_code"] = code
                 else:
                     # A re-probe that now answers outside 200-500 must not keep
-                    # the previous live status on the record.
-                    record.pop("status_code", None)
-                    record.pop("status", None)
+                    # the previous live status on the record. Store an explicit
+                    # non-live code so the frozen raw line cannot revive it.
+                    record["status_code"] = 0
+                    record["status"] = 0
                 evidence["record"] = record
             if technologies:
                 merged = merge_technologies(

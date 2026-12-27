@@ -266,7 +266,8 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 results_db: Path | None = None, checkpoints: Path | None = None,
                 max_output_lines: int | None = None, resume_import: bool = True,
                 reset_candidates: bool = False, auto_prune_dead: bool = False,
-                persistent_session: bool = False):
+                persistent_session: bool = False, max_attempts: int = 3,
+                backoff_base: float = 1.0):
     os.umask(0o077)
     if type(persistent_session) is not bool:
         raise Rejected('persistent_session must be a boolean')
@@ -323,7 +324,8 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                             native_mode=native_mode, meter_http=meter_http,
                             checkpoint_store=checkpoint_store, max_output_lines=max_output_lines,
                             candidate_store=candidate_store,
-                            auto_prune_dead=auto_prune_dead)
+                            auto_prune_dead=auto_prune_dead,
+                            max_attempts=max_attempts, backoff_base=backoff_base)
     if resume is not None:
         # OSINT lives in memory only; reload it from the same archive while the
         # candidate log is kept on disk.

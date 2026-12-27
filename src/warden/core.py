@@ -12,6 +12,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -445,6 +446,44 @@ def batch_failure_hosts(line: str, targets) -> set[str]:
             if re.search(rf"(?<![\w.-]){re.escape(host)}(?![\w.-])", lowered):
                 found.add(host)
     return found
+
+
+HTTPX_URL = re.compile(r"https?://[^\s'\"<>`]+")
+
+
+def httpx_failure_detail(line: str) -> dict[str, set[int]]:
+    """Hosts and ports named by one httpx request-failure line or record."""
+    text = ANSI_ESCAPE.sub("", str(line))
+    result: dict[str, set[int]] = {}
+    candidates: list[str] = []
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            record = json.loads(stripped)
+        except (TypeError, ValueError):
+            record = None
+        if isinstance(record, dict):
+            for key in ("url", "input", "endpoint", "host"):
+                value = record.get(key)
+                if isinstance(value, str) and value:
+                    candidates.append(value)
+                    break
+    for match in HTTPX_URL.finditer(text):
+        candidates.append(match.group(0).rstrip(".,;:)}"))
+    if not candidates:
+        for match in re.finditer(r"\bport=([^\s,;'\"]+)", text):
+            candidates.append(match.group(1))
+    for candidate in candidates:
+        value = candidate if "://" in candidate else "http://" + candidate.lstrip("[]/")
+        try:
+            parts = urlsplit(value)
+            host = (parts.hostname or "").lower()
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            continue
+        if host:
+            result.setdefault(host, set()).add(port)
+    return result
 
 
 def _dnsx_partial_success(job: "Job") -> bool:
@@ -1251,7 +1290,15 @@ class Job:
     valid_records: int = 0
     dnsx_answered: int = 0
     dnsx_failed: int = 0
+    dnsx_nxdomain: int = 0
+    dnsx_nodata: int = 0
     dropped_domains: int = 0
+    # Per-host HTTPX probe accounting: failures are settled after both streams
+    # finish so a response from any port clears the host's stale failure state.
+    httpx_failure_ports: dict[str, set[int]] = field(default_factory=dict, repr=False)
+    httpx_responded_hosts: set[str] = field(default_factory=set, repr=False)
+    httpx_unattributed_failures: int = 0
+    optional_port_failures: int = 0
     blocked_parameters: set[str] = field(default_factory=set, repr=False)
     held_urls: OrderedDict = field(default_factory=OrderedDict, repr=False)
     requests_held: int = 0
@@ -1301,11 +1348,37 @@ class Job:
     # output was temporary or was discarded because it was never written.
     raw_output: str | None = None
 
+    @property
+    def malformed_output(self) -> bool:
+        """True when the tool printed only unparseable lines and no record."""
+        return bool(self.lines and self.parse_failed and self.candidates == 0
+                    and self.observations == 0 and self.generated_count == 0
+                    and self.valid_records == 0 and self.parse_failed == self.dropped)
+
     def view(self) -> dict:
         result = {k: getattr(self, k) for k in ("id", "tool", "target", "profile", "state", "started", "ended", "last_output", "returncode", "lines", "output_capped", "candidates", "dropped", "attempts", "rss_bytes", "cpu_seconds", "reason", "cause", "remediation", "raw_output")}
         result["parse_failed"] = self.parse_failed
         result["lines_ignored"] = self.ignored
         result["failed_hosts"] = sorted(self.failed_hosts)
+        result["request_failures"] = self.request_failures
+        result["optional_port_failures"] = self.optional_port_failures
+        result["dnsx_answered"] = self.dnsx_answered
+        result["dnsx_failed"] = self.dnsx_failed
+        result["dnsx_nxdomain"] = self.dnsx_nxdomain
+        result["dnsx_nodata"] = self.dnsx_nodata
+        result["dropped_domains"] = self.dropped_domains
+        malformed = self.malformed_output
+        result["malformed_output"] = malformed
+        if self.state in {"queued", "running"}:
+            result["output_state"] = "pending"
+        elif malformed:
+            result["output_state"] = "malformed"
+        elif self.state in {"failed", "quarantined", "killed"}:
+            result["output_state"] = "failed"
+        elif self.candidates or self.observations or self.generated_count or self.outputs:
+            result["output_state"] = "records"
+        else:
+            result["output_state"] = "empty"
         result["batch_size"] = len(self.stdin_targets) if self.stdin_targets else 1
         result["observations"] = self.observations
         result["generated"] = self.generated
@@ -1359,7 +1432,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                  native_mode: bool = False, meter_http: bool = False,
                  checkpoint_store=None, max_output_lines: int | None = None,
                  candidate_store=None, auto_prune_dead: bool = False,
-                 rotator=None):
+                 rotator=None, max_attempts: int = 3):
         from .coverage import Coverage
         from .environment import checklist_index as bundled_checklist_index
         from .profiles import ProfileStore
@@ -1410,7 +1483,11 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             self.max_output_lines = None
         else:
             self.max_output_lines = positive_int(max_output_lines, "output line cap")
-        self.backoff_base = backoff_base
+        self.max_attempts = positive_int(max_attempts, "max attempts")
+        if (isinstance(backoff_base, bool) or not isinstance(backoff_base, (int, float))
+                or not math.isfinite(backoff_base) or backoff_base < 0):
+            raise Rejected("backoff base must be a finite non-negative number")
+        self.backoff_base = float(backoff_base)
         self.jobs: dict[str, Job] = {}
         # Job, run, monitor and schedule history are unbounded by default; a
         # positive value restores a hard cap.
@@ -2099,7 +2176,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if not supplied_rate and not fixed_rate and self._rate_controlled(tool):
             learned = self.adaptive.get((tool, host_of(target)))
             if learned:
-                options["rate"] = max(1, min(learned, cap)) if not unlimited_rate else learned
+                if unlimited_rate:
+                    # The learned value can grow one step past MAX_RATE_CAP on
+                    # a previous unlimited run; carry that ceiling with it so a
+                    # repeated run does not reject its own learned rate.
+                    options["rate"] = positive_int(learned, "rate")
+                    cap = max(cap, options["rate"])
+                else:
+                    options["rate"] = max(1, min(learned, cap))
         if tool in {"assetfinder", "waybackurls"}:
             options.setdefault("threads", 1)
         elif tool == "whatweb":
@@ -2566,7 +2650,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                                    host=failed_host, cause=cause)
                 job.state = "quarantined" if quarantined else "failed"
 
-            for attempt in range(1, 4):
+            for attempt in range(1, self.max_attempts + 1):
                 if exhausted():
                     fail_deadline()
                     if attempt > 1:
@@ -2753,7 +2837,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 if cause == "rate_limit" and not self._rate_controlled(job.tool):
                     retryable = False
                     job.remediation = "Configure a metered route or native rate control before retrying"
-                if not retryable or attempt == 3:
+                if not retryable or attempt >= self.max_attempts:
                     # The circuit counts finished failed jobs, not attempts: a job
                     # that retries to exhaustion is one failure, and a retried
                     # success clears the streak on this host.
@@ -2784,7 +2868,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     fail_deadline()
                     record_failure("timeout")
                     break
-                self.event("retry", job=job.id, cause=cause, delay=delay, next_rate=job.rate)
+                self.event("retry", job=job.id, cause=cause, delay=delay,
+                           next_rate=job.rate, attempt=attempt,
+                           max_attempts=self.max_attempts)
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
             job.state, job.reason = "killed", "cancelled by user"
@@ -2805,7 +2891,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
             job.ended = time.time()
             self._checkpoint_job_finished(job)
             self.record_tool_coverage(job)
-            self.event(job.state, job=job.id, reason=job.reason)
+            self.event(job.state, job=job.id, reason=job.reason,
+                       attempts=job.attempts, cause=job.cause)
             if job.state == "succeeded" and not self.closing:
                 try:
                     self.osint.feed_job(job)
@@ -2899,7 +2986,13 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         job.valid_records = 0
         job.dnsx_answered = 0
         job.dnsx_failed = 0
+        job.dnsx_nxdomain = 0
+        job.dnsx_nodata = 0
         job.dropped_domains = 0
+        job.httpx_failure_ports.clear()
+        job.httpx_responded_hosts.clear()
+        job.httpx_unattributed_failures = 0
+        job.optional_port_failures = 0
         job.progress_current = job.progress_total = 0
         command = job.command
         env = os.environ.copy()
@@ -3255,6 +3348,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                         and clean_negative_line.fullmatch(ANSI_ESCAPE.sub("", value).strip())):
                     job.clean_negative = True
                 self._note_dnsx_response(job, value)
+                self._note_httpx_response(job, value)
                 self._note_request_failure(job, value)
                 if not native_child_errors and job.tool == 'naabu' and job.options.get('service_detection') and any(
                         marker in value.lower() for marker in ('could not run nmap scan', 'could not create nmap scanner')):
@@ -3338,12 +3432,16 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 # first: a provider error writes its own text to stderr, which
                 # the exit check above still treats as a failure.
                 job.clean_negative = True
+            if job.tool == "httpx":
+                self._settle_httpx_failures(job)
             network_sensitive = job.tool in {"sslscan", "wafw00f", "graphw00f"}
-            if job.tool == "dnsx" and job.request_failures:
+            if job.tool == "dnsx" and (job.request_failures or job.dnsx_failed
+                                      or job.dropped_domains):
                 if _dnsx_partial_success(job):
                     self.event("dnsx_partial_failures", job=job.id, resolved=job.valid_records,
                                answered=job.dnsx_answered, failed=job.dnsx_failed,
-                               dropped=job.dropped_domains)
+                               dropped=job.dropped_domains,
+                               nxdomain=job.dnsx_nxdomain, nodata=job.dnsx_nodata)
                 else:
                     if job.returncode == 0 or job.clean_negative or job.failure_stopped:
                         job.returncode = 1
@@ -3353,13 +3451,22 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                             f"request(s) failed with no useful answers; "
                             f"{job.dnsx_answered} answered, {job.dnsx_failed} failed, "
                             f"{job.dropped_domains} dropped")
-            elif job.request_failures and (job.candidates == 0 or network_sensitive or job.failure_stopped):
+            elif job.request_failures and ((job.candidates == 0 and job.observations == 0
+                                            and not job.httpx_responded_hosts)
+                                           or network_sensitive or job.failure_stopped):
                 if job.returncode == 0 or job.clean_negative or job.failure_stopped:
                     job.returncode = 1
                 if not any(request_failure_line(job.tool, line) for line in job.stderr):
                     job.stderr.append(
                         f"{job.tool} request failure: {job.request_failures} "
                         "request(s) failed with no results")
+            if job.returncode == 0 and job.malformed_output:
+                # A tool that exits 0 while printing only unparseable lines did
+                # not complete a clean negative scan: its output contract broke.
+                job.returncode = 1
+                job.stderr.append(
+                    f"{job.tool} malformed output: {job.parse_failed} unparseable "
+                    "line(s) with no valid record; inspect the tool version and parser")
             if hasattr(adapter, 'definition') and adapter.definition['output']['source'] == 'file':
                 from .tool_reports import read_report
 
@@ -3785,8 +3892,122 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         status = str(record.get("status_code", record.get("status", ""))).upper()
         if status in {"REFUSED", "SERVFAIL", "FORMERR", "NOTIMP"}:
             job.dnsx_failed += 1
+        elif status == "NXDOMAIN":
+            job.dnsx_nxdomain += 1
+            job.dnsx_answered += 1
+        elif status == "NOERROR":
+            assets = ("a", "aaaa", "cname", "mx", "ns")
+            if not any(isinstance(record.get(key), list) and record[key]
+                       for key in assets):
+                job.dnsx_nodata += 1
+            job.dnsx_answered += 1
         elif status:
             job.dnsx_answered += 1
+
+    @staticmethod
+    def _note_httpx_response(job: Job, value: str) -> None:
+        if job.tool != "httpx":
+            return
+        text = ANSI_ESCAPE.sub("", str(value)).strip()
+        if not text.startswith("{"):
+            return
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(record, dict):
+            return
+        if record.get("error") or record.get("failed") is True:
+            return
+        url = next((record.get(key) for key in ("url", "input", "endpoint", "host")
+                    if isinstance(record.get(key), str) and record.get(key)), "")
+        if not url:
+            return
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return
+        if not host:
+            return
+        try:
+            status = int(record.get("status_code") or record.get("status") or 0)
+        except (TypeError, ValueError):
+            status = 0
+        if not 100 <= status <= 599:
+            # A record without a real HTTP status is not a response; it must
+            # not clear a failed host's attribution.
+            return
+        if 500 <= status <= 599 and not any(
+                record.get(key) for key in ("a", "aaaa", "webserver", "title", "tech", "host_ip")):
+            # The local meter answers with its own synthetic 5xx page when the
+            # upstream cannot be resolved or reached; that is not a response.
+            return
+        job.httpx_responded_hosts.add(host)
+
+    def _httpx_primary_ports(self, job: Job,
+                             target_hosts: dict[str, str]) -> dict[str, set[int]] | None:
+        if job.options.get("ports"):
+            # Every operator-selected port is requested work; a range is not
+            # expanded here because any failure port counts as primary.
+            return None
+        primary: dict[str, set[int]] = {}
+        gate = bool(job.options.get("gate_probe") or job.options.get("haddix_preset"))
+        for host, target in target_hosts.items():
+            explicit = None
+            if "://" in target:
+                try:
+                    explicit = urlsplit(target).port
+                except ValueError:
+                    explicit = None
+            if explicit:
+                primary[host] = {explicit, 80, 443} if gate else {explicit}
+            else:
+                primary[host] = {80, 443}
+        return primary
+
+    def _settle_httpx_failures(self, job: Job) -> None:
+        """Drop optional-port failures and clear hosts that answered on any port."""
+        targets = (job.stdin_targets if job.stdin_targets and len(job.stdin_targets) > 1
+                   else [job.target])
+        target_hosts: dict[str, str] = {}
+        for target in targets:
+            try:
+                host = host_of(str(target)).lower()
+            except Rejected:
+                continue
+            target_hosts[host] = str(target)
+        responded = {str(host).lower() for host in job.httpx_responded_hosts}
+        primary = self._httpx_primary_ports(job, target_hosts)
+        effective_hosts: set[str] = set()
+        effective = 0
+        optional = 0
+        for raw_host, ports in job.httpx_failure_ports.items():
+            host = str(raw_host).lower()
+            if host not in target_hosts:
+                effective += len(ports)
+                continue
+            if host in responded:
+                optional += len(ports)
+                continue
+            allowed = None if primary is None else primary.get(host, {80, 443})
+            for port in ports:
+                if allowed is None or port in allowed:
+                    effective += 1
+                    effective_hosts.add(host)
+                else:
+                    optional += 1
+        effective += job.httpx_unattributed_failures
+        job.request_failures = effective
+        job.optional_port_failures = optional
+        job.failed_hosts = effective_hosts
+        if optional:
+            self.event("httpx_optional_port_failures", job=job.id, ignored=optional,
+                       responded=len(responded & set(target_hosts)),
+                       failed=len(effective_hosts))
+        if effective and (job.candidates or job.observations or job.httpx_responded_hosts):
+            self.event("httpx_partial_failures", job=job.id, failures=effective,
+                       failed_hosts=sorted(effective_hosts), candidates=job.candidates,
+                       observations=job.observations)
 
     def _note_request_failure(self, job: Job, value: str):
         if job.tool == "dnsx":
@@ -3796,6 +4017,14 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         if not request_failure_line(job.tool, value):
             return
         job.request_failures += 1
+        if job.tool == "httpx":
+            detail = httpx_failure_detail(value)
+            if detail:
+                for host, ports in detail.items():
+                    job.httpx_failure_ports.setdefault(host, set()).update(ports)
+            else:
+                job.httpx_unattributed_failures += 1
+            return
         if job.stdin_targets and len(job.stdin_targets) > 1:
             job.failed_hosts.update(batch_failure_hosts(value, job.stdin_targets))
         if (job.tool == "ffuf" and job.candidates == 0

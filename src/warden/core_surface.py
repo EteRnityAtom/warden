@@ -163,8 +163,11 @@ def _surface_endpoint_probe(candidate: dict) -> tuple[int | None, int | None]:
         stored = {}
 
     def pick(name):
-        value = record.get(name)
-        return value if value is not None else stored.get(name)
+        # The stored evidence record is updated when the same URL is probed
+        # again; the original raw line is frozen at first discovery. Prefer the
+        # current record so a later probe's status wins over a stale raw status.
+        value = stored.get(name)
+        return value if value is not None else record.get(name)
 
     size = pick("content_length")
     if isinstance(size, str) and size.isdigit():

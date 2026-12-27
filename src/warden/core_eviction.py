@@ -79,9 +79,13 @@ class EvictionMixin:
             # Batched probes carry every input on the job; target alone is
             # only the first batch member. Standalone jobs use target.
             targets = getattr(job, "stdin_targets", None) or [job.target]
+            # A host whose probe timed out or was otherwise unreachable has no
+            # verification outcome, so pruning a batch that also succeeded for
+            # other hosts must not delete its inventory.
+            failed = {str(host).lower() for host in getattr(job, "failed_hosts", ())}
             for target in targets:
                 host = _surface_host_of(target)
-                if host:
+                if host and host.lower() not in failed:
                     hosts.add(host)
         if not hosts:
             return
@@ -111,7 +115,8 @@ class EvictionMixin:
                         continue
                     record = {"time": time.time(),
                               "removed": result.get("removed", 0),
-                              "covered_hosts": result.get("covered_hosts")}
+                              "covered_hosts": result.get("covered_hosts"),
+                              "live_hosts": result.get("live_hosts")}
                     self._last_auto_prune = record
                     try:
                         await asyncio.to_thread(self._candidate_store.set_meta,

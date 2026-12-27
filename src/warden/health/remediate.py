@@ -8,7 +8,12 @@ loop.
 
 from __future__ import annotations
 
-RETRYABLE_CAUSES = frozenset({"rate_limit", "waf", "network", "stall", "resource"})
+# Transient causes only: a per-attempt or wall-clock timeout inside a job with
+# budget left can succeed on a second try; a total job deadline is handled by
+# the retry loop before this policy decides, and malformed output, bad input,
+# auth failures, crashes and missing binaries are deterministic and never retry.
+RETRYABLE_CAUSES = frozenset({"rate_limit", "waf", "network", "stall", "resource",
+                              "timeout"})
 SAFE_VERBS = frozenset({"GET", "HEAD", "OPTIONS"})
 SAFE_RETRY_TOOLS = frozenset({
     "subfinder", "assetfinder", "gau", "waybackurls", "dnsx", "httpx", "whatweb",

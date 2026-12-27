@@ -63,11 +63,17 @@ REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
         r"max retries exceeded|httpsconnectionpool|sslerror|connectionerror|"
         r"remotedisconnected|unexpected eof", re.IGNORECASE),
     # dnsx exits 0 after warning that a resolver refused or failed a query. A
-    # batch with only those lines did not complete a clean negative scan.
+    # batch with only those lines did not complete a clean negative scan. The
+    # summary warning "N domains failed to resolve" is not itself a transport
+    # error: dnsx prints it for lookups that got no reply at all, while ordinary
+    # NXDOMAIN and NOERROR-without-records answers are valid negative results.
+    # Those are counted from JSON status_code; only an explicit per-name failure
+    # or resolver error matches here.
     "dnsx": re.compile(
-        r"\brefused\b|\bservfail\b|\bformerr\b|i/o timeout|connection timed out|"
-        r"timed out|no route to host|network is unreachable|temporary failure|"
-        r"no servers could be reached|failed to resolve", re.IGNORECASE),
+        r"\brefused\b|\bservfail\b|\bformerr\b|\bnotimp\b|i/o timeout|"
+        r"connection timed out|timed out|no route to host|"
+        r"network is unreachable|temporary failure|no servers could be reached|"
+        r"failed\s+to\s+resolve\s+[A-Za-z0-9_.*-]", re.IGNORECASE),
     # arjun 2.2.7 exits 0 after its chunk requests hit HTTP 400/413 (bad
     # request), rate limits or transport errors and prints a skip line. Those
     # terminal lines mean the target was not scanned, not a clean negative.
@@ -201,6 +207,7 @@ REMEDIATIONS = {
     "bad_input": "Correct the target, wordlist or tool option before retrying",
     "resource": "Reduce parallel jobs and tool threads before retrying",
     "crash": "Inspect stderr and tool version before retrying",
+    "output": "Inspect the tool version and output format before retrying",
     "timeout": "Increase the job timeout or reduce work per job",
     "runner": "Inspect runner error and retry after correction",
 }
@@ -282,6 +289,8 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
     note = crash_note(tail, tool)
     if note:
         return note
+    if "malformed output" in tail:
+        return "tool output was malformed; inspect the parser and tool version"
     if known == "network":
         detail = signature_line(stderr, tool) or network_line(stderr)
         return f"network failure: {detail}" if detail else "network failure"
@@ -362,6 +371,8 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
         return "resource"
     if has(tail, BAD_INPUT_WORDS):
         return "bad_input"
+    if "malformed output" in tail:
+        return "output"
     return "crash"
 
 
