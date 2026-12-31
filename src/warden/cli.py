@@ -6,7 +6,9 @@ import asyncio
 import errno
 import getpass
 import json
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -233,7 +235,10 @@ def parser():
     d = sub.add_parser("daemon")
     d.add_argument("--scope", type=Path)
     d.add_argument('--enforce-scope', action='store_true', help='Apply the supplied scope file as a target/result filter')
-    d.add_argument('--meter-http', action='store_true', help='Opt in to shared HTTP request metering')
+    d.add_argument('--meter-http', dest='meter_http', action='store_true', default=None,
+                   help='Enable shared HTTP request metering (persisted next to the daemon socket)')
+    d.add_argument('--no-meter-http', dest='meter_http', action='store_false',
+                   help='Disable shared HTTP request metering and persist the choice')
     d.add_argument("--authorized", action="store_true", help="affirm engagement authorization for the supplied scope")
     d.add_argument("--parallel", type=int, default=0, help='parallel tool jobs per workspace (0 = unlimited; no upper maximum; default 0)')
     d.add_argument("--rate-cap", type=int, default=0, help='shared HTTP request rate cap (0 = unlimited; no upper maximum; default 0)')
@@ -446,6 +451,8 @@ def parser():
     web.add_argument('--port', type=int, default=8765)
     web.add_argument('--host', default='127.0.0.1', choices=('127.0.0.1', 'localhost', '::1'))
     web.add_argument('--open', action='store_true', help='open the dashboard in a browser')
+    web.add_argument('--allow-host', action='append', default=[], metavar='HOST',
+                     help='allow an extra Host header hostname (repeatable; loopback is always allowed)')
     web.add_argument('--offline', action='store_true', help='serve one result archive read-only without a daemon')
     web.add_argument('--archive', help='results archive SQLite file for --offline')
     imp = sub.add_parser('import-traffic', help='parse Burp/Caido/HAR traffic offline into endpoint JSONL')
@@ -528,6 +535,8 @@ def parser():
     results_view.add_argument("--port", type=int, default=0)
     results_view.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost", "::1"))
     results_view.add_argument("--open", action="store_true", help="open the viewer URL in a browser")
+    results_view.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                              help="allow an extra Host header hostname (repeatable; loopback is always allowed)")
     results_export = results_sub.add_parser("export", help="export candidates from an archive offline")
     results_export.add_argument("--archive", required=True)
     results_export.add_argument("--format", dest="format_name", required=True,
@@ -559,8 +568,10 @@ def parser():
                         help="confirm you are authorized to test this target")
     target.add_argument("--no-auto-setup", action="store_true",
                         help="start the target daemon without checking or installing tools")
-    target.add_argument("--meter-http", action="store_true",
+    target.add_argument("--meter-http", dest="meter_http", action="store_true", default=None,
                         help="persist shared HTTP request metering for this target daemon")
+    target.add_argument("--no-meter-http", dest="meter_http", action="store_false",
+                        help="disable shared HTTP request metering for this target daemon")
     target.add_argument("--workflow", default="deep-recon-2026", help="workflow archetype ID (default: deep-recon-2026)")
     target.add_argument("--rotate-ip", action="store_true",
                         help="route all HTTP/HTTPS stages through the live mubeng IP rotator")
@@ -760,6 +771,7 @@ def main():
     # configure_path() reads the data root, so it refuses an unusable
     # XDG_DATA_HOME as one line before the parser or any command can run.
     configure_path()
+    raw_argv = list(sys.argv[1:])
     args = parser().parse_args()
     if args.cmd.startswith('preset-'):
         from .presets import PresetStore
@@ -806,31 +818,46 @@ def main():
 
             try:
                 serve_archive(args.archive, port=args.port, host=args.host,
-                              open_browser=args.open)
+                              open_browser=args.open, allowed_hosts=args.allow_host)
             except (OSError, ValueError) as exc:
                 raise SystemExit(f'cannot start offline viewer: {exc}') from exc
             return
+        from .redaction import redact
         from .targets import UnifiedWorkspaceManager
         from .web import Dashboard
 
         try:
             dashboard = Dashboard(args.socket, args.host, args.port, open_browser=args.open,
-                                  workspace_manager=UnifiedWorkspaceManager())
+                                  workspace_manager=UnifiedWorkspaceManager(),
+                                  allowed_hosts=args.allow_host)
         except (OSError, ValueError) as exc:
             raise SystemExit(f'cannot start the dashboard: {exc}') from exc
         if getattr(dashboard, 'target_restore_error', ''):
-            print(f"warden: target restore skipped: {dashboard.target_restore_error}", file=sys.stderr)
+            print(f"warden: target restore skipped: {redact(dashboard.target_restore_error)}",
+                  file=sys.stderr)
         for item in getattr(dashboard, 'target_restore', ()):
             if item.get('state') == 'failed':
-                print(f"warden: target {item['name']} was not restored: {item.get('error', '')}",
-                      file=sys.stderr)
-        print(dashboard.url, flush=True)
+                print(f"warden: target {item['name']} was not restored: "
+                      f"{redact(str(item.get('error', '')))}", file=sys.stderr)
+        print(dashboard.base_url, flush=True)
+        print(f"warden: authentication URL written to {dashboard.auth_file} (mode 0600)",
+              file=sys.stderr, flush=True)
+        previous_term = None
+        if threading.current_thread() is threading.main_thread():
+            def _stop_on_term(_signum, _frame):
+                raise KeyboardInterrupt
+            previous_term = signal.signal(signal.SIGTERM, _stop_on_term)
         try:
-            dashboard.httpd.serve_forever()
+            dashboard.start()
+            while dashboard.thread.is_alive():
+                dashboard.thread.join(.5)
         except KeyboardInterrupt:
             pass
         finally:
-            dashboard.httpd.server_close()
+            if previous_term is not None:
+                signal.signal(signal.SIGTERM, previous_term)
+            # SIGTERM from systemd must also remove the private auth URL.
+            dashboard.stop()
         return
     if args.cmd == "setup":
         from .bootstrap import inspect_required, install_required
@@ -870,12 +897,27 @@ def main():
             raise SystemExit(1)
         return
     if args.cmd == "daemon":
+        from .daemon_config import (explicit_daemon_options, resolve_settings,
+                                    save_settings)
         from .environment import require_linux
 
         try:
             require_linux()
         except Rejected as exc:
             raise SystemExit(f"daemon setup failed: {exc}") from exc
+        from .daemon import socket_path_problem
+
+        # Refuse an unbindable socket before tool setup or saving daemon.json:
+        # creating the data root on a failed start hides the real socket error
+        # and leaves an empty root behind.
+        problem = socket_path_problem(args.socket)
+        if problem:
+            raise SystemExit(f"daemon failed to start: {problem}")
+        try:
+            daemon_settings = resolve_settings(
+                args.socket, args, explicit_daemon_options(raw_argv))
+        except Rejected as exc:
+            raise SystemExit(f"daemon failed to start: {exc}") from exc
         # A scope file that is loaded but not enforced produces a daemon that
         # looks gated and is not. Authorizing a scope therefore enforces it, and
         # --authorized without a scope affirms nothing, so both are handled here
@@ -886,6 +928,14 @@ def main():
             enforce_scope = scope_enforcement(args.scope, args.enforce_scope, args.authorized)
         except ValueError as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
+        if daemon_settings["meter_http"]:
+            print("warden: request meter active for HTTP-capable tools "
+                  f"(rate cap={daemon_settings['rate_cap'] or 'unlimited'}/s, "
+                  f"host cap={daemon_settings['host_rate_cap'] or 'unlimited'}/s)",
+                  file=sys.stderr)
+        else:
+            print("warden: warning: request meter is OFF; HTTP-capable tools run "
+                  "on their direct native route", file=sys.stderr)
         if args.scope is not None and enforce_scope:
             print(f"warden: enforcing scope from {args.scope}", file=sys.stderr)
         elif args.scope is not None:
@@ -919,16 +969,24 @@ def main():
         # use, or in a permissive directory) with Rejected; operators need that
         # as one line, not a traceback around a clear message.
         try:
-            asyncio.run(run_service(args.socket, args.scope, True, args.parallel,
-                              args.rate_cap, args.host_parallel, args.max_candidates, args.checklist_index,
-                              args.kit_root, args.host_rate_cap, environment, args.journal,
-                              native_mode=True, enforce_scope=enforce_scope, meter_http=args.meter_http,
+            save_settings(args.socket, daemon_settings)
+        except (Rejected, OSError) as exc:
+            raise SystemExit(f"daemon failed to save configuration: {exc}") from exc
+        try:
+            asyncio.run(run_service(args.socket, args.scope, True,
+                              daemon_settings['parallel'],
+                              daemon_settings['rate_cap'], daemon_settings['host_parallel'],
+                              daemon_settings['max_candidates'], args.checklist_index,
+                              args.kit_root, daemon_settings['host_rate_cap'], environment, args.journal,
+                              native_mode=True, enforce_scope=enforce_scope,
+                              meter_http=daemon_settings['meter_http'],
                               results_db=results_db, checkpoints=checkpoints,
-                              max_output_lines=args.max_output_lines, resume_import=not args.fresh,
+                              max_output_lines=daemon_settings['max_output_lines'],
+                              resume_import=not args.fresh,
                               reset_candidates=args.reset_candidates, auto_prune_dead=True,
                               persistent_session=args.persistent_session,
-                              max_attempts=args.max_attempts,
-                              backoff_base=args.backoff_base))
+                              max_attempts=daemon_settings['max_attempts'],
+                              backoff_base=daemon_settings['backoff_base']))
         except Rejected as exc:
             raise SystemExit(f"daemon failed to start: {exc}") from exc
         return
@@ -1031,7 +1089,7 @@ def main():
         try:
             if args.results_cmd == "view":
                 results_view.serve_archive(args.archive, port=args.port, host=args.host,
-                                           open_browser=args.open)
+                                           open_browser=args.open, allowed_hosts=args.allow_host)
                 return
             if args.results_cmd == "export":
                 result = results_view.export_archive(

@@ -29,7 +29,7 @@ PARAMETER_ONLY_TOOLS = frozenset({"dalfox", "sqlmap", "ghauri", "commix", "sstim
                                  "xss-chrome"})
 # Tools that require a TLS endpoint. Filtering here prevents an HTTP port 80
 # endpoint from being launched and then reported as a TLS configuration scan.
-TLS_ONLY_STAGE_TOOLS = frozenset({"sslscan"})
+TLS_ONLY_STAGE_TOOLS = frozenset({"sslscan", "testssl", "sslyze"})
 # HTTP-facing stages must still see the operator's seed when a passive upstream
 # (for example subfinder on an exact-host scope) returns nothing. Otherwise a
 # single-host engagement silently starts probe, crawl and tech with zero inputs.
@@ -656,8 +656,8 @@ GENERATED_STAGE_TOOLS = frozenset({"alterx", "dnsgen", "gotator"})
 # collapsing duplicate paths first, a site with thousands of discovered pages
 # queued thousands of identical jobs.
 ORIGIN_STAGE_TOOLS = frozenset({"whatweb", "wafw00f", "graphw00f", "tlsx",
-                                "sslscan", "katana", "deep-crawler", "dirsearch",
-                                "ffuf"})
+                                "sslscan", "testssl", "sslyze", "katana",
+                                "deep-crawler", "dirsearch", "ffuf"})
 
 
 def repair_stage_budgets(spec: dict) -> tuple[dict, list[dict]]:
@@ -1166,18 +1166,16 @@ async def execute(controller, run, spec, *, resume=None):
             if reported in generated_raw:
                 generated.add(value)
         if tool in TLS_ONLY_STAGE_TOOLS and transformed:
+            from .adapters.spec import tls_endpoint
+
             kept = set()
             for value in transformed:
                 try:
-                    parts = urlsplit(value)
-                    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
-                except ValueError:
+                    tls_endpoint(value, tool)
+                except (Rejected, ValueError):
                     tls_filtered += 1
-                    continue
-                if parts.scheme.lower() == "https" and parts.hostname and port != 80:
-                    kept.add(value)
                 else:
-                    tls_filtered += 1
+                    kept.add(value)
             if tls_filtered:
                 controller.event("pipeline_tls_inputs_filtered", run=run["id"],
                                  node=identity, tool=tool, dropped=tls_filtered,

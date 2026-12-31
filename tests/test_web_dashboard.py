@@ -131,24 +131,30 @@ def test_dashboard_html_sets_an_httponly_cookie_and_limits_methods(tmp_path):
         dashboard.stop()
 
 
-def test_dashboard_accepts_forwarded_hosts_and_rejects_malformed_hosts(tmp_path):
+def test_dashboard_enforces_strict_host_allowlist_and_configured_hosts(tmp_path):
     dashboard = Dashboard(tmp_path / 'missing.sock')
     dashboard.start()
     try:
-        # Port-forwards, proxies and tunnels can change Host and its port.
-        for host in (f'127.0.0.1:{dashboard.port}', '127.0.0.1', '127.0.0.1:9999',
-                     f'localhost:{dashboard.port}', 'warden.tunnel.example'):
+        for host in (f'127.0.0.1:{dashboard.port}', '127.0.0.1',
+                     f'localhost:{dashboard.port}', 'localhost',
+                     f'[::1]:{dashboard.port}', '[::1]'):
             status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
                                           host=host)
             assert status in {200, 503}, host
-        # A different Host still needs the token before it can read anything.
-        status, _cookie, _body = _get(dashboard, '/api/status', host='warden.tunnel.example')
+        # A valid allowlisted Host still needs the token before it can read.
+        status, _cookie, _body = _get(dashboard, '/api/status', host='localhost')
         assert status == 401
-        for host in ('127.0.0.1:bad', 'user@127.0.0.1', '127.0.0.1/path',
-                     '127.0.0.1?x', '127.0.0.1#x'):
+        # Unlisted names and port manipulation are rejected before auth.
+        for host in ('127.0.0.1:9999', f'localhost:{dashboard.port + 1}',
+                     'warden.tunnel.example', 'attacker.invalid',
+                     '127.0.0.1:bad', '127.0.0.1:', 'user@127.0.0.1',
+                     '127.0.0.1/path', '127.0.0.1?x', '127.0.0.1#x',
+                     'localhost.', '[::1]bad'):
             status, _cookie, _body = _get(dashboard, '/api/status', token=dashboard.token,
                                           host=host)
             assert status == 403, host
+        status, _cookie, _body = _get(dashboard, '/api/status', host='warden.tunnel.example')
+        assert status == 403
         status, _cookie, _body = _get(dashboard, '/api/nope', token=dashboard.token)
         assert status == 404
         status, _cookie, _body = _get(dashboard, '/api/candidates?limit=5000',
@@ -159,6 +165,51 @@ def test_dashboard_accepts_forwarded_hosts_and_rejects_malformed_hosts(tmp_path)
         assert status == 400
     finally:
         dashboard.stop()
+
+    configured = Dashboard(tmp_path / 'configured.sock',
+                           allowed_hosts=['warden.tunnel.example'])
+    configured.start()
+    try:
+        for host in ('warden.tunnel.example', f'warden.tunnel.example:{configured.port}'):
+            status, _cookie, _body = _get(configured, '/api/status',
+                                          token=configured.token, host=host)
+            assert status in {200, 503}, host
+        for host in ('warden.tunnel.example:9999', 'other.example'):
+            status, _cookie, _body = _get(configured, '/api/status',
+                                          token=configured.token, host=host)
+            assert status == 403, host
+        with pytest.raises(ValueError, match='invalid allowed host'):
+            Dashboard(tmp_path / 'bad.sock', allowed_hosts=['bad host/path'])
+    finally:
+        configured.stop()
+
+
+def test_dashboard_auth_file_is_private_rotated_redacted_and_removed(tmp_path):
+    dashboard = Dashboard(tmp_path / 'missing.sock')
+    auth_file = tmp_path / 'web.url'
+    assert dashboard.auth_file == auth_file
+    assert auth_file.read_text().strip() == dashboard.url
+    assert auth_file.stat().st_mode & 0o777 == 0o600
+    old_token = dashboard.token
+    dashboard.select(tmp_path / 'other.sock')
+    assert dashboard.token != old_token
+    written = auth_file.read_text().strip()
+    assert written == dashboard.url and dashboard.token in written and old_token not in written
+    dashboard.record('probe', False,
+                     f'failed {old_token} {dashboard.url} ?token=secret123')
+    entry = dashboard.audit_view()[-1]
+    assert old_token not in entry['result'] and dashboard.token not in entry['result']
+    assert 'secret123' not in entry['result'] and '[redacted]' in entry['result']
+    dashboard.stop()
+    assert not auth_file.exists()
+
+    victim = tmp_path / 'victim.txt'
+    victim.write_text('keep', encoding='utf-8')
+    link = tmp_path / 'link.url'
+    link.symlink_to(victim)
+    with pytest.raises(ValueError, match='symlink'):
+        Dashboard(tmp_path / 'missing.sock', auth_file=link)
+    assert victim.read_text(encoding='utf-8') == 'keep'
 
 
 def test_api_with_retry_retries_connection_reset_and_broken_pipe(monkeypatch):

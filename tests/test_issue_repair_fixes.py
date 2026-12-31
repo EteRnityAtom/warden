@@ -17,7 +17,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from warden.adapters.attack import sslscan_argv
+from warden.adapters.attack import sslyze_argv, sslscan_argv, testssl_argv as build_testssl_argv
 from warden.adapters.enum import secretfinder_ignored, x8_ignored
 from warden.adapters.recon import (dns_name_line, hakrawler_ignored,
                                    waymore_ignored)
@@ -117,31 +117,61 @@ def test_parser_ignores_known_noise_but_keeps_malformed_records_as_gaps(tmp_path
         # hakrawler control schemes and banners are valid non-result output.
         hakrawler = Job("h", "hakrawler", "https://example.com", [])
         for line in ("tel:+12345", "mailto:a@example.com", "javascript:void(0)",
-                     "data:text/plain,x", "ftp://example.com/a",
+                     "JavaScript:void(0)", "data:text/plain,x", "ftp://example.com/a",
                      "[inf] Crawling https://example.com", "https://example.com/a"):
             controller._candidate(hakrawler, line)
         assert hakrawler.candidates == 1
-        assert hakrawler.ignored == 6
+        assert hakrawler.ignored == 7
         assert hakrawler.parse_failed == 0
         assert hakrawler_ignored("tel:+123") is True
         assert hakrawler_ignored("https://example.com/a") is False
         controller._candidate(hakrawler, "ht!tp://%zz")
         assert hakrawler.parse_failed == 1
 
-        # SecretFinder URL/status rows are narration; X8 status rows too.
+        # SecretFinder URL/status rows and bare JS asset labels are narration;
+        # malformed finding-shaped rows remain parser gaps.
         for line in ("[+] URL: https://example.com/app.js",
+                     "[ + ] URL: file:///tmp/SmoothScroll.js",
+                     "[ + ] Run this tool with python version 3.+",
                      "[ * ] Scanning https://example.com/app.js",
-                     "Fetching: https://example.com/app.js"):
+                     "Fetching: https://example.com/app.js",
+                     "SmoothScroll", "SmoothScroll.js"):
             assert secretfinder_ignored(line) is True, line
-        for line in ("[error] request failed", "Error: timeout",
-                     "warning: retry"):
-            assert x8_ignored(line) is True, line
-        assert x8_ignored("https://example.com/?id=1") is False
+        for line in ("malformed", "malformed secret line", "api_key ->",
+                     "AIzaSyA123456789012345678901234567890"):
+            assert secretfinder_ignored(line) is False, line
         secret = Job("s", "secretfinder", "https://example.com/app.js", [])
         controller._candidate(secret, "[+] URL: https://example.com/app.js")
-        assert secret.ignored == 1 and secret.parse_failed == 0
+        controller._candidate(secret, "SmoothScroll")
+        assert secret.ignored == 2 and secret.parse_failed == 0
+        controller._candidate(secret, "api_key\t->\tsecret-value")
+        assert secret.candidates == 1
         controller._candidate(secret, "malformed secret line")
-        assert secret.parse_failed == 1
+        controller._candidate(secret, "api_key ->")
+        assert secret.parse_failed == 2
+
+        # X8 diagnostics use page/code/text arrows and reflection reason rows.
+        for line in ("[error] request failed", "Error: timeout",
+                     "warning: retry",
+                     "id: page 155 -> 1547 (-1,1 +1,1)",
+                     "debug: code 403 -> 200",
+                     "q: code 200 -> 200 reflects",
+                     "q: reflects 2 -> 3",
+                     "q: changes reflections",
+                     "body: text 120 -> 240",
+                     "urls: https://example.com/", "methods: GET",
+                     "wordlist len: 6453"):
+            assert x8_ignored(line) is True, line
+        for line in ("https://example.com/?id=1",
+                     "id: malformed banana 12", "not an x8 result"):
+            assert x8_ignored(line) is False, line
+        x8 = Job("x", "x8", "https://example.com/", [])
+        for line in ("debug: code 403 -> 200", "q: reflects 2 -> 3",
+                     "q: changes reflections"):
+            controller._candidate(x8, line)
+        assert x8.ignored == 3 and x8.parse_failed == 0
+        controller._candidate(x8, "id: malformed banana 12")
+        assert x8.parse_failed == 1
 
         # Generator names are normalized and invalid labels are rejected.
         parsed = dns_name_line("Good.Example.COM.")
@@ -366,6 +396,26 @@ def test_pipeline_dnsgen_invalid_names_are_filtered_before_dnsx(tmp_path):
     assert run["nodes"]["dns"]["input_count"] == 1
 
 
+def test_all_tls_scanners_reject_plain_http_and_use_tls_ports(monkeypatch):
+    monkeypatch.setattr("warden.adapters.attack.testssl_openssl", lambda: "/usr/bin/openssl")
+    monkeypatch.setattr("warden.adapters.attack.testssl_supports", lambda _flag: False)
+    for builder in (sslscan_argv, build_testssl_argv, sslyze_argv):
+        for target in ("http://example.com/", "https://example.com:80/", "ftp://example.com/",
+                       "https://user:pass@example.com/", "not-a-url"):
+            with pytest.raises(Rejected, match="HTTPS/TLS"):
+                builder(target, {}, 10)
+        command = builder("https://example.com/", {}, 10)
+        assert command[-1] == "example.com:443"
+        command = builder("https://example.com:8443/path", {}, 10)
+        assert command[-1] == "example.com:8443"
+        command = builder("https://[::1]:8443/", {}, 10)
+        assert command[-1] == "[::1]:8443"
+    from warden.pipelines import ORIGIN_STAGE_TOOLS, TLS_ONLY_STAGE_TOOLS
+
+    assert {"sslscan", "testssl", "sslyze"} <= TLS_ONLY_STAGE_TOOLS
+    assert {"testssl", "sslyze", "sslscan"} <= ORIGIN_STAGE_TOOLS
+
+
 def test_sslscan_rejects_plain_http_and_pipeline_filters_http_endpoints(tmp_path):
     for target in ("http://example.com/", "https://example.com:80/"):
         with pytest.raises(Rejected, match="HTTPS/TLS"):
@@ -433,6 +483,31 @@ def test_sslscan_rejects_plain_http_and_pipeline_filters_http_endpoints(tmp_path
     assert all(value.startswith(("http://", "https://")) for value in stored2)
 
 
+def test_shared_http_meter_contracts_are_routable_without_duplicate_proxy_flags():
+    from warden.adapters.registry import ADAPTERS
+    from warden.core import Controller, Scope, TOOL_OPTIONS
+    from warden.routing import route_for
+    from warden.traffic import contract
+
+    controller = Controller(Scope(["lab.test"]), True, native_mode=True, meter_http=True)
+    proxy_url = "http://127.0.0.1:9"
+    for tool in sorted(ADAPTERS):
+        if contract(tool)["mode"] != "shared-http-meter":
+            continue
+        assert controller._metered(tool, {}) is True, tool
+        spec = getattr(ADAPTERS[tool], "spec", None)
+        native = ("proxy" in TOOL_OPTIONS.get(tool, set())
+                  or (spec is not None and ("proxy" in spec.options
+                                            or spec.proxy_flag is not None)))
+        mode = route_for(tool, proxy_url, native, spec)
+        assert mode != "direct", tool
+    for tool, flag in (("nomore403", "--proxy"), ("httpx-waf", "-proxy")):
+        _options, command = controller._prepare(
+            tool, "https://lab.test/", {}, meter_proxy=proxy_url)
+        assert command.count(flag) == 1, (tool, command)
+        assert command[command.index(flag) + 1] == proxy_url
+
+
 def test_katana_error_records_are_ignored_and_partial_crawl_succeeds(tmp_path):
     script(tmp_path, "katana", (
         "import json\n"
@@ -462,6 +537,37 @@ def test_katana_error_records_are_ignored_and_partial_crawl_succeeds(tmp_path):
     assert view["request_failures"] >= 1
     assert "job_partial_failures" in kinds
     assert "retry" not in kinds
+
+    # Many Katana error records must stay ignored, with legitimate crawl rows
+    # preserved and malformed JSON counted separately.
+    script(tmp_path, "katana", (
+        "import json\n"
+        "for i in range(50):\n"
+        "    print(json.dumps({'request': {'method': 'GET', 'endpoint': f'https://example.com/{i}'}, "
+        "'error': 'context deadline exceeded'}))\n"
+        "print(json.dumps({'request': {'method': 'GET', 'endpoint': 'https://example.com/failed'}, "
+        "'failed': True}))\n"
+        "print(json.dumps({'request': {'method': 'GET', 'endpoint': 'https://example.com/ok'}, "
+        "'response': {'status_code': 200}}))\n"
+    ))
+
+    async def many_errors():
+        ctrl = make_controller( max_attempts=1)
+        try:
+            with path_env(tmp_path):
+                submitted = await ctrl.submit("katana", "https://example.com/", {})
+                job = ctrl.jobs[submitted["id"]]
+                await job.task
+            return job.view()
+        finally:
+            await ctrl.close()
+
+    view2 = asyncio.run(many_errors())
+    assert view2["state"] == "succeeded"
+    assert view2["candidates"] == 1
+    assert view2["parse_failed"] == 0
+    assert view2["lines_ignored"] >= 51
+    assert view2["request_failures"] >= 50
 
 
 def test_katana_default_bounds_and_network_retry_throttles(tmp_path):

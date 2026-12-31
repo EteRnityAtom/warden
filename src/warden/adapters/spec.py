@@ -125,6 +125,32 @@ def host_port(target: str, tool: str) -> str:
     return service(host_of(target), port)
 
 
+def tls_endpoint(target: str, tool: str) -> str:
+    """Validate and return ``host:port`` for a TLS-only scanner.
+
+    Every TLS adapter shares this check: a plain HTTP URL, port 80, missing
+    host, credentials or invalid port must fail before launch instead of
+    producing a misleading "all protocols disabled" scan.
+    """
+    from warden.core import Rejected, host_of
+
+    if not isinstance(target, str) or "://" not in target:
+        raise Rejected(f"{tool} requires an HTTPS/TLS URL so the port is explicit")
+    try:
+        parts = urlsplit(target)
+        port = parts.port
+    except ValueError as exc:
+        raise Rejected(f"{tool} requires a valid HTTPS/TLS URL") from exc
+    if parts.scheme.lower() != "https":
+        raise Rejected(f"{tool} requires an HTTPS/TLS endpoint; plain HTTP is not a valid TLS target")
+    if not parts.hostname or parts.username or parts.password:
+        raise Rejected(f"{tool} requires an HTTPS/TLS URL with a hostname and no credentials")
+    port = port or 443
+    if not 1 <= port <= 65535 or port == 80:
+        raise Rejected(f"{tool} requires an HTTPS/TLS endpoint; plain HTTP port 80 is not a valid TLS target")
+    return service(host_of(target), port)
+
+
 def http_url(target: str, tool: str) -> str:
     from warden.core import Rejected
 

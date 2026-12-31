@@ -246,18 +246,25 @@ def test_offline_server_serves_full_screen_and_artifacts_read_only(tmp_path):
             finally:
                 connection.close()
 
-        # A tunnel or TLS proxy can rewrite Host; the token still governs access.
+        # Strict Host allowlisting accepts loopback and rejects unlisted names,
+        # rewritten ports and malformed Host headers before authentication.
         status, _ = raw_host_status("attacker.invalid")
-        assert status == 200
-        status, body = raw_host_status("attacker.invalid", method="POST")
-        assert status == 405 and b"read-only" in body
+        assert status == 403
         status, _ = raw_host_status("127.0.0.1:1")
+        assert status == 403
+        status, _ = raw_host_status(f"127.0.0.1:{viewer.port}")
         assert status == 200
+        status, _ = raw_host_status("127.0.0.1")
+        assert status == 200
+        status, body = raw_host_status(f"127.0.0.1:{viewer.port}", method="POST")
+        assert status == 405 and b"read-only" in body
         status, _ = raw_host_status(f"localhost:{viewer.port}")
         assert status == 200
         status, _ = raw_host_status(f"[::1]:{viewer.port}")
         assert status == 200
         status, body = raw_host_status("user@127.0.0.1")
+        assert status == 403 and b"invalid Host" in body
+        status, body = raw_host_status("attacker.invalid", method="POST")
         assert status == 403 and b"invalid Host" in body
 
         status, page = get("/")
@@ -426,3 +433,50 @@ def test_offline_viewer_and_static_report_in_headless_browser(tmp_path):
         viewer.httpd.shutdown()
         viewer.close()
         thread.join(timeout=3)
+
+
+def test_offline_viewer_auth_file_is_private_and_removed(tmp_path, monkeypatch, capsys):
+    archive = _make_archive(tmp_path / "private.sqlite")
+    viewer = results_view.OfflineViewer(archive)
+    auth_file = tmp_path / "web.url"
+    assert viewer.auth_file == auth_file
+    url = viewer.start()
+    try:
+        assert auth_file.read_text().strip() == url == viewer.url
+        assert viewer.token in url and url.startswith(viewer.base_url)
+        assert auth_file.stat().st_mode & 0o777 == 0o600
+    finally:
+        viewer.close()
+    assert not auth_file.exists()
+
+    class FakeServer:
+        def serve_forever(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    auth = tmp_path / "view.url"
+    opened = []
+
+    class FakeViewer:
+        def __init__(self, *_args, **_kwargs):
+            self.base_url = "http://127.0.0.1:1234/"
+            self.url = "http://127.0.0.1:1234/?token=SECRET"
+            self.auth_file = auth
+            self.httpd = FakeServer()
+
+        def start(self):
+            return self.url
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(results_view, "OfflineViewer", FakeViewer)
+    monkeypatch.setattr(results_view.webbrowser, "open", lambda url: opened.append(url))
+    results_view.serve_archive(archive, open_browser=True, auth_file=auth)
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "http://127.0.0.1:1234/"
+    assert "SECRET" not in captured.out and "SECRET" not in captured.err
+    assert str(auth) in captured.err
+    assert opened == ["http://127.0.0.1:1234/?token=SECRET"]

@@ -22,8 +22,8 @@ from .base import ParsedLine
 from .options import OptionMeta
 from .spec import (
     ToolSpec,
-    host_port,
     http_url,
+    tls_endpoint,
     parameterized_url,
     plain_line,
     service,
@@ -268,8 +268,12 @@ def testssl_argv(target: str, _options: dict, _rate: int) -> list[str]:
     for flag in ("--socket-timeout", "--openssl-timeout"):
         if testssl_supports(flag):
             command.extend([flag, "5"])
-    command.extend(["-p", "-s", host_port(target, "testssl")])
+    command.extend(["-p", "-s", tls_endpoint(target, "testssl")])
     return command
+
+
+def sslyze_argv(target: str, _options: dict, _rate: int) -> list[str]:
+    return ["sslyze", tls_endpoint(target, "sslyze")]
 
 
 def sstimap_binary() -> str:
@@ -295,17 +299,8 @@ def sslscan_argv(target: str, options: dict, _rate: int) -> list[str]:
     report every protocol disabled, which looked like a TLS finding. Reject
     the protocol mismatch before launch instead of retrying it.
     """
-    from urllib.parse import urlsplit
-
-    from warden.core import Rejected
-
-    url = http_url(target, "sslscan")
-    parts = urlsplit(url)
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    if parts.scheme != "https" or port == 80:
-        raise Rejected("sslscan requires an HTTPS/TLS endpoint; plain HTTP port 80 is not a valid TLS target")
     return ["sslscan", "--no-colour", "--timeout=5", "--connect-timeout=5",
-            host_port(url, "sslscan")]
+            tls_endpoint(target, "sslscan")]
 
 
 def sslscan_line(line: str) -> ParsedLine | None:
@@ -597,7 +592,7 @@ SPECS = (
     # Evidence: against a self-signed fixture sslyze prints the full scan results
     # and then exits 1 (trust-store errors), so 1 means "scan done, problems seen".
     ToolSpec("sslyze", "sslyze",
-             lambda t, o, r: ["sslyze", host_port(t, "sslyze")],
+             sslyze_argv,
              sslyze_line,
              ignored_line=sslyze_ignored,
              options=frozenset(),

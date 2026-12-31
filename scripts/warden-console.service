@@ -1,0 +1,35 @@
+# Persistent Warden web console for a Linux/WSL user account.
+#
+# This is a *user* systemd unit. It binds only to IPv4 loopback (127.0.0.1:8765),
+# writes the token-bearing launch URL to the private file
+# <data-root>/run/web.url (mode 0600) and prints only the token-free base URL.
+# Install with scripts/install-warden-console.sh; it does not need root.
+#
+# WSL2 needs systemd enabled in /etc/wsl.conf:
+#   [boot]
+#   systemd=true
+# and the user needs lingering enabled so the unit starts at WSL boot:
+#   loginctl enable-linger "$USER"
+
+[Unit]
+Description=Warden loopback web console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=WARDEN_HOME=%h/warden
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=%h/warden/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/warden/config/console.env
+WorkingDirectory=%h/warden
+UMask=0077
+ExecStart=%h/warden/venv/bin/python -m warden --socket %h/warden/run/warden.sock web --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=default.target

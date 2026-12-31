@@ -14,7 +14,9 @@ import html
 import hmac
 import json
 import os
+import signal
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -1004,12 +1006,12 @@ const $ = (id) => document.getElementById(id);
 function esc(value){return String(value ?? "").replace(/[&<>"']/g, (c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function fmt(value){if(value === null || value === undefined || value === "") return ""; if(typeof value === "number" && value > 1000000000) return new Date(value*1000).toISOString().replace(".000Z","Z"); if(typeof value === "object") return JSON.stringify(value); return String(value);}
 async function getJSON(url){
-  const sep = url.includes("?") ? "&" : "?";
-  const full = OFFLINE.mode === "server" ? url + sep + "token=" + encodeURIComponent(OFFLINE.token) : url;
-  const response = await fetch(full);
+  const options = OFFLINE.mode === "server" ? {headers: {"X-Warden-Token": OFFLINE.token}, cache: "no-store"} : {};
+  const response = await fetch(url, options);
   if(!response.ok) throw new Error(await response.text());
   return response.json();
 }
+if(location.search.indexOf("token=") !== -1) history.replaceState(null, "", location.pathname + location.hash);
 function setStatus(message){ $("status").textContent = message || ""; }
 function counts(summary){
   const c = summary.counts || {};
@@ -1207,7 +1209,10 @@ class OfflineViewer:
     """Loopback-only read-only HTTP server over one SQLite archive."""
 
     def __init__(self, archive, host: str = "127.0.0.1", port: int = 0,
-                 data_root=None, token: str | None = None):
+                 data_root=None, token: str | None = None, allowed_hosts=None,
+                 auth_file=None):
+        from .console_security import allowed_host_set
+
         if host not in LOOPBACK_HOSTS:
             raise ValueError("offline viewer binds loopback hosts only")
         self.archive = resolve_archive(archive)
@@ -1215,7 +1220,11 @@ class OfflineViewer:
         self.port = int(port)
         self.data_root = data_root
         self.token = token or os.urandom(24).hex()
+        self.allowed_hosts = allowed_host_set(allowed_hosts)
+        self.auth_file = (Path(auth_file) if auth_file is not None
+                          else self.archive.parent / "web.url")
         self.httpd: ThreadingHTTPServer | None = None
+        self.base_url = ""
         self.url = ""
         self._cache_lock = threading.Lock()
         self._js_cache: list[dict] | None = None
@@ -1306,18 +1315,10 @@ class OfflineViewer:
                 return hmac.compare_digest(supplied, viewer.token)
 
             def _host_ok(self) -> bool:
-                host = self.headers.get("Host", "")
-                if not host or any(character.isspace() or ord(character) < 32 or ord(character) == 127
-                                   for character in host):
-                    return False
-                try:
-                    parts = urlsplit("//" + host)
-                    port = parts.port
-                except ValueError:
-                    return False
-                return (bool(parts.hostname) and (port is None or 1 <= port <= 65535)
-                        and not parts.username and not parts.password and not parts.path
-                        and not parts.query and not parts.fragment)
+                from .console_security import host_header_allowed, single_host_header
+
+                host = single_host_header(self.headers)
+                return host_header_allowed(host, viewer.allowed_hosts, viewer.port)
 
             def do_GET(self):
                 if not self._host_ok():
@@ -1378,35 +1379,58 @@ class OfflineViewer:
             do_PATCH = _read_only
             do_DELETE = _read_only
 
+        from .console_security import write_private_auth_file
+
         self.httpd = ThreadingHTTPServer((self.host, self.port), Handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         display_host = "[::1]" if self.host == "::1" else self.host
-        self.url = f"http://{display_host}:{self.port}/?token={self.token}"
+        self.base_url = f"http://{display_host}:{self.port}/"
+        self.url = self.base_url + "?token=" + self.token
+        try:
+            write_private_auth_file(self.auth_file, self.url)
+        except (OSError, ValueError):
+            self.httpd.server_close()
+            self.httpd = None
+            raise
         return self.url
 
     def close(self) -> None:
+        from .console_security import remove_private_auth_file
+
+        remove_private_auth_file(self.auth_file, self.url)
         if self.httpd is not None:
             self.httpd.server_close()
             self.httpd = None
 
 
 def serve_archive(archive, *, port: int = 0, host: str = "127.0.0.1",
-                  open_browser: bool = False, data_root=None) -> None:
-    viewer = OfflineViewer(archive, host=host, port=port, data_root=data_root)
+                  open_browser: bool = False, data_root=None, allowed_hosts=None,
+                  auth_file=None) -> None:
+    viewer = OfflineViewer(archive, host=host, port=port, data_root=data_root,
+                           allowed_hosts=allowed_hosts, auth_file=auth_file)
     url = viewer.start()
-    print(url, flush=True)
+    print(viewer.base_url, flush=True)
+    print(f"warden: authentication URL written to {viewer.auth_file} (mode 0600)",
+          file=sys.stderr, flush=True)
     if open_browser:
         try:
             webbrowser.open(url)
         except Exception:
             pass
+    previous_term = None
+    if threading.current_thread() is threading.main_thread():
+        def _stop_on_term(_signum, _frame):
+            raise KeyboardInterrupt
+        previous_term = signal.signal(signal.SIGTERM, _stop_on_term)
     try:
         assert viewer.httpd is not None
         viewer.httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
         viewer.close()
 
 

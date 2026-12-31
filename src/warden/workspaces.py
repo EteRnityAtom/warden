@@ -272,8 +272,8 @@ class WorkspaceManager:
                 command.extend(['--' + key.replace('_', '-'), str(value)])
             if not record['auto_setup']:
                 command.append('--no-auto-setup')
-            if record.get('meter_http') is True:
-                command.append('--meter-http')
+            command.append('--meter-http' if record.get('meter_http') is True
+                           else '--no-meter-http')
             env = {**os.environ, 'XDG_DATA_HOME': record['data'], 'WARDEN_MANAGED_WORKSPACE_ID': identity,
                    'PYTHONPATH': str(Path(__file__).resolve().parents[1]), 'PYTHONUNBUFFERED': '1',
                    'WARDEN_PLUGINS': os.environ.get('WARDEN_PLUGINS', str(data_root() / 'plugins')),

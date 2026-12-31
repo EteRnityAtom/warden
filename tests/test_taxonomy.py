@@ -230,6 +230,60 @@ class FieldRunTaxonomyTests(unittest.TestCase):
         bad_request = "[!] Server received a bad request. Try decreasing the chunk size with -c option"
         self.assertFalse(request_failure_line("arjun", bad_request))
 
+    def test_naabu_resolution_failures_are_network_not_crash(self):
+        from warden.core import request_failure_line
+
+        for line in ("no valid ipv4 or ipv6 targets were found",
+                     "no IP addresses found for host example.invalid",
+                     "could not resolve host example.invalid"):
+            self.assertEqual(classify(1, [line], "naabu"), "network", line)
+            self.assertIn("network failure", diagnose(1, [line], "naabu"))
+            self.assertTrue(request_failure_line("naabu", line), line)
+
+    def test_naabu_invalid_input_and_crashes_stay_distinct(self):
+        invalid = ["invalid target: not-a-host",
+                   "no valid ipv4 or ipv6 targets were found"]
+        self.assertEqual(classify(1, invalid, "naabu"), "bad_input")
+        self.assertIn("invalid input", diagnose(1, invalid, "naabu"))
+        crash = ["panic: runtime error: invalid memory address",
+                 "goroutine 1 [running]",
+                 "no valid ipv4 or ipv6 targets were found"]
+        self.assertEqual(classify(2, crash, "naabu"), "crash")
+        verdict = diagnose(2, crash, "naabu")
+        self.assertIn("tool crashed", verdict)
+        self.assertNotIn("network failure", verdict)
+
+    def test_arjun_status_numbers_need_response_context(self):
+        # A URL path or bare number is never a rate-limit response.
+        for line in ("error fetching https://target.test/429/report",
+                     "checked /api/418/items",
+                     "429"):
+            self.assertNotEqual(classify(0, [line], "arjun"), "rate_limit", line)
+        for line in ("HTTP/1.1 418 I'm a teapot",
+                     "HTTP/1.1 429 Too Many Requests",
+                     "Target returned HTTP 418, this may cause problems.",
+                     "Target returned HTTP 429, this may cause problems.",
+                     "status=418",
+                     "[!] Hit rate limit, stabilizing the connection"):
+            self.assertEqual(classify(0, [line], "arjun"), "rate_limit", line)
+        timeout = ("[!] Connection timed out, unable to increase timeout further\n"
+                   "[!] Target might have a rate limit in place, try --stable switch")
+        self.assertEqual(classify(0, [timeout], "arjun"), "network")
+        self.assertNotIn("rate limited", diagnose(0, [timeout], "arjun").lower())
+
+    def test_tls_dns_and_negotiation_failures_are_distinguished(self):
+        dns = classify(1, ["Could not resolve hostname: example.invalid"], "sslyze")
+        self.assertEqual(dns, "network")
+        dns_verdict = diagnose(1, ["Could not resolve hostname: example.invalid"], "sslyze")
+        self.assertIn("DNS resolution failure", dns_verdict)
+        self.assertNotIn("TLS negotiation", dns_verdict)
+        tls = classify(1, ["SSL handshake failed: wrong version number"], "testssl")
+        self.assertEqual(tls, "network")
+        tls_verdict = diagnose(1, ["SSL handshake failed: wrong version number"], "testssl")
+        self.assertIn("TLS negotiation failure", tls_verdict)
+        # An absent engine remains a missing-tool failure, not a network one.
+        self.assertEqual(classify(1, ["openssl not found"], "testssl"), "missing")
+
 
 if __name__ == "__main__":
     unittest.main()

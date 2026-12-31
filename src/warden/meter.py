@@ -20,6 +20,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .redaction import redact
+
 import certifi
 import httpx
 from cryptography import x509
@@ -28,6 +30,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+
+
+class ClientRequestError(ValueError):
+    """The tool sent a malformed or inconsistent request (HTTP 400)."""
 
 # One upstream request's allowance. A caller that fetches on a tool's behalf and
 # hands the page to a parser must not cap that fetch below this: the parser's own
@@ -348,15 +354,18 @@ class RequestMeter:
     async def headers(reader):
         data = await reader.readuntil(b"\r\n\r\n")
         lines = data[:-4].split(b"\r\n")
-        first = lines.pop(0).decode("ascii").split(" ")
+        try:
+            first = lines.pop(0).decode("ascii").split(" ")
+        except (UnicodeError, IndexError) as exc:
+            raise ClientRequestError("invalid HTTP request line") from exc
         if len(first) != 3 or first[2] not in {"HTTP/1.0", "HTTP/1.1"}:
-            raise ValueError("HTTP/1.x request required")
+            raise ClientRequestError("HTTP/1.x request required")
         headers = []
         for line in lines:
             name, separator, value = line.partition(b":")
             if (not separator or not HEADER_NAME.fullmatch(name) or
                     any(char < 32 and char != 9 for char in value)):
-                raise ValueError("invalid HTTP header")
+                raise ClientRequestError("invalid HTTP header")
             headers.append((name.lower(), value.strip()))
         return first, headers
 
@@ -365,35 +374,38 @@ class RequestMeter:
         lengths = [value for key, value in headers if key == b"content-length"]
         encodings = [value.lower() for key, value in headers if key == b"transfer-encoding"]
         if len(lengths) > 1 or len(encodings) > 1 or (lengths and encodings):
-            raise ValueError("ambiguous request framing")
+            raise ClientRequestError("ambiguous request framing")
         if lengths:
             if not lengths[0].isdigit() or int(lengths[0]) > 1_048_576:
-                raise ValueError("request body exceeds 1 MB or has invalid length")
+                raise ClientRequestError("request body exceeds 1 MB or has invalid length")
             return await reader.readexactly(int(lengths[0]))
         if not encodings:
             return b""
         if encodings != [b"chunked"]:
-            raise ValueError("unsupported transfer encoding")
+            raise ClientRequestError("unsupported transfer encoding")
         body = bytearray()
         while True:
             line = await reader.readuntil(b"\r\n")
             if len(line) > 128:
-                raise ValueError("invalid chunk header")
-            size = int(line.split(b";", 1)[0].strip(), 16)
+                raise ClientRequestError("invalid chunk header")
+            try:
+                size = int(line.split(b";", 1)[0].strip(), 16)
+            except ValueError as exc:
+                raise ClientRequestError("invalid chunk size") from exc
             if size < 0 or len(body) + size > 1_048_576:
-                raise ValueError("request body exceeds 1 MB")
+                raise ClientRequestError("request body exceeds 1 MB")
             if size == 0:
                 trailers = 0
                 while True:
                     trailer = await reader.readuntil(b"\r\n")
                     trailers += len(trailer)
                     if trailers > 8192:
-                        raise ValueError("request trailers exceed 8 KB")
+                        raise ClientRequestError("request trailers exceed 8 KB")
                     if trailer == b"\r\n":
                         return bytes(body)
             body.extend(await reader.readexactly(size))
             if await reader.readexactly(2) != b"\r\n":
-                raise ValueError("invalid chunk terminator")
+                raise ClientRequestError("invalid chunk terminator")
 
     @staticmethod
     async def error(writer, status: int):
@@ -416,9 +428,12 @@ class RequestMeter:
                 method, target, _version = first
                 origin = None
                 if method == "CONNECT":
-                    origin = urlsplit("https://" + target)
+                    try:
+                        origin = urlsplit("https://" + target)
+                    except ValueError as exc:
+                        raise ClientRequestError("CONNECT requires a valid host and port authority") from exc
                     if origin.path or origin.query or origin.fragment or origin.port is None:
-                        raise ValueError("CONNECT requires a host and port authority")
+                        raise ClientRequestError("CONNECT requires a host and port authority")
                     seed_port = (self.seed.port or (443 if self.seed.scheme == "https" else 80)) if self.seed else None
                     if (self.seed and origin.port == seed_port
                             and self.seed.scheme in {"http", "https"}
@@ -450,19 +465,26 @@ class RequestMeter:
                     method, target, _version = first
                 if origin is not None:
                     if not target.startswith("/"):
-                        raise ValueError("HTTPS origin-form request required")
+                        raise ClientRequestError("HTTPS origin-form request required")
                     url = origin.geturl() + target
                 else:
                     url = target
                 error_url = url
-                if not self.allowed(url):
+                try:
+                    permitted = self.allowed(url)
+                except ValueError as exc:
+                    raise ClientRequestError("malformed request URL") from exc
+                if not permitted:
                     self.held(url, reason='outside configured scope filter')
                     await self.error(writer, 403)
                     return
-                parts = urlsplit(url)
+                try:
+                    parts = urlsplit(url)
+                except ValueError as exc:
+                    raise ClientRequestError("malformed request URL") from exc
                 hosts = [value.decode("ascii") for key, value in headers if key == b"host"]
                 if len(hosts) != 1:
-                    raise ValueError("one Host header required")
+                    raise ClientRequestError("one Host header required")
                 supplied = urlsplit(parts.scheme + "://" + hosts[0])
                 expected_port = parts.port or (443 if parts.scheme == "https" else 80)
                 supplied_port_explicit = supplied.port is not None
@@ -481,9 +503,9 @@ class RequestMeter:
                         or (supplied_port_explicit and supplied_port != expected_port)
                         or supplied.username or supplied.password or supplied.path or supplied.query or supplied.fragment
                         or any(character.isspace() for character in hosts[0])):
-                    raise ValueError("Host differs from scoped request destination")
+                    raise ClientRequestError("Host differs from scoped request destination")
                 if any(key == b"expect" for key, _value in headers):
-                    raise ValueError("Expect request handshake is unsupported")
+                    raise ClientRequestError("Expect request handshake is unsupported")
                 body = await self.body(reader, headers)
                 connection_tokens = {item.strip().lower() for key, value in headers if key == b"connection"
                                      for item in value.split(b",")}
@@ -506,7 +528,13 @@ class RequestMeter:
                         forwarded.extend(self.auth_headers)
                 routed_url = url
                 if self.rotation is not None:
-                    routed_url, route_headers = self.rotation.request(url, self.rotation_index)
+                    try:
+                        routed_url, route_headers = self.rotation.request(url, self.rotation_index)
+                    except ValueError as exc:
+                        # The tool asked for an origin the reviewed rotation
+                        # binding does not cover. That is a client request
+                        # refusal (400), not an internal meter fault.
+                        raise ClientRequestError(str(exc)) from exc
                     self.rotation_index += 1
                     forwarded = [(key, value) for key, value in forwarded if key != b"x-target-url"]
                     forwarded.extend(route_headers)
@@ -569,34 +597,53 @@ class RequestMeter:
         except (ValueError, OSError, UnicodeError, TimeoutError, asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError, httpx.HTTPError, httpx.StreamError) as exc:
             # Keep failure telemetry actionable without dumping request data:
-            # the error type, bounded sanitized detail, stage, host and admitted
-            # count distinguish a dead upstream from a malformed client request.
-            detail = " ".join(str(exc).split())[:200] or type(exc).__name__
+            # the error type, bounded redacted detail, stage, host and admitted
+            # count distinguish an internal meter fault from a dead upstream,
+            # a client disconnect and a malformed client request. Only the
+            # deliberate scope/rate-limit refusals above emit request_blocked/
+            # request_rejected; transport and internal failures never mark the
+            # URL as refused evidence.
+            detail = redact(" ".join(str(exc).split()))[:200] or type(exc).__name__
             event_host = ""
             if error_url:
                 try:
                     event_host = urlsplit(error_url).hostname or ""
                 except ValueError:
                     event_host = ""
-            client_error = isinstance(exc, ValueError)
-            if client_error:
-                category = "client_request"
-            elif isinstance(exc, httpx.HTTPError):
-                category = "upstream_unavailable"
-            elif stage == "client-write":
-                category = "client_disconnect"
+            status = 500
+            if isinstance(exc, ClientRequestError):
+                kind, category, status = ("request_meter_client_error",
+                                          "client_request", 400)
+            elif isinstance(exc, ValueError):
+                # A bare ValueError is an internal meter/accounting fault (the
+                # old host-limit bug was one), not a client mistake.
+                kind, category, status = "request_meter_error", "internal_error", 500
+            elif stage == "client-write" or (
+                    stage == "client-request"
+                    and isinstance(exc, (ConnectionError, OSError, TimeoutError,
+                                         asyncio.IncompleteReadError))):
+                kind, category, status = ("request_meter_error",
+                                          "client_disconnect", 400)
+            elif stage == "client-request":
+                client_fault = isinstance(exc, (UnicodeError, asyncio.LimitOverrunError))
+                kind = ("request_meter_client_error" if client_fault
+                        else "request_meter_error")
+                category = "client_request" if client_fault else "client_error"
+                status = 400
             elif stage.startswith("upstream"):
-                category = "upstream_error"
+                unavailable = (stage == "upstream-request"
+                               or isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout,
+                                                   httpx.ProxyError, httpx.UnsupportedProtocol)))
+                kind = "request_meter_error"
+                category = "upstream_unavailable" if unavailable else "upstream_error"
+                status = 502
             else:
-                category = "client_error"
-            kind = "request_meter_client_error" if client_error else "request_meter_error"
+                kind, category, status = "request_meter_error", "internal_error", 500
             self.event(kind, error=type(exc).__name__, stage=stage,
                        category=category, host=event_host,
                        requests=self.requests, detail=detail)
-            if not sent_headers:
-                self.rejected(error_url, reason=f"{category}: {detail}")
+            if not sent_headers and category != "client_disconnect":
                 try:
-                    status = 502 if category == "upstream_unavailable" or category == "upstream_error" else 400
                     await self.error(writer, status)
                 except (OSError, RuntimeError):
                     pass

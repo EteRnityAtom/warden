@@ -35,9 +35,12 @@ BINARY_SIGNATURES = {"httpx": ("-u", "-silent", "-duc")}
 
 def readiness_tools():
     from .adapters.registry import names
+    from .catalog import all_tools
     from .source_jobs import TOOLS as source_tools
 
-    return tuple(sorted(set(names()) | source_tools | set(INTEGRATIONS)))
+    # Report every catalog entry honestly: implemented adapters and source
+    # scanners plus the unsupported/helper rows with an explicit reason.
+    return tuple(sorted(set(names()) | source_tools | set(INTEGRATIONS) | set(all_tools())))
 
 
 @lru_cache(maxsize=1)
@@ -274,9 +277,21 @@ def readiness(controller, tool: str, options: dict | None = None):
         # only exists on a metered route. Say so here instead of launching a job
         # that can only fail with "Warden HTTP proxy is required".
         reasons.append("requires the shared HTTP meter; start the daemon with --meter-http")
+    from .catalog import pending_metadata
+
+    catalog_info = pending_metadata(canonical)
     if adapter is None and tool not in source_tools and integration is None:
-        reasons.append("no launch adapter is implemented")
-    traffic = contract(tool) if adapter else {'mode': 'source' if tool in source_tools else 'integration'}
+        if catalog_info is not None:
+            reasons.append(f"not launchable ({catalog_info['role']}): {catalog_info['reason']}")
+        else:
+            reasons.append("no launch adapter is implemented")
+    if adapter:
+        traffic = contract(tool)
+    elif catalog_info is not None:
+        traffic = {'mode': catalog_info['role'], 'http_requests_measured': False,
+                   'note': f"{catalog_info['purpose']} {catalog_info['reason']}."}
+    else:
+        traffic = {'mode': 'source' if tool in source_tools else 'integration'}
     if adapter and not blocked:
         if metered:
             traffic = {**traffic, 'mode': 'shared-http-meter', 'http_requests_measured': True,
@@ -295,10 +310,19 @@ def readiness(controller, tool: str, options: dict | None = None):
     return {"tool": tool, "binary": binary, "path": executable, "installed": bool(executable),
             "ready": not reasons, "optional": canonical in OPTIONAL_TOOLS,
             "blocked_reason": blocked, "reasons": reasons,
+            "support_role": (catalog_info['role'] if catalog_info is not None else
+                             'executable' if adapter is not None or tool in source_tools
+                             or integration is not None else 'unsupported'),
+            "purpose": catalog_info['purpose'] if catalog_info is not None else '',
+            "safety": catalog_info['safety'] if catalog_info is not None else 'reviewed-adapter',
+            "dependencies": list(catalog_info['dependencies']) if catalog_info is not None else [],
+            "intentionally_unsupported": (catalog_info is not None and adapter is None
+                                         and tool not in source_tools and integration is None),
             "missing_keys": missing_keys, "missing_dependencies": missing_dependencies,
             "required_options": required, "runtime_inputs": runtime_inputs,
             "execution": execution,
-            'launch_command': integration[1] if integration else 'run-source' if tool in source_tools else 'run',
+            'launch_command': (integration[1] if integration else 'run-source' if tool in source_tools
+                               else 'run' if adapter is not None else None),
             'requires_reviewed_binding': canonical == 'trickest',
             'default_prefix_flags': default_prefix_flags(canonical),
             'pinned_prefix_flags': '',

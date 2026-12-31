@@ -35,8 +35,8 @@ def nomore403_command(target: str, options: dict, cap: int) -> list[str]:
                "--no-banner", "--unique", "--max-goroutines", str(threads(options, default=100)),
                "--delay", str((1000 + selected_rate - 1) // selected_rate),
                "--rate-limit"]
-    if options.get("proxy"):
-        command.extend(["--proxy", options["proxy"]])
+    # SpecAdapter appends the declared --proxy flag once for both direct and
+    # metered routes; adding it here as well duplicated the flag.
     return command
 
 
@@ -219,7 +219,8 @@ def httpx_waf_command(target: str, options: dict, cap: int) -> list[str]:
     """
     from warden.core import command_for
 
-    shared = {key: value for key, value in options.items() if key in HTTPX_WAF_OPTIONS}
+    shared = {key: value for key, value in options.items()
+              if key in HTTPX_WAF_OPTIONS and key != "proxy"}
     command = command_for("httpx", target, shared, cap)
     command[0] = "httpx-waf"
     # The patched build only computes waf_name when it is printing titles
@@ -245,6 +246,7 @@ SPECS = (
         parse_target=nomore403_target,
         ignored_line=nomore403_ignored,
         options=frozenset({"rate", "threads", "proxy"}),
+        proxy_flag="--proxy",
         http=True,
         notes="403/401 probes; live status/payload rows with a permissive status become finding candidates; 100 workers by default",
     ),
@@ -354,6 +356,7 @@ SPECS = (
         "httpx-waf", "httpx-waf", httpx_waf_command,
         json_line,
         options=HTTPX_WAF_OPTIONS,
+        proxy_flag="-proxy",
         http=True,
         notes="HTTPX drop-in build that names the WAF behind a 403 response "
               "(waf_name); stored as host WAF metadata, never as a finding",

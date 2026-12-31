@@ -12,8 +12,10 @@ import re
 
 # A bare "403" substring is not evidence of a WAF: it appears in printed URLs,
 # ports and paths. Only a status code in a response-shaped context counts.
-STATUS = re.compile(    r"(?:http/\d(?:\.\d)?\s+|\bstatus(?:[_ ]?code)?\s*[:=]?\s*|\bcode\s*[:=]\s*|"
-    r"\breturned\s+|^\s*)(\d{3})\b", re.IGNORECASE | re.MULTILINE)
+STATUS = re.compile(
+    r"(?:http/\d(?:\.\d)?\s+|\bhttp\s+|\bstatus(?:[_ ]?code)?\s*[:=]?\s*|"
+    r"\bcode\s*[:=]\s*|\b(?:returned|received)\s+(?:http\s+)?|^\s*)(\d{3})\b",
+    re.IGNORECASE | re.MULTILINE)
 WAF_WORDS = ("cloudflare", "akamai", "incapsula", "imperva", "sucuri",
              "waf block", "web application firewall")
 AUTH_WORDS = ("unauthorized", "api key", "invalid token", "auth failure",
@@ -21,7 +23,9 @@ AUTH_WORDS = ("unauthorized", "api key", "invalid token", "auth failure",
 NETWORK_WORDS = ("timed out", "deadline exceeded", "i/o timeout",
                  "connection refused", "network unreachable", "network is unreachable",
                  "nxdomain", "no such host", "temporary failure in name resolution",
+                 "could not resolve", "failed to resolve", "unable to resolve",
                  "connection reset", "connection closed", "unexpected eof",
+                 "handshake failed", "ssl_connect failed", "tls negotiation",
                  "no route to host", "execution expired", "request failure")
 RESOURCE_WORDS = ("out of memory", "cannot allocate memory",
                   "resource temporarily unavailable", "too many open files")
@@ -39,6 +43,17 @@ REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
         r"connection reset|reset by peer|temporary failure|network is unreachable|"
         r"no route to host|unexpected eof|connection closed)", re.IGNORECASE),
     "katana": re.compile(r"request failure|\"error\"\s*:", re.IGNORECASE),
+    # Newer naabu releases report DNS/exclusion outcomes with this wording
+    # instead of "could not resolve"; it is still a target-resolution or
+    # transport failure, not a crash. Explicit invalid-input evidence and crash
+    # frames are separated in SIGNATURES below.
+    "naabu": re.compile(
+        r"no valid ipv4 or ipv6 targets were found|no ip addresses? found for host|"
+        r"could not resolve (?:the )?(?:host|ip)|failed to resolve|"
+        r"unable to resolve|no such host|name or service not known|"
+        r"temporary failure in name resolution|no route to host|"
+        r"network is unreachable|i/o timeout|connection timed out|"
+        r"request failure", re.IGNORECASE),
     "whatweb": re.compile(r"error opening|execution expired|request failure", re.IGNORECASE),
     "wafw00f": re.compile(
         r"site appears (?:to be )?down|(?:https? )?connection timed out|"
@@ -53,8 +68,24 @@ REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
         r"connection timed out|connect timed out|timed out|timeout|"
         r"connection refused|no route to host|network is unreachable|"
         r"name or service not known|no such host|failed to resolve|could not resolve|"
-        r"temporary failure in name resolution|unable to connect|failed to connect|"
-        r"ssl_connect failed|i/o timeout|connection reset", re.IGNORECASE),
+        r"unable to resolve|temporary failure in name resolution|unable to connect|"
+        r"failed to connect|ssl_connect failed|tls handshake failed|"
+        r"handshake failed|i/o timeout|connection reset", re.IGNORECASE),
+    # testssl and sslyze often exit 0/1 after printing scan rows; only an
+    # explicit resolution/connect/handshake error makes that run a failure.
+    "testssl": re.compile(
+        r"unable to resolve|dns resolution|could not resolve|failed to resolve|"
+        r"name or service not known|no such host|temporary failure in name resolution|"
+        r"connection timed out|connect timed out|connection refused|connection reset|"
+        r"network is unreachable|no route to host|unable to connect|failed to connect|"
+        r"i/o timeout|request failure|cannot connect|couldn't connect|"
+        r"fatal error:.*(?:resolve|connect|socket)|handshake failed", re.IGNORECASE),
+    "sslyze": re.compile(
+        r"could not resolve|failed to resolve|unable to resolve|name or service not known|"
+        r"no such host|temporary failure in name resolution|connection refused|"
+        r"connection timed out|connect timed out|timed out|network is unreachable|"
+        r"no route to host|unable to connect|failed to connect|request failure|"
+        r"tls handshake failed|handshake failed|ssl handshake failed", re.IGNORECASE),
     "ffuf": re.compile(r"(?:^|\s)::\s*error\b|request failure", re.IGNORECASE),
     "graphw00f": re.compile(
         r"connection refused|connection reset|no such host|timed out|timeout|"
@@ -81,7 +112,9 @@ REQUEST_FAILURE_PATTERNS: dict[str, re.Pattern] = {
     # with smaller chunks and a completed retry can legitimately find nothing.
     "arjun": re.compile(
         r"skipped\s+.*\s+due to errors|"
-        r"target has a rate limit in place|target might have a rate limit in place|"
+        r"target has (?:a )?rate limit(?:ing)? in place|"
+        r"target might have a rate limit in place|"
+        r"hit rate limit|rate limit exceeded|too many requests|"
         r"target is unable to process requests|"
         r"connection timed out, unable to increase timeout|"
         r"encountered an error:", re.IGNORECASE),
@@ -95,19 +128,40 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
     "kiterunner": ((re.compile(r"failed to decode kite file", re.IGNORECASE), "bad_input"),),
     "sqlmap": ((re.compile(r"unable to connect to the target url", re.IGNORECASE), "network"),
                (re.compile(r"target url is not reachable", re.IGNORECASE), "network")),
-    "testssl": ((re.compile(r"engine problem|openssl (?:is )?not (?:installed|found)",
-                            re.IGNORECASE), "missing"),),
     "nuclei": ((re.compile(r"could not load templates", re.IGNORECASE), "bad_input"),),
-    "naabu": ((re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),),
     **{tool: ((pattern, "network"),) for tool, pattern in REQUEST_FAILURE_PATTERNS.items()},
     "httpx-waf": ((REQUEST_FAILURE_PATTERNS["httpx"], "network"),),
+    # Naabu's target-resolution wording can also mean every target was
+    # excluded. Explicit bad-input evidence and crash frames must win over the
+    # network signature so invalid configs and panics stay distinguishable.
+    "naabu": (
+        (re.compile(r"\bpanic:|\bgoroutine\s+\d+|\bruntime error:|\bfatal error:",
+                    re.IGNORECASE), "crash"),
+        (re.compile(r"\binvalid\s+(?:input|target|targets|host|hosts|ip|cidr|port|range|wordlist)|"
+                    r"\bno\s+(?:valid\s+)?targets?\s+(?:were\s+)?(?:specified|provided)|"
+                    r"\berror parsing|\bfailed to parse|\bunsupported option",
+                    re.IGNORECASE), "bad_input"),
+        (REQUEST_FAILURE_PATTERNS["naabu"], "network"),
+        (re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),
+    ),
+    "testssl": (
+        (re.compile(r"engine problem|openssl (?:is )?not (?:installed|found)",
+                    re.IGNORECASE), "missing"),
+        (REQUEST_FAILURE_PATTERNS["testssl"], "network"),
+    ),
+    "sslyze": ((REQUEST_FAILURE_PATTERNS["sslyze"], "network"),),
     "arjun": ((re.compile(r"server received a bad request", re.IGNORECASE), "bad_input"),
               # Only an explicit rate-limit report is a confirmed rate limit.
               # "Target might have a rate limit in place, try --stable switch"
               # is Arjun's timeout hint after repeated connection timeouts, not
-              # an HTTP 429 or a verified limiter response.
-              (re.compile(r"\b(?:429|418)\b|target has a rate limit in place|"
+              # an HTTP 429 or a verified limiter response. Status codes count
+              # only in response-shaped context; bare numbers in URLs do not.
+              (re.compile(r"target has (?:a )?rate limit(?:ing)? in place|"
                           r"hit rate limit|rate limit exceeded|too many requests",
+                          re.IGNORECASE), "rate_limit"),
+              (re.compile(r"\bhttp(?:/\d(?:\.\d)?)?\s+(?:418|429)\b|"
+                          r"\bstatus(?:[_ ]?code)?\s*[:=]?\s*(?:418|429)\b|"
+                          r"\b(?:returned|received)\s+(?:http\s+)?(?:418|429)\b",
                           re.IGNORECASE), "rate_limit"),
               (re.compile(r"target might have a rate limit in place", re.IGNORECASE),
                "network"),
@@ -297,13 +351,29 @@ def diagnose(returncode: int | None, stderr, tool: str | None = None) -> str:
         return note
     if "malformed output" in tail:
         return "tool output was malformed; inspect the parser and tool version"
+    if known == "crash":
+        detail = signature_line(stderr, tool) or first_message(stderr)
+        return f"tool crashed: {detail}" if detail else "tool crashed"
     if known == "network":
         detail = signature_line(stderr, tool) or network_line(stderr)
+        if tool in {"sslscan", "testssl", "sslyze"} and detail:
+            lowered = detail.lower()
+            if any(word in lowered for word in
+                   ("resolve", "no such host", "name or service", "name resolution", "dns")):
+                return f"DNS resolution failure: {detail}"
+            if any(word in lowered for word in
+                   ("handshake", "ssl_connect", "ssl connect", "tls error",
+                    "certificate verify")):
+                return f"TLS negotiation failure: {detail}"
         return f"network failure: {detail}" if detail else "network failure"
     if known == "bad_input":
         detail = signature_line(stderr, tool)
         return f"invalid input: {detail}" if detail else "invalid input"
-    if 429 in codes or "rate limit" in tail:
+    if known == "rate_limit":
+        detail = signature_line(stderr, tool)
+        return (f"rate limited; reduce rate and retry: {detail}" if detail
+                else "rate limited; reduce rate and retry")
+    if tool != "arjun" and (429 in codes or "rate limit" in tail):
         return "rate limited; reduce rate and retry"
     if 403 in codes or has(tail, WAF_WORDS):
         return "WAF or forbidden response; review access policy and rate"
@@ -361,7 +431,7 @@ def classify(returncode: int | None, stderr, tool: str | None = None) -> str:
     if (returncode == 127 or "command not found" in tail or "no such file or directory" in tail
             or "modulenotfounderror:" in tail or "importerror:" in tail):
         return "missing"
-    if 429 in codes or "rate limit" in tail:
+    if tool != "arjun" and (429 in codes or "rate limit" in tail):
         return "rate_limit"
     if 403 in codes or has(tail, WAF_WORDS):
         return "waf"

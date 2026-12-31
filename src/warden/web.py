@@ -26,6 +26,7 @@ import json
 import re
 import secrets
 import socket as socket_module
+import sys
 import threading
 import time
 import webbrowser
@@ -59,7 +60,9 @@ class Dashboard:
     """Local operator console; each request binds to one selected daemon."""
 
     def __init__(self, socket: Path, host: str = "127.0.0.1", port: int = 0, *,
-                 open_browser: bool = False, workspace_manager=None, profiles=None, preset_store=None):
+                 open_browser: bool = False, workspace_manager=None, profiles=None,
+                 preset_store=None, allowed_hosts=None, auth_file=None):
+        from .console_security import allowed_host_set, write_private_auth_file
         if host not in LOOPBACK_HOSTS:
             raise ValueError("the dashboard binds loopback hosts only")
         if type(port) is not int or not 0 <= port <= 65535:
@@ -68,6 +71,9 @@ class Dashboard:
         from .web_sessions import WebSessions
 
         current = Path(socket).expanduser().resolve()
+        self.allowed_hosts = allowed_host_set(allowed_hosts)
+        self.auth_file = (Path(auth_file) if auth_file is not None
+                          else current.parent / "web.url")
         self.sessions = WebSessions(current, manager=workspace_manager, profiles=profiles)
         self.socket = current if current in self.sessions.profiles.values() else next(iter(self.sessions.profiles.values()), None)
         self.preset_store = preset_store if preset_store is not None else PresetStore()
@@ -76,6 +82,7 @@ class Dashboard:
         self._watch_tasks: set[asyncio.Task] = set()
         self.epoch = 0
         self.token = secrets.token_urlsafe(32)
+        self._redaction_tokens = [self.token]
         self.open_browser = open_browser
         self.audit: list[dict] = []
         self.workspace_rows = []
@@ -88,7 +95,14 @@ class Dashboard:
         self.httpd.daemon_threads = True
         self.host = host
         self.port = self.httpd.server_address[1]
-        self.url = f"http://{'[' + host + ']' if ':' in host else host}:{self.port}/?token={self.token}"
+        display_host = '[' + host + ']' if ':' in host else host
+        self.base_url = f"http://{display_host}:{self.port}/"
+        self.url = self.base_url + "?token=" + self.token
+        try:
+            write_private_auth_file(self.auth_file, self.url)
+        except (OSError, ValueError):
+            self.httpd.server_close()
+            raise
         self.thread: threading.Thread | None = None
         self.loop = asyncio.new_event_loop()
         def run_loop():
@@ -127,16 +141,24 @@ class Dashboard:
         return self.call(request(target, payload), timeout)
 
     def select(self, socket):
+        from .console_security import write_private_auth_file
+
         with self.state_lock:
             self.socket = socket
             self.token = secrets.token_urlsafe(32)
+            self._redaction_tokens = (self._redaction_tokens + [self.token])[-8:]
             self.epoch += 1
-            self.url = f"http://{'[' + self.host + ']' if ':' in self.host else self.host}:{self.port}/?token={self.token}"
+            self.url = self.base_url + "?token=" + self.token
+            write_private_auth_file(self.auth_file, self.url)
             return self.token
 
     def record(self, action: str, ok: bool, result: str, workspace=UNSET) -> None:
+        from .redaction import redact
+
         entry = {"time": time.strftime("%H:%M:%S"), "action": action,
-                 "ok": ok, "result": result[:1000], 'workspace': str(self.socket if workspace is UNSET else workspace)}
+                 "ok": ok,
+                 "result": redact(str(result), *self._redaction_tokens)[:1000],
+                 'workspace': str(self.socket if workspace is UNSET else workspace)}
         with self.audit_lock:
             self.audit.append(entry)
             del self.audit[:-200]
@@ -155,6 +177,9 @@ class Dashboard:
         return self
 
     def stop(self) -> None:
+        from .console_security import remove_private_auth_file
+
+        remove_private_auth_file(self.auth_file, self.url)
         if self.thread is not None:
             self.httpd.shutdown()
         self.httpd.server_close()
@@ -1429,18 +1454,10 @@ class Handler(BaseHTTPRequestHandler):
             return True
 
     def _host_ok(self) -> bool:
-        host = self.headers.get("Host", "")
-        if not host or any(character.isspace() or ord(character) < 32 or ord(character) == 127
-                           for character in host):
-            return False
-        try:
-            parts = urlsplit('//' + host)
-            name, port = parts.hostname, parts.port
-        except ValueError:
-            return False
-        if not name or (port is not None and not 1 <= port <= 65535):
-            return False
-        return not (parts.username or parts.password or parts.path or parts.query or parts.fragment)
+        from .console_security import host_header_allowed, single_host_header
+
+        host = single_host_header(self.headers)
+        return host_header_allowed(host, self.dashboard.allowed_hosts, self.dashboard.port)
 
     def _same_origin(self) -> bool:
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
@@ -1764,10 +1781,13 @@ def results_root(dashboard, workspace, socket=None):
 
 
 def serve(socket: Path, port: int = 8765, host: str = "127.0.0.1", *,
-          open_browser: bool = False) -> None:
+          open_browser: bool = False, allowed_hosts=None, auth_file=None) -> None:
     """Block and serve the console until interrupted."""
-    dashboard = Dashboard(socket, host, port, open_browser=open_browser)
-    print(dashboard.url, flush=True)
+    dashboard = Dashboard(socket, host, port, open_browser=open_browser,
+                          allowed_hosts=allowed_hosts, auth_file=auth_file)
+    print(dashboard.base_url, flush=True)
+    print(f"warden: authentication URL written to {dashboard.auth_file} (mode 0600)",
+          file=sys.stderr, flush=True)
     try:
         dashboard.start()
         while dashboard.thread.is_alive():

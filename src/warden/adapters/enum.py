@@ -143,19 +143,34 @@ def secretfinder_line(line: str, target: str):
 
 
 def secretfinder_ignored(line: str) -> bool:
-    """SecretFinder status, banner and progress lines are not parse gaps."""
+    """SecretFinder status, banner and progress lines are not parse gaps.
+
+    The reviewed CLI contract prints one URL banner (``[ + ] URL: ...``) and
+    ``name<TAB>-><TAB>value`` findings. Some wrappers also print a bare
+    JavaScript asset/library label (for example ``SmoothScroll`` from
+    ``SmoothScroll.js``). A bare PascalCase label or .js/.mjs filename is
+    narration because it has no finding delimiter; malformed rows with spaces,
+    arrow delimiters, digits or secret-like punctuation stay parse gaps.
+    """
     text = line.strip()
     if not text:
         return True
-    if re.match(r"^\[\s*\+\s*\]\s*URL:", text, re.IGNORECASE):
+    if re.match(r"^\[\s*\+\s*\]\s*(?:URL:|Run this tool)", text, re.IGNORECASE):
         return True
-    # Other bracketed status rows (not the ``name -> secret`` shape, which is
-    # handled by secretfinder_line before this fallback) are tool narration.
     if re.match(r"^\[\s*[*+!-]\s*\]", text):
         return True
-    return bool(re.match(
-        r"^(?:fetching|processing|checking|scanning|started|finished|loading)\b",
-        text, re.IGNORECASE))
+    if re.match(r"^(?:Usage:\s+python|Error:|URL to access output:|Output can't be saved in|"
+                r"your python regex isn't valid)", text, re.IGNORECASE):
+        return True
+    if re.match(r"^(?:fetching|processing|checking|scanning|started|finished|loading)\b",
+                text, re.IGNORECASE):
+        return True
+    # Bare JS library/asset labels are non-findings, but do not hide malformed
+    # secret-like values (digits/punctuation) or multi-word broken rows.
+    if (re.fullmatch(r"(?:[A-Z][A-Za-z_$]{1,63}|[A-Za-z_$][A-Za-z0-9_$-]*\.(?:js|mjs))",
+                     text) and not re.search(r"\d", text) and "->" not in text):
+        return True
+    return False
 
 
 _URL_IN_LINE = re.compile(r"(?:https?://|//)[^\s\"'<>\\]+")
@@ -280,7 +295,14 @@ def x8_ignored(line: str) -> bool:
         return False
     if text.startswith(("urls:", "methods:", "wordlist len:", "proxy:", "[info]", "GET ")):
         return True
-    if re.match(r"^\S[^:]*:\s+page\s+\d+\s*->\s*\d+", text):
+    # x8 4.x prints informational rows as ``<name>: page|code <n> -> <n>``
+    # (and reason kinds such as ``reflects`` / ``changes reflections``).
+    # Keep the accepted shapes explicit so unknown malformed rows stay gaps.
+    if re.match(r"^\S[^:]*:\s+(?:page|code|text)\s+\d+\s*->\s*\d+(?:\s+.*)?$",
+                text, re.IGNORECASE):
+        return True
+    if re.match(r"^\S[^:]*:\s+(?:reflects|not reflected|changes reflections)\b(?::?\s+.*)?$",
+                text, re.IGNORECASE):
         return True
     # YAML list rows from the printed configuration (urls/methods) are noise.
     if text.startswith("- "):

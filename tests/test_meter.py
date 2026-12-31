@@ -57,11 +57,9 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         self.servers.append(server)
         return server.sockets[0].getsockname()[1]
 
-    async def test_meter_error_page_marks_the_rejected_url(self):
-        from warden.meter import request_identity
-
+    async def test_malformed_client_request_is_not_marked_rejected(self):
         port = await self.origin()
-        _meter, url = await self.meter(SharedGovernor(10, 10))
+        meter, url = await self.meter(SharedGovernor(10, 10))
         host, _, meter_port = url.partition("://")[2].partition(":")
         target = f"http://127.0.0.1:{port}/"
         reader, writer = await asyncio.open_connection(host, int(meter_port))
@@ -73,10 +71,46 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(writer.wait_closed(), 2)
         self.assertIn(b"400 Rejected", response)
         self.assertEqual(self.hits, [])
-        rejected = [data for kind, data in self.events if kind == "request_rejected"]
-        self.assertTrue(rejected)
-        self.assertEqual(rejected[-1]["uri_id"], request_identity(target))
-        self.assertFalse([data for kind, data in self.events if kind == "request_blocked"])
+        self.assertEqual(meter.requests, 0)
+        errors = [data for kind, data in self.events
+                  if kind == "request_meter_client_error"]
+        self.assertTrue(errors)
+        self.assertEqual(errors[-1]["category"], "client_request")
+        self.assertEqual(errors[-1]["requests"], 0)
+        self.assertIn("Host differs", errors[-1]["detail"])
+        self.assertFalse([data for kind, data in self.events
+                          if kind in {"request_rejected", "request_blocked"}])
+        self.assertFalse([data for kind, data in self.events
+                          if kind == "request_meter_error"])
+
+    async def test_internal_meter_value_error_is_not_a_client_reject(self):
+        port = await self.origin()
+        meter, url = await self.meter(SharedGovernor(10, 10))
+        host, _, meter_port = url.partition("://")[2].partition(":")
+
+        async def broken_acquire(*_args, **_kwargs):
+            raise ValueError("request meter failed for token=topsecret")
+
+        meter.governor.acquire = broken_acquire
+        reader, writer = await asyncio.open_connection(host, int(meter_port))
+        writer.write(f"GET http://127.0.0.1:{port}/ HTTP/1.1\r\n"
+                     f"Host: 127.0.0.1:{port}\r\n\r\n".encode())
+        await writer.drain()
+        response = await asyncio.wait_for(reader.read(4096), 5)
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), 2)
+        self.assertIn(b"500 Rejected", response)
+        self.assertEqual(self.hits, [])
+        self.assertEqual(meter.requests, 0)
+        errors = [data for kind, data in self.events if kind == "request_meter_error"]
+        self.assertTrue(errors)
+        self.assertEqual(errors[-1]["category"], "internal_error")
+        self.assertEqual(errors[-1]["stage"], "client-request")
+        self.assertEqual(errors[-1]["requests"], 0)
+        self.assertIn("[redacted]", errors[-1]["detail"])
+        self.assertNotIn("topsecret", errors[-1]["detail"])
+        self.assertFalse([data for kind, data in self.events
+                          if kind in {"request_rejected", "request_blocked"}])
 
     async def test_a_short_upstream_body_records_the_stage_it_failed_in(self):
         port = await self.truncated_origin()
@@ -87,6 +121,9 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
         errors = [data for kind, data in self.events if kind == "request_meter_error"]
         self.assertTrue(errors)
         self.assertEqual(errors[-1]["stage"], "upstream-body")
+        self.assertEqual(errors[-1]["category"], "upstream_error")
+        self.assertFalse([data for kind, data in self.events
+                          if kind in {"request_rejected", "request_blocked"}])
 
     async def large_origin(self):
         async def handle(reader, writer):
@@ -130,6 +167,9 @@ class MeterTests(unittest.IsolatedAsyncioTestCase):
                 break
         self.assertTrue(errors, "the meter never recorded the closed client socket")
         self.assertEqual(errors[-1]["stage"], "client-write")
+        self.assertEqual(errors[-1]["category"], "client_disconnect")
+        self.assertFalse([data for kind, data in self.events
+                          if kind in {"request_rejected", "request_blocked"}])
 
     async def meter(self, governor, **kwargs):
         meter = RequestMeter(governor, Scope(["127.0.0.1/32"]), 20,

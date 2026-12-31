@@ -322,27 +322,53 @@ class TargetManager(WorkspaceManager):
         record.update(kind='target', persistent_session=True, enforce_scope=True)
         return record
 
+    @staticmethod
+    def _stored_meter_http(record) -> bool:
+        value = record.get('meter_http')
+        if type(value) is bool:
+            return value
+        # Older target records did not store the field; recover an explicit
+        # flag from the last command instead of silently resetting it.
+        return '--meter-http' in (record.get('command') or [])
+
     async def ensure(self, target, *, authorized: bool, auto_setup: bool = True,
-                     startup_timeout: float = 600, limits=None, meter_http: bool = False):
-        """Create or reopen a target folder and return its running daemon."""
+                     startup_timeout: float = 600, limits=None, meter_http: bool | None = None):
+        """Create or reopen a target folder and return its running daemon.
+
+        ``meter_http=None`` preserves the target's stored setting; only an
+        explicit true/false changes it. The previous default of False silently
+        disabled a configured meter whenever the target was reopened without
+        repeating the flag.
+        """
         if authorized is not True:
             raise Rejected('target scans require explicit authorization (--authorized)')
-        if type(meter_http) is not bool:
+        if meter_http is not None and type(meter_http) is not bool:
             raise Rejected('meter_http must be true or false')
         name = normalize_target(target)
         existing = (await asyncio.to_thread(self.records)).get(name)
         if existing is not None:
-            if existing.get('meter_http') != meter_http:
+            stored = self._stored_meter_http(existing)
+            changed = meter_http is not None and existing.get('meter_http') != meter_http
+            if changed:
                 existing['meter_http'] = meter_http
+                stored = meter_http
                 await asyncio.to_thread(self._store, existing)
+            elif 'meter_http' not in existing:
+                existing['meter_http'] = stored
             details = await self.status(name)
             if self._owned(existing) is not None and details['state'] in ('running', 'closed'):
-                return details['record']
+                if not changed:
+                    return details['record']
+                # A changed meter flag must take effect in the live process,
+                # not only in target.json for some later restart.
+                await self.stop(name)
+                return await self.start(name, startup_timeout)
             return await self.start(name, startup_timeout)
+        selected = False if meter_http is None else meter_http
         try:
             return await self.create(name, target_scope_lines(name), True, auto_setup,
                                      startup_timeout, enforce_scope=True, limits=limits,
-                                     meter_http=meter_http)
+                                     meter_http=selected)
         except Rejected:
             if (await asyncio.to_thread(self.records)).get(name) is None:
                 raise

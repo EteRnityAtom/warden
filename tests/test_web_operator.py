@@ -60,11 +60,14 @@ def test_browser_assets_are_authenticated_and_origin_matches_host(tmp_path):
         status, _ = _post(dashboard, {'action': 'pause'},
                           origin='https://warden.tunnel.example', fetch_site='same-site')
         assert status == 403
-        # A port-forward, tunnel or proxy can rewrite Host; the token still governs reads.
+        # Strict Host allowlisting accepts loopback names/addresses and rejects
+        # unlisted tunnels or rewritten ports even when the token is valid.
         for host in ('127.0.0.1:1', '127.0.0.1', 'warden.tunnel.example'):
             status, _, _ = _get(dashboard, '/api/status', token=dashboard.token, host=host)
-            assert status in {200, 503}, host
+            assert status in ({200, 503} if host == '127.0.0.1' else {403}), host
         status, _, _ = _get(dashboard, '/api/status', host='warden.tunnel.example')
+        assert status == 403
+        status, _, _ = _get(dashboard, '/api/status', host='localhost')
         assert status == 401
         status, _, _ = _get(dashboard, '/api/status', token='\xff')
         assert status == 401

@@ -326,6 +326,12 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                             candidate_store=candidate_store,
                             auto_prune_dead=auto_prune_dead,
                             max_attempts=max_attempts, backoff_base=backoff_base)
+    controller.event("meter_configuration",
+                     enabled=controller.default_meter_http,
+                     mode=("shared-meter" if controller.default_meter_http
+                           else "native-direct"),
+                     rate_cap=controller.rate_cap,
+                     host_rate_cap=controller.host_rate_cap)
     if resume is not None:
         # OSINT lives in memory only; reload it from the same archive while the
         # candidate log is kept on disk.
@@ -814,6 +820,9 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 result = {"authorized": controller.authorized, "jobs": len(controller.jobs),
                           'instance_id': instance_id,
                           'native_mode': controller.native_mode, 'scope_enforced': controller.scope.enforce,
+                          'meter_http': controller.default_meter_http,
+                          'meter_mode': ('shared-meter' if controller.default_meter_http
+                                         else 'native-direct'),
                           'scope_rules': [str(rule) for rule in controller.scope.rules],
                           'daemon_pid': os.getpid(),
                           # The daemon reports what it bound, not what the client asked
@@ -858,7 +867,8 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                           "host_running_jobs": controller.host_running_jobs,
                           "reserved_rate": controller.reserved_rate,
                           "host_reserved_rate": controller.host_reserved_rate,
-                          "request_meter": {"admitted": controller.request_governor.admitted,
+                          "request_meter": {"enabled": controller.default_meter_http,
+                                            "admitted": controller.request_governor.admitted,
                                             "rate_cap": controller.rate_cap,
                                             "host_rate_cap": controller.host_rate_cap,
                                             "burst": 1},
