@@ -143,6 +143,7 @@ SIGNATURES: dict[str, tuple[tuple[re.Pattern, str], ...]] = {
                     re.IGNORECASE), "bad_input"),
         (REQUEST_FAILURE_PATTERNS["naabu"], "network"),
         (re.compile(r"could not resolve (?:the )?(?:host|ip)", re.IGNORECASE), "network"),
+        (re.compile(r"no valid ipv4 or ipv6 targets were found", re.IGNORECASE), "network"),
     ),
     "testssl": (
         (re.compile(r"engine problem|openssl (?:is )?not (?:installed|found)",
