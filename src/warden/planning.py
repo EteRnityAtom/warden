@@ -39,8 +39,64 @@ def readiness_tools():
     from .source_jobs import TOOLS as source_tools
 
     # Report every catalog entry honestly: implemented adapters and source
-    # scanners plus the unsupported/helper rows with an explicit reason.
-    return tuple(sorted(set(names()) | source_tools | set(INTEGRATIONS) | set(all_tools())))
+    # scanners plus the unsupported/helper rows with an explicit reason.  An
+    # integration key is an alias when its catalog row uses the binary name
+    # (trickest -> trickest-cli); do not list both names as two tools.
+    catalog = set(all_tools())
+    tools = set(names()) | set(source_tools) | catalog
+    for name, (binary, _command) in INTEGRATIONS.items():
+        if name not in catalog and binary not in catalog:
+            tools.add(name)
+    return tuple(sorted(tools))
+
+
+def build_tool_lookup():
+    """Return a resolver for one full readiness pass on POSIX.
+
+    ``shutil.which`` walks every PATH directory for each tool name. On WSL,
+    Windows PATH mounts under /mnt make those stats slow, so a full roster spends
+    tens of seconds there. This resolver lists each PATH directory once, then
+    checks only matching names.
+    """
+    if os.name != "posix":
+        return None
+    directories = []
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = entry or os.curdir
+        try:
+            with os.scandir(directory) as entries:
+                names = {item.name for item in entries}
+        except OSError:
+            continue
+        directories.append((directory, names))
+    from .environment import managed_bin
+
+    resolved: dict[str, str | None] = {}
+
+    def lookup(name: str) -> str | None:
+        if name in resolved:
+            return resolved[name]
+        if not name:
+            result = None
+        elif os.sep in name or (os.altsep and os.altsep in name):
+            result = shutil.which(name)
+        else:
+            result = None
+            for directory, names in directories:
+                if name not in names:
+                    continue
+                candidate = os.path.join(directory, name)
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    result = candidate
+                    break
+            if result is None:
+                candidate = managed_bin() / name
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    result = str(candidate)
+        resolved[name] = result
+        return result
+
+    return lookup
 
 
 @lru_cache(maxsize=1)
@@ -150,7 +206,7 @@ def _binary_signature_check(tool: str, executable: str | None) -> str:
     return _binary_signature_error(str(path), info.st_mtime_ns, info.st_size, required)
 
 
-def readiness(controller, tool: str, options: dict | None = None):
+def readiness(controller, tool: str, options: dict | None = None, *, tool_lookup=None):
     from .adapters.registry import get
     from .environment import installed_binary
     from .source_jobs import TOOLS as source_tools
@@ -158,7 +214,10 @@ def readiness(controller, tool: str, options: dict | None = None):
     def tool_path(name: str) -> str | None:
         # Keep shutil.which patchable by callers/tests, with a managed-bin
         # fallback for tools installed by setup but not yet on this PATH.
-        found = shutil.which(name) or installed_binary(name)
+        if tool_lookup is not None:
+            found = tool_lookup(name)
+        else:
+            found = shutil.which(name) or installed_binary(name)
         if found is None and name == "deep_crawler":
             # The bridge itself also accepts a reviewed local build at
             # ~/deep-crawler-go or WARDEN_DEEP_CRAWLER; readiness must not
@@ -245,6 +304,12 @@ def readiness(controller, tool: str, options: dict | None = None):
         reasons.append(signature_error)
     if version_error:
         reasons.append(version_error)
+    if not version_error and spec is not None and spec.preflight is not None:
+        # Launch runs spec.preflight too. Report its refusal on the card so a
+        # Ready card cannot turn into a failed prepare (for example amass 4.2).
+        preflight_error = spec.preflight()
+        if preflight_error:
+            reasons.append(preflight_error)
     if canonical == "masscan" and not _raw_socket_available():
         reasons.append("masscan needs raw socket privileges; run the daemon as root or grant CAP_NET_RAW")
     if canonical == "xss-chrome":

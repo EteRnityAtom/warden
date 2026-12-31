@@ -99,6 +99,7 @@ class FakeFetch:
         self.calls = []
         self.schema_calls = []
         self.findings = [FINDING_ONE]
+        self.readiness = list(READINESS)
 
     def __call__(self, payload, timeout=90, **kwargs):
         payload = dict(payload)
@@ -146,14 +147,15 @@ class FakeFetch:
         if cmd == 'tool-list':
             return {'ok': True, 'result': {'tools': []}}
         if cmd == 'readiness':
-            return {'ok': True, 'result': READINESS}
+            return {'ok': True, 'result': self.readiness}
         if cmd == 'tool-schema':
             tool = payload.get('tool')
             self.schema_calls.append(tool)
             if tool == 'httpx':
                 return {'ok': True, 'result': {
                     'options': {
-                        'threads': {'kind': 'int', 'label': 'Threads'},
+                        'threads': {'kind': 'int', 'label': 'Threads', 'minimum': 1, 'maximum': None},
+                        'rate': {'kind': 'int', 'label': 'Rate', 'minimum': 1, 'maximum': 40},
                         'status_codes': {'kind': 'string', 'label': 'Status codes'},
                     },
                     'defaults': {'threads': 50}, 'default_inputs': {},
@@ -168,7 +170,9 @@ class FakeFetch:
 class TlsForwardProxy:
     """Local HTTPS reverse proxy that forwards to the console with a new Host."""
 
-    host = 'forwarded.example:9443'
+    # The forwarded name must be in the console's allowlist. No port means the
+    # default HTTPS port, the usual tunnel shape.
+    host = 'forwarded.example'
 
     def __init__(self, backend_port, cert, key):
         self.logs = []
@@ -268,7 +272,7 @@ def _page(browser, **context_options):
 
 
 @contextmanager
-def _dashboard(tmp_path, monkeypatch, profiles=('one', 'two')):
+def _dashboard(tmp_path, monkeypatch, profiles=('one', 'two'), allowed_hosts=None):
     monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
     sockets = {name: tmp_path / f'{name}.sock' for name in profiles}
     fake = FakeFetch()
@@ -277,6 +281,7 @@ def _dashboard(tmp_path, monkeypatch, profiles=('one', 'two')):
         workspace_manager=WorkspaceManager(tmp_path / 'managed'),
         profiles=sockets,
         preset_store=PresetStore(tmp_path / 'presets'),
+        allowed_hosts=allowed_hosts,
     )
     dashboard.fetch = fake
     dashboard.start()
@@ -325,7 +330,8 @@ def _tls_certificate(tmp_path):
 
 
 def test_browser_console_works_through_a_tls_proxy_and_forwarded_host(tmp_path, monkeypatch, browser):
-    with _dashboard(tmp_path, monkeypatch, profiles=('external',)) as (dashboard, _fake):
+    with _dashboard(tmp_path, monkeypatch, profiles=('external',),
+                    allowed_hosts=[TlsForwardProxy.host]) as (dashboard, _fake):
         cert, key = _tls_certificate(tmp_path)
         with TlsForwardProxy(dashboard.port, cert, key) as proxy:
             base = f'https://127.0.0.1:{proxy.port}/'
@@ -378,6 +384,96 @@ def test_browser_partial_tool_name_sends_no_schema_request_or_error_toast(tmp_pa
             assert page.locator('#a-native').input_value() == '-json'
             page.locator('#tool-launch-close').click()
             assert not errors, errors
+
+
+def test_browser_unbounded_integer_controls_have_no_null_max_attribute(tmp_path, monkeypatch, browser):
+    with _dashboard(tmp_path, monkeypatch, profiles=('external',)) as (dashboard, _fake):
+        with _page(browser) as (page, errors):
+            page.goto(dashboard.url, wait_until='domcontentloaded')
+            _wait(page, lambda: 'connected' in page.locator('#state').inner_text().lower(),
+                  'console connected')
+            page.locator('button.nav-item[data-nav="tools"]').click()
+            _wait(page, lambda: page.locator('#page-tools.active').count() == 1, 'tools page')
+            page.locator('#tool-launch-open').click()
+            page.locator('#a-tool').fill('httpx')
+            page.wait_for_selector('#tool-option-threads')
+            assert page.locator('#tool-option-threads').get_attribute('max') is None
+            assert page.locator('#tool-option-rate').get_attribute('max') == '40'
+            assert not errors, errors
+
+
+def test_browser_unsupported_card_does_not_offer_attach(tmp_path, monkeypatch, browser):
+    unsupported = {
+        'tool': '400ok', 'binary': '400ok', 'installed': False, 'ready': False,
+        'launch_command': None, 'execution': 'unverified',
+        'reasons': ['not launchable (unsupported): active bypass probing duplicates supported nomore403; needs explicit controls'],
+        'required_options': [], 'optional': False,
+    }
+    adapter = {
+        'tool': 'cero', 'binary': 'cero', 'installed': False, 'ready': False,
+        'launch_command': 'run', 'execution': 'unverified',
+        'reasons': ['cero is not installed on the daemon PATH; run setup'],
+        'required_options': [], 'optional': False,
+    }
+    with _dashboard(tmp_path, monkeypatch, profiles=('external',)) as (dashboard, fake):
+        fake.readiness = list(READINESS) + [unsupported, adapter]
+        with _page(browser) as (page, errors):
+            dialogs = []
+            page.on('dialog', lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
+            page.goto(dashboard.url, wait_until='domcontentloaded')
+            _wait(page, lambda: 'connected' in page.locator('#state').inner_text().lower(),
+                  'console connected')
+            page.locator('button.nav-item[data-nav="tools"]').click()
+            _wait(page, lambda: page.locator('#page-tools.active').count() == 1
+                  and 'adapter tools' in (page.locator('#readiness-note').text_content() or ''),
+                  'tools page')
+            assert '3 of 4 adapter tools' in page.locator('#readiness-note').text_content()
+            page.evaluate("""() => {
+                const card = [...document.querySelectorAll('#deck-groups .tool-card')]
+                    .find(item => item.querySelector('.name')?.textContent === '400ok');
+                if (!card) throw new Error('unsupported tool card missing');
+                card.click();
+            }""")
+            _wait(page, lambda: 'not launchable' in (page.locator('#toast-text').text_content() or ''),
+                  'unsupported tool message')
+            assert dialogs == []
+            assert not any(call.get('cmd') == 'attach' for call in fake.calls)
+            page.evaluate("""() => {
+                const card = [...document.querySelectorAll('#deck-groups .tool-card')]
+                    .find(item => item.querySelector('.name')?.textContent === 'cero');
+                if (!card) throw new Error('not-ready adapter card missing');
+                card.click();
+            }""")
+            _wait(page, lambda: dialogs, 'attach confirmation for an adapter')
+            assert 'Run it outside Warden' in dialogs[0]
+            assert not errors, errors
+
+
+def test_browser_connects_before_slow_tool_readiness(tmp_path, monkeypatch, browser):
+    gate = threading.Event()
+    with _dashboard(tmp_path, monkeypatch, profiles=('external',)) as (dashboard, fake):
+        original = fake.__call__
+
+        def gated(payload, timeout=90, **kwargs):
+            if payload.get('cmd') == 'readiness':
+                gate.wait(timeout=20)
+            return original(payload, timeout, **kwargs)
+
+        dashboard.fetch = gated
+        try:
+            with _page(browser) as (page, errors):
+                page.goto(dashboard.url, wait_until='domcontentloaded')
+                _wait(page, lambda: 'connected' in page.locator('#state').inner_text().lower(),
+                      'console connected while /api/tools is pending', timeout=5)
+                page.locator('button.nav-item[data-nav="tools"]').click()
+                _wait(page, lambda: page.locator('#page-tools.active').count() == 1,
+                      'tools page active while readiness loads', timeout=5)
+                gate.set()
+                _wait(page, lambda: page.locator('#deck-groups .tool-card').count() >= 3,
+                      'tools deck loaded')
+                assert not errors, errors
+        finally:
+            gate.set()
 
 
 def test_browser_phase_status_shows_partial_as_failed_and_empty_as_done(tmp_path, monkeypatch, browser):
@@ -501,6 +597,8 @@ def test_browser_javascript_page_loads_and_refreshes_findings(tmp_path, monkeypa
                   'javascript page')
             _wait(page, lambda: 'aws_access_key_id' in page.locator('#js-secret-rows').inner_text(),
                   'initial JavaScript finding')
+            _wait(page, lambda: 'app.js' in page.locator('#js-rows').inner_text(),
+                  'initial JavaScript script row')
             assert 'app.js' in page.locator('#js-rows').inner_text()
             assert '1 secret-shaped' in page.locator('#js-secret-note').inner_text()
             assert finding_requests() > before

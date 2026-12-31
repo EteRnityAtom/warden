@@ -1,6 +1,6 @@
 """Catalog support metadata and readiness coverage for the 40 non-adapter tools."""
 
-from warden.adapters.registry import get
+from warden.adapters.registry import get, names
 from warden.catalog import GROUPS, PENDING_TOOLS, all_tools, inventory
 from warden.core import Controller, Scope
 from warden.planning import readiness, readiness_tools
@@ -57,6 +57,14 @@ def test_inventory_rows_mark_non_adapter_tools_honestly(monkeypatch):
         assert row["role"] == "executable", name
         assert row["launchable"] is True, name
         assert row["purpose"], name
+
+
+def test_readiness_roster_lists_trickest_once_without_alias_duplicate():
+    roster = readiness_tools()
+    assert len(roster) == len(set(roster))
+    assert 'trickest-cli' in roster
+    assert 'trickest' not in roster
+    assert set(roster) == set(all_tools()) | set(names())
 
 
 def test_readiness_covers_every_catalog_tool_with_unready_reasons():

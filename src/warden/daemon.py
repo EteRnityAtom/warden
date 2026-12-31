@@ -564,14 +564,17 @@ async def serve(socket: Path, scope_file: Path, authorized: bool, parallel: int,
                 options = apply_defaults(request["tool"], request.get("options", {}), controller)
                 result = await prepare(controller, request["tool"], request["target"], options)
             elif cmd == "readiness":
-                from .planning import readiness, readiness_tools
+                from .planning import build_tool_lookup, readiness, readiness_tools
                 from .tool_defaults import apply_defaults
 
                 options = request.get("options", {})
-                tools = [request["tool"]] if request.get("tool") else readiness_tools()
+                requested = request.get("tool")
+                tools = [requested] if requested else readiness_tools()
+                lookup = None if requested else build_tool_lookup()
                 # The deck is a launch preview: judge every tool the way run
                 # will, so a saved default can satisfy a required option.
-                result = [readiness(controller, tool, apply_defaults(tool, options, controller))
+                result = [readiness(controller, tool, apply_defaults(tool, options, controller),
+                                    tool_lookup=lookup)
                           for tool in tools]
             elif cmd == "run":
                 from .tool_defaults import apply_defaults

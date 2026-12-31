@@ -133,7 +133,7 @@ const state = {
   status: null, jobs: [], candidates: [], findings: [], runs: [], monitors: [], events: [], audit: [],
   schedules: [], surface: null, activeProgress: null, runProgress: null, selectedRunId: null,
   resumePlan: null, resumePlanError: '', checkpointRuns: [],
-  coverage: null, coverageLoaded: false, evidence: [], evidenceLoaded: false, readiness: [], deckGroups: [],
+  coverage: null, coverageLoaded: false, evidence: [], evidenceLoaded: false, readiness: [], deckGroups: [], toolsLoading: false,
   osint: null, tracking: null, trackingSelected: '', rotator: null, db: null,
   customTools: [], archetypes: [], recipes: [], presets: [], attacks: [], paramCatalog: null,
   bucketSets: {}, candidateByUrl: new Map(), selectedEndpoint: null, requestedEndpoint: null, endpointLookup: null, endpointLookupBusy: false, endpointFilter: 'all', endpointTab: 'overview', endpointLimit: 200,
@@ -141,6 +141,7 @@ const state = {
   lastReceipt: null, failures: 0, mutations: 0
 };
 let viewEpoch = 0, refreshing = false, refreshAgain = false, refreshTimer = null;
+let toolsLoad = null;
 let schemaSerial = 0, selectedTool = '', toolDefaultPrefix = '', toolPinnedPrefix = '', toolMetadata = {}, outputJob = null, outputNext = 0;
 let workflowNodes = [], workflowPhaseByNode = new Map(), boundWorkflow = null, galleryKey = '', pendingDelete = null;
 const toolDrafts = new Map();
@@ -597,6 +598,9 @@ function clearWorkspaceState() {
   state.schedules = [];
   state.surface = null;
   state.readiness = [];
+  state.deckGroups = [];
+  state.customTools = [];
+  state.toolsLoading = false;
   state.osint = null;
   state.tracking = null;
   state.trackingSelected = '';
@@ -718,38 +722,56 @@ async function switchWorkspace(name) {
     workspaceBusy();
   }
 }
-async function loadTools() {
-  const data = await get('/api/tools');
-  state.deckGroups = Array.isArray(data.groups) ? data.groups : [];
-  state.readiness = Array.isArray(data.readiness) ? data.readiness : [];
-  state.customTools = Array.isArray(data.custom) ? data.custom : [];
-  const names = clear('tool-names');
-  if (names) {
-    const transform = document.createElement('option');
-    transform.value = 'url-triage';
-    names.appendChild(transform);
-    for (const tool of state.readiness) {
-      const option = document.createElement('option');
-      option.value = tool.tool;
-      names.appendChild(option);
+function loadTools() {
+  const epoch = viewEpoch;
+  if (toolsLoad && toolsLoad.epoch === epoch) return toolsLoad.promise;
+  state.toolsLoading = true;
+  const task = (async () => {
+    const data = await get('/api/tools');
+    state.deckGroups = Array.isArray(data.groups) ? data.groups : [];
+    state.readiness = Array.isArray(data.readiness) ? data.readiness : [];
+    state.customTools = Array.isArray(data.custom) ? data.custom : [];
+    const names = clear('tool-names');
+    if (names) {
+      const transform = document.createElement('option');
+      transform.value = 'url-triage';
+      names.appendChild(transform);
+      for (const tool of state.readiness) {
+        const option = document.createElement('option');
+        option.value = tool.tool;
+        names.appendChild(option);
+      }
     }
-  }
-  const custom = $('t-custom');
-  if (custom) {
-    const previous = custom.value;
-    custom.replaceChildren();
-    for (const tool of state.customTools) {
-      const option = document.createElement('option');
-      option.value = tool.name;
-      option.textContent = tool.name;
-      custom.appendChild(option);
+    const custom = $('t-custom');
+    if (custom) {
+      const previous = custom.value;
+      custom.replaceChildren();
+      for (const tool of state.customTools) {
+        const option = document.createElement('option');
+        option.value = tool.name;
+        option.textContent = tool.name;
+        custom.appendChild(option);
+      }
+      if (previous) custom.value = previous;
     }
-    if (previous) custom.value = previous;
-  }
-  renderDeck();
-  renderGuidedTools();
-  renderReadiness();
-  renderValidatorTools();
+    renderDeck();
+    renderGuidedTools();
+    renderReadiness();
+    renderValidatorTools();
+  })();
+  const promise = task.finally(() => {
+    if (toolsLoad && toolsLoad.promise === promise) {
+      toolsLoad = null;
+      state.toolsLoading = false;
+      if (state.page === 'tools' || state.page === 'validators') {
+        renderDeck();
+        renderGuidedTools();
+        renderReadiness();
+      }
+    }
+  });
+  toolsLoad = { epoch, promise };
+  return promise;
 }
 async function loadRecipes() {
   const data = await get('/api/recipes');
@@ -827,9 +849,13 @@ async function loadSchedules() {
 async function reloadWorkspaceClients() {
   await loadWorkspaces();
   await Promise.allSettled([
-    loadTools(), loadRecipes(), loadPresets(), loadArchetypes(), loadWorkflowBinding(), loadSchedules(),
+    loadRecipes(), loadPresets(), loadArchetypes(), loadWorkflowBinding(), loadSchedules(),
     loadParamCatalog(), loadParamAttacks()
   ]);
+  // Readiness scans every installed tool and can be slow on WSL PATH mounts.
+  // Start it in the background so the first refresh can connect the console;
+  // the tool pages render as soon as this promise lands.
+  loadTools().catch(() => {});
 }
 function reviewRows() {
   const rows = [];
@@ -1172,6 +1198,10 @@ function renderDeck() {
           if (sourceOnly) { message(tool.tool + ' is a source job; use the source-job CLI instead of the target launcher.', false); return; }
           if (integration) { message(tool.tool + ' uses a dedicated integration flow; open the integration controls.', false); return; }
           const reason = (tool.reasons || []).join('; ') || 'unknown blocker';
+          if (tool.launch_command !== 'run') {
+            message(tool.tool + ' is not launchable here: ' + reason, false);
+            return;
+          }
           if (needsToolOptions(tool)) {
             openToolDialog(tool.tool);
             return;
@@ -1195,8 +1225,16 @@ function renderDeck() {
     add(wrap, title, grid);
     root.appendChild(wrap);
   }
-  if (!total) empty(root, 'No tools match', 'Clear the filter or reload readiness from the daemon.');
-  setText('deck-note', total + ' tool(s) shown. Selecting a card only loads its controls; it launches nothing.');
+  if (!total) {
+    if (state.toolsLoading && !state.readiness.length) {
+      empty(root, 'Loading readiness…', 'The daemon is checking each installed tool. Other pages stay usable.');
+    } else {
+      empty(root, 'No tools match', 'Clear the filter or reload readiness from the daemon.');
+    }
+  }
+  setText('deck-note', total
+    ? total + ' tool(s) shown. Selecting a card only loads its controls; it launches nothing.'
+    : state.toolsLoading ? 'Loading tool readiness…' : '0 tool(s) shown.');
 }
 function renderReadinessRow(row, tool) {
   cell(row, tool.tool);
@@ -1212,10 +1250,11 @@ function renderReadiness() {
   const rows = state.readiness.filter(tool => !tool.optional && (!filter || (filter === 'ready' ? tool.ready : !tool.ready)));
   fill('t-ready', rows, renderReadinessRow, 'No readiness rows.');
   fill('t-ready-optional', state.readiness.filter(tool => tool.optional), renderReadinessRow, 'No optional tools.');
-  const verified = state.readiness.filter(tool => tool.execution === 'verified').length;
+  const smokeRows = state.readiness.filter(tool => tool.launch_command === 'run');
+  const verified = smokeRows.filter(tool => tool.execution === 'verified').length;
   setText('readiness-note', state.readiness.length
-    ? verified + ' of ' + state.readiness.length + ' tools have a smoke card for this build.'
-    : 'Exact reasons are shown before launch.');
+    ? verified + ' of ' + smokeRows.length + ' adapter tools have a smoke card for this build.'
+    : state.toolsLoading ? 'Loading tool readiness…' : 'Exact reasons are shown before launch.');
   setText('validator-note', state.readiness.length
     ? state.readiness.filter(tool => VALIDATOR_TOOLS.includes(tool.tool) && tool.ready).length + ' of ' + VALIDATOR_TOOLS.length + ' validation adapters ready; xss-chrome proves a popup, it does not guess from a reflection.'
     : 'Readiness has not loaded.');
@@ -4136,8 +4175,8 @@ async function loadSchema(options = {}) {
       if (meta.kind === 'int') {
         item.type = 'number';
         item.step = '1';
-        item.min = meta.minimum;
-        item.max = meta.maximum;
+        if (meta.minimum !== null && meta.minimum !== undefined) item.min = meta.minimum;
+        if (meta.maximum !== null && meta.maximum !== undefined) item.max = meta.maximum;
       }
       if (defaults[name] !== undefined) item.placeholder = 'Default: ' + text(defaults[name]);
       item.autocomplete = 'off';

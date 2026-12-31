@@ -75,7 +75,9 @@ def test_real_ipc_tui_selected_pipeline_and_run_filter(tmp_path, monkeypatch):
                     break
                 await asyncio.sleep(.02)
             readiness = await request(socket, {'cmd': 'readiness'})
-            assert {'gitleaks', 'trufflehog', 'bbot', 'trickest'} <= {row['tool'] for row in readiness['result']}
+            names = {row['tool'] for row in readiness['result']}
+            assert {'gitleaks', 'trufflehog', 'bbot', 'trickest-cli'} <= names
+            assert 'trickest' not in names
             integration = await request(socket, {'cmd': 'readiness', 'tool': 'trickest-cli'})
             assert integration['result'][0]['binary'] == 'trickest-cli'
             assert integration['result'][0]['requires_reviewed_binding']

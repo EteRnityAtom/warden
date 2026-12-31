@@ -689,7 +689,9 @@ def test_a_missing_trickest_token_rejects_the_launch_the_card_calls_unready():
 def test_readiness_roster_includes_source_scanners_and_separate_integrations():
     from warden.planning import readiness, readiness_tools
 
-    assert {'gitleaks', 'trufflehog', 'bbot', 'trickest'} <= set(readiness_tools())
+    roster = set(readiness_tools())
+    assert {'gitleaks', 'trufflehog', 'bbot', 'trickest-cli'} <= roster
+    assert 'trickest' not in roster
     controller = Controller(Scope(['127.0.0.1']), True)
     with patch('warden.planning.shutil.which', return_value='/fixture/bbot'):
         result = readiness(controller, 'bbot')
