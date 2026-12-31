@@ -102,6 +102,14 @@ class MvpAdapter(Adapter):
         value = Controller._extract_value(record)
         return ParsedLine(value, record, str(record.get("type", "")).upper()) if value else None
 
+    def ignored_line(self, line: str) -> bool:
+        """JSON error records are failed requests, not parse gaps."""
+        try:
+            record = json.loads(line)
+        except (TypeError, ValueError):
+            return False
+        return isinstance(record, dict) and bool(record.get("error") or record.get("failed") is True)
+
     def progress(self, line: str) -> Progress | None:
         if self.name != "ffuf":
             return None
