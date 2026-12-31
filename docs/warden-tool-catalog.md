@@ -4,7 +4,8 @@ Warden's catalog lists 113 tools. A catalog entry is an inventory record, not a
 promise that Warden can launch it. Readiness reports every catalog entry:
 implemented adapters and source scanners can become `ready`; entries without a
 launch adapter are always `ready: false` with their role, purpose, dependencies
-and unsupported reason.
+and unsupported reason. Inventory marks those entries `adapter: not_applicable`
+(not `pending`), because Warden does not plan to launch them as target jobs.
 
 ## Support roles
 
@@ -19,7 +20,7 @@ and unsupported reason.
   cloud exploitation and interactive attack consoles do not satisfy those
   controls or duplicate a supported, safer adapter.
 
-## Entries without a launch adapter (40)
+## Entries without a launch adapter (40; `adapter: not_applicable`)
 
 | Tool | Category | Role | Safety | Purpose | Dependencies | Why Warden does not launch it |
 |---|---|---|---|---|---|---|

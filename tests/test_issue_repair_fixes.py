@@ -135,7 +135,8 @@ def test_parser_ignores_known_noise_but_keeps_malformed_records_as_gaps(tmp_path
                      "[ + ] Run this tool with python version 3.+",
                      "[ * ] Scanning https://example.com/app.js",
                      "Fetching: https://example.com/app.js",
-                     "SmoothScroll", "SmoothScroll.js"):
+                     "SmoothScroll", "SmoothScroll.js", "SmoothScroll()",
+                     "\treturn", "return", "  return;"):
             assert secretfinder_ignored(line) is True, line
         for line in ("malformed", "malformed secret line", "api_key ->",
                      "AIzaSyA123456789012345678901234567890"):
@@ -155,21 +156,27 @@ def test_parser_ignores_known_noise_but_keeps_malformed_records_as_gaps(tmp_path
                      "warning: retry",
                      "id: page 155 -> 1547 (-1,1 +1,1)",
                      "debug: code 403 -> 200",
+                     "id: code 403 -> 200 [saved to out.txt]",
+                     "Response: page : code 200 -> 404",
+                     "code 200 -> 404",
                      "q: code 200 -> 200 reflects",
                      "q: reflects 2 -> 3",
                      "q: changes reflections",
                      "body: text 120 -> 240",
                      "urls: https://example.com/", "methods: GET",
-                     "wordlist len: 6453"):
+                     "wordlist len: 6453",
+                     "http://example.com/?%s",
+                     "\x00" * 48 + "GET https://example.com/?%s (200) [42] {0}"):
             assert x8_ignored(line) is True, line
         for line in ("https://example.com/?id=1",
                      "id: malformed banana 12", "not an x8 result"):
             assert x8_ignored(line) is False, line
         x8 = Job("x", "x8", "https://example.com/", [])
         for line in ("debug: code 403 -> 200", "q: reflects 2 -> 3",
-                     "q: changes reflections"):
+                     "q: changes reflections",
+                     "\x00" * 48 + "GET https://example.com/?%s (200) [42] {0}"):
             controller._candidate(x8, line)
-        assert x8.ignored == 3 and x8.parse_failed == 0
+        assert x8.ignored == 4 and x8.parse_failed == 0
         controller._candidate(x8, "id: malformed banana 12")
         assert x8.parse_failed == 1
 

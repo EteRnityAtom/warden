@@ -123,10 +123,19 @@ def gobuster_line(line: str, target: str):
     return ParsedLine(urljoin(target.rstrip("/") + "/", match.group(1).lstrip("/")))
 
 
+_TERMINAL_ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\([A-Za-z0-9]|[=>])")
+
+
+def _visible_line(line: str) -> str:
+    """Strip terminal colour/control residue without changing normal text."""
+    text = _TERMINAL_ANSI.sub("", line)
+    return "".join(char for char in text if char == "\t" or ord(char) >= 32).strip()
+
+
 def secretfinder_line(line: str, target: str):
     from .base import ParsedLine
 
-    text = line.strip()
+    text = _visible_line(line)
     if not text:
         return None
     # SecretFinder's CLI output is ``name\t->\tsecret``. Older builds also
@@ -152,7 +161,7 @@ def secretfinder_ignored(line: str) -> bool:
     narration because it has no finding delimiter; malformed rows with spaces,
     arrow delimiters, digits or secret-like punctuation stay parse gaps.
     """
-    text = line.strip()
+    text = _visible_line(line)
     if not text:
         return True
     if re.match(r"^\[\s*\+\s*\]\s*(?:URL:|Run this tool)", text, re.IGNORECASE):
@@ -165,9 +174,18 @@ def secretfinder_ignored(line: str) -> bool:
     if re.match(r"^(?:fetching|processing|checking|scanning|started|finished|loading)\b",
                 text, re.IGNORECASE):
         return True
+    # JavaScript source narration (for example a beautified ``return`` line)
+    # has no secret delimiter. Do not hide finding-shaped or malformed rows.
+    if ("->" not in text
+            and re.match(r"^(?:return|break|continue|else|try|finally|const|let|var|"
+                         r"function|if|for|while|do|switch|case|default|throw|yield|"
+                         r"await|async|class|export|import|new|delete|typeof|void)\b",
+                         text, re.IGNORECASE)):
+        return True
     # Bare JS library/asset labels are non-findings, but do not hide malformed
     # secret-like values (digits/punctuation) or multi-word broken rows.
-    if (re.fullmatch(r"(?:[A-Z][A-Za-z_$]{1,63}|[A-Za-z_$][A-Za-z0-9_$-]*\.(?:js|mjs))",
+    if (re.fullmatch(r"(?:[A-Z][A-Za-z_$]{1,63}(?:\(\))?|"
+                     r"[A-Za-z_$][A-Za-z0-9_$-]*\.(?:js|mjs))",
                      text) and not re.search(r"\d", text) and "->" not in text):
         return True
     return False
@@ -250,7 +268,7 @@ def x8_line(line: str):
     with ``%s``, a per-parameter progress row and a bare target URL into the
     output stream. None of those are discovered parameters.
     """
-    value = line.strip()
+    value = _visible_line(line)
     if (not value.startswith(("http://", "https://"))
             or any(char.isspace() for char in value)
             or re.search(r"(?i)(?:%s|FUZZ|FUZ\d+Z)", value)):
@@ -288,20 +306,28 @@ def feroxbuster_ignored(line: str) -> bool:
 
 
 def x8_ignored(line: str) -> bool:
-    text = line.strip()
+    text = _visible_line(line)
     if not text:
         return True
     if x8_line(text) is not None:
         return False
     if text.startswith(("urls:", "methods:", "wordlist len:", "proxy:", "[info]", "GET ")):
         return True
-    # x8 4.x prints informational rows as ``<name>: page|code <n> -> <n>``
-    # (and reason kinds such as ``reflects`` / ``changes reflections``).
+    # x8 4.3 writes NUL padding before some status rows and prints the request
+    # template as ``GET <url with %s> (<status>) [<size>] {<n>}``. The line is
+    # normalised first, then accepted as configuration noise.
+    if re.match(r"^GET\s+https?://\S+\s+\(\d{3}\)", text, re.IGNORECASE):
+        return True
+    # x8 4.x prints informational rows as ``<name>: page|code|text <n> -> <n>``
+    # (also with a ``Response:`` / ``page :`` prefix or no name prefix), and
+    # reason kinds such as ``reflects`` / ``changes reflections``.
     # Keep the accepted shapes explicit so unknown malformed rows stay gaps.
-    if re.match(r"^\S[^:]*:\s+(?:page|code|text)\s+\d+\s*->\s*\d+(?:\s+.*)?$",
+    if re.match(r"^(?:Response:\s*)?(?:page\s*:\s*)?(?:\S[^:]*:\s*)?"
+                r"(?:page|code|text)\s+\d+\s*->\s*\d+(?:\s+.*)?$",
                 text, re.IGNORECASE):
         return True
-    if re.match(r"^\S[^:]*:\s+(?:reflects|not reflected|changes reflections)\b(?::?\s+.*)?$",
+    if re.match(r"^(?:Response:\s*)?(?:\S[^:]*:\s*)?"
+                r"(?:reflects|not reflected|changes reflections)\b(?::?\s+.*)?$",
                 text, re.IGNORECASE):
         return True
     # YAML list rows from the printed configuration (urls/methods) are noise.
@@ -312,10 +338,13 @@ def x8_ignored(line: str) -> bool:
                         "Warning:", "warning:", "WARN:", "warn:")):
         return True
     # x8 echoes the bare target (sometimes as a YAML list item) when no
-    # parameter was found.
+    # parameter was found, or a template URL containing its fuzz marker.
     bare = text.lstrip("- ").strip()
-    if bare.startswith(("http://", "https://")) and not any(c.isspace() for c in bare):
-        return True
+    if bare.startswith(("http://", "https://")):
+        if not any(c.isspace() for c in bare):
+            return True
+        if re.search(r"(?i)(?:%s|FUZZ|FUZ\d+Z)", bare):
+            return True
     return False
 
 

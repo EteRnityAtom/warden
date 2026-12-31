@@ -121,9 +121,15 @@ HAKRAWLER_UNSUPPORTED_SCHEMES = (
 )
 
 
+def _visible_crawl_line(line: str) -> str:
+    """Strip terminal colour/control residue without changing normal text."""
+    text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\([A-Za-z0-9]|[=>])", "", line)
+    return "".join(char for char in text if char == "\t" or ord(char) >= 32).strip()
+
+
 def hakrawler_ignored(line: str) -> bool:
     """Non-HTTP links and tool banners are expected crawler output."""
-    text = line.strip()
+    text = _visible_crawl_line(line)
     if not text:
         return True
     lowered = text.lower()
@@ -141,7 +147,7 @@ def hakrawler_ignored(line: str) -> bool:
 
 def hakrawler_line(line: str) -> ParsedLine | None:
     """Accept only standalone HTTP(S) URLs, never URLs quoted in banners."""
-    text = line.strip()
+    text = _visible_crawl_line(line)
     if not text.startswith(("http://", "https://")):
         return None
     return url_line(text)

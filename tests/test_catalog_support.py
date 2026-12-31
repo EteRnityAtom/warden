@@ -1,4 +1,4 @@
-"""Catalog support metadata and readiness coverage for the 40 pending tools."""
+"""Catalog support metadata and readiness coverage for the 40 non-adapter tools."""
 
 from warden.adapters.registry import get
 from warden.catalog import GROUPS, PENDING_TOOLS, all_tools, inventory
@@ -34,13 +34,15 @@ def test_catalog_has_exactly_the_40_metadata_entries():
         assert PENDING_TOOLS[name]["role"] == "unsupported"
 
 
-def test_inventory_rows_mark_pending_tools_honestly(monkeypatch):
+def test_inventory_rows_mark_non_adapter_tools_honestly(monkeypatch):
     monkeypatch.setattr("warden.adapters.registry.compatibility", lambda *_args, **_kwargs: [])
     rows = {row["name"]: row for row in inventory()}
     assert len(rows) >= 113
+    assert {row["adapter"] for row in rows.values()} <= {"implemented", "not_applicable"}
+    assert not any(row["adapter"] == "pending" for row in rows.values())
     for name, entry in PENDING_TOOLS.items():
         row = rows[name]
-        assert row["adapter"] == "pending", name
+        assert row["adapter"] == "not_applicable", name
         assert row["role"] == entry["role"] and row["support_mode"] == entry["role"], name
         assert row["launchable"] is False, name
         assert row["intentionally_unsupported"] is True, name

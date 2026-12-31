@@ -21,7 +21,8 @@ GROUPS = {
 # The 40 catalog entries without a Warden launch adapter. Each entry answers
 # what the tool is, how it is meant to be used (helper, ingest-only, helper
 # dependency, or intentionally unsupported), what it needs, and why Warden does
-# not launch it. None of these is marked executable or ready.
+# not launch it. These are not pending implementations; inventory reports their
+# adapter as ``not_applicable`` and none is marked executable or ready.
 PENDING_TOOLS = {
     "massdns": {
         "purpose": "High-speed DNS resolver engine used by puredns and shuffledns.",
@@ -288,7 +289,7 @@ def inventory(*, native_mode=False) -> list[dict]:
                          "present": installed_binary(executable) is not None,
                          "mvp_required": name in MVP_REQUIRED,
                          "runtime_required": name in RUNTIME_REQUIRED,
-                         "adapter": "implemented" if implemented else "pending",
+                         "adapter": "implemented" if implemented else "not_applicable",
                          'verify_with': ('run-source' if name in source_tools else
                                          'launch-bbot' if name == 'bbot' else
                                          'run-trickest' if name == 'trickest-cli' else

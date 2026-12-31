@@ -316,7 +316,10 @@ def test_x8_ignores_config_progress_and_keeps_only_parameter_urls():
         "wordlist len: 6453",
         "[info] Amount of parameters per request - 256",
         "GET http://127.0.0.1:18091/?%s (200) [42] {0}",
+        "\x00" * 48 + "GET http://127.0.0.1:18091/?%s (373) [373] {0}",
         "id: page 155 -> 1547 (-1,1 +1,1)",
+        "Response: page : code 200 -> 404",
+        "code 200 -> 404",
         "https://coderabbit.ai/",
         "http://127.0.0.1:44735/",
     )
