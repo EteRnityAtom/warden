@@ -1188,3 +1188,189 @@ def test_ui_assets_reference_verification_and_meter_telemetry_fields():
     assert "confidence: " in script
     assert "request_meter_client_error" in script
     assert "event.category" in script
+
+
+def test_payload_transport_does_not_cap_ffuf_connection_pool(monkeypatch):
+    from warden import payload_transport
+
+    captured = {}
+
+    class Pool:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(payload_transport.httpcore, "AsyncConnectionPool", Pool)
+    transport = payload_transport.PayloadTransport()
+    assert isinstance(transport.pool, Pool)
+    assert captured.get("max_connections") is None
+
+
+def test_ffuf_wildcard_drop_has_its_own_category_and_advice():
+    from warden.core import drop_category, drop_details
+
+    reason = "FFUF wildcard response repeated"
+    assert drop_category(reason) == "wildcard"
+    job = Job("ffuf", "ffuf", "https://example.com/", [])
+    job.drop_reasons[reason] = 54
+    detail = drop_details([job])[0]
+    assert detail["category"] == "wildcard"
+    assert "wildcard" in detail["cause"].lower()
+    assert "noise" in detail["remediation"].lower()
+
+
+def test_sqlmap_batch_prompt_lines_are_ignored_noise():
+    controller = make_controller()
+    try:
+        job = Job("sql", "sqlmap", "https://example.com/?q=test", [])
+        for line in ("[1/1] URL:", "GET https://example.com/?q=test", "> Y"):
+            controller._candidate(job, line)
+        assert job.ignored == 3
+        assert job.parse_failed == 0
+        assert job.candidates == 0
+    finally:
+        asyncio.run(controller.close())
+
+
+def test_js_analysis_blank_port_is_rejected_without_raising():
+    from warden.js_analysis_bridge import _resolve_http
+
+    assert _resolve_http("https://example.com/", "https://example.com:blank/app.js") is None
+    assert _resolve_http("https://example.com/", "/static/app.js") == "https://example.com/static/app.js"
+
+
+def test_dnsx_failed_batch_is_split_and_all_names_recovered(tmp_path):
+    script(tmp_path, "dnsgen", (
+        "for number in range(100):\n"
+        "    print(f'n{number}.example.com')\n"
+    ))
+    script(tmp_path, "dnsx", (
+        "import json, sys\n"
+        "names = [line.strip() for line in sys.stdin if line.strip()]\n"
+        "if len(names) > 50:\n"
+        "    print(f'[WRN] {len(names)} domains failed to resolve '"
+        "'(consider increasing -retry or reducing -threads)', file=sys.stderr)\n"
+        "else:\n"
+        "    for name in names:\n"
+        "        print(json.dumps({'host': name, 'status_code': 'NOERROR',\n"
+        "                          'a': ['192.0.2.1']}))\n"
+    ))
+    resolver = resolvers_file(tmp_path)
+
+    async def scenario():
+        ctrl = make_controller(max_attempts=1)
+        try:
+            with path_env(tmp_path):
+                result = await ctrl.run_pipeline({
+                    "version": 1, "name": "dnsx-split",
+                    "target": "example.com", "timeout": 30,
+                    "nodes": [
+                        {"id": "permutations", "tool": "dnsgen",
+                         "input": "target", "output": "asset"},
+                        {"id": "dns", "tool": "dnsx",
+                         "input": {"from": ["permutations"], "kind": "asset",
+                                   "transform": "host"},
+                         "output": "asset",
+                         "options": {"batch_size": 100, "resolvers": str(resolver)}},
+                    ]})
+                run = ctrl.runs[result["id"]]
+                await run["task"]
+                return (run, [job.tool for job in ctrl.jobs.values()],
+                        [event for event in ctrl.events if event.get("kind") == "dnsx_batch_split"],
+                        {candidate["value"] for candidate in ctrl.candidates})
+        finally:
+            await ctrl.close()
+            schema_id.cache_clear()
+
+    run, tools, splits, stored = asyncio.run(scenario())
+    assert run["state"] == "succeeded", run
+    assert splits and splits[0]["inputs"] == 100 and splits[0]["parts"] == 2
+    assert tools.count("dnsx") == 3  # one failed batch plus two 50-name retries
+    assert len(stored) == 100
+    assert run["nodes"]["dns"]["state"] == "succeeded"
+    assert run["nodes"]["dns"]["output_count"] == 100
+
+
+def test_stage_reason_keeps_all_partial_errors_past_old_1000_cut(tmp_path):
+    script(tmp_path, "httpx", (
+        "import json\n"
+        "for number in range(1, 9):\n"
+        "    print(json.dumps({'url': f'https://127.0.0.{number}/', 'status_code': 200}))\n"
+    ))
+    script(tmp_path, "sslscan", (
+        "import sys\n"
+        "target = sys.argv[-1]\n"
+        "print(f'Could not open a connection to host {target} (103.102.234.15) '"
+        "'on port 443 (connect: No route to host)', file=sys.stderr)\n"
+        "raise SystemExit(1)\n"
+    ))
+
+    async def scenario():
+        ctrl = make_controller(max_attempts=1)
+        try:
+            with path_env(tmp_path):
+                result = await ctrl.run_pipeline({
+                    "version": 1, "name": "sslscan-reason",
+                    "target": "https://127.0.0.1/", "timeout": 30,
+                    "nodes": [
+                        {"id": "probe", "tool": "httpx", "input": "target",
+                         "output": "endpoint"},
+                        {"id": "tls", "tool": "sslscan",
+                         "input": {"from": ["probe"], "kind": "endpoint",
+                                   "transform": "url"},
+                         "output": "service"},
+                    ]})
+                run = ctrl.runs[result["id"]]
+                await run["task"]
+                return run
+        finally:
+            await ctrl.close()
+            schema_id.cache_clear()
+
+    run = asyncio.run(scenario())
+    assert run["state"] == "partial", run
+    reason = run["nodes"]["tls"]["reason"]
+    assert len(reason) > 1000
+    for number in range(1, 9):
+        assert f"127.0.0.{number}:443" in reason
+    assert "127.0.0.8:443" in run["reason"]
+
+
+def test_cpu_starved_waiter_reserves_slot_before_later_same_priority_jobs():
+    async def scenario():
+        ctrl = make_controller()
+        ctrl.cpu_budget_units = 100  # non-probe ceiling is 90 units
+        order = []
+        holder_ready = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def hold():
+            async with ctrl.slot(0, "hold", cpu_units=85, tool="whatweb"):
+                holder_ready.set()
+                await release_holder.wait()
+
+        async def waiter(name, tool, cpu_units):
+            async with ctrl.slot(0, name, cpu_units=cpu_units, tool=tool):
+                order.append(name)
+
+        holder = asyncio.create_task(hold())
+        try:
+            await holder_ready.wait()
+            deep = asyncio.create_task(
+                waiter("deep", "deep-crawler", ctrl._job_cpu_units("deep-crawler")))
+            for _ in range(100):
+                if ctrl._slot_waiters:
+                    break
+                await asyncio.sleep(0.01)
+            small = asyncio.create_task(waiter("small", "whatweb", 5))
+            await asyncio.sleep(0.05)
+            assert order == []
+            release_holder.set()
+            await holder
+            await deep
+            await small
+            return order
+        finally:
+            release_holder.set()
+            await ctrl.close()
+
+    assert asyncio.run(scenario()) == ["deep", "small"]

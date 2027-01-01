@@ -45,7 +45,11 @@ class PayloadTransport(httpx.AsyncBaseTransport):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
-        options = {'ssl_context': context, 'max_connections': 16}
+        # No small client pool: ffuf can hold one connection per thread (100
+        # by default). A 16-connection cap made requests queue inside httpcore
+        # and fail as PoolTimeout even though the meter still controls rate and
+        # scope. None leaves httpcore's pool effectively unbounded.
+        options = {'ssl_context': context, 'max_connections': None}
         if proxy and proxy.startswith('socks5://'):
             self.pool = httpcore.AsyncSOCKSProxy(proxy_url=proxy, **options)
         elif proxy:

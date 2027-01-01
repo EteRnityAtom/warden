@@ -205,6 +205,57 @@ def test_ws_ipv6_host_header_and_unsafe_target_output_path(tmp_path):
     assert refused == 2 and not (tmp_path / "out").exists()
 
 
+def test_ws_non_upgrade_http_response_is_a_clean_negative(tmp_path):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def answer_plain_http():
+        conn, _addr = server.accept()
+        with conn:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+                         b"Connection: close\r\n\r\n")
+
+    thread = threading.Thread(target=answer_plain_http, daemon=True)
+    thread.start()
+    out, err = io.StringIO(), io.StringIO()
+    output_dir = tmp_path / "plain"
+    try:
+        with redirect_stdout(out), redirect_stderr(err):
+            code = ws_fuzzer.main([
+                "--target", f"ws://127.0.0.1:{port}/graphql",
+                "--output-dir", str(output_dir), "--timeout", "3",
+            ])
+    finally:
+        server.close()
+        thread.join(timeout=3)
+    assert code == 0, err.getvalue()
+    assert "no WebSocket upgrade" in err.getvalue()
+    assert out.getvalue().strip() == ""
+    report = json.loads(next(output_dir.rglob("report.json")).read_text())
+    assert report["connected"] is False
+    assert report["upgrade_rejected"] is True
+    assert "404" in report["error"]
+
+
+def test_ws_connection_failure_still_exits_nonzero(tmp_path):
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = ws_fuzzer.main([
+            "--target", f"ws://127.0.0.1:{port}/graphql",
+            "--output-dir", str(tmp_path / "dead"), "--timeout", "1",
+        ])
+    assert code == 1
+    assert "connection failed" in err.getvalue()
+
+
 def test_ws_fuzzer_adapter_is_scope_pinned_and_not_http_metered():
     adapter = registry.get("ws-fuzz")
     assert adapter is not None

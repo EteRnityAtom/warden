@@ -109,6 +109,15 @@ def attack_noise(line: str) -> bool:
         return True
     if text.endswith((" > Y", " > N", "> Y", "> N")) and "?" in text:
         return True
+    # sqlmap --batch still prints its target selection prompt and answer:
+    # "[1/1] URL:", "GET https://target/?q=test", "> Y". They are narration,
+    # not candidates or parser gaps.
+    if re.fullmatch(r"\[\d+/\d+\]\s+(?:URL|Form):(?:\s+https?://\S+)?", text):
+        return True
+    if re.fullmatch(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+https?://\S+", text):
+        return True
+    if re.fullmatch(r">\s*[A-Za-z]*", text):
+        return True
     if text.startswith(("[INFO]", "[info]", "[WARNING]", "[warning]", "[WARN]", "[warn]",
                         "[CRITICAL]", "[critical]", "[ERROR]", "[error]", "[DEBUG]",
                         "[debug]", "[*]", "[+]", "[!]", "[.]", "[-]", "(!)")):

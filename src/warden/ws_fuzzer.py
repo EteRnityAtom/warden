@@ -36,6 +36,10 @@ DEFAULT_MESSAGES = (
 DOMAIN_RE = re.compile(r"[a-z0-9_.:-]+")
 
 
+class UpgradeRejected(ConnectionError):
+    """The server answered the WebSocket handshake without HTTP 101."""
+
+
 def _host_header(parts) -> str:
     host = parts.hostname or ""
     display = f"[{host}]" if ":" in host else host
@@ -143,8 +147,10 @@ def _connect(target: str, timeout: float):
         sock.sendall(request.encode("ascii"))
         raw_headers = _read_headers(sock)
         lines = raw_headers.split(b"\r\n")
-        if b" " not in lines[0] or lines[0].split(b" ")[1] != b"101":
-            raise ConnectionError("server did not upgrade to WebSocket")
+        status_parts = lines[0].split(b" ")
+        status = status_parts[1].decode("ascii", "replace") if len(status_parts) > 1 else "unknown"
+        if status != "101":
+            raise UpgradeRejected(f"server did not upgrade to WebSocket (HTTP {status})")
         headers = {}
         for line in lines[1:]:
             if b":" in line:
@@ -266,10 +272,12 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     protocol = ""
     connected = False
+    upgrade_rejected = False
     session_error = ""
     try:
         sock, protocol = _connect(target, float(args.timeout))
     except (OSError, ValueError, ConnectionError, ssl.SSLError) as exc:
+        upgrade_rejected = isinstance(exc, UpgradeRejected)
         session_error = f"{type(exc).__name__}: {exc}"[:300]
         sock = None
     try:
@@ -326,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         "target": target, "connected": connected, "subprotocol": protocol,
         "scope": {"allow_domains": domains, "exact_only": args.no_subdomains},
         "probes": probes, "error": session_error,
+        "upgrade_rejected": upgrade_rejected,
         "ms": int((time.monotonic() - started) * 1000),
     }
     path = root / "report.json"
@@ -338,6 +347,12 @@ def main(argv: list[str] | None = None) -> int:
     os.replace(temporary, path)
     print(f"ws-fuzz: stored report {path}", file=sys.stderr, flush=True)
     if not connected:
+        if upgrade_rejected:
+            # A plain HTTP answer is a clean negative: the target has no
+            # WebSocket endpoint at this URL. Real connection failures still
+            # exit 1 so a dead host is not mistaken for a negative result.
+            print(f"ws-fuzz: no WebSocket upgrade: {session_error}", file=sys.stderr)
+            return 0
         print(f"ws-fuzz: connection failed: {session_error}", file=sys.stderr)
         return 1
     for record in records:

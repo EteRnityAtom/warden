@@ -3,6 +3,21 @@ from html.parser import HTMLParser
 from importlib.resources import files
 
 
+def test_guided_run_validates_stage_tool_requirement_before_posting():
+    script = files('warden').joinpath('data/web-console.js').read_text()
+    note = script.split('function updateGuidedNote()', 1)[1].split('\n}', 1)[0]
+    targets = script.split('function updateGuidedNoteFromTargets()', 1)[1].split('\n}', 1)[0]
+    stage = script.split('const GUIDED_STAGE_TOOLS', 1)[1].split(';', 1)[0]
+    for tool in ('katana', 'deep-crawler', 'gau', 'waybackurls', 'waymore', 'urlfinder',
+                 'gospider', 'hakrawler', 'ffuf', 'arjun', 'x8', 'whatweb'):
+        assert "'" + tool + "'" in stage, tool
+    assert "'httpx'" not in stage
+    assert 'GUIDED_STAGE_TOOLS' in targets
+    assert 'httpx alone' in targets
+    assert 'GUIDED_STAGE_TOOLS' in note
+    assert 'httpx alone' in note
+
+
 def test_workspace_reset_restores_checkbox_defaults_and_writes_input_values():
     html = files('warden').joinpath('data/web-console.html').read_text()
     script = files('warden').joinpath('data/web-console.js').read_text()

@@ -566,6 +566,7 @@ DROP_BUCKET_MARKERS = (
                            "rejected candidate", "candidate value exceeds",
                            "tool record exceeds", "candidate record exceeds")),
     ("capacity", ("candidate buffer full", "exceeds 1000 ports")),
+    ("wildcard", ("wildcard response repeated",)),
 )
 
 
@@ -590,6 +591,7 @@ DROP_CATEGORY_MARKERS = (
                       "control character", "unsupported", "asset is not",
                       "service host differs", "service ip differs", "not a host",
                       "missing required", "unparseable", "parse")),
+    ("wildcard", ("wildcard response repeated",)),
 )
 DROP_ADVICE = {
     "limit_full": ("a workspace or stage limit was reached",
@@ -600,6 +602,8 @@ DROP_ADVICE = {
                   "none; the observation is attached to the surviving record"),
     "parse_failed": ("the tool printed a line the parser could not read",
                      "inspect the unparsed sample and update that tool's parser"),
+    "wildcard": ("a wildcard response repeats for generated paths",
+                 "the wildcard filter is working; treat the repeated response as noise, not a finding"),
     "other": ("the record could not be kept",
               "inspect the job output for this reason"),
 }
@@ -1619,7 +1623,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         # Waiters are admitted by tool priority, then arrival order. A large
         # fingerprint or crawl fan-out must not starve the probe and port scan
         # stages that feed the rest of the pipeline.
-        self._slot_waiters: list[tuple[int, int, object]] = []
+        self._slot_waiters: list[tuple[int, int, object, object]] = []
         self._slot_seq = 0
         self.running_jobs = 0
         self.host_running_jobs: dict[str, int] = {}
@@ -3673,9 +3677,9 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                     "asnmap", "gau", "waybackurls", "urlfinder", "waymore"}:
             return 1
         if tool in {"whatweb", "wafw00f", "graphw00f", "subzy",
-                    "tracking-relations"}:
+                    "tracking-relations", "deep-crawler"}:
             return 2
-        if tool in {"katana", "gospider", "hakrawler", "deep-crawler", "ffuf",
+        if tool in {"katana", "gospider", "hakrawler", "ffuf",
                     "feroxbuster", "dirsearch", "gobuster", "wfuzz", "arjun",
                     "x8", "nuclei", "subjs", "linkfinder", "secretfinder"}:
             return 3
@@ -3695,8 +3699,8 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
         priority = self._job_priority(tool)
         # Keep a small CPU reserve free for probe/port stages even when a
         # fingerprint or crawl fan-out fills every other reservation. Clamp the
-        # request itself so an estimate above the ceiling (deep-crawler 40 on a
-        # 30-unit non-probe ceiling) cannot wait forever for an impossible slot.
+        # request itself so an estimate above the ceiling cannot wait forever
+        # for an impossible slot.
         cpu_ceiling = (self.cpu_budget_units if priority <= 0 else
                        self.cpu_budget_units - max(10, self.cpu_budget_units // 10))
         cpu_units = min(cpu_units, cpu_ceiling)
@@ -3710,24 +3714,41 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
                 reserved=(self.reserved_memory_mb + memory_mb) * 1024 * 1024):
             await asyncio.sleep(0.5)
 
+        def cpu_ready() -> bool:
+            return self.reserved_cpu_units + cpu_units <= cpu_ceiling
+
         def ready() -> bool:
             return (self.launch_gate.is_set() and
                     (self.parallel == 0 or self.running_jobs < self.parallel) and
                     (self.host_parallel == 0 or self.host_running_jobs.get(host, 0) < self.host_parallel) and
                     (self.rate_cap == 0 or self.reserved_rate + rate <= self.rate_cap) and
                     (self.host_rate_cap == 0 or self.host_reserved_rate.get(host, 0) + rate <= self.host_rate_cap) and
-                    self.reserved_cpu_units + cpu_units <= cpu_ceiling and
+                    cpu_ready() and
                     memory_headroom(reserved=(self.reserved_memory_mb + memory_mb) * 1024 * 1024))
 
         self._slot_seq += 1
-        entry = (priority, self._slot_seq, ready)
+        entry = (priority, self._slot_seq, ready, cpu_ready)
+
+        def must_yield() -> bool:
+            for waiting in self._slot_waiters:
+                if waiting is entry:
+                    continue
+                if waiting[2]() and waiting[0] < priority:
+                    return True
+                if (waiting[1] < entry[1] and waiting[0] <= priority
+                        and (waiting[2]() or not waiting[3]())):
+                    return True
+            return False
+
         self._slot_waiters.append(entry)
         try:
             async with self.rate_condition:
+                # A ready higher-priority waiter goes first. Equal-priority work
+                # is FIFO, and a CPU-starved waiter reserves the CPU it needs so
+                # later same/lower-priority jobs cannot keep taking every slot
+                # (deep-crawler starved behind katana/ffuf this way).
                 await self.rate_condition.wait_for(
-                    lambda: ready() and not any(
-                        waiting_priority < priority and waiting_ready()
-                        for waiting_priority, _seq, waiting_ready in self._slot_waiters))
+                    lambda: ready() and not must_yield())
                 self._slot_waiters.remove(entry)
                 entry = None
                 self.running_jobs += 1
@@ -3779,7 +3800,7 @@ class Controller(ArchiveMixin, EvictionMixin, CandidateIngestionMixin,
     def _job_cpu_units(tool: str) -> int:
         """Admission estimate in tenths of a core; zero is not a scan limit."""
         estimates = {
-            "deep-crawler": 40, "whatweb": 5, "graphw00f": 8,
+            "deep-crawler": 10, "whatweb": 5, "graphw00f": 8,
             "wafw00f": 8, "tracking-relations": 5, "katana": 10,
             "gospider": 8, "hakrawler": 8, "ffuf": 8, "nuclei": 10,
             "naabu": 8, "masscan": 10, "httpx": 5, "dnsx": 5,

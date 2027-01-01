@@ -632,11 +632,13 @@ def _resolve_http(base_url: str, value: str) -> str | None:
     try:
         resolved = urljoin(base_url, value)
         parts = urlsplit(resolved)
+        hostname = parts.hostname
+        port = parts.port
     except ValueError:
         return None
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
+    if parts.scheme not in {"http", "https"} or not hostname:
         return None
-    if parts.username or parts.password or parts.port == 0:
+    if parts.username or parts.password or port == 0:
         return None
     clean = urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
     return clean if len(clean) <= 131072 else None

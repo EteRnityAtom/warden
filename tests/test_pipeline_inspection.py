@@ -422,6 +422,8 @@ def test_empty_stage_reasons_name_clean_negative_tools_and_unlimited_dns_width()
     assert "ASN or CIDR" in empty_stage_reason("asnmap", 1)
     assert "GraphQL" in empty_stage_reason("graphw00f", 1)
     assert "no parameters" in empty_stage_reason("arjun", 9)
+    assert "no WebSocket endpoint" in empty_stage_reason("ws-fuzz", 1)
+    assert "no usable URLs" in empty_stage_reason("gospider", 3)
     assert "exited without usable output" in empty_stage_reason("unknown-tool", 2)
 
     class Config:
@@ -429,6 +431,8 @@ def test_empty_stage_reasons_name_clean_negative_tools_and_unlimited_dns_width()
 
     assert stage_width(Config(), "dnsx") == UNBOUNDED_STAGE_SAFE_WIDTH["dnsx"]
     assert stage_width(Config(), "dnsx") < 10
+    assert stage_width(Config(), "deep-crawler") == UNBOUNDED_STAGE_SAFE_WIDTH["deep-crawler"]
+    assert 0 < stage_width(Config(), "deep-crawler") < 10
     assert stage_width(Config()) == 0
     assert stage_width(Config(), "subfinder") == 0
 

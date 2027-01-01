@@ -149,7 +149,16 @@ EMPTY_STAGE_REASONS = {
     "ffuf": "ffuf completed without matching any path on the target",
     "arjun": "arjun found no parameters on the target",
     "waymore": "waymore returned no archived URLs",
+    "gospider": "gospider crawled the target but found no usable URLs",
+    "deep-crawler": "deep-crawler crawled the target but found no usable URLs",
+    "ws-fuzz": "no WebSocket endpoint accepted the upgrade",
 }
+
+# Stage and run reasons keep every failed-job error for ordinary runs. The old
+# 1,000-character cut hid the last hosts of a partial stage (for example
+# sslscan stopped after 7 of 8 errors). The limit is only a storage guard.
+REASON_LIMIT = 20_000
+DNSX_RETRY_CHUNK = 50
 
 
 def empty_stage_reason(tool: str, jobs: int) -> str:
@@ -188,7 +197,10 @@ def launch_options(options: dict) -> dict:
 # removes the stage/result caps, but these stages keep a bounded concurrent-job
 # pool so one target is not hit by hundreds of simultaneous process scans.
 UNBOUNDED_STAGE_SAFE_WIDTH = {
-    "dnsx": 2,
+    # Four 25-request/s dnsx workers stay within dnsx's 20-thread ceiling
+    # while halving the wall time of a large permutation stage.
+    "dnsx": 4,
+    "deep-crawler": 2,
     "ffuf": 4,
     "nuclei": 4,
     "naabu": 2,
@@ -1410,7 +1422,7 @@ async def execute(controller, run, spec, *, resume=None):
         size = stage_batch_size(tool, node.get("options") or {}) or 1
         units = [ordered[start:start + size] for start in range(0, len(ordered), size)]
 
-        async def launch(unit):
+        async def launch_one(unit):
             run["summary"]["submitted"] += 1
             value = unit[0]
             checkpoint_kwargs = ({}
@@ -1433,13 +1445,35 @@ async def execute(controller, run, spec, *, resume=None):
             finally:
                 if job.task.done():
                     active.discard(job.id)
+            return job
+
+        async def launch(unit):
+            job = await launch_one(unit)
             if job.state != "succeeded":
+                # A failed dnsx batch used to drop every name in it after three
+                # attempts. Split a failed batch into smaller fresh batches so
+                # a transient resolver problem loses at most one small chunk.
+                if (tool == "dnsx" and len(unit) > DNSX_RETRY_CHUNK
+                        and job.state == "failed"
+                        and job.cause in {"network", "rate_limit"}):
+                    chunks = [unit[start:start + DNSX_RETRY_CHUNK]
+                              for start in range(0, len(unit), DNSX_RETRY_CHUNK)]
+                    controller.event("dnsx_batch_split", run=run["id"], node=identity,
+                                     job=job.id, inputs=len(unit), parts=len(chunks))
+                    split_errors = []
+                    for chunk in chunks:
+                        try:
+                            await launch(chunk)
+                        except Rejected as exc:
+                            split_errors.append(str(exc))
+                    if split_errors:
+                        raise Rejected("; ".join(split_errors))
+                    return
                 raise Rejected(f"{tool}: {job.reason or job.state}")
             if job.bounded_negative:
                 negatives.append(job.id)
             if job.bounded_timeout:
                 partials.append(job.id)
-            return job.id
 
         negatives: list[str] = []
         partials: list[str] = []
@@ -1466,7 +1500,7 @@ async def execute(controller, run, spec, *, resume=None):
             controller.event('pipeline_stage_budget', run=run['id'], node=identity,
                              reason=view['reason'], jobs=len(view['jobs']))
         elif errors:
-            reason = "; ".join(errors)[:1000]
+            reason = "; ".join(errors)[:REASON_LIMIT]
             limited = (boundary is not None and spec["_deadline_at"] is not None
                        and boundary < spec["_deadline_at"])
             if limited and any("timeout" in error.lower() or "deadline" in error.lower()
@@ -1608,7 +1642,7 @@ async def execute(controller, run, spec, *, resume=None):
         except Exception as exc:  # noqa: BLE001 - isolate one optional stage
             LOGGER.exception("pipeline stage %s failed", identity)
             view = run["nodes"][identity]
-            reason = f"{node['tool']}: stage failed: {type(exc).__name__}: {exc}"[:1000]
+            reason = f"{node['tool']}: stage failed: {type(exc).__name__}: {exc}"[:REASON_LIMIT]
             if view.get("ended") is None:
                 view.update(state="partial" if view.get("jobs") else "failed",
                             reason=reason, ended=time.time())
@@ -1641,7 +1675,7 @@ async def execute(controller, run, spec, *, resume=None):
         if run["state"] == "partial":
             reasons = []
             if stage_failures:
-                reasons.append("stage error: " + "; ".join(stage_failures)[:700])
+                reasons.append("stage error: " + "; ".join(stage_failures)[:REASON_LIMIT])
             if run["summary"]["truncated"]:
                 stages = run["summary"].get("truncated_stages") or {}
                 if stages:
@@ -1653,7 +1687,7 @@ async def execute(controller, run, spec, *, resume=None):
                     reasons.append(f"target limit truncated {run['summary']['truncated']} input(s)")
             if run["summary"]["held"]:
                 reasons.append(f"{run['summary']['held']} request(s) held by policy")
-            run["reason"] = "; ".join(reasons)[:1000]
+            run["reason"] = "; ".join(reasons)[:REASON_LIMIT]
     except TimeoutError:
         run.update(state="failed", reason="pipeline total deadline exceeded")
     except asyncio.CancelledError:
@@ -1661,7 +1695,7 @@ async def execute(controller, run, spec, *, resume=None):
         raise
     except Exception as exc:  # noqa: BLE001 - isolate one pipeline
         LOGGER.exception("pipeline %s failed", run.get("id"))
-        run.update(state="failed", reason=str(exc)[:1000])
+        run.update(state="failed", reason=str(exc)[:REASON_LIMIT])
     finally:
         for task in tasks.values():
             if not task.done():

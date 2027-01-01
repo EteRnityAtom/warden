@@ -60,6 +60,10 @@ const GUIDED_GROUPS = [
 ];
 const GUIDED_DEFAULTS = new Set(['subfinder', 'httpx', 'gau', 'waybackurls', 'waymore', 'urlfinder',
   'katana', 'deep-crawler', 'gospider', 'hakrawler', 'whatweb', 'ffuf', 'arjun']);
+// Must match url_params() in pipelines.py: at least one crawler, technology or
+// parameter tool is required to feed url-params. httpx alone only probes.
+const GUIDED_STAGE_TOOLS = new Set(['katana', 'deep-crawler', 'gau', 'waybackurls', 'waymore',
+  'urlfinder', 'gospider', 'hakrawler', 'ffuf', 'arjun', 'x8', 'whatweb']);
 const MANUAL_BUCKETS = ['idor', 'traversal', 'xxe', 'nosql', 'ssrf', 'redirect', 'generic'];
 const BUCKET_FALLBACK = {
   idor: 'IDOR / object access', traversal: 'Path traversal', xxe: 'XXE', nosql: 'NoSQL injection',
@@ -1389,10 +1393,12 @@ function updateGuidedNote() {
   const chosen = [...document.querySelectorAll('#guided-groups input[type=checkbox]:checked')].map(input => input.value);
   const validation = chosen.filter(name => VALIDATOR_TOOLS.includes(name));
   const tech = chosen.filter(name => ['httpx', 'whatweb'].includes(name));
+  const stageTools = chosen.filter(name => GUIDED_STAGE_TOOLS.has(name));
   const blocked = chosen.filter(name => { const tool = guidedReadiness(name); return tool.launch_command === 'run' && !tool.ready; });
   setText('guided-note', chosen.length
     ? chosen.length + ' selected: ' + chosen.join(', ') +
       (tech.length ? ' — technology fingerprints will appear in Technologies.' : ' — add httpx or whatweb for fingerprints.') +
+      (!stageTools.length ? ' — httpx alone cannot feed url-params; add a crawler, whatweb, arjun or x8.' : '') +
       (validation.length ? ' Validation receives parameter URLs; xss-chrome also tests POST forms on any page URL.' : '') +
       (blocked.length ? ' — blocked or missing inputs: ' + blocked.join(', ') + ' (edit their fields below).' : '')
     : 'Select a discovery, crawl, technology or parameter tool. Nothing launches until you press Run.');
@@ -4266,6 +4272,9 @@ async function loadToolDefault() {
 function updateGuidedNoteFromTargets() {
   const tools = [...document.querySelectorAll('#guided-groups input[type=checkbox]:checked')].map(input => input.value);
   if (!tools.length) throw new Error('Select at least one discovery, crawl, parameter or validation tool');
+  if (!tools.some(name => GUIDED_STAGE_TOOLS.has(name))) {
+    throw new Error('Select a crawler, technology or parameter tool for url-params (for example katana, whatweb, arjun or x8); httpx alone only probes');
+  }
   const target = $('guided-target').value.trim() || $('wf-target').value.trim() || $('w-target').value.trim();
   if (!target) throw new Error('Enter a target seed for the selected tools');
   return { tools, target };
