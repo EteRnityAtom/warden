@@ -622,6 +622,7 @@ class CandidateStore(Sequence):
                 [(rowid, job) for job in self._jobs(candidate)])
             self._record_surfaces(candidate, rowid, normalized=norm)
         self._stored[rowid] = payload
+        self._version += 1
         return True
 
     def _reader(self) -> sqlite3.Connection:

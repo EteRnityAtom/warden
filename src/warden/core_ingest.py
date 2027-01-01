@@ -44,6 +44,27 @@ def _body_hash(record) -> str:
                  and all(character in "0123456789abcdefABCDEF" for character in value)), "")
 
 
+def _http_status(record) -> int | None:
+    """Read an HTTP status, including Katana's nested response.status_code."""
+    if not isinstance(record, dict):
+        return None
+    values = [record.get(key) for key in ("status", "status_code", "status-code")]
+    response = record.get("response")
+    if isinstance(response, dict):
+        values.extend(response.get(key) for key in
+                      ("status", "status_code", "status-code"))
+    for value in values:
+        if type(value) is bool:
+            continue
+        try:
+            code = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 100 <= code <= 599:
+            return code
+    return None
+
+
 def _body_asn(record) -> str:
     """Keep the ASN/owner string attached to an HTTPX or ASNMap row."""
     if not isinstance(record, dict):
@@ -835,16 +856,13 @@ class CandidateIngestionMixin:
 
             screenshot_sha256 = screenshot_digest(screenshot)
         key = self._candidate_key(job.tool, job.profile, normalized, identity, secret_fingerprint)
+        incoming_status = _http_status(parsed)
         if self.max_job_outputs is None or len(job.observed) < self.max_job_outputs:
             job.observed.add(normalized)
-        if isinstance(parsed, dict) and (self.max_job_outputs is None
+        if isinstance(parsed, dict) and incoming_status is not None and (self.max_job_outputs is None
                 or len(job.observed_status) < self.max_job_outputs):
-            try:
-                code = int(parsed.get("status_code") or parsed.get("status") or 0)
-            except (TypeError, ValueError):
-                code = 0
-            if 200 <= code <= 500:
-                job.observed_status[normalized] = code
+            if 200 <= incoming_status <= 500:
+                job.observed_status[normalized] = incoming_status
         existing = self.candidate_index.get(key)
         if existing is not None:
             if isinstance(parsed, dict):
@@ -863,18 +881,18 @@ class CandidateIngestionMixin:
                              "webserver", "url", "host", "port", "scheme", "final_url"):
                     if parsed.get(name) is not None:
                         record[name] = parsed[name]
-                try:
-                    code = int(parsed.get("status_code") or parsed.get("status") or 0)
-                except (TypeError, ValueError):
-                    code = 0
-                if 200 <= code <= 500:
-                    record["status_code"] = code
-                else:
-                    # A re-probe that now answers outside 200-500 must not keep
-                    # the previous live status on the record. Store an explicit
-                    # non-live code so the frozen raw line cannot revive it.
-                    record["status_code"] = 0
-                    record["status"] = 0
+                # Crawlers often emit a URL again without an HTTP status. That
+                # sighting must not erase a status stored by an earlier probe.
+                if incoming_status is not None:
+                    if 200 <= incoming_status <= 500:
+                        record["status_code"] = incoming_status
+                    else:
+                        # A re-probe that now answers outside 200-500 must not
+                        # keep the previous live status on the record. Store an
+                        # explicit non-live code so the frozen raw line cannot
+                        # revive it.
+                        record["status_code"] = 0
+                        record["status"] = 0
                 evidence["record"] = record
             if technologies:
                 merged = merge_technologies(
@@ -903,10 +921,13 @@ class CandidateIngestionMixin:
                     if job.tool == "secretfinder" and isinstance(parsed, dict) else line[:20000])
         evidence = {}
         if isinstance(parsed, dict):
-            evidence = {"record": {k: ("[redacted]" if k in {"value", "secret"} else v)
-                                   for k, v in parsed.items()
-                                   if k not in {"secret", "screenshot_path", "screenshot_path_rel",
-                                               "screenshot"}}}
+            stored_record = {k: ("[redacted]" if k in {"value", "secret"} else v)
+                             for k, v in parsed.items()
+                             if k not in {"secret", "screenshot_path", "screenshot_path_rel",
+                                         "screenshot"}}
+            if incoming_status is not None and stored_record.get("status_code") is None:
+                stored_record["status_code"] = incoming_status
+            evidence = {"record": stored_record}
         if technologies:
             evidence["tech"] = technologies
         if screenshot_sha256:

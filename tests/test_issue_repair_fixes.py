@@ -57,6 +57,72 @@ def make_controller(*, store=None, **kwargs):
     return Controller(Scope([], enforce=False), True, **arguments)
 
 
+def test_crawler_without_status_does_not_erase_probe_status_and_katana_status_is_stored(tmp_path):
+    controller = make_controller()
+    try:
+        root_job = Job("root", "httpx", "http://example.test/", [])
+        controller._candidate(
+            root_job, json.dumps({"url": "http://example.test/", "status_code": 200,
+                                  "content_length": 12}))
+        root = next(candidate for candidate in controller.candidates
+                    if candidate["value"] == "http://example.test/")
+        assert root["evidence"]["record"]["status_code"] == 200
+
+        crawler = Job("crawl", "katana", "http://example.test/", [])
+        controller._candidate(
+            crawler, '{"request":{"endpoint":"http://example.test/"},'
+                     '"response":{"status_code":200}}')
+        controller._candidate(
+            crawler, '{"request":{"endpoint":"http://example.test/app.js"},'
+                     '"response":{"status_code":404}}')
+        assert root["evidence"]["record"]["status_code"] == 200
+
+        # A plain crawler URL sighting carries no status and must leave the
+        # stored probe status alone.
+        hakrawler = Job("h", "hakrawler", "http://example.test/", [])
+        controller._candidate(hakrawler, "http://example.test/")
+        assert root["evidence"]["record"]["status_code"] == 200
+
+        surface = controller.surface_view(endpoint_limit=100, parameter_limit=0)
+        statuses = {row["url"]: row.get("status") for row in surface["endpoints"]}
+        assert statuses["http://example.test/"] == 200
+        assert statuses["http://example.test/app.js"] == 404
+        assert surface["endpoints_active"] == 2
+
+        # A later probe with a real non-live status clears the active status.
+        probe = Job("p", "httpx", "http://example.test/", [])
+        controller._candidate(
+            probe, json.dumps({"url": "http://example.test/", "status_code": 503,
+                               "a": ["192.0.2.1"]}))
+        assert root["evidence"]["record"]["status_code"] == 0
+    finally:
+        asyncio.run(controller.close())
+
+
+def test_probe_status_update_invalidates_cached_surface(tmp_path):
+    store = CandidateStore(tmp_path / "candidates.sqlite")
+    controller = make_controller(store=store)
+    try:
+        crawl = Job("crawl", "katana", "http://example.test/", [])
+        controller._candidate(
+            crawl, '{"request":{"endpoint":"http://example.test/app.js"}}')
+        cached = controller.surface_snapshot(max_age=60)
+        assert cached["endpoints_active"] == 0
+        version = controller.candidates_version
+
+        probe = Job("probe", "httpx", "http://example.test/app.js", [])
+        controller._candidate(
+            probe, json.dumps({"url": "http://example.test/app.js",
+                               "status_code": 200}))
+        assert controller.candidates_version > version
+        updated = controller.surface_snapshot(max_age=60, refresh=True)
+        assert updated["endpoints_active"] == 1
+        assert updated["endpoints"][0]["url"] == "http://example.test/app.js"
+        assert updated["endpoints"][0]["status"] == 200
+    finally:
+        asyncio.run(controller.close())
+
+
 def test_waybackurls_blank_whitespace_valid_and_malformed_output(tmp_path):
     controller = make_controller()
     try:
